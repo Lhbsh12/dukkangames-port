@@ -71,6 +71,7 @@ export interface Definition {
 export interface Bootstrap {
   appVersion: string
   updatesEnabled: boolean
+  language?: 'en' | 'ar'
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions

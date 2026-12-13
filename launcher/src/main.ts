@@ -79,13 +79,15 @@ import type {
 import './theme.css'
 import './style.css'
 import './shell.css'
+import './dukkan.css'
+import { getLang, setLang, t, trExact } from './i18n'
 
-const TABS: { id: Tab; label: string; icon: string }[] = [
-  { id: 'Play', label: 'Home', icon: icons.home },
-  { id: 'Setup', label: 'PC Setup', icon: icons.setup },
-  { id: 'Settings', label: 'Settings', icon: icons.settings },
-  { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
-  { id: 'Console', label: 'Console', icon: icons.console },
+const TABS: { id: Tab; icon: string }[] = [
+  { id: 'Play', icon: icons.home },
+  { id: 'Setup', icon: icons.setup },
+  { id: 'Settings', icon: icons.settings },
+  { id: 'Runtimes', icon: icons.runtimes },
+  { id: 'Console', icon: icons.console },
 ]
 
 const TITLE_CASE: Values = {
@@ -202,7 +204,8 @@ function esc(value: unknown): string {
 }
 
 function displayToken(value: string): string {
-  return TITLE_CASE[value] ?? value
+  const mapped = TITLE_CASE[value] ?? value
+  return trExact(mapped)
 }
 
 function baseName(path: string): string {
@@ -478,16 +481,16 @@ function updateSyncPill(): void {
   if (!pill) return
   if (savingCount > 0) {
     pill.classList.add('is-busy')
-    pill.innerHTML = `<span class="dot live"></span><span>Saving…</span>`
+    pill.innerHTML = `<span class="dot live"></span><span>${esc(t('status.saving'))}</span>`
   } else if (saveFlashText) {
     pill.classList.remove('is-busy')
     pill.innerHTML = `<span class="dot ok"></span><span>${esc(saveFlashText)}</span>`
   } else {
     pill.classList.remove('is-busy')
-    pill.innerHTML = `<span class="dot ok"></span><span>Auto-saved</span>`
+    pill.innerHTML = `<span class="dot ok"></span><span>${esc(t('status.autoSaved'))}</span>`
   }
   pill.classList.toggle('is-flash', savingCount === 0 && !!saveFlashText)
-  pill.title = 'Changes save automatically'
+  pill.title = t('status.changesSaveAuto')
 }
 
 function saveConfig(flashLabel?: string): Promise<void> {
@@ -650,32 +653,30 @@ function ingestLogMetrics(line: LogLine): void {
  * ============================================================================ */
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return 'PC <b>Setup</b>'
-  if (tab !== 'Play') return esc(tab)
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
-  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>Whiskey</b>'
-  return 'Grand Theft Auto <b>VI</b>'
+  if (tab === 'Setup') return t('titles.setup')
+  if (tab !== 'Play') return esc(t('nav.' + tab))
+  if (process?.active && process.kind === 'play') return t('titles.playing')
+  if (process?.active && process.kind === 'shaders') return t('titles.shaders')
+  if (!ready) return t('titles.firstRun')
+  return t('titles.readyTitle')
 }
 
 function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
-      return ready
-        ? 'Changes save automatically and apply on your next launch.'
-        : 'Two steps: point Whiskey at the game and at whiskey.exe. Everything else is set up for you.'
+      return ready ? t('titles.subPlayReady') : t('titles.subPlayFirstRun')
     case 'Setup':
-      return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
+      return t('titles.subSetup')
     case 'Settings':
-      return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
+      return t('titles.subSettings')
     case 'Runtimes': {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
-        ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        ? t('titles.subRuntimesVerified', { verified, total: packages.length })
+        : t('titles.subRuntimesDefault')
     }
     case 'Console':
-      return `${logLines.length.toLocaleString()} lines captured`
+      return t('titles.subConsole', { count: logLines.length.toLocaleString() })
   }
 }
 
@@ -754,39 +755,39 @@ function updateChrome(): void {
     statusDot.className = 'dot'
     if (stopping) {
       statusDot.classList.add('warn')
-      statusText.textContent = 'Stopping…'
+      statusText.textContent = t('actions.stopping')
     } else if (process?.active) {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        statusText.textContent = `Running · ${elapsed}`
+        statusText.textContent = t('status.running', { elapsed })
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
             ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        statusText.textContent = `Shaders${pct}`
+        statusText.textContent = t('status.shaders', { pct })
       } else {
-        statusText.textContent = 'NV Profile…'
+        statusText.textContent = t('status.nvProfile')
       }
     } else if (starting) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Starting…'
+      statusText.textContent = t('actions.starting')
     } else if (updateInstalling) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Updating…'
+      statusText.textContent = t('actions.updating')
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
-      statusText.textContent = 'Installing…'
+      statusText.textContent = t('status.installing')
     } else if (process?.failed) {
       statusDot.classList.add('danger')
-      statusText.textContent = 'Last run failed'
+      statusText.textContent = t('status.lastRunFailed')
     } else if (ready) {
       statusDot.classList.add('ok')
-      statusText.textContent = 'Ready to play'
+      statusText.textContent = t('status.ready')
     } else {
       statusDot.classList.add('warn')
-      statusText.textContent = 'Setup required'
+      statusText.textContent = t('status.setupRequired')
     }
   }
 
@@ -802,15 +803,15 @@ function updateChrome(): void {
     const isRunning = !!process?.active
     const label = isRunning
       ? stopping
-        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
-        : process?.kind === 'play' ? 'Stop' : 'Cancel'
+        ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
+        : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
       : starting
-        ? 'Starting…'
-        : 'Play'
-    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
+        ? t('actions.starting')
+        : t('actions.play')
+    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
-    quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Home page first' : ''
+    quickLaunch.title = !isRunning && !ready ? t('actions.finishSetupFirst') : ''
   }
 
   updateHeroButtons()
@@ -834,9 +835,10 @@ function updateChrome(): void {
  * ============================================================================ */
 
 function formatChoiceLabel(value: string): string {
-  if (TITLE_CASE[value]) return TITLE_CASE[value]
+  if (TITLE_CASE[value]) return trExact(TITLE_CASE[value])
   if (/^\d+x\d+$/.test(value)) return value.replace('x', '×')
-  return value.charAt(0).toUpperCase() + value.slice(1)
+  const raw = value.charAt(0).toUpperCase() + value.slice(1)
+  return trExact(raw)
 }
 
 function renderSegmentedHtml(
@@ -896,7 +898,7 @@ function renderResolutionSelectHtml(id: string): string {
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
-    ['default', 'Auto (Desktop)'],
+    ['default', t('settings.autoDesktop')],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -930,7 +932,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
   const opts: [string, string][] = [
-    ['default', 'Auto'],
+    ['default', t('settings.auto')],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -996,9 +998,9 @@ function updateShaderDrawer(): void {
 
   if (msgEl) {
     if (hasDeterminate) {
-      msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
+      msgEl.textContent = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
-      msgEl.textContent = 'Scanning game shader archives (~1–2 min on first pass)…'
+      msgEl.textContent = t('play.scanningShaders')
     } else {
       msgEl.textContent = process.message
     }
@@ -1038,25 +1040,25 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
           <div class="step-copy">
-            <strong>Choose your game folder</strong>
+            <strong>${esc(t('play.step1Title'))}</strong>
             <small class="${pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : 'Folder containing game_scarlett_master.exe',
+              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : t('play.step1Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
-            ${icons.folder}<span>${step1Done ? 'Change' : 'Choose Folder'}</span>
+            ${icons.folder}<span>${esc(step1Done ? t('actions.change') : t('actions.chooseFolder'))}</span>
           </button>
         </li>
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate whiskey.exe</strong>
+            <strong>${esc(t('play.step2Title'))}</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
+              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : t('play.step2Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
-            ${icons.folder}<span>${step2Done ? 'Change' : 'Browse'}</span>
+            ${icons.folder}<span>${esc(step2Done ? t('actions.change') : t('actions.browse'))}</span>
           </button>
         </li>
       </ol>
@@ -1065,7 +1067,7 @@ function renderFirstRunSetup(): string {
           ? `<div class="setup-extra-issue">
               <span class="dot warn"></span>
               <span>${esc(extraIssue)}</span>
-              <button type="button" class="link-btn" data-jump-settings="game">Fix in Game &amp; Paths</button>
+              <button type="button" class="link-btn" data-jump-settings="game">${esc(t('play.fixInGamePaths'))}</button>
             </div>`
           : ''
       }
@@ -1177,33 +1179,33 @@ function renderQuickGraphicsInner(): string {
   return `
     <div class="quick-grid">
       ${row(
-        'Console profile',
-        'Series S uses less GPU power.',
+        t('play.consoleProfile'),
+        t('play.consoleProfileHint'),
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
         ]),
       )}
-      ${row('Resolution', 'Game window size.', renderResolutionSelectHtml('quick-resolution'))}
+      ${row(t('play.resolution'), t('play.resolutionHint'), renderResolutionSelectHtml('quick-resolution'))}
       ${row(
-        'Upscaler',
-        'Draws at a lower resolution and upscales the picture.',
+        t('play.upscaler'),
+        t('play.upscalerHint'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
-        'Frame generation',
+        t('play.frameGeneration'),
         !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
+          ? t('play.frameGenXessHint')
           : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
+            ? t('play.frameGenFsrHint')
+            : t('play.frameGenHint'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
       ${row(
-        'FPS cap',
-        'Highest frame rate the game runs at.',
+        t('play.fpsCap'),
+        t('play.fpsCapHint'),
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
@@ -1266,15 +1268,15 @@ function renderPlay(): string {
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
-          <span class="live-stat-label">Frame rate</span>
+          <span class="live-stat-label">${esc(t('play.frameRateLabel'))}</span>
           <span class="live-stat-val" id="telemetry-fps">—</span>
         </div>
         <div class="live-stat">
-          <span class="live-stat-label">Frame time</span>
+          <span class="live-stat-label">${esc(t('play.frameTimeLabel'))}</span>
           <span class="live-stat-val" id="telemetry-ms">—</span>
         </div>
         <div class="live-stat">
-          <span class="live-stat-label">Session</span>
+          <span class="live-stat-label">${esc(t('play.sessionLabel'))}</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
@@ -1282,30 +1284,30 @@ function renderPlay(): string {
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
-              <span>Preparing Shaders</span>
-              <span class="shader-drawer-msg" id="shader-msg">Starting…</span>
+              <span>${esc(t('play.preparingShaders'))}</span>
+              <span class="shader-drawer-msg" id="shader-msg">${esc(t('actions.starting'))}</span>
             </div>
             <div class="shader-drawer-right">
               <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">Cancel</button>
+              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${esc(t('actions.cancel'))}</button>
             </div>
           </div>
           <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Shader preparation progress">
             <div class="progress-fill" id="shader-fill"></div>
           </div>
           <dl class="shader-counters">
-            <div class="shader-counter"><dt>Translated</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>Cached</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
+            <div class="shader-counter"><dt>${esc(t('play.translated'))}</dt><dd id="shader-c-translated">—</dd></div>
+            <div class="shader-counter"><dt>${esc(t('play.cached'))}</dt><dd id="shader-c-cached">—</dd></div>
+            <div class="shader-counter"><dt>${esc(t('play.pipelines'))}</dt><dd id="shader-c-pipelines">—</dd></div>
+            <div class="shader-counter"><dt>${esc(t('play.elapsed'))}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
         </div>
 
       <section class="quick-card" aria-label="Quick graphics settings">
         <div class="section-head">
-          <h2 class="section-title">Quick settings</h2>
+          <h2 class="section-title">${esc(t('play.quickSettings'))}</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
-            <span>All settings</span>${icons.arrowRight}
+            <span>${esc(t('actions.allSettings'))}</span>${icons.arrowRight}
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
@@ -1378,10 +1380,10 @@ function renderTitleSettingRow(def: Definition): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(def.label)}</label>
+          <label class="setting-label" for="${id}">${esc(trExact(def.label))}</label>
           <span class="mod-dot" title="Modified from default"></span>
         </div>
-        <p class="setting-desc">${esc(desc)}</p>
+        <p class="setting-desc">${esc(trExact(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1420,10 +1422,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         <div class="setting-path-head">
           <div class="setting-info">
             <div class="setting-label-row">
-              <label class="setting-label" for="${id}">${esc(field.label)}</label>
+              <label class="setting-label" for="${id}">${esc(trExact(field.label))}</label>
               <span class="mod-dot" title="Modified from default"></span>
             </div>
-            <p class="setting-desc">${esc(desc)}</p>
+            <p class="setting-desc">${esc(trExact(desc))}</p>
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
@@ -1483,10 +1485,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(field.label)}</label>
+          <label class="setting-label" for="${id}">${esc(trExact(field.label))}</label>
           <span class="mod-dot" title="Modified from default"></span>
         </div>
-        <p class="setting-desc">${esc(desc)}</p>
+        <p class="setting-desc">${esc(trExact(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1514,7 +1516,7 @@ function renderPathSettingRow(key: keyof Paths): string {
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="dot ${dotCls}" id="path-dot-${field.key}"></span>
-            <label class="setting-label" for="path-${field.key}">${esc(field.label)}</label>
+            <label class="setting-label" for="path-${field.key}">${esc(trExact(field.label))}</label>
             <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(st.detail)}</span>
           </div>
           <p class="setting-desc">${esc(field.help)}</p>
@@ -1524,7 +1526,7 @@ function renderPathSettingRow(key: keyof Paths): string {
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
           value="${esc(val)}" placeholder="${esc(field.help)}" title="${esc(val)}">
         ${clearBtn}
-        <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>Browse</span></button>
+        <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>${esc(t('actions.browse'))}</span></button>
       </div>
     </div>`
 }
@@ -1826,16 +1828,28 @@ function renderAppearanceSection(): string {
 
   return `
     <div class="adv-section">
-      <h3 class="adv-section-title">Launcher</h3>
+      <h3 class="adv-section-title">${esc(t('settings.launcherSection'))}</h3>
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <label for="auto-update" class="setting-label">Automatic updates</label>
+              <span class="setting-label">${esc(t('brand.languageLabel'))}</span>
             </div>
-            <p class="setting-desc">${boot.updatesEnabled
-              ? 'Install verified updates and restart Whiskey on startup. Leave off to review updates first.'
-              : 'Updates are unavailable in this local build.'}</p>
+            <p class="setting-desc">${esc(t('brand.languageDesc'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="${esc(t('brand.languageLabel'))}">
+              <button type="button" class="seg-btn" data-set-lang="ar" aria-pressed="${getLang() === 'ar'}">${esc(t('brand.langArabic'))}</button>
+              <button type="button" class="seg-btn" data-set-lang="en" aria-pressed="${getLang() === 'en'}">${esc(t('brand.langEnglish'))}</button>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label for="auto-update" class="setting-label">${esc(t('settings.autoUpdate'))}</label>
+            </div>
+            <p class="setting-desc">${esc(boot.updatesEnabled ? t('settings.autoUpdateOnDesc') : t('settings.autoUpdateOffDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
@@ -1847,18 +1861,18 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Interface size</span>
+              <span class="setting-label">${esc(t('settings.uiScale'))}</span>
             </div>
-            <p class="setting-desc">Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.</p>
+            <p class="setting-desc">${esc(t('settings.uiScaleDesc'))}</p>
           </div>
           <div class="setting-control-cell">${renderUiScaleControl()}</div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Color Theme</span>
+              <span class="setting-label">${esc(t('settings.colorTheme'))}</span>
             </div>
-            <p class="setting-desc">Applies to the Whiskey launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Bourbon is the default.</p>
+            <p class="setting-desc">${esc(t('settings.colorThemeDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -1867,9 +1881,9 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Palette Studio</span>
+              <span class="setting-label">${esc(t('settings.paletteStudio'))}</span>
             </div>
-            <p class="setting-desc">Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.</p>
+            <p class="setting-desc">${esc(t('settings.paletteStudioDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <button type="button" class="palette-trigger" id="palette-trigger"
@@ -1877,7 +1891,7 @@ function renderAppearanceSection(): string {
               <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true">
                 ${[resolved.bg, resolved.surface, resolved.accent].map(c => `<span class="swatch-dot" style="background:${c}"></span>`).join('')}
               </span>
-              <span id="palette-trigger-name">${esc(custom ? `${preset.name} (Custom)` : preset.name)}</span>
+              <span id="palette-trigger-name">${esc(custom ? t('palette.customTag', { name: preset.name }) : preset.name)}</span>
             </button>
           </div>
         </div>
@@ -2171,11 +2185,11 @@ function drawSettingsTabContent(): void {
     host.innerHTML = `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
-        <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
+        <h3 class="adv-section-title">${esc(t('settings.postfxSection'))}</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">World &amp; Performance</h3>
+        <h3 class="adv-section-title">${esc(t('settings.worldSection'))}</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
     return
@@ -2204,18 +2218,18 @@ function drawSettingsTabContent(): void {
       </div>
       ${renderAppearanceSection()}
       <div class="adv-section">
-        <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
+        <h3 class="adv-section-title">${esc(t('settings.pathsSection'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
-                <span class="setting-label">NVIDIA Driver Shader Profile</span>
+                <span class="setting-label">${esc(t('settings.nvProfileTitle'))}</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>whiskey nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">${esc(t('settings.nvProfileDesc'))}</p>
             </div>
             <div class="setting-control-cell">
-              <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
+              <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${esc(t('settings.nvProfileBtn'))}</span></button>
             </div>
           </div>
         </div>
@@ -2303,31 +2317,31 @@ function drawSettingsTabContent(): void {
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
         <input type="text" class="input" id="setting-search" value="${esc(search)}"
-          placeholder="Filter advanced &amp; engine settings…" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
-        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
+          placeholder="${esc(t('settings.searchPlaceholder'))}" autocomplete="off" spellcheck="false" aria-label="${esc(t('settings.searchPlaceholder'))}">
+        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${esc(t('actions.clear'))}"${search ? '' : ' hidden'}>${icons.close}</button>
       </div>
-      <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
-        ${icons.refresh}<span>Reload INI</span>
+      <button type="button" class="btn sm ghost" data-action="reload-settings" title="${esc(t('actions.reloadIni'))}">
+        ${icons.refresh}<span>${esc(t('actions.reloadIni'))}</span>
       </button>
     </div>
-    ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
+    ${sections || `<div class="empty-state">${esc(t('settings.searchEmpty', { query: search.trim() }))}</div>`}`
 }
 
 function renderSettings(): string {
   return `
     <div class="settings-shell">
       <div class="tabs-row">
-        <div class="underline-tabs" role="tablist" aria-label="Settings categories">
+        <div class="underline-tabs" role="tablist" aria-label="${esc(t('nav.Settings'))}">
           ${settingsTabs
             .map(
-              t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${settingsTab === t.id}">${esc(t.label)}</button>`,
+              tabItem => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${tabItem.id}" aria-selected="${settingsTab === tabItem.id}">${esc(t('settings.' + tabItem.id))}</button>`,
             )
             .join('')}
         </div>
         <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
+          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('status.autoSaved'))}</span></span>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>Reset tab</span>
+            ${icons.revert}<span>${esc(t('actions.resetTab'))}</span>
           </button>
         </div>
       </div>
@@ -2386,10 +2400,10 @@ function runtimeFolderFor(pkg: Package): string {
 }
 
 function renderRuntimeBadgeHtml(status: string): string {
-  if (status === 'Verified') return `${icons.shieldCheck}<span>SHA-256 Verified</span>`
-  if (status === 'Downloading') return `<span class="dot live"></span><span>Downloading</span>`
-  if (status === 'Installed') return `<span class="dot warn"></span><span>Hash Mismatch</span>`
-  return `<span class="dot hollow"></span><span>Missing</span>`
+  if (status === 'Verified') return `${icons.shieldCheck}<span>${esc(t('runtimes.badgeVerified'))}</span>`
+  if (status === 'Downloading') return `<span class="dot live"></span><span>${esc(t('runtimes.badgeDownloading'))}</span>`
+  if (status === 'Installed') return `<span class="dot warn"></span><span>${esc(t('runtimes.badgeMismatch'))}</span>`
+  return `<span class="dot hollow"></span><span>${esc(t('runtimes.badgeMissing'))}</span>`
 }
 
 function renderRuntimes(): string {
@@ -2403,7 +2417,7 @@ function renderRuntimes(): string {
         .map(pkg => {
           const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
           const status = isDownloading ? 'Downloading' : pkg.status
-          const installLabel = pkg.status === 'Installed' ? 'Repair' : 'Install'
+          const installLabel = pkg.status === 'Installed' ? t('actions.repair') : t('actions.install')
           const highlight = runtimeHighlights[pkg.id]
           const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
           const dotCls =
@@ -2414,8 +2428,8 @@ function renderRuntimes(): string {
                 : status === 'Installed'
                   ? 'warn'
                   : 'hollow'
-          const missingNote = pkg.missing.length ? `Missing: ${pkg.missing.join(', ')}` : ''
-          const mismatchNote = pkg.mismatched.length ? `SHA-256 differs: ${pkg.mismatched.join(', ')}` : ''
+          const missingNote = pkg.missing.length ? t('runtimes.missingPrefix', { files: pkg.missing.join(', ') }) : ''
+          const mismatchNote = pkg.mismatched.length ? t('runtimes.mismatchPrefix', { files: pkg.mismatched.join(', ') }) : ''
 
           return `
             <article class="runtime-row">
@@ -2438,10 +2452,10 @@ function renderRuntimes(): string {
                     : ''
                 }
                 <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
-                  ${icons.upload}<span>Import</span>
+                  ${icons.upload}<span>${esc(t('actions.import'))}</span>
                 </button>
                 <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
-                  ${icons.folder}<span>Folder</span>
+                  ${icons.folder}<span>${esc(t('actions.folder'))}</span>
                 </button>
               </div>
               <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
@@ -2456,33 +2470,33 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure whiskey.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${esc(runtimeLoading ? t('runtimes.emptyLoading') : t('runtimes.emptyNoExe'))}</div>`
 
   return `
     <div class="runtimes-stack">
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">${esc(t('runtimes.headerTitle'))}</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span>${esc(t('runtimes.verifiedSummary', { verified: verifiedCount, total: packages.length || 8 }))}</span>
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure whiskey.exe to set runtime directory')}</span>
-            ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
+            <span class="runtimes-dir-text" title="${esc(root || t('status.notSet'))}">${esc(root || t('runtimes.dirMissing'))}</span>
+            ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${esc(t('actions.copy'))}" aria-label="${esc(t('actions.copy'))}">${icons.copy}</button>` : ''}
           </div>
         </div>
         <div class="runtimes-top-actions">
           <button type="button" class="btn sm" data-action="refresh-runtimes"${runtimeLoading ? ' disabled' : ''}>
-            ${icons.refresh}<span>Recheck</span>
+            ${icons.refresh}<span>${esc(t('actions.recheck'))}</span>
           </button>
           <button type="button" class="btn sm" data-open-runtime-folder="" ${!root ? 'disabled' : ''}>
-            ${icons.folder}<span>Open Folder</span>
+            ${icons.folder}<span>${esc(t('actions.openFolder'))}</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${missingCount > 0 ? `Install All Missing (${missingCount})` : 'All Runtimes Verified'}</span>
+            ${icons.download}<span>${esc(missingCount > 0 ? t('runtimes.installAllMissing', { count: missingCount }) : t('runtimes.allVerified'))}</span>
           </button>
         </div>
       </section>
@@ -2602,27 +2616,27 @@ function renderConsole(): string {
       <div class="console-toolbar">
         <div class="pill-bar" role="group" aria-label="Console output filter">
           <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
-            <span>All</span><span class="filter-pill-count" id="log-count-all">${counts.all}</span>
+            <span>${esc(t('console.all'))}</span><span class="filter-pill-count" id="log-count-all">${counts.all}</span>
           </button>
           <button type="button" class="filter-pill" data-log-filter="game" aria-pressed="${logFilter === 'game'}">
-            <span>Game</span><span class="filter-pill-count" id="log-count-game">${counts.game}</span>
+            <span>${esc(t('console.game'))}</span><span class="filter-pill-count" id="log-count-game">${counts.game}</span>
           </button>
           <button type="button" class="filter-pill" data-log-filter="shaders" aria-pressed="${logFilter === 'shaders'}">
-            <span>Shaders</span><span class="filter-pill-count" id="log-count-shaders">${counts.shaders}</span>
+            <span>${esc(t('console.shaders'))}</span><span class="filter-pill-count" id="log-count-shaders">${counts.shaders}</span>
           </button>
         </div>
         <div class="console-actions">
           <button type="button" class="filter-pill" id="toggle-autoscroll" data-action="toggle-autoscroll" aria-pressed="${autoScroll}">
-            <span>Auto-scroll</span>
+            <span>${esc(t('actions.autoScroll'))}</span>
           </button>
-          <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>Copy</span></button>
-          <button type="button" class="btn sm" data-action="clear-logs">Clear</button>
-          <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>Open Logs Folder</span></button>
+          <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>${esc(t('actions.copy'))}</span></button>
+          <button type="button" class="btn sm" data-action="clear-logs">${esc(t('actions.clear'))}</button>
+          <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${esc(t('actions.openLogs'))}</span></button>
         </div>
       </div>
       <div class="console-surface">
         <div class="console-output" id="log-console" role="log" aria-label="Process output" tabindex="0"></div>
-        <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>Jump to latest</button>
+        <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>${esc(t('actions.jumpLatest'))}</button>
       </div>
     </div>`
 }
@@ -2739,23 +2753,23 @@ function drawPaletteDrawer(): void {
 
   body.innerHTML = `
     <div>
-      <div class="drawer-section-label">Color Presets</div>
+      <div class="drawer-section-label">${esc(t('palette.presets'))}</div>
       <div class="preset-list">${presetsHtml}</div>
     </div>
     <div>
-      <div class="drawer-section-label">Quick Swatches</div>
+      <div class="drawer-section-label">${esc(t('palette.quickSwatches'))}</div>
       <div class="swatch-grid">${coreHtml}</div>
     </div>
     <details class="tokens-disclosure" id="palette-tokens-disclosure"${tokensOpen ? ' open' : ''}>
       <summary>
-        <span>All 14 CSS Tokens</span>
+        <span>${esc(t('palette.allTokens'))}</span>
         <span class="chevron">${icons.chevron}</span>
       </summary>
       <div class="token-list">${allTokensHtml}</div>
     </details>`
 
   if (resetBtn) {
-    resetBtn.textContent = custom ? 'Reset Overrides' : 'Reset Default'
+    resetBtn.textContent = custom ? t('palette.resetOverrides') : t('palette.resetDefault')
     resetBtn.disabled = !custom && activePreset === 'ember'
   }
 }
@@ -3392,10 +3406,10 @@ async function applyAllSetupFixes(): Promise<void> {
 
 function renderSetupRow(check: SetupCheck): string {
   const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
-  const label = check.status === 'ok' ? 'OK' : check.status === 'bad' ? 'Fix needed' : check.status === 'warn' ? 'Recommended' : 'Info'
+  const label = check.status === 'ok' ? t('setup.ok') : check.status === 'bad' ? t('setup.bad') : check.status === 'warn' ? t('setup.warn') : t('setup.info')
   const busy = setupBusy === check.id
   const result = setupResults[check.id]
-  const flags = [check.admin ? 'asks for admin' : '', check.reboot ? 'needs a restart' : ''].filter(Boolean).join(' · ')
+  const flags = [check.admin ? t('setup.adminFlag') : '', check.reboot ? t('setup.rebootFlag') : ''].filter(Boolean).join(' · ')
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
@@ -3468,24 +3482,24 @@ function renderSetup(): string {
   const needsAdmin = fixable.some(c => c.admin)
   const list = setupChecks.length
     ? setupChecks.map(renderSetupRow).join('')
-    : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
+    : `<div class="empty-state">${esc(setupLoading ? t('setup.emptyLoading') : t('setup.emptyIdle'))}</div>`
   return `
     <div class="runtimes-stack">
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">PC Setup</span>
+            <span class="card-title">${esc(t('setup.title'))}</span>
             <span class="readiness-pill">
               <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
-              <span>${setupLoading ? 'Checking…' : problems.length ? `${problems.length} to look at` : setupChecks.length ? 'All good' : 'Not checked'}</span>
+              <span>${esc(setupLoading ? t('actions.checking') : problems.length ? t('setup.toLookAt', { count: problems.length }) : setupChecks.length ? t('setup.allGood') : t('setup.notChecked'))}</span>
             </span>
           </div>
-          <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
+          <div class="runtimes-dir"><span class="runtimes-dir-text">${esc((needsAdmin ? t('setup.adminPrefix') : '') + t('setup.noticeHint'))}</span></div>
         </div>
         <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>Recheck</span></button>
+          <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
           <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
-            ${icons.check}<span>${fixable.length ? `Apply all recommended (${fixable.length})` : 'Nothing to fix'}</span>
+            ${icons.check}<span>${esc(fixable.length ? t('actions.applyAll', { count: fixable.length }) : t('actions.nothingToFix'))}</span>
           </button>
         </div>
       </section>
@@ -3494,13 +3508,13 @@ function renderSetup(): string {
         <article class="runtime-row">
           <div class="runtime-info">
             <div class="runtime-title-line">
-              <h2 class="runtime-title">Spotify Radio</h2>
-              <span class="runtime-tag">Optional</span>
+              <h2 class="runtime-title">${esc(t('setup.addonsTitle'))}</h2>
+              <span class="runtime-tag">${esc(t('setup.addonsTag'))}</span>
             </div>
-            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with Whiskey is unverified.</p>
+            <p class="runtime-detail">${esc(t('setup.addonsDesc'))}</p>
           </div>
           <div class="runtime-actions">
-            <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">View on GitHub ↗</button>
+            <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">${esc(t('setup.viewGithub'))}</button>
           </div>
         </article>
       </section>
@@ -3714,6 +3728,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
+    case 'dukkan-home':
+      await invoke<void>('open_link', { name: 'dukkan-home' })
+      break
+    case 'dukkan-support':
+      await invoke<void>('open_link', { name: 'dukkan-support' })
+      break
     case 'spotify-radio':
       await invoke<void>('open_link', { name: 'spotify-radio' })
       break
@@ -3751,18 +3771,18 @@ function drawUpdateUi(): void {
     railBtn.disabled = !boot.updatesEnabled || updateChecking || updateInstalling
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (!boot.updatesEnabled) {
-      railBtn.title = 'No release repository configured'
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Local build</span>`
+      railBtn.title = t('actions.localBuild')
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.localBuild'))}</span>`
     } else if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updating'))}</span>`
     } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.checking'))}</span>`
     } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `Whiskey v${updateInfo.latestVersion} is available — click to install`
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updateAvailableLabel', { version: updateInfo.latestVersion }))}</span>`
+      railBtn.title = t('updates.availableTitle', { version: updateInfo.latestVersion })
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `Whiskey v${version} — check for updates (GitHub)`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>`
+      railBtn.title = `${t('brand.wordmark')} v${version} — ${t('actions.checkUpdates')}`
     }
   }
 
@@ -3802,13 +3822,13 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>Whiskey v${esc(updateInfo.latestVersion)} is available</strong>
-          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
+          <strong>${esc(t('updates.availableTitle', { version: updateInfo.latestVersion }))}</strong>
+          <small>${esc(t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' }))}</small>
         </div>
         <div class="update-banner-actions">
-          <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
+          <button type="button" class="btn sm ghost" data-action="dismiss-update">${esc(t('actions.later'))}</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
-            <span>Update &amp; Restart</span>
+            <span>${esc(t('actions.updateAndRestart'))}</span>
           </button>
         </div>
       </div>`
@@ -3835,7 +3855,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
         await installUpdate()
       }
     } else if (manual) {
-      setNotice(`Whiskey v${info.currentVersion} is up to date.`)
+      setNotice(t('updates.upToDate', { version: info.currentVersion }))
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -3848,16 +3868,16 @@ async function checkForUpdates(manual: boolean): Promise<void> {
 async function installUpdate(): Promise<void> {
   if (updateInstalling) return
   if (isBusyProcess()) {
-    setNotice('Stop Whiskey before installing an update.', true)
+    setNotice(t('updates.stopFirst'), true)
     return
   }
   if (runtimeBusy) {
-    setNotice('Wait for runtime installation to finish before updating.', true)
+    setNotice(t('updates.waitRuntimes'), true)
     return
   }
   updateInstalling = true
   updateDismissed = false
-  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
+  updateProgress = { stage: 'checking', message: t('updates.starting'), bytes: 0, total: null }
   updateChrome()
   try {
     await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
@@ -3886,7 +3906,19 @@ function wireEvents(): void {
     if (!button) return
 
     try {
-      if (button.dataset.uiScale) {
+      if (button.dataset.setLang) {
+        const next = setLang(button.dataset.setLang)
+        try {
+          await invoke<string>('set_language', { language: next })
+        } catch {
+          // Keep in-memory language even outside Tauri context
+        }
+        mountShell()
+        applyThemeToDocument(config.theme)
+        renderPane()
+        renderNotice()
+        return
+      } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
           b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
@@ -4334,34 +4366,36 @@ async function syncWindowMaxState(): Promise<void> {
 }
 
 function mountShell(): void {
+  const nextLang = getLang() === 'ar' ? 'en' : 'ar'
+  const nextLangLabel = getLang() === 'ar' ? t('brand.langEnglish') : t('brand.langArabic')
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
-        <div class="win-controls" aria-label="Window controls">
-          <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
-          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
-          <button type="button" class="win-btn close" data-action="win-close" title="Close" aria-label="Close window">${icons.winClose}</button>
+        <div class="win-controls" aria-label="${esc(t('window.controlsLabel'))}">
+          <button type="button" class="win-btn" data-action="win-min" title="${esc(t('window.minimize'))}" aria-label="${esc(t('window.minimize'))}">${icons.winMin}</button>
+          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${esc(t('window.maximize'))}" aria-label="${esc(t('window.maximize'))}">${icons.winMax}</button>
+          <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('window.close'))}" aria-label="${esc(t('window.close'))}">${icons.winClose}</button>
         </div>
       </div>
 
       <div class="shell">
-        <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="Whiskey">
+        <aside class="rail" aria-label="${esc(t('nav.label'))}">
+          <div class="wordmark" data-tauri-drag-region aria-label="${esc(t('brand.wordmark'))}">
             <svg class="rocks" viewBox="0 0 32 34" aria-hidden="true">
               <path d="M3 14.5Q10 11 17 14T29 14L27 29H5Z" fill="var(--accent)"/>
               <path d="M2 4H30L27.5 29Q27 31 25 31H7Q5 31 4.5 29Z" fill="none" stroke="currentColor" stroke-width="2"/>
               <rect x="9" y="10" width="11" height="11" rx="2" transform="rotate(-22 14 15)" fill="currentColor" fill-opacity=".65"/>
               <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
             </svg>
-            <span class="wordmark-name" data-tauri-drag-region>Whiskey</span>
+            <span class="wordmark-name" data-tauri-drag-region>${esc(t('brand.wordmark'))}</span>
           </div>
-          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
+          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${esc(t('nav.primaryViews'))}">
             ${TABS.map(
               item => `
               <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
                 data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
                 ${item.icon}
-                <span class="nav-label">${item.label}</span>
+                <span class="nav-label">${esc(t('nav.' + item.id))}</span>
                 <span class="nav-meta">
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                   ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
@@ -4371,13 +4405,23 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
+            <div class="dukkan-brand-bar">
+              <div class="dukkan-badge-row">
+                <span class="dukkan-badge-title">${esc(t('brand.badge'))}</span>
+                <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}">${esc(nextLangLabel)}</button>
+              </div>
+              <div class="dukkan-links-row">
+                <button type="button" class="dukkan-ext-link" data-action="dukkan-home">${esc(t('brand.websiteLink'))}</button>
+                <button type="button" class="dukkan-ext-link" data-action="dukkan-support">${esc(t('brand.supportLink'))}</button>
+              </div>
+            </div>
             <p class="foundation-credit">
-              <span class="creator-tag">creator @frizzynero on X</span>
-              credit goes to Skuza and Vodka for the foundation
+              <span class="creator-tag">${esc(t('brand.creditsCreator'))}</span>
+              ${esc(t('brand.creditsFoundation'))}
             </p>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t('actions.checkUpdates'))}">
               <span class="rail-update-ver"></span>
-              <span class="rail-update-label">Check updates</span>
+              <span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>
             </button>
           </div>
         </aside>
@@ -4385,31 +4429,31 @@ function mountShell(): void {
         <div class="workspace">
           <header class="page-head">
             <div>
-              <h1 class="page-title" id="topbar-title">Home</h1>
+              <h1 class="page-title" id="topbar-title">${esc(t('nav.Play'))}</h1>
               <p class="page-meta" id="topbar-meta"></p>
             </div>
             <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
-              ${icons.play}<span>Play</span>
+              ${icons.play}<span>${esc(t('actions.play'))}</span>
             </button>
           </header>
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
-              <div class="update-banner" id="update-banner" role="region" aria-label="Whiskey update" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="${esc(t('updates.bannerLabel'))}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
           </main>
           <footer class="actionbar">
-            <button type="button" class="foot-status" data-action="rail-status" title="Show details">
+            <button type="button" class="foot-status" data-action="rail-status" title="${esc(t('actions.showDetails'))}">
               <span class="dot" id="rail-status-dot"></span>
-              <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
+              <span class="rail-status-text" id="rail-status-text" aria-live="polite">${esc(t('actions.initializing'))}</span>
               <span class="live-chip" id="topbar-live-chip" hidden>
                 <span class="dot live"></span>
                 <span class="live-chip-label" id="topbar-live-label"></span>
               </span>
             </button>
-            <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
-              ${icons.shaders}<span>Prepare Shaders</span>
+            <button type="button" class="btn text" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
+              ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
             </button>
           </footer>
         </div>
@@ -4417,24 +4461,25 @@ function mountShell(): void {
     </div>
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-label="Palette Studio" aria-hidden="true">
+    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-label="${esc(t('palette.title'))}" aria-hidden="true">
       <div class="drawer-head">
-        <span class="drawer-head-title">${icons.palette}<span>Palette Studio</span></span>
-        <button type="button" class="btn sm icon-only ghost" data-action="close-palette" aria-label="Close Palette Studio">${icons.close}</button>
+        <span class="drawer-head-title">${icons.palette}<span>${esc(t('palette.title'))}</span></span>
+        <button type="button" class="btn sm icon-only ghost" data-action="close-palette" aria-label="${esc(t('window.close'))}">${icons.close}</button>
       </div>
       <div class="drawer-body" id="palette-drawer-body"></div>
       <div class="drawer-foot">
-        <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">Reset</button>
-        <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>Copy CSS Tokens</span></button>
+        <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">${esc(t('palette.resetDefault'))}</button>
+        <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>${esc(t('palette.copyCss'))}</span></button>
       </div>
     </aside>`
 }
 
 async function main(): Promise<void> {
-  mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
+  setLang(boot.language ?? navigator.language)
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
+  mountShell()
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {

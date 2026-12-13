@@ -1,0 +1,186 @@
+/* Dukkan Whiskey — Bilingual RTL/LTR, Arabic typography & Dukkan branding layer */
+
+:root[lang="ar"],
+:root[dir="rtl"] {
+  --font-sans: "Cairo", "Tajawal", "Segoe UI Variable Text", "Segoe UI", "Tahoma", system-ui, sans-serif;
+  --font-display: "Cairo", "Tajawal", "Segoe UI Variable Display", "Segoe UI", "Tahoma", system-ui, sans-serif;
+}
+
+.dukkan-brand-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.dukkan-badge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.dukkan-badge-title {
+  font-size: 11.5px;
+  font-weight: 750;
+  color: var(--accent-hi);
+  letter-spacing: 0.01em;
+}
+
+.dukkan-lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 58px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: var(--r-in);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.dukkan-lang-toggle:hover {
+  background: var(--raise-hi);
+  border-color: var(--accent);
+}
+
+.dukkan-links-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.dukkan-ext-link {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--r-in);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.dukkan-ext-link:hover {
+  color: var(--accent);
+}
+
+/* RTL structural mirroring using logical overrides over upstream shell.css / style.css */
+:root[dir="rtl"] .titlebar {
+  padding-left: 0;
+  padding-inline-start: 14px;
+}
+
+:root[dir="rtl"] .rail {
+  border-right: 0;
+  border-inline-end: 1px solid var(--border);
+}
+
+:root[dir="rtl"] .workspace {
+  border-radius: 0 var(--radius-md) 0 0;
+}
+
+:root[dir="rtl"] .nav-item,
+:root[dir="rtl"] .rail-status-btn,
+:root[dir="rtl"] .foot-status {
+  text-align: start;
+}
+
+:root[dir="rtl"] .foot-status {
+  padding: 0 4px 0 10px;
+  margin-left: 0;
+  margin-inline-start: -4px;
+}
+
+:root[dir="rtl"] .nav-item[aria-selected="true"]::before {
+  left: auto;
+  inset-inline-start: -1px;
+}
+
+:root[dir="rtl"] .notice,
+:root[dir="rtl"] .callout,
+:root[dir="rtl"] .update-banner,
+:root[dir="rtl"] .mfg-inline-bar.is-missing,
+:root[dir="rtl"] .live-stat:first-child {
+  box-shadow: inset -3px 0 0 var(--accent);
+  border-left: 0;
+  border-inline-start: 2px solid var(--accent);
+}
+
+:root[dir="rtl"] .notice.error {
+  box-shadow: inset -3px 0 0 var(--danger);
+  border-inline-start-color: var(--danger);
+}
+
+:root[dir="rtl"] .notice {
+  padding: 12px 18px 12px 14px;
+}
+
+:root[dir="rtl"] .select-native {
+  padding-right: 12px;
+  padding-inline-end: 34px;
+  padding-inline-start: 12px;
+}
+
+:root[dir="rtl"] .select-chevron {
+  right: auto;
+  inset-inline-end: 11px;
+}
+
+:root[dir="rtl"] .switch-track::after {
+  left: auto;
+  inset-inline-start: 3px;
+}
+
+:root[dir="rtl"] .switch input:checked + .switch-track::after {
+  transform: translateX(-18px);
+}
+
+:root[dir="rtl"] .search-wrap .input {
+  padding-left: 12px;
+  padding-inline-start: 34px;
+}
+
+:root[dir="rtl"] .search-icon {
+  left: auto;
+  inset-inline-start: 10px;
+}
+
+:root[dir="rtl"] .search-clear {
+  right: auto;
+  inset-inline-end: 5px;
+}
+
+:root[dir="rtl"] .palette-drawer {
+  right: auto;
+  inset-inline-end: 0;
+  border-left: 0;
+  border-inline-start: 1px solid var(--line);
+}
+
+:root[dir="rtl"] .link-btn {
+  margin-right: 0;
+  margin-inline-end: -8px;
+}
+
+:root[dir="rtl"] .kb-pill-remove {
+  border-left: 0;
+  border-inline-start: 1px solid var(--line);
+}
+
+:root[dir="rtl"] .live-stat-val small {
+  margin-left: 0;
+  margin-inline-start: 5px;
+}
