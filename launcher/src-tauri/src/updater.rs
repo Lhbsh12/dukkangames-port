@@ -815,6 +815,23 @@ mod tests {
             .is_err()
         );
         assert!(verified_digest_ed25519(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1").is_err());
+
+        // Real signed vector produced offline by C:\DUKKAN\Private-Data\launcher-keys\whiskey-release.key
+        let embedded_sums = format!(
+            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v99.0.0-dukkan.1\n{}  dukkan-whiskey-win64.zip\n",
+            "a".repeat(64)
+        );
+        let embedded_sig = "a451e9693961c2a17d224e15ed807b3429c7050b185df8409e184bd330c4f76d236c2b34d586c8936dcb5da6b1e534e381dc4d6b1eff79d753f53ee802313b02";
+        assert_eq!(
+            verified_digest_ed25519(
+                embedded_sums.as_bytes(),
+                embedded_sig,
+                "Lhbsh12/dukkan-whiskey",
+                "v99.0.0-dukkan.1"
+            )
+            .unwrap(),
+            "a".repeat(64)
+        );
     }
 
     #[test]
