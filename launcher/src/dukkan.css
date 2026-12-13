@@ -1,16 +1,268 @@
-/* Dukkan Port — Bilingual RTL/LTR, Arabic typography & Dukkan branding layer */
+/* Dukkan Port — Official Dukkan Games Dark Studio Theme, RTL/LTR & Hero Play Surface */
 
 :root[lang="ar"],
 :root[dir="rtl"] {
-  --font-sans: "Cairo", "Tajawal", "Segoe UI Variable Text", "Segoe UI", "Tahoma", system-ui, sans-serif;
-  --font-display: "Cairo", "Tajawal", "Segoe UI Variable Display", "Segoe UI", "Tahoma", system-ui, sans-serif;
+  --font-sans: "Cairo", "Tajawal", "Noto Kufi Arabic", "Segoe UI Variable Text", "Segoe UI", "Tahoma", system-ui, sans-serif;
+  --font-display: "Cairo", "Tajawal", "Noto Kufi Arabic", "Segoe UI Variable Display", "Segoe UI", "Tahoma", system-ui, sans-serif;
 }
 
+/* Brand surfaces matching dukkangames.com */
+.workspace {
+  position: relative;
+  background:
+    radial-gradient(ellipse at 14% 0%, rgba(31, 101, 242, 0.16), transparent 52%),
+    linear-gradient(180deg, #0b1428 0%, #070b14 100%);
+  border-top: 1px solid var(--border);
+  border-inline-start: 1px solid var(--border);
+}
+
+.workspace::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.24;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.workspace > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Titlebar brand pill with dukkangames.com */
+.titlebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: #83b6ff;
+  font-size: 11px;
+  font-weight: 750;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: border-color var(--ease), background var(--ease), color var(--ease);
+}
+
+.titlebar-brand:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+  color: #ffffff;
+}
+
+.titlebar-brand img {
+  width: 13px;
+  height: 13px;
+  object-fit: contain;
+  display: block;
+}
+
+/* Sidebar Wordmark with Dukkan Emblem */
+.dukkan-wordmark-badge {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: linear-gradient(145deg, #102041, #070d1b);
+  border: 1px solid rgba(90, 148, 255, 0.5);
+  box-shadow: 0 6px 18px rgba(31, 101, 242, 0.22);
+  pointer-events: none;
+}
+
+.dukkan-wordmark-logo {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  display: block;
+}
+
+.wordmark-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wordmark-site {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #83b6ff;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.wordmark-site:hover {
+  color: #ffffff;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Primary & Launch buttons matching Website .button-accent */
+.btn.primary,
+.btn.primary.btn-launch {
+  background: linear-gradient(135deg, #1f65f2 0%, #184cc8 100%);
+  border: 1px solid rgba(114, 166, 255, 0.42);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 20px rgba(31, 101, 242, 0.28);
+}
+
+.btn.primary:hover:not(:disabled),
+.btn.primary.btn-launch:hover:not(:disabled) {
+  background: linear-gradient(135deg, #256cf7 0%, #1b52d6 100%);
+  border-color: rgba(139, 178, 255, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 26px rgba(31, 101, 242, 0.4);
+}
+
+.nav-item[aria-selected="true"] {
+  background: linear-gradient(90deg, rgba(31, 101, 242, 0.22), rgba(16, 26, 42, 0.92));
+  border: 1px solid rgba(90, 148, 255, 0.42);
+  color: var(--fg);
+}
+
+/* Elevated midnight-navy cards */
+.quick-card,
+.onboarding-card,
+.facts-bar,
+.live-panel,
+.shader-drawer,
+.setting-group,
+.runtimes-summary,
+.runtime-card,
+.setup-card {
+  background: linear-gradient(145deg, #132139, #0e1727);
+  border-color: var(--border);
+}
+
+/* Dukkan Home Hero Play Card */
+.dukkan-hero-card {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 20px;
+  padding: 24px 26px;
+  border: 1px solid rgba(79, 134, 247, 0.42);
+  border-radius: 18px;
+  background:
+    radial-gradient(ellipse at 12% 0%, rgba(31, 101, 242, 0.3), transparent 58%),
+    linear-gradient(145deg, #13233e 0%, #0b1428 100%);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.34), 0 0 36px rgba(31, 101, 242, 0.14);
+}
+
+.dukkan-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.dukkan-hero-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dukkan-hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid rgba(114, 166, 255, 0.4);
+  border-radius: 999px;
+  background: rgba(31, 101, 242, 0.16);
+  color: #8bb8ff;
+  font-size: 11px;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.dukkan-hero-eyebrow:hover {
+  border-color: #8bb8ff;
+  color: #ffffff;
+}
+
+.dukkan-hero-eyebrow img {
+  width: 13px;
+  height: 13px;
+  object-fit: contain;
+}
+
+.dukkan-hero-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(7, 11, 20, 0.55);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.dukkan-hero-title {
+  margin: 2px 0 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--fg);
+}
+
+.dukkan-hero-sub {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+  max-width: 58ch;
+}
+
+.dukkan-hero-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex: none;
+}
+
+.btn-hero-play {
+  height: 50px;
+  min-width: 176px;
+  padding: 0 28px;
+  font-size: 16px;
+  font-weight: 800;
+  border-radius: 12px;
+}
+
+/* Sidebar Brand Bar */
 .dukkan-brand-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-bottom: 10px;
+  padding: 10px;
+  border-radius: 12px;
+  background: linear-gradient(150deg, #111e34, #0a1222);
+  border: 1px solid var(--border);
 }
 
 .dukkan-badge-row {
@@ -18,16 +270,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--r);
-  background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .dukkan-badge-title {
-  font-size: 11.5px;
-  font-weight: 750;
-  color: var(--accent-hi);
+  font-size: 12px;
+  font-weight: 800;
+  color: #83b6ff;
   letter-spacing: 0.01em;
 }
 
@@ -36,11 +284,11 @@
   align-items: center;
   justify-content: center;
   min-width: 58px;
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
-  border-radius: var(--r-in);
-  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
   color: var(--fg);
   font-size: 11.5px;
   font-weight: 700;
@@ -48,7 +296,7 @@
 }
 
 .dukkan-lang-toggle:hover {
-  background: var(--raise-hi);
+  background: var(--surface-hover);
   border-color: var(--accent);
 }
 
@@ -58,17 +306,16 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 0 4px;
 }
 
 .dukkan-ext-link {
-  padding: 3px 6px;
+  padding: 2px 4px;
   border: 0;
-  border-radius: var(--r-in);
+  border-radius: 6px;
   background: transparent;
   color: var(--fg-muted);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 650;
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
@@ -76,26 +323,87 @@
 
 .dukkan-ext-link.dukkan-wa-link {
   color: #7addbb;
-  font-weight: 700;
+  font-weight: 750;
 }
 
 .dukkan-ext-link:hover {
-  color: var(--accent);
+  color: #ffffff;
 }
 
 .dukkan-ext-link.dukkan-wa-link:hover {
   color: #a9f7dc;
 }
 
-/* RTL structural mirroring using logical overrides over upstream shell.css / style.css */
+/* Version / Update button cleanly stacked so long tags and Arabic labels never clip */
+.rail-update-btn {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  min-height: 48px;
+  padding: 8px 12px;
+  background: linear-gradient(150deg, #111e34, #0a1222);
+  border: 1px solid var(--border);
+}
+
+.rail-update-btn:hover:not(:disabled) {
+  border: 1px solid var(--border-strong);
+}
+
+.rail-update-ver {
+  font-size: 11px;
+  font-weight: 750;
+  color: #83b6ff;
+  line-height: 1.2;
+}
+
+.rail-update-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Quiet Settings Legal Disclosure */
+.dukkan-legal-details {
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+}
+
+.dukkan-legal-details > summary {
+  padding: 11px 14px;
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.dukkan-legal-details > summary:hover {
+  color: var(--fg);
+}
+
+.dukkan-legal-body {
+  padding: 0 14px 12px;
+  margin: 0;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* RTL structural mirroring using logical overrides over shell.css / style.css */
 :root[dir="rtl"] .titlebar {
-  padding-left: 0;
-  padding-inline-start: 14px;
+  padding: 0 12px 0 0;
 }
 
 :root[dir="rtl"] .rail {
   border-right: 0;
-  border-inline-end: 1px solid var(--border);
+  border-inline-end: 0;
 }
 
 :root[dir="rtl"] .workspace {
@@ -171,13 +479,6 @@
 :root[dir="rtl"] .search-clear {
   right: auto;
   inset-inline-end: 5px;
-}
-
-:root[dir="rtl"] .palette-drawer {
-  right: auto;
-  inset-inline-end: 0;
-  border-left: 0;
-  border-inline-start: 1px solid var(--line);
 }
 
 :root[dir="rtl"] .link-btn {

@@ -111,7 +111,7 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "ember".into(),
+            preset: "dukkan".into(),
             colors: Default::default(),
         }
     }
@@ -206,6 +206,11 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
+                if config.theme.preset != "dukkan" || !config.theme.colors.is_empty() {
+                    config.theme.preset = "dukkan".into();
+                    config.theme.colors.clear();
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -290,7 +295,7 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+                "dukkan" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
         );
@@ -488,16 +493,25 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trips_paths_launch_and_palette() {
+    fn migrates_legacy_theme_preset_to_dukkan() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r##"{"theme": {"preset": "ember", "colors": {"accent": "#f2ae50"}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.theme.preset, "dukkan");
+        assert!(loaded.theme.colors.is_empty());
+    }
+
+    #[test]
+    fn config_round_trips_paths_launch_and_theme() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
-        config.theme.preset = "paper".into();
-        config
-            .theme
-            .colors
-            .insert("accent".into(), "#333333".into());
+        config.theme.preset = "dukkan".into();
         config.save(dir.path()).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap(), config);
         config
@@ -506,8 +520,8 @@ mod tests {
             .insert("accent".into(), "#xyzxyz".into());
         assert!(config.save(dir.path()).is_err());
         assert_eq!(
-            Config::load(dir.path()).unwrap().theme.colors["accent"],
-            "#333333"
+            Config::load(dir.path()).unwrap().theme.preset,
+            "dukkan"
         );
     }
 }

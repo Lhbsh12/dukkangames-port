@@ -116,8 +116,8 @@ select:disabled {
 
 .titlebar {
   height: var(--titlebar-height);
-  padding: 0;
-  justify-content: flex-end;
+  padding: 0 0 0 12px;
+  justify-content: space-between;
   background: var(--frame);
   border: 0;
 }
@@ -146,20 +146,14 @@ select:disabled {
 .wordmark {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 8px 24px;
+  gap: 11px;
+  padding: 4px 6px 20px;
   color: var(--fg);
 }
 
-.rocks {
-  width: 32px;
-  height: 34px;
-  pointer-events: none;
-}
-
 .wordmark-name {
-  font: bold 30px/1 Georgia, "Times New Roman", serif;
-  letter-spacing: -0.045em;
+  font: 800 18px/1.15 var(--font-display);
+  letter-spacing: -0.025em;
 }
 
 .rail-nav {
@@ -212,28 +206,7 @@ select:disabled {
   padding: 0;
 }
 
-.creator-tag {
-  display: block;
-  margin-bottom: 8px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent-hi);
-  font-weight: 600;
-  text-wrap: balance;
-}
-
-.foundation-credit {
-  margin: 0 10px 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--fg-subtle);
-  text-wrap: balance;
-}
-
-/* the version card at the bottom of the rail, like DHR's rider card */
+/* the version card at the bottom of the rail */
 .rail-update-btn {
   min-height: 46px;
   padding: 0 12px;
@@ -1333,10 +1306,11 @@ select:disabled {
     justify-content: center;
   }
 
+  .wordmark-copy,
   .wordmark-name,
   .nav-label,
   .nav-meta,
-  .foundation-credit,
+  .dukkan-brand-bar,
   .rail-update-label {
     display: none;
   }

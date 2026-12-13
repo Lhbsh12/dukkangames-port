@@ -30,21 +30,8 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import {
-  applyThemeToDocument,
-  buildThemeForPreset,
-  contrastInkForHex,
-  CORE_TOKEN_KEYS,
-  detectActivePreset,
-  formatCssTokensSnippet,
-  getPreset,
-  hasCustomTokenOverrides,
-  isValidHex,
-  normalizeHex,
-  PALETTE_PRESETS,
-  resolveEffectiveTokens,
-  THEME_TOKENS,
-} from './palette'
+import { applyThemeToDocument } from './palette'
+import dukkanMarkUrl from './assets/dukkan-mark.png'
 import type {
   AutoCenterMode,
   Bindings,
@@ -60,7 +47,6 @@ import type {
   Package,
   PathCheckState,
   Paths,
-  PresetId,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -168,9 +154,6 @@ let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
 let untestedOpen = false
-let paletteOpen = false
-let tokensOpen = false
-let colorSaveTimer: number | undefined
 let copyFeedbackTimer: number | undefined
 let bindingsState: Bindings | undefined
 let bindingsPath = ''
@@ -572,13 +555,6 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 }
 
-function scheduleColorSave(): void {
-  window.clearTimeout(colorSaveTimer)
-  colorSaveTimer = window.setTimeout(() => {
-    void saveConfig().catch(() => undefined)
-  }, 220)
-}
-
 /* ============================================================================
  * Live Process Log Parsing (FPS & Shader Prep Counters)
  * ============================================================================ */
@@ -710,24 +686,6 @@ function updateTopbarLiveChip(): void {
   }
 }
 
-function updatePaletteTrigger(): void {
-  const active = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
-  const preset = getPreset(active)
-  const resolved = resolveEffectiveTokens(config.theme)
-  const nameEl = el('palette-trigger-name')
-  const swatchesEl = el('palette-trigger-swatches')
-  if (nameEl) nameEl.textContent = custom ? `${preset.name} (Custom)` : preset.name
-  if (swatchesEl) {
-    swatchesEl.innerHTML = [resolved.bg, resolved.surface, resolved.accent]
-      .map(c => `<span class="swatch-dot" style="background:${c}"></span>`)
-      .join('')
-  }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.theme-chip[data-preset]')) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.preset === active && !custom))
-  }
-}
-
 function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const selected = btn.dataset.tab === tab
@@ -796,7 +754,6 @@ function updateChrome(): void {
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
-  updatePaletteTrigger()
 
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
@@ -810,6 +767,7 @@ function updateChrome(): void {
         : t('actions.play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
+    quickLaunch.hidden = tab === 'Play' && ready
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? t('actions.finishSetupFirst') : ''
   }
@@ -948,8 +906,55 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
  * PLAY VIEW (First-Run 2-Step Setup OR Ready Quick-Launch + Quick Graphics)
  * ============================================================================ */
 
-// The persistent header holds Play and Stop. Home shows live stats during a session.
 function updateHeroButtons(): void {
+  const heroLaunch = el<HTMLButtonElement>('hero-launch')
+  const isRunning = !!process?.active
+  const label = isRunning
+    ? stopping
+      ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
+      : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
+    : starting
+      ? t('actions.starting')
+      : t('actions.play')
+  if (heroLaunch) {
+    heroLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
+    heroLaunch.classList.toggle('is-running', isRunning)
+    heroLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+  }
+
+  const pill = el('hero-status-pill')
+  if (pill) {
+    const dotClass = stopping
+      ? 'warn'
+      : isRunning || starting || updateInstalling || runtimeBusy
+        ? 'live'
+        : process?.failed
+          ? 'danger'
+          : ready
+            ? 'ok'
+            : 'warn'
+    const statusText = stopping
+      ? t('actions.stopping')
+      : process?.active
+        ? process.kind === 'play'
+          ? t('status.running', { elapsed: telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00' })
+          : process.kind === 'shaders'
+            ? t('status.shaders', { pct: '' })
+            : t('status.nvProfile')
+        : starting
+          ? t('actions.starting')
+          : ready
+            ? t('status.ready')
+            : t('status.setupRequired')
+    pill.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(statusText)}</span>`
+  }
+
+  const title = el('hero-title')
+  const sub = el('hero-sub')
+  const activePlay = isRunning && process?.kind === 'play'
+  if (title) title.textContent = activePlay ? t('play.heroRunningTitle') : t('play.heroTitle')
+  if (sub) sub.textContent = activePlay ? t('play.heroRunningSub') : t('play.heroSub')
+
   updateHeroLiveReadout()
 }
 
@@ -1254,6 +1259,45 @@ function updateFactsBar(): void {
   if (bar) bar.innerHTML = renderFactsBarInner()
 }
 
+function renderHeroPlayCard(): string {
+  const isRunning = !!process?.active
+  const activePlay = isRunning && process?.kind === 'play'
+  const btnLabel = isRunning
+    ? stopping
+      ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
+      : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
+    : starting
+      ? t('actions.starting')
+      : t('actions.play')
+  const btnDisabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+
+  return `
+    <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
+      <div class="dukkan-hero-copy">
+        <div class="dukkan-hero-top">
+          <button type="button" class="dukkan-hero-eyebrow" data-action="dukkan-home">
+            <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
+            <span>${esc(t('play.heroEyebrow'))}</span>
+          </button>
+          <span class="dukkan-hero-status" id="hero-status-pill">
+            <span class="dot ${isRunning ? 'live' : 'ok'}"></span>
+            <span>${esc(isRunning ? t('status.running', { elapsed: '00:00' }) : t('status.ready'))}</span>
+          </span>
+        </div>
+        <h2 class="dukkan-hero-title" id="hero-title">${esc(activePlay ? t('play.heroRunningTitle') : t('play.heroTitle'))}</h2>
+        <p class="dukkan-hero-sub" id="hero-sub">${esc(activePlay ? t('play.heroRunningSub') : t('play.heroSub'))}</p>
+      </div>
+      <div class="dukkan-hero-actions">
+        <button type="button" class="btn primary btn-launch btn-hero-play${isRunning ? ' is-running' : ''}" id="hero-launch" data-action="hero-play"${btnDisabled ? ' disabled' : ''}>
+          ${isRunning ? icons.stop : icons.play}<span>${esc(btnLabel)}</span>
+        </button>
+        <button type="button" class="btn" id="hero-shaders-btn" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
+          ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
+        </button>
+      </div>
+    </section>`
+}
+
 function renderPlay(): string {
   if (!ready) {
     return `
@@ -1265,6 +1309,7 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
+      ${renderHeroPlayCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
@@ -1810,22 +1855,6 @@ function commitCapturedKey(token: string): void {
 }
 
 function renderAppearanceSection(): string {
-  const active = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
-  const preset = getPreset(active)
-  const resolved = resolveEffectiveTokens(config.theme)
-  const chips = PALETTE_PRESETS.map(p => {
-    const pressed = p.id === active && !custom
-    return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${esc(p.tagline)}">
-      <span class="theme-chip-dots" aria-hidden="true">
-        <span style="background:${p.tokens.bg}"></span>
-        <span style="background:${p.tokens.surface}"></span>
-        <span style="background:${p.tokens.accent}"></span>
-      </span>
-      <span>${esc(p.name)}</span>
-    </button>`
-  }).join('')
-
   return `
     <div class="adv-section">
       <h3 class="adv-section-title">${esc(t('settings.launcherSection'))}</h3>
@@ -1867,35 +1896,11 @@ function renderAppearanceSection(): string {
           </div>
           <div class="setting-control-cell">${renderUiScaleControl()}</div>
         </div>
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <span class="setting-label">${esc(t('settings.colorTheme'))}</span>
-            </div>
-            <p class="setting-desc">${esc(t('settings.colorThemeDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <div class="theme-presets-inline">${chips}</div>
-          </div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <span class="setting-label">${esc(t('settings.paletteStudio'))}</span>
-            </div>
-            <p class="setting-desc">${esc(t('settings.paletteStudioDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <button type="button" class="palette-trigger" id="palette-trigger"
-              data-action="open-palette" aria-haspopup="dialog" aria-expanded="${paletteOpen}" aria-controls="palette-drawer">
-              <span class="swatch-trio" id="palette-trigger-swatches" aria-hidden="true">
-                ${[resolved.bg, resolved.surface, resolved.accent].map(c => `<span class="swatch-dot" style="background:${c}"></span>`).join('')}
-              </span>
-              <span id="palette-trigger-name">${esc(custom ? t('palette.customTag', { name: preset.name }) : preset.name)}</span>
-            </button>
-          </div>
-        </div>
       </div>
+      <details class="dukkan-legal-details">
+        <summary>${esc(t('settings.legalTitle'))}</summary>
+        <p class="dukkan-legal-body">${esc(t('settings.legalBody'))}</p>
+      </details>
     </div>`
 }
 
@@ -2675,152 +2680,6 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
 }
 
 /* ============================================================================
- * PALETTE STUDIO (Slide-over Drawer)
- * ============================================================================ */
-
-function setPaletteOpen(next: boolean): void {
-  paletteOpen = next
-  const drawer = el('palette-drawer')
-  const backdrop = el('drawer-backdrop')
-  const trigger = el('palette-trigger')
-  if (drawer) {
-    drawer.classList.toggle('open', next)
-    drawer.setAttribute('aria-hidden', String(!next))
-  }
-  if (backdrop) backdrop.classList.toggle('open', next)
-  if (trigger) trigger.setAttribute('aria-expanded', String(next))
-
-  if (next) {
-    drawPaletteDrawer()
-    window.setTimeout(() => {
-      drawer?.querySelector<HTMLElement>('button, input')?.focus()
-    }, 50)
-  } else {
-    trigger?.focus()
-  }
-}
-
-function drawPaletteDrawer(): void {
-  const body = el('palette-drawer-body')
-  const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
-  if (!body) return
-
-  const activePreset = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
-  const resolved = resolveEffectiveTokens(config.theme)
-
-  const presetsHtml = PALETTE_PRESETS.map(preset => {
-    const isPressed = preset.id === activePreset && !custom
-    return `
-      <button type="button" class="preset-card" data-preset="${preset.id}" aria-pressed="${isPressed}">
-        <span class="preset-card-left">
-          <span class="preset-chip" aria-hidden="true">
-            <span style="background:${preset.tokens.bg}"></span>
-            <span style="background:${preset.tokens.surface}"></span>
-            <span style="background:${preset.tokens.accent}"></span>
-          </span>
-          <span>
-            <span class="preset-name">${esc(preset.name)}</span><br>
-            <span class="preset-tagline">${esc(preset.tagline)}</span>
-          </span>
-        </span>
-        <span class="preset-check">${icons.check}</span>
-      </button>`
-  }).join('')
-
-  const coreHtml = CORE_TOKEN_KEYS.map(key => {
-    const meta = THEME_TOKENS.find(t => t.key === key)!
-    const val = resolved[key]
-    return `
-      <div class="swatch-field">
-        <span class="swatch-field-label">${esc(meta.label)}</span>
-        <div class="swatch-input-row">
-          <input type="color" class="swatch-picker" data-swatch-picker="${key}" value="${val}" aria-label="${esc(meta.label)} color picker">
-          <input type="text" class="swatch-hex" data-swatch-hex="${key}" value="${val}" maxlength="7" spellcheck="false" aria-label="${esc(meta.label)} hex">
-        </div>
-      </div>`
-  }).join('')
-
-  const allTokensHtml = THEME_TOKENS.map(meta => {
-    const val = resolved[meta.key]
-    return `
-      <div class="token-row">
-        <span class="token-row-label" title="--${meta.key}">${esc(meta.label)}</span>
-        <input type="color" class="swatch-picker" data-swatch-picker="${meta.key}" value="${val}" aria-label="${esc(meta.label)} picker">
-        <input type="text" class="swatch-hex" data-swatch-hex="${meta.key}" value="${val}" maxlength="7" spellcheck="false" aria-label="${esc(meta.label)} hex">
-      </div>`
-  }).join('')
-
-  body.innerHTML = `
-    <div>
-      <div class="drawer-section-label">${esc(t('palette.presets'))}</div>
-      <div class="preset-list">${presetsHtml}</div>
-    </div>
-    <div>
-      <div class="drawer-section-label">${esc(t('palette.quickSwatches'))}</div>
-      <div class="swatch-grid">${coreHtml}</div>
-    </div>
-    <details class="tokens-disclosure" id="palette-tokens-disclosure"${tokensOpen ? ' open' : ''}>
-      <summary>
-        <span>${esc(t('palette.allTokens'))}</span>
-        <span class="chevron">${icons.chevron}</span>
-      </summary>
-      <div class="token-list">${allTokensHtml}</div>
-    </details>`
-
-  if (resetBtn) {
-    resetBtn.textContent = custom ? t('palette.resetOverrides') : t('palette.resetDefault')
-    resetBtn.disabled = !custom && activePreset === 'ember'
-  }
-}
-
-function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccent = false): void {
-  const normalized = normalizeHex(hexValue)
-  if (!isValidHex(normalized)) return
-
-  if (detectActivePreset(config.theme) === 'ink') {
-    const inkTokens = getPreset('ink').tokens
-    config.theme.colors = { ...inkTokens, ...config.theme.colors }
-  }
-
-  config.theme.colors[tokenKey] = normalized
-
-  if (fromCoreAccent && tokenKey === 'accent') {
-    const autoInk = contrastInkForHex(normalized)
-    config.theme.colors['accent-fg'] = autoInk
-    for (const input of document.querySelectorAll<HTMLInputElement>(
-      `[data-swatch-picker="accent-fg"], [data-swatch-hex="accent-fg"]`,
-    )) {
-      input.value = autoInk
-      input.removeAttribute('aria-invalid')
-    }
-  }
-
-  for (const input of document.querySelectorAll<HTMLInputElement>(
-    `[data-swatch-picker="${CSS.escape(tokenKey)}"], [data-swatch-hex="${CSS.escape(tokenKey)}"]`,
-  )) {
-    if (document.activeElement !== input) input.value = normalized
-    input.removeAttribute('aria-invalid')
-  }
-
-  applyThemeToDocument(config.theme)
-  updatePaletteTrigger()
-
-  const activePreset = detectActivePreset(config.theme)
-  const custom = hasCustomTokenOverrides(config.theme)
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.preset-card[data-preset]')) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.preset === activePreset && !custom))
-  }
-  const resetBtn = el<HTMLButtonElement>('palette-reset-btn')
-  if (resetBtn) {
-    resetBtn.textContent = custom ? 'Reset Overrides' : 'Reset Default'
-    resetBtn.disabled = !custom && activePreset === 'ember'
-  }
-
-  scheduleColorSave()
-}
-
-/* ============================================================================
  * Main View Renderer
  * ============================================================================ */
 
@@ -3564,12 +3423,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (process?.active || process?.failed) selectTab('Console')
       else selectTab('Play')
       break
-    case 'open-palette':
-      setPaletteOpen(!paletteOpen)
-      break
-    case 'close-palette':
-      setPaletteOpen(false)
-      break
     case 'win-min':
       await getCurrentWindow().minimize()
       break
@@ -3580,29 +3433,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'win-close':
       await getCurrentWindow().close()
       break
-    case 'palette-reset': {
-      const activePreset = detectActivePreset(config.theme)
-      const custom = hasCustomTokenOverrides(config.theme)
-      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
-      applyThemeToDocument(config.theme)
-      drawPaletteDrawer()
-      updatePaletteTrigger()
-      await saveConfig()
-      break
-    }
-    case 'palette-copy': {
-      const css = formatCssTokensSnippet(config.theme)
-      await navigator.clipboard.writeText(css)
-      if (triggerBtn) {
-        const prev = triggerBtn.innerHTML
-        triggerBtn.innerHTML = `${icons.check}<span>Copied</span>`
-        window.clearTimeout(copyFeedbackTimer)
-        copyFeedbackTimer = window.setTimeout(() => {
-          triggerBtn.innerHTML = prev
-        }, 1600)
-      }
-      break
-    }
     case 'clear-search': {
       search = ''
       const inp = el<HTMLInputElement>('setting-search')
@@ -3854,7 +3684,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       updateDismissed = false
       if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
           !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
-          tab === 'Play' && !paletteOpen) {
+          tab === 'Play') {
         await installUpdate()
       }
     } else if (manual) {
@@ -3899,11 +3729,6 @@ async function installUpdate(): Promise<void> {
 function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
-
-    if (target.id === 'drawer-backdrop') {
-      setPaletteOpen(false)
-      return
-    }
 
     const button = target.closest<HTMLButtonElement>('button')
     if (!button) return
@@ -4020,13 +3845,6 @@ function wireEvents(): void {
           b.setAttribute('aria-pressed', String(b.dataset.logFilter === logFilter))
         }
         appendConsoleLines(logLines, true)
-      } else if (button.dataset.preset) {
-        const nextPreset = button.dataset.preset as PresetId
-        config.theme = buildThemeForPreset(nextPreset)
-        applyThemeToDocument(config.theme)
-        drawPaletteDrawer()
-        updatePaletteTrigger()
-        await saveConfig()
       }
     } catch (error) {
       setNotice(error, true)
@@ -4072,13 +3890,6 @@ function wireEvents(): void {
       } else {
         target.value = String(bindingsState[key])
       }
-    } else if (target.dataset.swatchHex) {
-      const token = target.dataset.swatchHex
-      if (!isValidHex(target.value)) {
-        const resolved = resolveEffectiveTokens(config.theme)
-        target.value = resolved[token]
-        target.removeAttribute('aria-invalid')
-      }
     }
   })
 
@@ -4119,10 +3930,6 @@ function wireEvents(): void {
         if (numInput) numInput.value = String(parsed)
         scheduleBindingsSave('Sensitivity saved')
       }
-    } else if (target.dataset.swatchPicker) {
-      const key = target.dataset.swatchPicker
-      const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
-      applyTokenColorChange(key, target.value, isCore)
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
@@ -4146,14 +3953,6 @@ function wireEvents(): void {
       } else {
         target.value = String(bindingsState[key])
       }
-    } else if (target.dataset.swatchHex) {
-      const key = target.dataset.swatchHex
-      if (isValidHex(target.value)) {
-        const isCore = CORE_TOKEN_KEYS.includes(key as (typeof CORE_TOKEN_KEYS)[number])
-        applyTokenColorChange(key, target.value, isCore)
-      } else {
-        target.setAttribute('aria-invalid', 'true')
-      }
     }
   })
 
@@ -4161,9 +3960,7 @@ function wireEvents(): void {
     'toggle',
     event => {
       const target = event.target as HTMLElement
-      if (target.id === 'palette-tokens-disclosure') {
-        tokensOpen = (target as HTMLDetailsElement).open
-      } else if (target.id === 'advanced-disclosure') {
+      if (target.id === 'advanced-disclosure') {
         untestedOpen = (target as HTMLDetailsElement).open
       } else if (target.id === 'kb-look-disclosure') {
         lookKeysOpen = (target as HTMLDetailsElement).open
@@ -4185,11 +3982,6 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
-        return
-      }
-      if (event.key === 'Escape' && paletteOpen) {
-        event.preventDefault()
-        setPaletteOpen(false)
         return
       }
 
@@ -4374,6 +4166,10 @@ function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
+        <button type="button" class="titlebar-brand" data-action="dukkan-home" title="${esc(t('brand.websiteLink'))}">
+          <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
+          <span>${esc(t('brand.websitePill'))}</span>
+        </button>
         <div class="win-controls" aria-label="${esc(t('window.controlsLabel'))}">
           <button type="button" class="win-btn" data-action="win-min" title="${esc(t('window.minimize'))}" aria-label="${esc(t('window.minimize'))}">${icons.winMin}</button>
           <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${esc(t('window.maximize'))}" aria-label="${esc(t('window.maximize'))}">${icons.winMax}</button>
@@ -4384,13 +4180,13 @@ function mountShell(): void {
       <div class="shell">
         <aside class="rail" aria-label="${esc(t('nav.label'))}">
           <div class="wordmark" data-tauri-drag-region aria-label="${esc(t('brand.wordmark'))}">
-            <svg class="rocks" viewBox="0 0 32 34" aria-hidden="true">
-              <path d="M3 14.5Q10 11 17 14T29 14L27 29H5Z" fill="var(--accent)"/>
-              <path d="M2 4H30L27.5 29Q27 31 25 31H7Q5 31 4.5 29Z" fill="none" stroke="currentColor" stroke-width="2"/>
-              <rect x="9" y="10" width="11" height="11" rx="2" transform="rotate(-22 14 15)" fill="currentColor" fill-opacity=".65"/>
-              <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
-            </svg>
-            <span class="wordmark-name" data-tauri-drag-region>${esc(t('brand.wordmark'))}</span>
+            <div class="dukkan-wordmark-badge" aria-hidden="true">
+              <img class="dukkan-wordmark-logo" src="${dukkanMarkUrl}" alt="">
+            </div>
+            <div class="wordmark-copy" data-tauri-drag-region>
+              <span class="wordmark-name" data-tauri-drag-region>${esc(t('brand.wordmark'))}</span>
+              <button type="button" class="wordmark-site" data-action="dukkan-home">${esc(t('brand.websiteLink'))}</button>
+            </div>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${esc(t('nav.primaryViews'))}">
             ${TABS.map(
@@ -4419,10 +4215,6 @@ function mountShell(): void {
                 <button type="button" class="dukkan-ext-link dukkan-wa-link" data-action="dukkan-whatsapp">${esc(t('brand.whatsappLink'))}</button>
               </div>
             </div>
-            <p class="foundation-credit">
-              <span class="creator-tag">${esc(t('brand.creditsCreator'))}</span>
-              ${esc(t('brand.creditsFoundation'))}
-            </p>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t('actions.checkUpdates'))}">
               <span class="rail-update-ver"></span>
               <span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>
@@ -4462,20 +4254,7 @@ function mountShell(): void {
           </footer>
         </div>
       </div>
-    </div>
-
-    <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="palette-drawer" id="palette-drawer" role="dialog" aria-label="${esc(t('palette.title'))}" aria-hidden="true">
-      <div class="drawer-head">
-        <span class="drawer-head-title">${icons.palette}<span>${esc(t('palette.title'))}</span></span>
-        <button type="button" class="btn sm icon-only ghost" data-action="close-palette" aria-label="${esc(t('window.close'))}">${icons.close}</button>
-      </div>
-      <div class="drawer-body" id="palette-drawer-body"></div>
-      <div class="drawer-foot">
-        <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">${esc(t('palette.resetDefault'))}</button>
-        <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>${esc(t('palette.copyCss'))}</span></button>
-      </div>
-    </aside>`
+    </div>`
 }
 
 async function main(): Promise<void> {
