@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod dukkan_config;
 mod hardware;
 mod pcsetup;
 mod process;
@@ -40,6 +41,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 struct Bootstrap {
     app_version: String,
     updates_enabled: bool,
+    language: String,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -49,19 +51,30 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let (config, notice) = match Config::load(&state.base) {
+    let dukkan_cfg = dukkan_config::load_default();
+    let (mut config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    if config.paths.game_dir.as_os_str().is_empty() && !dukkan_cfg.game_path.trim().is_empty() {
+        config.paths.game_dir = PathBuf::from(&dukkan_cfg.game_path);
+    }
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         updates_enabled: !updater::REPO.is_empty(),
+        language: dukkan_cfg.language,
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
     }
+}
+
+#[tauri::command]
+fn set_language(state: State<'_, Launcher>, language: String) -> Reply<String> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(dukkan_config::update_language_default(&language))
 }
 
 #[tauri::command]
@@ -77,7 +90,11 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 #[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config.save(&state.base))
+    reply((|| {
+        config.save(&state.base)?;
+        let _ = dukkan_config::sync_game_path_default(&config.paths.game_dir);
+        Ok(())
+    })())
 }
 
 #[tauri::command]
@@ -363,6 +380,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            set_language,
             hardware_info,
             check_path,
             save_config,

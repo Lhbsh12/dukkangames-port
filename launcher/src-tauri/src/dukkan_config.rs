@@ -1,0 +1,154 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::settings;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DukkanConfig {
+    pub language: String,
+    pub game_path: String,
+}
+
+impl Default for DukkanConfig {
+    fn default() -> Self {
+        Self {
+            language: "en".to_owned(),
+            game_path: String::new(),
+        }
+    }
+}
+
+pub fn normalize_language(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("ar") {
+        "ar".to_owned()
+    } else {
+        "en".to_owned()
+    }
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Some(override_path) = env::var_os("DUKKAN_WHISKEY_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_path));
+    }
+    env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| {
+            PathBuf::from(base)
+                .join("DukkanGames")
+                .join("Whiskey")
+                .join("config.json")
+        })
+}
+
+pub fn load_from_path(path: &Path) -> Result<DukkanConfig> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut parsed: DukkanConfig = serde_json::from_slice(&bytes)
+                .with_context(|| format!("Parsing {}", path.display()))?;
+            parsed.language = normalize_language(&parsed.language);
+            Ok(parsed)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DukkanConfig::default()),
+        Err(err) => Err(err).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+pub fn save_to_path(path: &Path, cfg: &DukkanConfig) -> Result<()> {
+    let normalized = DukkanConfig {
+        language: normalize_language(&cfg.language),
+        game_path: cfg.game_path.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&normalized)?;
+    bytes.push(b'\n');
+    settings::atomic_write(path, &bytes)
+}
+
+pub fn load_default() -> DukkanConfig {
+    default_config_path()
+        .and_then(|p| load_from_path(&p).ok())
+        .unwrap_or_default()
+}
+
+pub fn update_language_default(lang: &str) -> Result<String> {
+    let normalized = normalize_language(lang);
+    if let Some(path) = default_config_path() {
+        let mut cfg = load_from_path(&path).unwrap_or_default();
+        cfg.language = normalized.clone();
+        save_to_path(&path, &cfg)?;
+    }
+    Ok(normalized)
+}
+
+pub fn sync_game_path_default(game_dir: &Path) -> Result<()> {
+    if game_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Some(path) = default_config_path() {
+        let mut cfg = load_from_path(&path).unwrap_or_default();
+        let next = game_dir.to_string_lossy().into_owned();
+        if cfg.game_path != next {
+            cfg.game_path = next;
+            save_to_path(&path, &cfg)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_dukkan_config_with_language_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("DukkanGames").join("Whiskey").join("config.json");
+
+        // Missing file defaults cleanly
+        let initial = load_from_path(&path).unwrap();
+        assert_eq!(initial.language, "en");
+        assert_eq!(initial.game_path, "");
+
+        // Setup wizard writes ar + gamePath
+        save_to_path(
+            &path,
+            &DukkanConfig {
+                language: "ar-JO".into(),
+                game_path: r"C:\Games\DukkanTitle".into(),
+            },
+        )
+        .unwrap();
+
+        let loaded = load_from_path(&path).unwrap();
+        assert_eq!(loaded.language, "ar");
+        assert_eq!(loaded.game_path, r"C:\Games\DukkanTitle");
+    }
+
+    #[test]
+    fn updating_language_preserves_existing_game_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        save_to_path(
+            &path,
+            &DukkanConfig {
+                language: "ar".into(),
+                game_path: r"D:\Games\MyFolder".into(),
+            },
+        )
+        .unwrap();
+
+        let mut cfg = load_from_path(&path).unwrap();
+        cfg.language = normalize_language("EN");
+        save_to_path(&path, &cfg).unwrap();
+
+        let reloaded = load_from_path(&path).unwrap();
+        assert_eq!(reloaded.language, "en");
+        assert_eq!(reloaded.game_path, r"D:\Games\MyFolder");
+    }
+}
