@@ -1,4 +1,4 @@
-name: Release Dukkan Whiskey
+name: Release Dukkan Port
 
 on:
   push:
@@ -54,13 +54,13 @@ jobs:
           WHISKEY_APP_VERSION: ${{ github.ref_name }}
         run: cargo test --locked
 
-      - name: Build x64 release executables & dukkan-whiskey-win64.zip
+      - name: Build x64 release executables & dukkan-port-win64.zip
         shell: pwsh
         env:
           WHISKEY_UPDATE_REPO: ${{ github.repository }}
           WHISKEY_APP_VERSION: ${{ github.ref_name }}
         run: |
-          ./scripts/build-release.ps1 -PackageName "dukkan-whiskey-win64"
+          ./scripts/build-release.ps1 -PackageName "dukkan-port-win64"
 
       - name: Optional Authenticode signing (when ENABLE_AUTHENTICODE=true)
         if: env.ENABLE_AUTHENTICODE == 'true'
@@ -75,13 +75,13 @@ jobs:
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
               Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found on runner' }
-            foreach ($bin in @('dist/dukkan-whiskey-win64/whiskey.exe', 'dist/dukkan-whiskey-win64/whiskey-launcher.exe')) {
+            foreach ($bin in @('dist/dukkan-port-win64/whiskey.exe', 'dist/dukkan-port-win64/whiskey-launcher.exe')) {
               & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
               & $signtool verify /pa $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
             }
-            Compress-Archive -Path dist/dukkan-whiskey-win64/* -DestinationPath dist/dukkan-whiskey-win64.zip -Force
+            Compress-Archive -Path dist/dukkan-port-win64/* -DestinationPath dist/dukkan-port-win64.zip -Force
           } finally {
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }
@@ -91,13 +91,13 @@ jobs:
         env:
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
-          git archive --format=zip --prefix="dukkan-whiskey-${{ github.ref_name }}/" -o dist/dukkan-whiskey-source.zip HEAD
-          $winHash = (Get-FileHash -Algorithm SHA256 dist/dukkan-whiskey-win64.zip).Hash.ToLowerInvariant()
-          $srcHash = (Get-FileHash -Algorithm SHA256 dist/dukkan-whiskey-source.zip).Hash.ToLowerInvariant()
+          git archive --format=zip --prefix="dukkan-port-${{ github.ref_name }}/" -o dist/dukkan-port-source.zip HEAD
+          $winHash = (Get-FileHash -Algorithm SHA256 dist/dukkan-port-win64.zip).Hash.ToLowerInvariant()
+          $srcHash = (Get-FileHash -Algorithm SHA256 dist/dukkan-port-source.zip).Hash.ToLowerInvariant()
           $manifest = @(
-            "# Dukkan Whiskey ${{ github.repository }} ${{ github.ref_name }}"
-            "$winHash  dukkan-whiskey-win64.zip"
-            "$srcHash  dukkan-whiskey-source.zip"
+            "# Dukkan Port ${{ github.repository }} ${{ github.ref_name }}"
+            "$winHash  dukkan-port-win64.zip"
+            "$srcHash  dukkan-port-source.zip"
           ) -join "`n"
           [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest + "`n", [Text.UTF8Encoding]::new($false))
           node scripts/sign-ed25519.mjs --input dist/SHA256SUMS.txt --output dist/SHA256SUMS.txt.sig
@@ -106,8 +106,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/dukkan-whiskey-win64.zip
-            dist/dukkan-whiskey-source.zip
+            dist/dukkan-port-win64.zip
+            dist/dukkan-port-source.zip
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.sig
           generate_release_notes: true

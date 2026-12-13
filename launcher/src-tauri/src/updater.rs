@@ -17,7 +17,7 @@ use zip::ZipArchive;
 use crate::process;
 
 pub const REPO: &str = env!("WHISKEY_UPDATE_REPO");
-pub const ASSET_NAME: &str = "dukkan-whiskey-win64.zip";
+pub const ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const CURRENT_VERSION: &str = env!("WHISKEY_APP_VERSION");
@@ -194,16 +194,16 @@ pub fn verified_digest_with_key(
 
     UnparsedPublicKey::new(&ED25519, public_key.as_slice())
         .verify(sums_bytes, &sig_bytes)
-        .map_err(|_| anyhow!("Dukkan Whiskey Ed25519 signature verification failed"))?;
+        .map_err(|_| anyhow!("Dukkan Port Ed25519 signature verification failed"))?;
 
     let text = std::str::from_utf8(sums_bytes).context("SHA256SUMS.txt must be valid UTF-8")?;
-    let expected_header = format!("# Dukkan Whiskey {repo} {tag}\n");
+    let expected_header = format!("# Dukkan Port {repo} {tag}\n");
     ensure!(
         text.starts_with(&expected_header),
         "Release repository or tag does not match signed SHA256SUMS.txt header"
     );
 
-    parse_checksum(text, ASSET_NAME).context("Missing signed dukkan-whiskey-win64.zip checksum")
+    parse_checksum(text, ASSET_NAME).context("Missing signed dukkan-port-win64.zip checksum")
 }
 
 pub fn verified_digest_ed25519(
@@ -271,7 +271,7 @@ fn http_client(timeout: Duration, allow_local_http: bool) -> Result<Client> {
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("Dukkan-Whiskey-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Dukkan-Port-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -297,9 +297,9 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Only the configured Dukkan Whiskey fork repository can supply an update.
+/// Only the configured Dukkan Port fork repository can supply an update.
 pub fn check() -> Result<UpdateInfo> {
-    ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
+    ensure!(!REPO.is_empty(), "This build has no Dukkan Port update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY)
 }
@@ -317,7 +317,7 @@ pub fn check_release_url(
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .context("Checking GitHub for Dukkan Whiskey updates")?;
+        .context("Checking GitHub for Dukkan Port updates")?;
     ensure!(
         response.status().is_success(),
         "GitHub returned HTTP {}",
@@ -355,7 +355,7 @@ pub fn check_release_url(
         ] {
             ensure!(
                 entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
-                "Missing or invalid Dukkan Whiskey release file {file}"
+                "Missing or invalid Dukkan Port release file {file}"
             );
         }
     }
@@ -422,7 +422,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing dukkan-whiskey-win64.zip")?;
+        .context("Release is missing dukkan-port-win64.zip")?;
 
     let expected_hash = info
         .signed_digest
@@ -432,14 +432,14 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading Dukkan Whiskey v{}…", info.latest_version),
+        format!("Downloading Dukkan Port v{}…", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading dukkan-whiskey-win64.zip")?;
+        .context("Downloading dukkan-port-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -476,7 +476,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading Dukkan Whiskey v{}…", info.latest_version),
+                format!("Downloading Dukkan Port v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -502,7 +502,7 @@ fn download_verified_zip(
     Ok(temp)
 }
 
-/// Relative path allowed to be extracted from a Dukkan Whiskey release archive.
+/// Relative path allowed to be extracted from a Dukkan Port release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
@@ -681,17 +681,17 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     Ok(launcher)
 }
 
-/// Download, Ed25519 + SHA-256 verify, extract, self-replace, and relaunch Dukkan Whiskey.
+/// Download, Ed25519 + SHA-256 verify, extract, self-replace, and relaunch Dukkan Port.
 pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
-        bail!("Dukkan Whiskey v{} is already up to date", info.current_version);
+        bail!("Dukkan Port v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe
         .parent()
-        .context("Missing Whiskey install directory")?;
+        .context("Missing Dukkan Port install directory")?;
     let local_core = install_dir.join("whiskey.exe");
     ensure!(
         current_exe
@@ -702,13 +702,13 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
         "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating."
     );
 
-    let client = http_client(Duration::from_secs(300), false)?;
+    let client = http_client(Duration::from_secs(1800), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
 
     emit_progress(
         app,
         "installing",
-        format!("Installing Dukkan Whiskey v{}…", info.latest_version),
+        format!("Installing Dukkan Port v{}…", info.latest_version),
         0,
         None,
     );
@@ -722,7 +722,7 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} — restarting Dukkan Whiskey…", info.latest_version),
+        format!("Updated to v{} — restarting Dukkan Port…", info.latest_version),
         0,
         None,
     );
@@ -762,11 +762,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  dukkan-whiskey-win64.zip\n");
+        let text = format!("# release sums\n{hash}  dukkan-port-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/dukkan-whiskey-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/dukkan-port-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  dukkan-whiskey-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  dukkan-port-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
@@ -777,7 +777,7 @@ mod tests {
         let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
         let sums = format!(
-            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v0.1.1-dukkan.1\n{hash}  dukkan-whiskey-win64.zip\n"
+            "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.1\n{hash}  dukkan-port-win64.zip\n"
         );
         let sig = key.sign(sums.as_bytes());
         let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -786,7 +786,7 @@ mod tests {
             verified_digest_with_key(
                 sums.as_bytes(),
                 &sig_hex,
-                "Lhbsh12/dukkan-whiskey",
+                "Lhbsh12/dukkan-port",
                 "v0.1.1-dukkan.1",
                 &pub_arr
             )
@@ -799,7 +799,7 @@ mod tests {
             verified_digest_with_key(sums.as_bytes(), &sig_hex, "other/repo", "v0.1.1-dukkan.1", &pub_arr).is_err()
         );
         assert!(
-            verified_digest_with_key(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.2", &pub_arr)
+            verified_digest_with_key(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.2", &pub_arr)
                 .is_err()
         );
         // Tampered manifest or embedded wrong key must fail
@@ -808,25 +808,25 @@ mod tests {
             verified_digest_with_key(
                 tampered.as_bytes(),
                 &sig_hex,
-                "Lhbsh12/dukkan-whiskey",
+                "Lhbsh12/dukkan-port",
                 "v0.1.1-dukkan.1",
                 &pub_arr
             )
             .is_err()
         );
-        assert!(verified_digest_ed25519(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1").is_err());
+        assert!(verified_digest_ed25519(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.1").is_err());
 
-        // Real signed vector produced offline by C:\DUKKAN\Private-Data\launcher-keys\whiskey-release.key
+        // Real signed vector produced offline with the Dukkan Port Ed25519 release signing key
         let embedded_sums = format!(
-            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v99.0.0-dukkan.1\n{}  dukkan-whiskey-win64.zip\n",
+            "# Dukkan Port Lhbsh12/dukkan-port v99.0.0-dukkan.1\n{}  dukkan-port-win64.zip\n",
             "a".repeat(64)
         );
-        let embedded_sig = "a451e9693961c2a17d224e15ed807b3429c7050b185df8409e184bd330c4f76d236c2b34d586c8936dcb5da6b1e534e381dc4d6b1eff79d753f53ee802313b02";
+        let embedded_sig = "c78340cdf1f0fa4a9d3b0cf0e6b69f9fce9b902b5d096bddf669f5bf05104159c4e3cbd72642e52c4864c90ed8d16a457f58b3441f98680af4c7f57af26e5100";
         assert_eq!(
             verified_digest_ed25519(
                 embedded_sums.as_bytes(),
                 embedded_sig,
-                "Lhbsh12/dukkan-whiskey",
+                "Lhbsh12/dukkan-port",
                 "v99.0.0-dukkan.1"
             )
             .unwrap(),
@@ -842,7 +842,7 @@ mod tests {
         let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
         let sums = format!(
-            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v0.1.1-dukkan.2\n{hash}  dukkan-whiskey-win64.zip\n"
+            "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.2\n{hash}  dukkan-port-win64.zip\n"
         );
         let sig_hex: String = key
             .sign(sums.as_bytes())
@@ -856,10 +856,10 @@ mod tests {
         let base = format!("http://{addr}");
         let release_json = serde_json::json!({
             "tag_name": "v0.1.1-dukkan.2",
-            "name": "Dukkan Whiskey v0.1.1-dukkan.2",
-            "html_url": "https://github.com/Lhbsh12/dukkan-whiskey/releases/tag/v0.1.1-dukkan.2",
+            "name": "Dukkan Port v0.1.1-dukkan.2",
+            "html_url": "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1-dukkan.2",
             "assets": [
-                { "name": "dukkan-whiskey-win64.zip", "browser_download_url": format!("{base}/win64.zip"), "size": 1234 },
+                { "name": "dukkan-port-win64.zip", "browser_download_url": format!("{base}/win64.zip"), "size": 1234 },
                 { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/SHA256SUMS.txt"), "size": sums.len() },
                 { "name": "SHA256SUMS.txt.sig", "browser_download_url": format!("{base}/SHA256SUMS.txt.sig"), "size": 129 }
             ]
@@ -889,7 +889,7 @@ mod tests {
         });
 
         let info = check_release_url(
-            "Lhbsh12/dukkan-whiskey",
+            "Lhbsh12/dukkan-port",
             "0.1.1-dukkan.1",
             &format!("{base}/latest"),
             true,
@@ -942,12 +942,12 @@ mod tests {
 
     #[test]
     fn pinned_release_requires_dukkan_repository_tag_and_asset() {
-        assert_eq!(REPO, "Lhbsh12/dukkan-whiskey");
-        let url = "https://github.com/Lhbsh12/dukkan-whiskey/releases/download/v0.1.1-dukkan.1/dukkan-whiskey-win64.zip";
-        assert!(release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1", ASSET_NAME, url));
+        assert_eq!(REPO, "Lhbsh12/dukkan-port");
+        let url = "https://github.com/Lhbsh12/dukkan-port/releases/download/v0.1.1-dukkan.1/dukkan-port-win64.zip";
+        assert!(release_asset("Lhbsh12/dukkan-port", "v0.1.1-dukkan.1", ASSET_NAME, url));
         assert!(!release_asset("nerofrizzy/Whiskey", "v0.1.1-dukkan.1", ASSET_NAME, url));
-        assert!(!release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.2", ASSET_NAME, url));
-        assert!(!release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1", CHECKSUMS_NAME, url));
+        assert!(!release_asset("Lhbsh12/dukkan-port", "v0.1.1-dukkan.2", ASSET_NAME, url));
+        assert!(!release_asset("Lhbsh12/dukkan-port", "v0.1.1-dukkan.1", CHECKSUMS_NAME, url));
         assert!(allowed_release_entry("vodka.exe").is_none());
         assert!(allowed_release_entry("larp.exe").is_none());
         assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());

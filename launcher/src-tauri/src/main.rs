@@ -249,7 +249,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop Whiskey before installing an update"
+                "Stop Dukkan Port before installing an update"
             );
             updater::install_and_restart(&app, &larp_exe)
         })())
@@ -261,7 +261,8 @@ async fn install_update(
 /// External setup links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-home", "https://dukkangames.com/"),
-    ("dukkan-support", "https://dukkangames.com/launcher-guide.html"),
+    ("dukkan-support", "https://dukkangames.com/launcher-guide"),
+    ("dukkan-whatsapp", "https://wa.me/962776473265"),
     ("spotify-radio", "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),

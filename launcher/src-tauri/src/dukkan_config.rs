@@ -34,9 +34,23 @@ pub fn normalize_language(raw: &str) -> String {
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
-    if let Some(override_path) = env::var_os("DUKKAN_WHISKEY_CONFIG").filter(|v| !v.is_empty()) {
+    if let Some(override_path) = env::var_os("DUKKAN_PORT_CONFIG")
+        .or_else(|| env::var_os("DUKKAN_WHISKEY_CONFIG"))
+        .filter(|v| !v.is_empty())
+    {
         return Some(PathBuf::from(override_path));
     }
+    env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| {
+            PathBuf::from(base)
+                .join("DukkanGames")
+                .join("Port")
+                .join("config.json")
+        })
+}
+
+fn legacy_whiskey_config_path() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(|base| {
@@ -71,9 +85,24 @@ pub fn save_to_path(path: &Path, cfg: &DukkanConfig) -> Result<()> {
 }
 
 pub fn load_default() -> DukkanConfig {
-    default_config_path()
-        .and_then(|p| load_from_path(&p).ok())
-        .unwrap_or_default()
+    if let Some(path) = default_config_path() {
+        if path.is_file() {
+            if let Ok(cfg) = load_from_path(&path) {
+                return cfg;
+            }
+        }
+        // Seamless one-way read fallback from legacy DukkanGames\Whiskey\config.json
+        if env::var_os("DUKKAN_PORT_CONFIG").is_none()
+            && env::var_os("DUKKAN_WHISKEY_CONFIG").is_none()
+        {
+            if let Some(legacy) = legacy_whiskey_config_path().filter(|p| p.is_file()) {
+                if let Ok(cfg) = load_from_path(&legacy) {
+                    return cfg;
+                }
+            }
+        }
+    }
+    DukkanConfig::default()
 }
 
 pub fn update_language_default(lang: &str) -> Result<String> {
@@ -108,7 +137,7 @@ mod tests {
     #[test]
     fn round_trips_dukkan_config_with_language_normalization() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("DukkanGames").join("Whiskey").join("config.json");
+        let path = dir.path().join("DukkanGames").join("Port").join("config.json");
 
         // Missing file defaults cleanly
         let initial = load_from_path(&path).unwrap();

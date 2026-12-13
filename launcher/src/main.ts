@@ -236,7 +236,7 @@ function formatTimestamp(): string {
 }
 
 function compactGpuName(gpu: string | null | undefined): string {
-  if (!gpu) return hardware ? 'No GPU reported' : 'Detecting…'
+  if (!gpu) return hardware ? t('status.noGpu') : t('status.detectingGpu')
   return gpu
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
@@ -690,21 +690,21 @@ function updateTopbarLiveChip(): void {
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        label.textContent = `Running ${elapsed}${fpsPart}`
+        label.textContent = `${t('status.running', { elapsed })}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
             ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
-        label.textContent = `Shaders${pct}`
+        label.textContent = t('status.shaders', { pct })
       } else {
-        label.textContent = 'NV Profile…'
+        label.textContent = t('status.nvProfile')
       }
     }
   } else if (runtimeBusy) {
     chip.hidden = false
     const label = el('topbar-live-label')
-    if (label) label.textContent = runtimeProgress?.message ? `Installing · ${runtimeProgress.message}` : 'Installing runtimes…'
+    if (label) label.textContent = runtimeProgress?.message ? `${t('status.installing')} · ${runtimeProgress.message}` : t('status.installing')
   } else {
     chip.hidden = true
   }
@@ -1092,19 +1092,19 @@ function renderMfgBannerOnPlay(): string {
           <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
           <span>
             <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
+            <span class="mfg-inline-sub">${esc(
               enabled
                 ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
+                  ? t('play.mfgActive')
+                  : t('play.mfgReady')
+                : t('play.mfgOff'),
+            )}</span>
           </span>
         </div>
         <div class="mfg-inline-actions">
           ${
             !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
+              ? `<button type="button" class="btn sm" data-action="apply-best-preset">${esc(t('play.enableDlssFg'))}</button>`
               : ''
           }
           <label class="switch" title="Toggle built-in MFG-Unlocker">
@@ -1120,13 +1120,13 @@ function renderMfgBannerOnPlay(): string {
       <div class="mfg-inline-info">
         <span class="dot warn"></span>
         <span>
-          <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
+          <strong>${esc(t('play.unlockDlssFg'))}</strong>
+          <span class="mfg-inline-sub">${esc(t('play.unlockDlssFgSub'))}</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
         <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
+          ${icons.download}<span>${esc(t('play.installAndUnlock'))}</span>
         </button>
       </div>
     </div>`
@@ -1149,13 +1149,13 @@ function renderXessBannerOnPlay(): string {
       <div class="mfg-inline-info">
         <span class="dot warn"></span>
         <span>
-          <strong>Intel XeSS 3.0.2 Runtime Required</strong>
-          <span class="mfg-inline-sub">Download verified Intel XeSS SR + Frame Gen + XeLL DLLs in one click.</span>
+          <strong>${esc(t('play.xessRequired'))}</strong>
+          <span class="mfg-inline-sub">${esc(t('play.xessRequiredSub'))}</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
         <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-          ${icons.download}<span>Install XeSS</span>
+          ${icons.download}<span>${esc(t('play.installXess'))}</span>
         </button>
       </div>
     </div>`
@@ -1224,15 +1224,15 @@ function renderFactsBarInner(): string {
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const folder = baseName(config.paths.gameDir)
-  const gameName = !folder ? 'Not set' : /^grand theft auto vi$/i.test(folder) ? 'Game folder' : folder
+  const gameName = !folder ? t('status.notSet') : /^grand theft auto vi$/i.test(folder) ? trExact('Game Folder') : folder
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
   const totalCount = packages.length || 9
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
-    ? 'Checking runtimes…'
+    ? t('status.checkingRuntimes')
     : rtOk
-      ? `${verifiedCount}/${totalCount} runtimes verified`
-      : `${totalCount - verifiedCount} runtime${totalCount - verifiedCount === 1 ? '' : 's'} missing`
+      ? t('status.runtimesVerified', { verified: verifiedCount, total: totalCount })
+      : t('status.runtimesMissing', { count: totalCount - verifiedCount })
 
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
@@ -1349,19 +1349,19 @@ function renderTitleSettingRow(def: Definition): string {
       def.key,
       current,
       [
-        { value: 'default', label: 'Auto' },
-        { value: 'off', label: 'Off' },
-        { value: 'on', label: 'On' },
+        { value: 'default', label: t('settings.auto') },
+        { value: 'off', label: t('settings.off') },
+        { value: 'on', label: t('settings.on') },
       ],
       dim.disabled,
     )
   } else {
     cellClass += ' wide'
     const defaultLabel = isRes
-      ? 'Auto (Desktop)'
+      ? t('settings.autoDesktop')
       : def.defaultDetail
-        ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
-        : 'Auto'
+        ? `${t('settings.auto')} (${formatChoiceLabel(def.defaultDetail)})`
+        : t('settings.auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
@@ -1435,7 +1435,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
             value="${esc(strVal)}" placeholder="Auto · uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
           ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
-          <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>Browse</span></button>
+          <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>${esc(t('actions.browse'))}</span></button>
         </div>
       </div>`
   }
@@ -1549,11 +1549,11 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
+            <strong>${esc(t('play.upscalingFsrTitle'))}</strong> ${esc(t('play.upscalingFsrBody'))}
           </p>
         </div>
         <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2× Setup</button>
+          <button type="button" class="btn sm primary" data-action="apply-best-preset">${esc(t('play.applyFsrSetup'))}</button>
         </div>
       </div>`
   }
@@ -1564,16 +1564,16 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>${esc(t('play.upscalingRtxTitle'))}</strong> ${esc(t('play.upscalingRtxBody'))}
         </p>
       </div>
       <div class="callout-actions">
         ${
           needsInstall
-            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
+            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>${esc(t('play.installDlssFgMfg'))}</span></button>`
             : ''
         }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">${esc(t('play.applyBestRtxSetup'))}</button>
       </div>
     </div>`
 }
@@ -3734,6 +3734,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dukkan-support':
       await invoke<void>('open_link', { name: 'dukkan-support' })
       break
+    case 'dukkan-whatsapp':
+      await invoke<void>('open_link', { name: 'dukkan-whatsapp' })
+      break
     case 'spotify-radio':
       await invoke<void>('open_link', { name: 'spotify-radio' })
       break
@@ -4413,6 +4416,7 @@ function mountShell(): void {
               <div class="dukkan-links-row">
                 <button type="button" class="dukkan-ext-link" data-action="dukkan-home">${esc(t('brand.websiteLink'))}</button>
                 <button type="button" class="dukkan-ext-link" data-action="dukkan-support">${esc(t('brand.supportLink'))}</button>
+                <button type="button" class="dukkan-ext-link dukkan-wa-link" data-action="dukkan-whatsapp">${esc(t('brand.whatsappLink'))}</button>
               </div>
             </div>
             <p class="foundation-credit">

@@ -22,7 +22,7 @@ Packages a checkout with uncommitted changes to tracked files (test builds only)
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
-    [string]$PackageName = 'dukkan-whiskey-win64',
+    [string]$PackageName = 'dukkan-port-win64',
     [switch]$SkipBuild,
     [switch]$AllowDirty,
     [switch]$Help
@@ -199,8 +199,8 @@ if ($SkipBuild) {
             $updateRepo = $Matches[1]
         }
     }
-    if (-not $updateRepo) { $updateRepo = "Lhbsh12/dukkan-whiskey" }
-    Write-Host "Whiskey release feed is $updateRepo"
+    if (-not $updateRepo) { $updateRepo = "Lhbsh12/dukkan-port" }
+    Write-Host "Dukkan Port release feed is $updateRepo"
 
     # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
