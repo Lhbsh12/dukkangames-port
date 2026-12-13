@@ -22,6 +22,7 @@ Packages a checkout with uncommitted changes to tracked files (test builds only)
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [string]$PackageName = 'dukkan-whiskey-win64',
     [switch]$SkipBuild,
     [switch]$AllowDirty,
     [switch]$Help
@@ -198,7 +199,7 @@ if ($SkipBuild) {
             $updateRepo = $Matches[1]
         }
     }
-    if (-not $updateRepo) { $updateRepo = "nerofrizzy/Whiskey" }
+    if (-not $updateRepo) { $updateRepo = "Lhbsh12/dukkan-whiskey" }
     Write-Host "Whiskey release feed is $updateRepo"
 
     # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
@@ -259,7 +260,7 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
-$package = 'whiskey-win64'
+$package = $PackageName
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package

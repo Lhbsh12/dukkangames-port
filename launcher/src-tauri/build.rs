@@ -45,11 +45,18 @@ fn main() {
     println!("cargo:rustc-env=WHISKEY_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
     println!("cargo:rerun-if-env-changed=WHISKEY_UPDATE_REPO");
     println!("cargo:rerun-if-env-changed=GITHUB_REPOSITORY");
+    println!("cargo:rerun-if-env-changed=WHISKEY_APP_VERSION");
+    let app_version = env::var("WHISKEY_APP_VERSION")
+        .ok()
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.1".to_owned()));
+    println!("cargo:rustc-env=WHISKEY_APP_VERSION={app_version}");
     let repo = ["WHISKEY_UPDATE_REPO", "GITHUB_REPOSITORY"]
         .into_iter()
         .filter_map(|key| env::var(key).ok())
         .find(|v| !v.is_empty())
-        .unwrap_or_else(|| "nerofrizzy/Whiskey".to_owned());
+        .unwrap_or_else(|| "Lhbsh12/dukkan-whiskey".to_owned());
     if !repo.is_empty() {
         let (owner, project) = repo.split_once('/').expect("Expected GitHub owner/repo");
         for part in [owner, project] {

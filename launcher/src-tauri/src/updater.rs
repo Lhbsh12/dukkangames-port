@@ -17,9 +17,11 @@ use zip::ZipArchive;
 use crate::process;
 
 pub const REPO: &str = env!("WHISKEY_UPDATE_REPO");
-pub const ASSET_NAME: &str = "whiskey-win64.zip";
+pub const ASSET_NAME: &str = "dukkan-whiskey-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
+pub const CURRENT_VERSION: &str = env!("WHISKEY_APP_VERSION");
+pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -36,6 +38,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
+    pub checksums_sig_url: Option<String>,
     pub source: String,
     #[serde(skip)]
     signed_digest: Option<String>,
@@ -76,6 +79,7 @@ struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
+    dukkan_rev: u64,
     pre: String,
 }
 
@@ -84,7 +88,7 @@ impl Ord for SemVer {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
             .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
+                (true, true) => self.dukkan_rev.cmp(&other.dukkan_rev),
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
                 (false, false) => self.pre.cmp(&other.pre),
@@ -104,9 +108,9 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let (core, pre) = match stripped.split_once('-') {
-        Some((c, p)) => (c, p.to_owned()),
-        None => (stripped, String::new()),
+    let (core, suffix) = match stripped.split_once('-') {
+        Some((c, p)) => (c, p),
+        None => (stripped, ""),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -115,10 +119,19 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     if parts.next().is_some() {
         return None;
     }
+
+    let (dukkan_rev, pre) = if let Some(rest) = suffix.strip_prefix("dukkan.") {
+        let rev: u64 = rest.parse().ok()?;
+        (rev, String::new())
+    } else {
+        (0, suffix.to_owned())
+    };
+
     Some(SemVer {
         major,
         minor,
         patch,
+        dukkan_rev,
         pre,
     })
 }
@@ -153,50 +166,104 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-// Verify the exact bytes signed by the publisher before showing a new
-// version. Bind both the repository and tag to the ZIP's digest.
-fn verified_digest(text: &str, repo: &str, version: &str) -> Result<String> {
-    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
-    let (manifest, hex) = text.rsplit_once("# RSA-SHA256 ").context("Missing publisher signature")?;
-    let hex = hex.trim_end();
-    ensure!(hex.len() == 768 && hex.is_ascii(), "Invalid signature format");
-    let signature = (0..hex.len()).step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i+2], 16))
-        .collect::<Result<Vec<_>, _>>()?;
-    let public_key = include_bytes!("../update-public.der");
-    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key.as_slice())
-        .verify(manifest.as_bytes(), &signature)
-        .map_err(|_| anyhow!("Whiskey publisher signature verification failed"))?;
-    ensure!(manifest.starts_with(&format!("# Whiskey {repo} v{version}\n")),
-        "Release source or version does not match the signed manifest");
-    parse_checksum(manifest, ASSET_NAME).context("Missing signed Whiskey ZIP checksum")
+fn decode_hex(hex_str: &str) -> Result<Vec<u8>> {
+    let trimmed = hex_str.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len().is_multiple_of(2) && trimmed.is_ascii(),
+        "Invalid hex encoding"
+    );
+    (0..trimmed.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&trimmed[i..i + 2], 16).map_err(|e| anyhow!("{e}")))
+        .collect()
 }
 
-fn signed_checksum(client: &Client, url: &str, version: &str) -> Result<String> {
-    let response = client.get(url).send()?.error_for_status()?;
-    let mut body = String::new();
-    response.take(16385).read_to_string(&mut body)?;
-    ensure!(body.len() <= 16384, "Release manifest too large");
-    verified_digest(&body, REPO, version)
+/// Verify an Ed25519 signature over `SHA256SUMS.txt` bytes using the given 32-byte key
+/// and bind both repository and release tag to the ZIP digest.
+pub fn verified_digest_with_key(
+    sums_bytes: &[u8],
+    sig_text: &str,
+    repo: &str,
+    tag: &str,
+    public_key: &[u8; 32],
+) -> Result<String> {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+
+    let sig_bytes = decode_hex(sig_text).context("Decoding SHA256SUMS.txt.sig")?;
+    ensure!(sig_bytes.len() == 64, "Ed25519 signature must be 64 bytes");
+
+    UnparsedPublicKey::new(&ED25519, public_key.as_slice())
+        .verify(sums_bytes, &sig_bytes)
+        .map_err(|_| anyhow!("Dukkan Whiskey Ed25519 signature verification failed"))?;
+
+    let text = std::str::from_utf8(sums_bytes).context("SHA256SUMS.txt must be valid UTF-8")?;
+    let expected_header = format!("# Dukkan Whiskey {repo} {tag}\n");
+    ensure!(
+        text.starts_with(&expected_header),
+        "Release repository or tag does not match signed SHA256SUMS.txt header"
+    );
+
+    parse_checksum(text, ASSET_NAME).context("Missing signed dukkan-whiskey-win64.zip checksum")
+}
+
+pub fn verified_digest_ed25519(
+    sums_bytes: &[u8],
+    sig_text: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<String> {
+    verified_digest_with_key(sums_bytes, sig_text, repo, tag, UPDATE_PUBLIC_KEY)
+}
+
+fn signed_checksum(
+    client: &Client,
+    sums_url: &str,
+    sig_url: &str,
+    repo: &str,
+    tag: &str,
+    public_key: &[u8; 32],
+) -> Result<String> {
+    let sums_resp = client.get(sums_url).send()?.error_for_status()?;
+    let mut sums_bytes = Vec::new();
+    sums_resp.take(16385).read_to_end(&mut sums_bytes)?;
+    ensure!(sums_bytes.len() <= 16384, "Release checksums manifest too large");
+
+    let sig_resp = client.get(sig_url).send()?.error_for_status()?;
+    let mut sig_text = String::new();
+    sig_resp.take(513).read_to_string(&mut sig_text)?;
+    ensure!(sig_text.len() <= 512, "Release signature file too large");
+
+    verified_digest_with_key(&sums_bytes, &sig_text, repo, tag, public_key)
 }
 
 fn release_asset(repo: &str, tag: &str, name: &str, url: &str) -> bool {
     !repo.is_empty()
         && !tag.is_empty()
         && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-        && url.strip_prefix("https://github.com/")
+        && url
+            .strip_prefix("https://github.com/")
             .and_then(|path| path.strip_suffix(&format!("/releases/download/{tag}/{name}")))
             .is_some_and(|owner_project| owner_project.eq_ignore_ascii_case(repo))
 }
 
-fn http_client(timeout: Duration) -> Result<Client> {
+fn http_client(timeout: Duration, allow_local_http: bool) -> Result<Client> {
     Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             let url = attempt.url();
-            if attempt.previous().len() < 5 && url.scheme() == "https"
-                && matches!(url.host_str(), Some("github.com" | "objects.githubusercontent.com"
-                    | "release-assets.githubusercontent.com" | "api.github.com"))
-            {
+            let host = url.host_str();
+            let github_https = url.scheme() == "https"
+                && matches!(
+                    host,
+                    Some(
+                        "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                            | "api.github.com"
+                    )
+                );
+            let local_test =
+                allow_local_http && url.scheme() == "http" && matches!(host, Some("127.0.0.1" | "localhost"));
+            if attempt.previous().len() < 5 && (github_https || local_test) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -204,7 +271,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("Whiskey-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Dukkan-Whiskey-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -230,28 +297,37 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Only the fork selected at build time can supply an update.
+/// Only the configured Dukkan Whiskey fork repository can supply an update.
 pub fn check() -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let client = http_client(Duration::from_secs(20))?;
-    let request = client.get(url)
+    check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY)
+}
+
+pub fn check_release_url(
+    repo: &str,
+    current_version: &str,
+    latest_api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    let client = http_client(Duration::from_secs(20), allow_local_http)?;
+    let response = client
+        .get(latest_api_url)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    let name = "GitHub";
-    let response = request
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .with_context(|| format!("Checking {name} for Whiskey updates"))?;
+        .context("Checking GitHub for Dukkan Whiskey updates")?;
     ensure!(
         response.status().is_success(),
-        "{name} returned HTTP {}",
+        "GitHub returned HTTP {}",
         response.status()
     );
     let mut body = String::new();
     response.take(2_097_153).read_to_string(&mut body)?;
     ensure!(body.len() <= 2_097_152, "Release metadata too large");
-    let release: GitHubRelease = serde_json::from_str(&body)
-        .with_context(|| format!("Parsing the {name} release metadata"))?;
+    let release: GitHubRelease =
+        serde_json::from_str(&body).with_context(|| "Parsing GitHub release metadata")?;
     let latest_version = release
         .tag_name
         .trim()
@@ -265,28 +341,54 @@ pub fn check() -> Result<UpdateInfo> {
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version);
-    if update_available {
-        for (file, entry) in [(ASSET_NAME, asset), (CHECKSUMS_NAME, checksums)] {
-            ensure!(entry.is_some_and(|a| release_asset(REPO, &release.tag_name, file, &a.browser_download_url)),
-                "Missing or invalid Whiskey release file {file}");
+    let checksums_sig = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+    let update_available = is_newer(current_version, &latest_version);
+    if update_available && !allow_local_http {
+        for (file, entry) in [
+            (ASSET_NAME, asset),
+            (CHECKSUMS_NAME, checksums),
+            (CHECKSUMS_SIG_NAME, checksums_sig),
+        ] {
+            ensure!(
+                entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
+                "Missing or invalid Dukkan Whiskey release file {file}"
+            );
         }
     }
 
     let signed_digest = if update_available {
-        let sums = checksums.context("Missing release manifest")?;
-        Some(signed_checksum(&client, &sums.browser_download_url, &latest_version)?)
+        let sums = checksums.context("Missing SHA256SUMS.txt")?;
+        let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig")?;
+        Some(signed_checksum(
+            &client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            repo,
+            &release.tag_name,
+            public_key,
+        )?)
     } else {
         None
     };
+
     Ok(UpdateInfo {
         signed_digest,
-        current_version: CURRENT_VERSION.to_owned(),
+        current_version: current_version.to_owned(),
         latest_version,
         update_available,
-        release_name: release.name.filter(|n| !n.is_empty()).unwrap_or(release.tag_name),
-        release_url: if !release.html_url.starts_with(&format!("https://github.com/{REPO}/releases/")) {
-            format!("https://github.com/{REPO}/releases/latest")
+        release_name: release
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or(release.tag_name),
+        release_url: if !release
+            .html_url
+            .starts_with(&format!("https://github.com/{repo}/releases/"))
+        {
+            format!("https://github.com/{repo}/releases/latest")
         } else {
             release.html_url
         },
@@ -294,7 +396,8 @@ pub fn check() -> Result<UpdateInfo> {
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: name.to_owned(),
+        checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
+        source: "GitHub".to_owned(),
     })
 }
 
@@ -319,21 +422,24 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing whiskey-win64.zip")?;
+        .context("Release is missing dukkan-whiskey-win64.zip")?;
 
-    let expected_hash = info.signed_digest.as_deref().context("Missing verified publisher digest")?;
+    let expected_hash = info
+        .signed_digest
+        .as_deref()
+        .context("Missing verified Ed25519 digest")?;
 
     emit_progress(
         app,
         "downloading",
-        format!("Downloading Whiskey v{}…", info.latest_version),
+        format!("Downloading Dukkan Whiskey v{}…", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading whiskey-win64.zip")?;
+        .context("Downloading dukkan-whiskey-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -370,7 +476,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading Whiskey v{}…", info.latest_version),
+                format!("Downloading Dukkan Whiskey v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -396,7 +502,7 @@ fn download_verified_zip(
     Ok(temp)
 }
 
-/// Relative path allowed to be extracted from a Whiskey release archive.
+/// Relative path allowed to be extracted from a Dukkan Whiskey release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
@@ -440,7 +546,6 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     match temp.persist(dest) {
         Ok(_) => Ok(()),
         Err(err) => {
-            // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
             let file = err.file;
             if dest.exists() {
                 fs::remove_file(dest).with_context(|| {
@@ -476,7 +581,6 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&backup);
     }
 
-    // Windows allows renaming a running executable on the same volume.
     fs::rename(current_exe, &backup).with_context(|| {
         format!(
             "Backing up running launcher in {} before replacement",
@@ -493,9 +597,6 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns the new `whiskey-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `whiskey.exe`) succeeds.
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -527,7 +628,8 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        remaining = remaining.checked_sub(bytes.len() as u64)
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
             .context("Whiskey archive exceeds the unpacked size limit")?;
         if rel == Path::new("whiskey-launcher.exe") {
             ensure!(launcher_bytes.is_none(), "Duplicate Whiskey launcher");
@@ -541,22 +643,19 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
         }
     }
 
-    let launcher = launcher_bytes.filter(|bytes| !bytes.is_empty())
+    let launcher = launcher_bytes
+        .filter(|bytes| !bytes.is_empty())
         .context("Whiskey release is missing the launcher")?;
     ensure!(installed_whiskey_exe, "Whiskey release is missing the core");
 
-    // Replace whiskey.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
     entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
 
-    // Track shipped shader-replace/ files so retired .dxil/.views files left over from
-    // older releases are pruned once the new release is written.
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, bytes) in entries {
-        if let Ok(inner) = rel.strip_prefix("shader-replace") {
-            if let Some(name) = inner.file_name() {
-                new_shader_files.insert(name.to_ascii_lowercase());
-            }
+        if let Ok(inner) = rel.strip_prefix("shader-replace")
+            && let Some(name) = inner.file_name()
+        {
+            new_shader_files.insert(name.to_ascii_lowercase());
         }
         let dest = install_dir.join(&rel);
         write_atomic_file(&dest, &bytes)?;
@@ -568,7 +667,9 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
                 let path = entry.path();
                 let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 if path.is_file()
-                    && crate::pcsetup::SHIPPED_SHADERS.binary_search(&filename.as_str()).is_ok()
+                    && crate::pcsetup::SHIPPED_SHADERS
+                        .binary_search(&filename.as_str())
+                        .is_ok()
                     && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
                 {
                     let _ = fs::remove_file(&path);
@@ -580,32 +681,40 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     Ok(launcher)
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch Whiskey from the latest GitHub Release.
+/// Download, Ed25519 + SHA-256 verify, extract, self-replace, and relaunch Dukkan Whiskey.
 pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
-        bail!("Whiskey v{} is already up to date", info.current_version);
+        bail!("Dukkan Whiskey v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = current_exe.parent().context("Missing Whiskey install directory")?;
+    let install_dir = current_exe
+        .parent()
+        .context("Missing Whiskey install directory")?;
     let local_core = install_dir.join("whiskey.exe");
-    ensure!(current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
-        && local_core.is_file()
-        && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
-        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating.");
+    ensure!(
+        current_exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
+            && local_core.is_file()
+            && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
+        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating."
+    );
 
-    let client = http_client(Duration::from_secs(300))?;
+    let client = http_client(Duration::from_secs(300), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
 
     emit_progress(
         app,
         "installing",
-        format!("Installing Whiskey v{}…", info.latest_version),
+        format!("Installing Dukkan Whiskey v{}…", info.latest_version),
         0,
         None,
     );
-    let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
+    let archive_file = temp
+        .reopen()
+        .context("Reopening downloaded update archive")?;
     let launcher = apply_archive(archive_file, install_dir)?;
     drop(temp);
     self_replace_executable(&current_exe, &launcher)?;
@@ -613,7 +722,7 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} — restarting Whiskey…", info.latest_version),
+        format!("Updated to v{} — restarting Dukkan Whiskey…", info.latest_version),
         0,
         None,
     );
@@ -628,36 +737,23 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::net::TcpListener;
+    use std::thread;
     use zip::write::SimpleFileOptions;
 
-    // Offline release check. Opt in against the actual signed distribution.
     #[test]
-    #[ignore = "requires packaged release assets"]
-    fn signed_distribution() {
-        let root = PathBuf::from(std::env::var_os("WHISKEY_TEST_ASSETS").unwrap());
-        let manifest = fs::read_to_string(root.join(CHECKSUMS_NAME)).unwrap();
-        let digest = verified_digest(&manifest, REPO, CURRENT_VERSION).unwrap();
-        let bytes = fs::read(root.join(ASSET_NAME)).unwrap();
-        assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
-        assert!(verified_digest(&manifest, REPO, "0.0.0").is_err());
-        assert!(verified_digest(&manifest, "other/project", CURRENT_VERSION).is_err());
-        let altered = manifest.replace("whiskey-source.zip", "different.zip");
-        assert!(verified_digest(&altered, REPO, CURRENT_VERSION).is_err());
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("launcher-config.json"), "keep").unwrap();
-        let launcher = apply_archive(File::open(root.join(ASSET_NAME)).unwrap(), dir.path()).unwrap();
-        assert!(launcher.starts_with(b"MZ"));
-        assert_eq!(fs::read_to_string(dir.path().join("launcher-config.json")).unwrap(), "keep");
-        assert!(dir.path().join("whiskey.exe").is_file());
-    }
-
-    #[test]
-    fn semver_ordering_handles_v_prefix_and_prereleases() {
+    fn semver_ordering_handles_dukkan_tags_and_prereleases() {
+        assert!(is_newer("0.1.1", "0.1.1-dukkan.1"));
+        assert!(is_newer("0.1.1-dukkan.1", "0.1.1-dukkan.2"));
+        assert!(is_newer("0.1.1-dukkan.2", "0.1.1-dukkan.10"));
+        assert!(is_newer("0.1.1-dukkan.10", "0.1.2-dukkan.1"));
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
-        assert!(is_newer("0.2.9", "0.2.10"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
-        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.1.1-dukkan.2", "0.1.1-dukkan.2"));
+        assert!(!is_newer("0.1.1-dukkan.2", "0.1.1-dukkan.1"));
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
@@ -666,11 +762,127 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  whiskey-win64.zip\n");
+        let text = format!("# release sums\n{hash}  dukkan-whiskey-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/whiskey-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/dukkan-whiskey-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  whiskey-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  dukkan-whiskey-win64.zip", ASSET_NAME), None);
+    }
+
+    #[test]
+    fn ed25519_verification_handles_valid_signature_and_rejects_tampering() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
+        let sums = format!(
+            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v0.1.1-dukkan.1\n{hash}  dukkan-whiskey-win64.zip\n"
+        );
+        let sig = key.sign(sums.as_bytes());
+        let sig_hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        assert_eq!(
+            verified_digest_with_key(
+                sums.as_bytes(),
+                &sig_hex,
+                "Lhbsh12/dukkan-whiskey",
+                "v0.1.1-dukkan.1",
+                &pub_arr
+            )
+            .unwrap(),
+            hash
+        );
+
+        // Wrong repo or tag must fail
+        assert!(
+            verified_digest_with_key(sums.as_bytes(), &sig_hex, "other/repo", "v0.1.1-dukkan.1", &pub_arr).is_err()
+        );
+        assert!(
+            verified_digest_with_key(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.2", &pub_arr)
+                .is_err()
+        );
+        // Tampered manifest or embedded wrong key must fail
+        let tampered = sums.replace(hash, &"0".repeat(64));
+        assert!(
+            verified_digest_with_key(
+                tampered.as_bytes(),
+                &sig_hex,
+                "Lhbsh12/dukkan-whiskey",
+                "v0.1.1-dukkan.1",
+                &pub_arr
+            )
+            .is_err()
+        );
+        assert!(verified_digest_ed25519(sums.as_bytes(), &sig_hex, "Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1").is_err());
+    }
+
+    #[test]
+    fn loopback_update_feed_check_verifies_ed25519_release_and_blocks_tampered_sig() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
+        let sums = format!(
+            "# Dukkan Whiskey Lhbsh12/dukkan-whiskey v0.1.1-dukkan.2\n{hash}  dukkan-whiskey-win64.zip\n"
+        );
+        let sig_hex: String = key
+            .sign(sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let release_json = serde_json::json!({
+            "tag_name": "v0.1.1-dukkan.2",
+            "name": "Dukkan Whiskey v0.1.1-dukkan.2",
+            "html_url": "https://github.com/Lhbsh12/dukkan-whiskey/releases/tag/v0.1.1-dukkan.2",
+            "assets": [
+                { "name": "dukkan-whiskey-win64.zip", "browser_download_url": format!("{base}/win64.zip"), "size": 1234 },
+                { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/SHA256SUMS.txt"), "size": sums.len() },
+                { "name": "SHA256SUMS.txt.sig", "browser_download_url": format!("{base}/SHA256SUMS.txt.sig"), "size": 129 }
+            ]
+        })
+        .to_string();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ctype, body) = if req.starts_with("GET /latest ") {
+                    ("application/json", release_json.as_str())
+                } else if req.starts_with("GET /SHA256SUMS.txt ") {
+                    ("text/plain", sums.as_str())
+                } else {
+                    ("text/plain", sig_hex.as_str())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let info = check_release_url(
+            "Lhbsh12/dukkan-whiskey",
+            "0.1.1-dukkan.1",
+            &format!("{base}/latest"),
+            true,
+            &pub_arr,
+        )
+        .unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "0.1.1-dukkan.2");
+        assert_eq!(info.signed_digest.as_deref(), Some(hash));
+        handle.join().unwrap();
     }
 
     #[test]
@@ -693,7 +905,6 @@ mod tests {
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
             zw.write_all(b"SHADER").unwrap();
-            // Disallowed entries (traversal and user data) must be ignored.
             zw.start_file("../escape.txt", opts).unwrap();
             zw.write_all(b"NOPE").unwrap();
             zw.start_file("data/settings.ini", opts).unwrap();
@@ -708,18 +919,18 @@ mod tests {
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
         );
-        // User data untouched!
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
 
     #[test]
-    fn pinned_release_requires_our_repository_tag_and_asset() {
-        let url = "https://github.com/example/whiskey/releases/download/v1.2.3/whiskey-win64.zip";
-        assert!(release_asset("example/whiskey", "v1.2.3", ASSET_NAME, url));
-        assert!(!release_asset("other/whiskey", "v1.2.3", ASSET_NAME, url));
-        assert!(!release_asset("example/whiskey", "v1.2.4", ASSET_NAME, url));
-        assert!(!release_asset("example/whiskey", "v1.2.3", CHECKSUMS_NAME, url));
+    fn pinned_release_requires_dukkan_repository_tag_and_asset() {
+        assert_eq!(REPO, "Lhbsh12/dukkan-whiskey");
+        let url = "https://github.com/Lhbsh12/dukkan-whiskey/releases/download/v0.1.1-dukkan.1/dukkan-whiskey-win64.zip";
+        assert!(release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1", ASSET_NAME, url));
+        assert!(!release_asset("nerofrizzy/Whiskey", "v0.1.1-dukkan.1", ASSET_NAME, url));
+        assert!(!release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.2", ASSET_NAME, url));
+        assert!(!release_asset("Lhbsh12/dukkan-whiskey", "v0.1.1-dukkan.1", CHECKSUMS_NAME, url));
         assert!(allowed_release_entry("vodka.exe").is_none());
         assert!(allowed_release_entry("larp.exe").is_none());
         assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());
