@@ -84,50 +84,79 @@ pub fn save_to_path(path: &Path, cfg: &DukkanConfig) -> Result<()> {
     settings::atomic_write(path, &bytes)
 }
 
-pub fn load_default() -> DukkanConfig {
-    if let Some(path) = default_config_path() {
-        if path.is_file() {
-            if let Ok(cfg) = load_from_path(&path) {
-                return cfg;
-            }
+fn effective_legacy_config_path() -> Option<PathBuf> {
+    if env::var_os("DUKKAN_PORT_CONFIG").is_none()
+        && env::var_os("DUKKAN_WHISKEY_CONFIG").is_none()
+    {
+        legacy_whiskey_config_path()
+    } else {
+        None
+    }
+}
+
+fn load_from_paths(primary: Option<&Path>, legacy: Option<&Path>) -> DukkanConfig {
+    if let Some(path) = primary {
+        if path.is_file()
+            && let Ok(cfg) = load_from_path(path)
+        {
+            return cfg;
         }
         // Seamless one-way read fallback from legacy DukkanGames\Whiskey\config.json
-        if env::var_os("DUKKAN_PORT_CONFIG").is_none()
-            && env::var_os("DUKKAN_WHISKEY_CONFIG").is_none()
+        if let Some(legacy_path) = legacy.filter(|p| p.is_file())
+            && let Ok(cfg) = load_from_path(legacy_path)
         {
-            if let Some(legacy) = legacy_whiskey_config_path().filter(|p| p.is_file()) {
-                if let Ok(cfg) = load_from_path(&legacy) {
-                    return cfg;
-                }
-            }
+            return cfg;
         }
     }
     DukkanConfig::default()
 }
 
-pub fn update_language_default(lang: &str) -> Result<String> {
+pub fn load_default() -> DukkanConfig {
+    load_from_paths(
+        default_config_path().as_deref(),
+        effective_legacy_config_path().as_deref(),
+    )
+}
+
+fn update_language_at(primary: Option<&Path>, legacy: Option<&Path>, lang: &str) -> Result<String> {
     let normalized = normalize_language(lang);
-    if let Some(path) = default_config_path() {
-        let mut cfg = load_from_path(&path).unwrap_or_default();
+    if let Some(path) = primary {
+        let mut cfg = load_from_paths(Some(path), legacy);
         cfg.language = normalized.clone();
-        save_to_path(&path, &cfg)?;
+        save_to_path(path, &cfg)?;
     }
     Ok(normalized)
 }
 
-pub fn sync_game_path_default(game_dir: &Path) -> Result<()> {
+pub fn update_language_default(lang: &str) -> Result<String> {
+    update_language_at(
+        default_config_path().as_deref(),
+        effective_legacy_config_path().as_deref(),
+        lang,
+    )
+}
+
+fn sync_game_path_at(primary: Option<&Path>, legacy: Option<&Path>, game_dir: &Path) -> Result<()> {
     if game_dir.as_os_str().is_empty() {
         return Ok(());
     }
-    if let Some(path) = default_config_path() {
-        let mut cfg = load_from_path(&path).unwrap_or_default();
+    if let Some(path) = primary {
+        let mut cfg = load_from_paths(Some(path), legacy);
         let next = game_dir.to_string_lossy().into_owned();
-        if cfg.game_path != next {
+        if cfg.game_path != next || !path.is_file() {
             cfg.game_path = next;
-            save_to_path(&path, &cfg)?;
+            save_to_path(path, &cfg)?;
         }
     }
     Ok(())
+}
+
+pub fn sync_game_path_default(game_dir: &Path) -> Result<()> {
+    sync_game_path_at(
+        default_config_path().as_deref(),
+        effective_legacy_config_path().as_deref(),
+        game_dir,
+    )
 }
 
 #[cfg(test)]
@@ -179,5 +208,57 @@ mod tests {
         let reloaded = load_from_path(&path).unwrap();
         assert_eq!(reloaded.language, "en");
         assert_eq!(reloaded.game_path, r"D:\Games\MyFolder");
+    }
+
+    #[test]
+    fn toggling_language_after_legacy_whiskey_migration_preserves_game_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir
+            .path()
+            .join("DukkanGames")
+            .join("Whiskey")
+            .join("config.json");
+        let primary = dir
+            .path()
+            .join("DukkanGames")
+            .join("Port")
+            .join("config.json");
+
+        save_to_path(
+            &legacy,
+            &DukkanConfig {
+                language: "en".into(),
+                game_path: r"E:\Games\LegacyMigratedTitle".into(),
+            },
+        )
+        .unwrap();
+        assert!(!primary.exists());
+
+        let updated_lang = update_language_at(Some(&primary), Some(&legacy), "ar").unwrap();
+        assert_eq!(updated_lang, "ar");
+        assert!(primary.is_file());
+
+        let migrated = load_from_path(&primary).unwrap();
+        assert_eq!(migrated.language, "ar");
+        assert_eq!(migrated.game_path, r"E:\Games\LegacyMigratedTitle");
+
+        // Also verify syncing game_path from legacy preserves language
+        let primary2 = dir
+            .path()
+            .join("DukkanGames")
+            .join("Port2")
+            .join("config.json");
+        save_to_path(
+            &legacy,
+            &DukkanConfig {
+                language: "ar".into(),
+                game_path: r"E:\Games\Old".into(),
+            },
+        )
+        .unwrap();
+        sync_game_path_at(Some(&primary2), Some(&legacy), Path::new(r"F:\Games\New")).unwrap();
+        let migrated2 = load_from_path(&primary2).unwrap();
+        assert_eq!(migrated2.language, "ar");
+        assert_eq!(migrated2.game_path, r"F:\Games\New");
     }
 }

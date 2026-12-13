@@ -240,7 +240,7 @@ fn signed_checksum(
 fn release_asset(repo: &str, tag: &str, name: &str, url: &str) -> bool {
     !repo.is_empty()
         && !tag.is_empty()
-        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
         && url
             .strip_prefix("https://github.com/")
             .and_then(|path| path.strip_suffix(&format!("/releases/download/{tag}/{name}")))
@@ -305,9 +305,9 @@ fn extract_tag_from_release_url(repo: &str, final_url: &str) -> Option<String> {
     if !lower_url.starts_with(&lower_prefix) {
         return None;
     }
-    let rest = &final_url[prefix.len()..];
+    let rest = final_url.get(prefix.len()..)?;
     let tag = rest.split(['/', '?', '#']).next()?.trim();
-    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)) {
         Some(tag.to_owned())
     } else {
         None
@@ -1037,8 +1037,26 @@ mod tests {
         assert_eq!(
             extract_tag_from_release_url(
                 "Lhbsh12/dukkan-port",
+                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1_dukkan.5"
+            )
+            .as_deref(),
+            Some("v0.1.1_dukkan.5")
+        );
+        assert!(release_asset(
+            "Lhbsh12/dukkan-port",
+            "v0.1.1_dukkan.5",
+            ASSET_NAME,
+            "https://github.com/Lhbsh12/dukkan-port/releases/download/v0.1.1_dukkan.5/dukkan-port-win64.zip"
+        ));
+        assert_eq!(
+            extract_tag_from_release_url(
+                "Lhbsh12/dukkan-port",
                 "https://github.com/other/repo/releases/tag/v1.0.0"
             ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_url("Lhbsh12/dukkan-port", "https://github.com/Lhbsh12/دكّان"),
             None
         );
     }
