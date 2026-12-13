@@ -38,6 +38,15 @@ jobs:
       - name: Verify i18n dictionaries
         run: node launcher/scripts/verify-i18n.mjs
 
+      - name: Build launcher UI (required for Tauri generate_context)
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Rust launcher tests
         working-directory: launcher/src-tauri
         env:
