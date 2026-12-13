@@ -197,9 +197,13 @@ pub fn verified_digest_with_key(
         .map_err(|_| anyhow!("Dukkan Port Ed25519 signature verification failed"))?;
 
     let text = std::str::from_utf8(sums_bytes).context("SHA256SUMS.txt must be valid UTF-8")?;
-    let expected_header = format!("# Dukkan Port {repo} {tag}\n");
+    let first_line = text.lines().next().unwrap_or("").trim_end_matches('\r');
+    let header_ok = first_line
+        .strip_prefix("# Dukkan Port ")
+        .and_then(|rest| rest.rsplit_once(' '))
+        .is_some_and(|(hdr_repo, hdr_tag)| hdr_repo.eq_ignore_ascii_case(repo) && hdr_tag == tag);
     ensure!(
-        text.starts_with(&expected_header),
+        header_ok,
         "Release repository or tag does not match signed SHA256SUMS.txt header"
     );
 
@@ -860,6 +864,38 @@ mod tests {
             verified_digest_with_key(
                 sums.as_bytes(),
                 &sig_hex,
+                "Lhbsh12/dukkan-port",
+                "v0.1.1-dukkan.1",
+                &pub_arr
+            )
+            .unwrap(),
+            hash
+        );
+
+        assert_eq!(
+            verified_digest_with_key(
+                sums.as_bytes(),
+                &sig_hex,
+                "lhbsh12/dukkan-port",
+                "v0.1.1-dukkan.1",
+                &pub_arr
+            )
+            .unwrap(),
+            hash
+        );
+
+        // CRLF line endings remain valid when signed verbatim
+        let crlf_sums = sums.replace('\n', "\r\n");
+        let crlf_sig: String = key
+            .sign(crlf_sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            verified_digest_with_key(
+                crlf_sums.as_bytes(),
+                &crlf_sig,
                 "Lhbsh12/dukkan-port",
                 "v0.1.1-dukkan.1",
                 &pub_arr

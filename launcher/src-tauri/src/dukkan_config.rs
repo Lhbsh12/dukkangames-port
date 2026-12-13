@@ -97,8 +97,15 @@ fn effective_legacy_config_path() -> Option<PathBuf> {
 fn load_from_paths(primary: Option<&Path>, legacy: Option<&Path>) -> DukkanConfig {
     if let Some(path) = primary {
         if path.is_file()
-            && let Ok(cfg) = load_from_path(path)
+            && let Ok(mut cfg) = load_from_path(path)
         {
+            if cfg.game_path.trim().is_empty()
+                && let Some(legacy_path) = legacy.filter(|p| p.is_file())
+                && let Ok(legacy_cfg) = load_from_path(legacy_path)
+                && !legacy_cfg.game_path.trim().is_empty()
+            {
+                cfg.game_path = legacy_cfg.game_path;
+            }
             return cfg;
         }
         // Seamless one-way read fallback from legacy DukkanGames\Whiskey\config.json
@@ -260,5 +267,23 @@ mod tests {
         let migrated2 = load_from_path(&primary2).unwrap();
         assert_eq!(migrated2.language, "ar");
         assert_eq!(migrated2.game_path, r"F:\Games\New");
+
+        // Partial migration: primary exists with empty gamePath -> inherits legacy gamePath
+        let primary3 = dir
+            .path()
+            .join("DukkanGames")
+            .join("Port3")
+            .join("config.json");
+        save_to_path(
+            &primary3,
+            &DukkanConfig {
+                language: "en".into(),
+                game_path: String::new(),
+            },
+        )
+        .unwrap();
+        let merged = load_from_paths(Some(&primary3), Some(&legacy));
+        assert_eq!(merged.language, "en");
+        assert_eq!(merged.game_path, r"E:\Games\Old");
     }
 }
