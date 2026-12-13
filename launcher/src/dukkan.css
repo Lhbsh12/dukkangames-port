@@ -61,10 +61,6 @@
   padding: 0 4px;
 }
 
-.dukkan-wa-link {
-  color: #7addbb;
-}
-
 .dukkan-ext-link {
   padding: 3px 6px;
   border: 0;
@@ -78,8 +74,17 @@
   cursor: pointer;
 }
 
+.dukkan-ext-link.dukkan-wa-link {
+  color: #7addbb;
+  font-weight: 700;
+}
+
 .dukkan-ext-link:hover {
   color: var(--accent);
+}
+
+.dukkan-ext-link.dukkan-wa-link:hover {
+  color: #a9f7dc;
 }
 
 /* RTL structural mirroring using logical overrides over upstream shell.css / style.css */

@@ -56,8 +56,15 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
-    if config.paths.game_dir.as_os_str().is_empty() && !dukkan_cfg.game_path.trim().is_empty() {
-        config.paths.game_dir = PathBuf::from(&dukkan_cfg.game_path);
+    let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
+    if !dukkan_game_dir.as_os_str().is_empty() {
+        let current_valid = !config.paths.game_dir.as_os_str().is_empty()
+            && config.paths.game_dir.join(config::GAME_EXE).is_file();
+        if config.paths.game_dir.as_os_str().is_empty()
+            || (!current_valid && dukkan_game_dir.is_dir())
+        {
+            config.paths.game_dir = dukkan_game_dir;
+        }
     }
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -407,5 +414,5 @@ fn main() {
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("Dukkan Port failed to start");
 }

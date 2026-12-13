@@ -19,7 +19,7 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Whiskey Core (whiskey.exe)',
+    label: 'Dukkan Port Engine (whiskey.exe)',
     shortLabel: 'whiskey.exe',
     ext: 'exe',
     help: 'Path to whiskey.exe',

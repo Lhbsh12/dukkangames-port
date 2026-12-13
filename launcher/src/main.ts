@@ -3454,26 +3454,26 @@ function renderSaves(): string {
               </div>
               <div class="runtime-actions">
                 <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
-                  ${icons.download}<span>Import saves</span>
+                  ${icons.download}<span>${esc(t('setup.importSaves'))}</span>
                 </button>
               </div>
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
+    : `<div class="empty-state">${esc(saveSources === null ? t('setup.savesSearching') : t('setup.noSavesAuto'))}</div>`
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <span class="card-title">Coming from LarpCity?</span>
+          <span class="card-title">${esc(t('setup.savesHeading'))}</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Whiskey saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(t('setup.savesSub'))}</span></div>
       </div>
       <div class="runtimes-top-actions">
-        <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
+        <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>${esc(t('setup.pickFolder'))}</span></button>
       </div>
     </section>
-    <section class="card" aria-label="LarpCity saves">${rows}</section>`
+    <section class="card" aria-label="${esc(t('setup.savesHeading'))}">${rows}</section>`
 }
 
 function renderSetup(): string {

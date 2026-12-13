@@ -208,6 +208,7 @@
     "savesSub": "انقل ملفات الحفظ الخاصة بك بأمان مع نسخة احتياطية تلقائية.",
     "pickFolder": "اختر المجلد",
     "importSaves": "استيراد الحفظ",
+    "savesSearching": "جارٍ البحث عن ملفات حفظ LarpCity…",
     "noSavesAuto": "لم يُعثر على ملفات حفظ LarpCity تلقائياً. اختر مجلد LarpCity يدوياً."
   },
   "runtimes": {
@@ -309,6 +310,7 @@
     "Ultimate Edition": "النسخة القصوى",
     "Vice City Pack": "حزمة فايس سيتي",
     "Game Folder": "مجلد اللعبة",
+    "Dukkan Port Engine (whiskey.exe)": "محرك دكّان بورت (whiskey.exe)",
     "Whiskey Core (whiskey.exe)": "محرك التشغيل (whiskey.exe)",
     "Data Directory": "مجلد البيانات والحفظ",
     "Shader Cache Directory": "مجلد ذاكرة المظللات",

@@ -202,12 +202,13 @@
     "adminPrefix": "Some fixes ask for administrator approval once. ",
     "addonsTitle": "Spotify Radio",
     "addonsTag": "Optional",
-    "addonsDesc": "Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with Whiskey is unverified.",
+    "addonsDesc": "Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with Dukkan Port is unverified.",
     "viewGithub": "View on GitHub ↗",
     "savesHeading": "Coming from LarpCity?",
-    "savesSub": "Bring your story saves over. Your current Whiskey saves are backed up first, never deleted.",
+    "savesSub": "Bring your story saves over. Your current Dukkan Port saves are backed up first, never deleted.",
     "pickFolder": "Pick folder",
     "importSaves": "Import saves",
+    "savesSearching": "Looking for LarpCity saves…",
     "noSavesAuto": "No LarpCity saves found automatically. Pick the LarpCity folder."
   },
   "runtimes": {

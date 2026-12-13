@@ -206,6 +206,7 @@ pub fn verified_digest_with_key(
     parse_checksum(text, ASSET_NAME).context("Missing signed dukkan-port-win64.zip checksum")
 }
 
+#[cfg(test)]
 pub fn verified_digest_ed25519(
     sums_bytes: &[u8],
     sig_text: &str,
@@ -297,11 +298,84 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn extract_tag_from_release_url(repo: &str, final_url: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{repo}/releases/tag/");
+    let lower_url = final_url.to_ascii_lowercase();
+    let lower_prefix = prefix.to_ascii_lowercase();
+    if !lower_url.starts_with(&lower_prefix) {
+        return None;
+    }
+    let rest = &final_url[prefix.len()..];
+    let tag = rest.split(['/', '?', '#']).next()?.trim();
+    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+        Some(tag.to_owned())
+    } else {
+        None
+    }
+}
+
+fn check_via_web_redirect(repo: &str, current_version: &str, public_key: &[u8; 32]) -> Result<UpdateInfo> {
+    let client = http_client(Duration::from_secs(20), false)?;
+    let latest_web_url = format!("https://github.com/{repo}/releases/latest");
+    let response = client
+        .get(&latest_web_url)
+        .send()
+        .context("Resolving latest Dukkan Port release tag")?;
+    ensure!(
+        response.status().is_success(),
+        "GitHub releases page returned HTTP {}",
+        response.status()
+    );
+    let final_url = response.url().as_str().to_owned();
+    let tag_name = extract_tag_from_release_url(repo, &final_url)
+        .context("Could not determine latest Dukkan Port release tag from redirect")?;
+    let latest_version = tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+    let base_dl = format!("https://github.com/{repo}/releases/download/{tag_name}");
+    let asset_url = format!("{base_dl}/{ASSET_NAME}");
+    let checksums_url = format!("{base_dl}/{CHECKSUMS_NAME}");
+    let checksums_sig_url = format!("{base_dl}/{CHECKSUMS_SIG_NAME}");
+
+    let update_available = is_newer(current_version, &latest_version);
+    let signed_digest = if update_available {
+        Some(signed_checksum(
+            &client,
+            &checksums_url,
+            &checksums_sig_url,
+            repo,
+            &tag_name,
+            public_key,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: current_version.to_owned(),
+        latest_version,
+        update_available,
+        release_name: format!("Dukkan Port {tag_name}"),
+        release_url: final_url,
+        notes: String::new(),
+        asset_url: Some(asset_url),
+        asset_size: None,
+        checksums_url: Some(checksums_url),
+        checksums_sig_url: Some(checksums_sig_url),
+        source: "GitHub".to_owned(),
+    })
+}
+
 /// Only the configured Dukkan Port fork repository can supply an update.
 pub fn check() -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no Dukkan Port update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY)
+    match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
+        Ok(info) => Ok(info),
+        Err(api_err) => {
+            // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
+            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))
+        }
+    }
 }
 
 pub fn check_release_url(
@@ -550,7 +624,7 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
             if dest.exists() {
                 fs::remove_file(dest).with_context(|| {
                     format!(
-                        "Could not replace {} — close Whiskey / the game before updating",
+                        "Could not replace {} — close Dukkan Port / the game before updating",
                         dest.display()
                     )
                 })?;
@@ -630,13 +704,13 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
         );
         remaining = remaining
             .checked_sub(bytes.len() as u64)
-            .context("Whiskey archive exceeds the unpacked size limit")?;
+            .context("Dukkan Port archive exceeds the unpacked size limit")?;
         if rel == Path::new("whiskey-launcher.exe") {
-            ensure!(launcher_bytes.is_none(), "Duplicate Whiskey launcher");
+            ensure!(launcher_bytes.is_none(), "Duplicate Dukkan Port launcher");
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("whiskey.exe") {
-                ensure!(!installed_whiskey_exe && !bytes.is_empty(), "Invalid Whiskey core");
+                ensure!(!installed_whiskey_exe && !bytes.is_empty(), "Invalid Dukkan Port core");
                 installed_whiskey_exe = true;
             }
             entries.push((rel, bytes));
@@ -645,8 +719,8 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
 
     let launcher = launcher_bytes
         .filter(|bytes| !bytes.is_empty())
-        .context("Whiskey release is missing the launcher")?;
-    ensure!(installed_whiskey_exe, "Whiskey release is missing the core");
+        .context("Dukkan Port release is missing the launcher")?;
+    ensure!(installed_whiskey_exe, "Dukkan Port release is missing the core");
 
     entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
 
@@ -952,5 +1026,20 @@ mod tests {
         assert!(allowed_release_entry("larp.exe").is_none());
         assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());
         assert!(allowed_release_entry("scripts/asset:stream").is_none());
+        assert_eq!(
+            extract_tag_from_release_url(
+                "Lhbsh12/dukkan-port",
+                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1-dukkan.4"
+            )
+            .as_deref(),
+            Some("v0.1.1-dukkan.4")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "Lhbsh12/dukkan-port",
+                "https://github.com/other/repo/releases/tag/v1.0.0"
+            ),
+            None
+        );
     }
 }
