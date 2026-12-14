@@ -6,7 +6,7 @@ pub struct Hardware {
     pub gpu: Option<String>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
-    os: String,
+    pub os: String,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -1,5 +1,9 @@
 # DukkanGames Port changelog
 
+## 0.6.1
+
+- Added **Direct In-Port 1-PC Code Activation (`DKN-XXXX-XXXX-XXXX`)** directly inside the Home activation dock and **Settings -> Game & Paths**, with clipboard **Paste**, **Enter** submission, Arabic/Unicode digit normalization, instant online verification against `dukkangames.com/api/launcher/activate`, atomic Ed25519 receipt creation (`%LOCALAPPDATA%\DukkanGames\Port\activation-receipt.json`), and pre-filled WhatsApp binding-reset links (`409` / `403`).
+
 ## 0.6.0
 
 - Enforced **offline Ed25519 1-PC activation receipt verification** before launching GTA VI (`%LOCALAPPDATA%\DukkanGames\Port\activation-receipt.json` bound to Hardware `MachineGuid` + SMBIOS UUID), with EN/AR status and Setup/Support actions when missing or on a mismatched PC.

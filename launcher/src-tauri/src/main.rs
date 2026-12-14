@@ -491,6 +491,42 @@ fn activation_status(state: State<'_, Launcher>) -> receipt_gate::ActivationStat
 }
 
 #[tauri::command]
+async fn activate_code(state: State<'_, Launcher>, code: String) -> Reply<receipt_gate::PortActivationResult> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(receipt_gate::activate_local_code(Some(&base), &code)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_whatsapp_reset(code_prefix: Option<String>) -> Reply<()> {
+    reply((|| {
+        let clean_prefix: Option<String> = code_prefix
+            .as_deref()
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(16)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        let url = match clean_prefix {
+            Some(prefix) => receipt_gate::build_whatsapp_support_url(&prefix),
+            None => "https://wa.me/962776473265".to_owned(),
+        };
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(url)
+            .spawn()
+            .context("Opening WhatsApp support in your browser")?;
+        Ok(())
+    })())
+}
+
+#[tauri::command]
 async fn backup_saves(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
@@ -670,6 +706,8 @@ fn main() {
             find_saves,
             import_saves,
             activation_status,
+            activate_code,
+            open_whatsapp_reset,
             backup_saves,
             restore_saves,
         ])

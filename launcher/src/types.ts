@@ -289,3 +289,15 @@ export interface ActivationStatus {
   activatedAt: string | null
   receiptPath: string
 }
+
+export interface PortActivationResult {
+  ok: boolean
+  status: string
+  activatedAt: string | null
+  retry: boolean
+  codePrefix: string | null
+  whatsappUrl: string | null
+  messageEn: string
+  messageAr: string
+  activation: ActivationStatus
+}

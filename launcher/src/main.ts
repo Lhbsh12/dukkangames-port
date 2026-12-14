@@ -56,6 +56,7 @@ import type {
   PathCheckState,
   Paths,
   PlayGateReason,
+  PortActivationResult,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -132,6 +133,11 @@ let activationStatus: ActivationStatus = {
   activatedAt: null,
   receiptPath: '',
 }
+let activationCodeDraft = ''
+let activationSubmitting = false
+let activationResultMsg = ''
+let activationResultError = false
+let activationWhatsappPrefix: string | null = null
 let savesZipBusy = false
 let autoRuntimeError = ''
 let autoRuntimeAttempted = false
@@ -1417,18 +1423,34 @@ function updateHeroLiveReadout(): void {
 function renderHeroShaderArea(gate = getPlayGateState()): string {
   if (!ready) return ''
   if (gate.reason === 'activation_required' || gate.reason === 'activation_pc_mismatch') {
+    const supportAction = activationWhatsappPrefix ? 'dukkan-whatsapp-reset' : 'dukkan-support'
+    const supportLabel = activationWhatsappPrefix ? t('play.activationResetWhatsappBtn') : t('play.activationSupportBtn')
     return `
-      <div class="hero-shader-dock is-bad" id="hero-shader-dock" role="region" aria-label="${esc(gate.heroTitle)}">
-        <div class="hero-shader-head">
-          <div class="hero-shader-title-wrap">
-            <div class="hero-shader-title">${esc(t('play.activationBadgeInvalid'))}</div>
-            <div class="hero-shader-status">${esc(gate.buttonLabel)}</div>
-          </div>
-          <div class="hero-shader-actions">
-            <button type="button" class="btn sm" data-action="recheck-activation">${icons.refresh}<span>${esc(t('play.activationRecheck'))}</span></button>
-            <button type="button" class="btn sm primary" data-action="dukkan-support">${esc(t('play.activationSupportBtn'))}</button>
-          </div>
+      <div class="hero-shader-dock is-bad hero-activation-dock" id="hero-shader-dock" role="region" aria-label="${esc(gate.heroTitle)}">
+        <div class="hero-activation-row">
+          <input
+            type="text"
+            class="input hero-activation-input"
+            id="activation-code-input"
+            dir="ltr"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="64"
+            placeholder="${esc(t('play.activationCodePlaceholder'))}"
+            aria-label="${esc(t('play.activationCodeAria'))}"
+            value="${esc(activationCodeDraft)}"
+            ${activationSubmitting ? 'disabled' : ''}
+          >
+          <button type="button" class="btn sm" data-action="paste-activation-code"${activationSubmitting ? ' disabled' : ''}>${icons.copy}<span>${esc(t('play.activationPaste'))}</span></button>
+          <button type="button" class="btn sm primary" id="activation-submit-btn" data-action="submit-activation-code"${activationSubmitting ? ' disabled' : ''}>${icons.check}<span>${esc(activationSubmitting ? t('play.activationActivating') : t('play.activationActivateBtn'))}</span></button>
+          <button type="button" class="btn sm icon-only-btn" data-action="recheck-activation" title="${esc(t('play.activationRecheck'))}" aria-label="${esc(t('play.activationRecheck'))}"${activationSubmitting ? ' disabled' : ''}>${icons.refresh}</button>
+          <button type="button" class="btn sm" data-action="${supportAction}"${activationSubmitting ? ' disabled' : ''}>${esc(supportLabel)}</button>
         </div>
+        ${
+          activationResultMsg
+            ? `<div class="hero-activation-msg${activationResultError ? ' is-error' : ''}" id="hero-activation-msg" role="alert">${esc(activationResultMsg)}</div>`
+            : ''
+        }
       </div>`
   }
   if (!areRuntimesReady()) return ''
@@ -3188,9 +3210,21 @@ function drawSettingsTabContent(): void {
                     : t('status.ready')
                   : t('play.activationBadgeInvalid'),
               )}</p>
+              ${
+                !activationStatus.valid && activationResultMsg
+                  ? `<p class="settings-activation-msg${activationResultError ? ' is-error' : ''}" id="settings-activation-msg" role="alert">${esc(activationResultMsg)}</p>`
+                  : ''
+              }
             </div>
-            <div class="setting-control-cell">
-              <button type="button" class="btn sm" data-action="recheck-activation">${icons.refresh}<span>${esc(t('play.activationRecheck'))}</span></button>
+            <div class="setting-control-cell settings-license-controls">
+              ${
+                !activationStatus.valid
+                  ? `<input type="text" class="input hero-activation-input settings-activation-input" id="settings-activation-code-input" dir="ltr" autocomplete="off" spellcheck="false" maxlength="64" placeholder="${esc(t('play.activationCodePlaceholder'))}" aria-label="${esc(t('play.activationCodeAria'))}" value="${esc(activationCodeDraft)}"${activationSubmitting ? ' disabled' : ''}>
+                     <button type="button" class="btn sm primary" data-action="submit-activation-code"${activationSubmitting ? ' disabled' : ''}>${icons.check}<span>${esc(activationSubmitting ? t('play.activationActivating') : t('play.activationActivateBtn'))}</span></button>
+                     ${activationWhatsappPrefix ? `<button type="button" class="btn sm" data-action="dukkan-whatsapp-reset"${activationSubmitting ? ' disabled' : ''}>${esc(t('play.activationResetWhatsappBtn'))}</button>` : ''}`
+                  : ''
+              }
+              <button type="button" class="btn sm" data-action="recheck-activation"${activationSubmitting ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('play.activationRecheck'))}</span></button>
             </div>
           </div>
           <div class="setting-row">
@@ -3652,6 +3686,96 @@ function wireConsoleScroll(): void {
 /* ============================================================================
  * Backend Data Sync & IPC Actions
  * ============================================================================ */
+
+async function submitActivationCode(rawCode?: string): Promise<void> {
+  if (activationSubmitting) return
+  const inputEl = el<HTMLInputElement>('activation-code-input') ?? el<HTMLInputElement>('settings-activation-code-input')
+  const candidate = (rawCode ?? inputEl?.value ?? activationCodeDraft).trim()
+  activationCodeDraft = candidate
+  if (!candidate) {
+    activationResultMsg = t('play.activationEnterCodePrompt')
+    activationResultError = true
+    activationWhatsappPrefix = null
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    el<HTMLInputElement>('activation-code-input')?.focus()
+    el<HTMLInputElement>('settings-activation-code-input')?.focus()
+    return
+  }
+
+  activationSubmitting = true
+  activationResultMsg = ''
+  activationResultError = false
+  activationWhatsappPrefix = null
+  if (tab === 'Play') renderPane()
+  else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+
+  try {
+    const res = await invoke<PortActivationResult>('activate_code', { code: candidate })
+    if (res.activation && typeof res.activation.valid === 'boolean') {
+      activationStatus = res.activation
+    }
+    const localized = getLang() === 'ar' ? res.messageAr : res.messageEn
+    if (res.ok && activationStatus.valid) {
+      activationCodeDraft = ''
+      activationResultMsg = ''
+      activationResultError = false
+      activationWhatsappPrefix = null
+      activationSubmitting = false
+      setNotice(localized || t('status.ready'))
+      if (tab === 'Play') renderPane()
+      else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      else updateChrome()
+      void refreshShaderPrepStatus(true)
+      return
+    }
+    activationResultMsg = localized || t('play.activationGenericError')
+    activationResultError = true
+    activationWhatsappPrefix =
+      res.status === 'bound_to_other_pc' || res.status === 'revoked' ? (res.codePrefix ?? null) : null
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? '')
+    activationResultMsg = msg || t('play.activationGenericError')
+    activationResultError = true
+    activationWhatsappPrefix = null
+  } finally {
+    activationSubmitting = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function pasteActivationCodeFromClipboard(): Promise<void> {
+  let clip = ''
+  try {
+    if (navigator.clipboard?.readText) {
+      clip = (await navigator.clipboard.readText()).trim()
+    }
+  } catch {
+    clip = ''
+  }
+  const input =
+    el<HTMLInputElement>('activation-code-input') ??
+    el<HTMLInputElement>('settings-activation-code-input')
+  if (clip) {
+    activationCodeDraft = clip
+    activationResultMsg = ''
+    activationResultError = false
+    activationWhatsappPrefix = null
+    const msgEl = el('hero-activation-msg') ?? el('settings-activation-msg')
+    if (msgEl) msgEl.remove()
+    if (input) {
+      input.value = clip
+      input.focus()
+    }
+    return
+  }
+  if (input) {
+    input.focus()
+    input.select()
+  }
+  setNotice(t('play.activationPasteHint'))
+}
 
 async function refreshActivationStatus(notify = false): Promise<void> {
   try {
@@ -4941,6 +5065,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'recheck-activation':
       await refreshActivationStatus(true)
       break
+    case 'paste-activation-code':
+      await pasteActivationCodeFromClipboard()
+      break
+    case 'submit-activation-code':
+      await submitActivationCode()
+      break
+    case 'dukkan-whatsapp-reset':
+      await invoke<void>('open_whatsapp_reset', { codePrefix: activationWhatsappPrefix })
+      break
     case 'backup-saves': {
       if (!config.paths.dataDir || savesZipBusy) break
       const today = new Date().toISOString().slice(0, 10)
@@ -5333,7 +5466,16 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
-    if (target.id === 'setting-search') {
+    if (target.id === 'activation-code-input' || target.id === 'settings-activation-code-input') {
+      activationCodeDraft = target.value
+      if (activationResultMsg) {
+        activationResultMsg = ''
+        activationResultError = false
+        activationWhatsappPrefix = null
+        const msgEl = el('hero-activation-msg') ?? el('settings-activation-msg')
+        if (msgEl) msgEl.remove()
+      }
+    } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
       renderAdvancedResultsOnly()
@@ -5390,6 +5532,16 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+
+      if (
+        event.key === 'Enter' &&
+        event.target instanceof HTMLInputElement &&
+        (event.target.id === 'activation-code-input' || event.target.id === 'settings-activation-code-input')
+      ) {
+        event.preventDefault()
+        void submitActivationCode(event.target.value)
         return
       }
 

@@ -1219,3 +1219,85 @@
   padding: 8px 13px;
   gap: 5px;
 }
+
+/* Inline 1-PC Activation input & status inside Home hero and Settings */
+.hero-activation-dock {
+  gap: 6px;
+}
+
+.hero-activation-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+.hero-activation-input {
+  flex: 1 1 200px;
+  min-width: 175px;
+  height: 32px;
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.2px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: rgba(7, 13, 27, 0.92);
+  border-color: rgba(114, 166, 255, 0.34);
+}
+
+.hero-activation-input:focus {
+  border-color: rgba(54, 214, 255, 0.72);
+}
+
+.hero-activation-row .btn.sm {
+  height: 32px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.btn.sm.icon-only-btn {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+.hero-activation-msg {
+  font-size: 11.2px;
+  line-height: 1.35;
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  border-radius: 8px;
+  padding: 5px 9px;
+}
+
+.hero-activation-msg.is-error,
+.settings-activation-msg.is-error {
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.36);
+  border: 1px solid rgba(248, 113, 113, 0.38);
+}
+
+.settings-activation-msg {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 6px 9px;
+  border-radius: 8px;
+}
+
+.settings-license-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.settings-activation-input {
+  width: 215px;
+  flex: 0 0 215px;
+}
