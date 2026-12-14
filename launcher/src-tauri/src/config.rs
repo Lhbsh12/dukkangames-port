@@ -125,6 +125,14 @@ fn default_tune_mode() -> String {
     "auto".into()
 }
 
+fn default_arabic_mode() -> String {
+    "off".into()
+}
+
+fn default_arabic_font() -> String {
+    "ibm_plex".into()
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -137,6 +145,10 @@ pub struct Config {
     pub auto_tune_mode: String,
     #[serde(default)]
     pub auto_tuned_signature: String,
+    #[serde(default = "default_arabic_mode")]
+    pub arabic_mode: String,
+    #[serde(default = "default_arabic_font")]
+    pub arabic_font: String,
 }
 
 impl Default for Config {
@@ -148,6 +160,8 @@ impl Default for Config {
             simple_mode: true,
             auto_tune_mode: default_tune_mode(),
             auto_tuned_signature: String::new(),
+            arabic_mode: default_arabic_mode(),
+            arabic_font: default_arabic_font(),
         }
     }
 }
@@ -254,6 +268,16 @@ impl Config {
                     "auto" | "smooth" | "quality" | "custom"
                 ) {
                     config.auto_tune_mode = default_tune_mode();
+                    dirty = true;
+                }
+                let normalized_ar_mode = crate::arabic_mod::normalize_mode(&config.arabic_mode);
+                if normalized_ar_mode != config.arabic_mode {
+                    config.arabic_mode = normalized_ar_mode;
+                    dirty = true;
+                }
+                let normalized_ar_font = crate::arabic_mod::normalize_font(&config.arabic_font);
+                if normalized_ar_font != config.arabic_font {
+                    config.arabic_font = normalized_ar_font;
                     dirty = true;
                 }
                 if dirty {

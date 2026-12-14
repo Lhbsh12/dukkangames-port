@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arabic_mod;
 mod bindings;
 mod config;
 mod dukkan_config;
@@ -263,6 +264,63 @@ async fn install_runtimes(
 }
 
 #[tauri::command]
+async fn arabic_mod_status(
+    larp_exe: PathBuf,
+    fallback_font: Option<String>,
+) -> Reply<arabic_mod::ArabicModStatus> {
+    async_runtime::spawn_blocking(move || {
+        let root = process::runtime_dir(&larp_exe).ok();
+        Ok(arabic_mod::inspect(
+            root.as_deref(),
+            fallback_font.as_deref().unwrap_or(arabic_mod::DEFAULT_FONT),
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn set_arabic_mod(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    mode: String,
+    font: Option<String>,
+    download_if_missing: Option<bool>,
+) -> Reply<arabic_mod::ArabicModStatus> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or mod setup is in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop GTA VI before changing the Arabic localization mod"
+            );
+            let root = process::runtime_dir(&larp_exe)?;
+            let target_mode = arabic_mod::normalize_mode(&mode);
+            let target_font = arabic_mod::normalize_font(
+                font.as_deref().unwrap_or(arabic_mod::DEFAULT_FONT),
+            );
+            if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true) {
+                arabic_mod::ensure_installed(&app, &root)?;
+            }
+            let status = arabic_mod::apply_mode(&root, &target_mode, &target_font)?;
+            let _lock = lock_unpoisoned(&state.settings_io);
+            let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            cfg.arabic_mode = status.active_mode.clone();
+            cfg.arabic_font = status.active_font.clone();
+            let _ = cfg.save(&state.base);
+            Ok(status)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn import_runtime(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -481,6 +539,9 @@ fn main() {
             let window = &app.config().app.windows[0];
             #[allow(unused_mut)]
             let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
+                .resizable(false)
+                .maximizable(false)
+                .inner_size(1080.0, 700.0)
                 .data_directory(webview_data);
             #[cfg(windows)]
             {
@@ -513,6 +574,8 @@ fn main() {
             runtime_status,
             install_runtimes,
             import_runtime,
+            arabic_mod_status,
+            set_arabic_mod,
             check_update,
             install_update,
             check_game_update,

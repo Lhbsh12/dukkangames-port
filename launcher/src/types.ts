@@ -8,6 +8,23 @@ export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
+export type ArabicMode = 'off' | 'subtitles' | 'full'
+export type ArabicFont = 'ibm_plex' | 'thmanyah_sans' | 'thmanyah_serif' | 'tahoma'
+
+export interface ArabicModStatus {
+  installed: boolean
+  activeMode: ArabicMode
+  activeFont: ArabicFont
+  missingCount: number
+  modsDir: string | null
+}
+
+export interface ArabicProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
+}
 
 export interface Paths {
   gameDir: string
@@ -59,6 +76,8 @@ export interface Config {
   simpleMode: boolean
   autoTuneMode: TuneMode
   autoTunedSignature: string
+  arabicMode: ArabicMode
+  arabicFont: ArabicFont
 }
 
 export interface HardwareProfile {

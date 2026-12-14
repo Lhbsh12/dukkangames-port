@@ -286,10 +286,17 @@ export const sprintModeOptions: SegmentedOption[] = [
 ]
 
 export const promptStyleOptions: SegmentedOption[] = [
-  { value: 'auto', label: 'Auto (PC)' },
+  { value: 'auto', label: 'Auto' },
   { value: 'keys', label: 'PC Keys' },
-  { value: 'xbox', label: 'Xbox' },
   { value: 'playstation', label: 'PlayStation' },
+  { value: 'xbox', label: 'Xbox' },
+]
+
+export const arabicFontOptions: SegmentedOption[] = [
+  { value: 'ibm_plex', label: 'IBM Plex Arabic' },
+  { value: 'thmanyah_sans', label: 'Thmanyah Sans' },
+  { value: 'thmanyah_serif', label: 'Thmanyah Serif' },
+  { value: 'tahoma', label: 'Tahoma' },
 ]
 
 export const autoCenterOptions: SegmentedOption[] = [
@@ -606,4 +613,6 @@ export const icons = {
   winClose: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
   volumeOn: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2H5l3.5-2.8v9.2L5 9.8H2.5V6.2Z"/><path d="M11 5.6a3.5 3.5 0 0 1 0 4.8"/><path d="M13 3.9a6 6 0 0 1 0 8.2"/></svg>`,
   volumeOff: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2H5l3.5-2.8v9.2L5 9.8H2.5V6.2Z"/><path d="m11 6 3.5 4M14.5 6 11 10"/></svg>`,
+  gamepad: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 5.2h9.2a2.2 2.2 0 0 1 2.1 1.8l.4 3.1a1.9 1.9 0 0 1-3.2 1.6l-1.4-1.3H5.5l-1.4 1.3a1.9 1.9 0 0 1-3.2-1.6l.4-3.1a2.2 2.2 0 0 1 2.1-1.8Z"/><path d="M5 7.2v2.4M3.8 8.4h2.4"/><circle cx="10.8" cy="7.7" r=".55" fill="currentColor" stroke="none"/><circle cx="12.2" cy="8.9" r=".55" fill="currentColor" stroke="none"/></svg>`,
+  translate: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.2h6.6M5.5 2.5v1.7M6.9 4.2c-.4 2-1.6 3.8-3.6 4.9M4.2 6.1c.8 1.2 1.8 2.1 2.9 2.7"/><path d="M9.1 13.4 11.4 7l2.3 6.4M9.8 11.5h3.2"/></svg>`,
 }

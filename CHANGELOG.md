@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.4.0
+
+- Locked fixed non-resizable studio window to **1080 × 700** (100% scale, no zoom/maximize resize) and removed the Home Menu scroll wheel so all controls fit cleanly on screen in English and Arabic.
+- Added instant **On-Screen Button Prompts** (`Auto`, `PC Keys`, `PlayStation`, `Xbox`) and **Arabic Transcription** (`English`, `Arabic Subtitles`, `Full Arabic`) quick-access bars directly on the Home Menu.
+- Added automatic SHA-256 verified installation & font preset management for the native **Tetn5/GTA6-Arabic v0.8** localization pack (`mods/` DirectStorage font injection + 575k RTL Arabic lines + 4 Arabic font presets).
+
 ## 0.3.1
 
 - Streamlined Simple Mode Play card (removed technical "Prepare Shaders" button from the primary hero in Simple Mode; still available in Advanced Mode) and enabled unconditional WebView2 startup audio playback for the opening hype track.

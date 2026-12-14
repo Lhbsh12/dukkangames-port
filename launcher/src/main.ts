@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -8,6 +7,7 @@ import {
   advancedGroup,
   advancedGroups,
   advancedOverrideFields,
+  arabicFontOptions,
   autoCenterOptions,
   friendlyDescriptions,
   gameTabLaunchFields,
@@ -34,6 +34,10 @@ import { applyThemeToDocument } from './palette'
 import dukkanMarkUrl from './assets/dukkan-mark.png'
 import themeHypeUrl from './assets/theme-hype.mp3'
 import type {
+  ArabicFont,
+  ArabicMode,
+  ArabicModStatus,
+  ArabicProgress,
   AutoCenterMode,
   Bindings,
   BindingsPayload,
@@ -143,6 +147,10 @@ let hypeFadeTimer: number | undefined
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
+let arabicStatus: ArabicModStatus | undefined
+let arabicBusy = false
+let arabicProgress: ArabicProgress | undefined
+let arabicRequest = 0
 let settingsRequest = 0
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<void> = Promise.resolve()
@@ -714,7 +722,7 @@ function areRuntimesReady(): boolean {
 
 function playBlockedReason(isRunning: boolean): boolean {
   if (isRunning) return false
-  return !ready || !areRuntimesReady()
+  return !ready || !areRuntimesReady() || arabicBusy
 }
 
 function updateAudioButtonUi(): void {
@@ -1596,40 +1604,123 @@ function renderHomePcFixAlert(): string {
     )
   if (!actionable.length) return ''
 
+  const lead = actionable[0]
+  const restCount = actionable.length - 1
+  const busy = setupBusy === lead.check.id
+  const fixBtn =
+    lead.friendly.action !== 'none' && lead.friendly.fixLabel
+      ? `<button type="button" class="btn sm ${lead.check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(lead.check.id)}"${busy || setupBusy ? ' disabled' : ''}>
+          <span>${esc(busy ? t('actions.applying') : lead.friendly.fixLabel)}</span>
+        </button>`
+      : ''
+  const moreBtn =
+    !config.simpleMode && restCount > 0
+      ? `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
+      : ''
+
   return `
-    <section class="home-fix-card" id="home-fix-card" aria-label="${esc(t('play.pcFixCardTitle'))}">
-      <div class="auto-prep-head">
-        <div class="tune-title-wrap">
-          <span class="dot warn"></span>
-          <strong>${esc(t('play.pcFixCardTitle'))}</strong>
+    <section class="home-fix-strip" id="home-fix-card" aria-label="${esc(t('play.pcFixCardTitle'))}">
+      <div class="home-fix-copy">
+        <span class="dot ${lead.check.status === 'bad' ? 'danger' : 'warn'}"></span>
+        <div class="home-fix-text">
+          <strong class="home-fix-title">${esc(lead.friendly.title)}</strong>
+          <span class="home-fix-desc">${esc(lead.friendly.desc)}</span>
+        </div>
+      </div>
+      <div class="home-fix-actions">
+        ${moreBtn}
+        ${fixBtn}
+      </div>
+    </section>`
+}
+
+function renderHomeQuickStrip(): string {
+  const currentPrompt: PromptStyle = bindingsState?.prompts ?? 'auto'
+  const arMode: ArabicMode = arabicStatus?.installed
+    ? arabicStatus.activeMode
+    : (config.arabicMode || 'off')
+  const arDisabled = arabicBusy || !!process?.active
+  const pct =
+    arabicProgress?.total && arabicProgress.total > 0
+      ? Math.min(100, Math.round((arabicProgress.bytes / arabicProgress.total) * 100))
+      : arabicBusy
+        ? 18
+        : 0
+  const statusPill = arabicBusy
+    ? t('play.arabicInstalling', { pct })
+    : arabicStatus?.installed
+      ? t('play.arabicReady')
+      : t('play.arabicNotInstalled')
+  const arSub =
+    arabicBusy && arabicProgress
+      ? t('play.arabicDownloadingHint', {
+          detail:
+            arabicProgress.total && arabicProgress.total > 0
+              ? `${formatBytes(arabicProgress.bytes)} / ${formatBytes(arabicProgress.total)}`
+              : arabicProgress.bytes > 0
+                ? formatBytes(arabicProgress.bytes)
+                : t('play.arabicInstallingSimple'),
+        })
+      : arMode === 'full'
+        ? t('play.arabicSubFull')
+        : arMode === 'subtitles'
+          ? t('play.arabicSubSubs')
+          : t('play.arabicSubOff')
+
+  return `
+    <section class="home-quick-grid" aria-label="${esc(t('play.quickSettings'))}">
+      <article class="home-quick-card" id="home-prompts-card">
+        <div class="home-quick-head">
+          <div class="home-quick-title-wrap">
+            <span class="home-quick-icon">${icons.gamepad}</span>
+            <strong>${esc(t('play.promptsTitle'))}</strong>
+          </div>
+        </div>
+        <div class="segmented home-seg" role="group" aria-label="${esc(t('play.promptsTitle'))}">
+          ${([
+            ['auto', t('play.promptAuto')],
+            ['keys', t('play.promptKeys')],
+            ['playstation', t('play.promptPlaystation')],
+            ['xbox', t('play.promptXbox')],
+          ] as [PromptStyle, string][])
+            .map(
+              ([val, lbl]) =>
+                `<button type="button" class="seg-btn" data-home-prompts="${esc(val)}" aria-pressed="${currentPrompt === val}">${esc(lbl)}</button>`,
+            )
+            .join('')}
+        </div>
+        <p class="home-quick-sub">${esc(t('play.promptsSub'))}</p>
+      </article>
+
+      <article class="home-quick-card" id="home-arabic-card">
+        <div class="home-quick-head">
+          <div class="home-quick-title-wrap">
+            <span class="home-quick-icon">${icons.translate}</span>
+            <strong>${esc(t('play.arabicTitle'))}</strong>
+          </div>
+          <span class="home-quick-badge${arabicBusy ? ' is-live' : arabicStatus?.installed ? ' is-ok' : ''}" id="home-ar-badge">${esc(statusPill)}</span>
+        </div>
+        <div class="segmented home-seg" role="group" aria-label="${esc(t('play.arabicTitle'))}">
+          ${([
+            ['off', t('play.arabicOff')],
+            ['subtitles', t('play.arabicSubs')],
+            ['full', t('play.arabicFull')],
+          ] as [ArabicMode, string][])
+            .map(
+              ([val, lbl]) =>
+                `<button type="button" class="seg-btn" data-home-arabic="${esc(val)}" aria-pressed="${arMode === val}"${arDisabled ? ' disabled' : ''}>${esc(lbl)}</button>`,
+            )
+            .join('')}
         </div>
         ${
-          config.simpleMode
-            ? ''
-            : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreDetails'))}</span>${icons.arrowRight}</button>`
+          arabicBusy
+            ? `<div class="home-ar-progress" id="home-ar-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                 <div class="home-ar-progress-fill" id="home-ar-progress-fill" style="width:${pct}%"></div>
+               </div>`
+            : ''
         }
-      </div>
-      <div class="home-fix-list">
-        ${actionable
-          .map(({ check, friendly }) => {
-            const busy = setupBusy === check.id
-            const btn =
-              friendly.action !== 'none' && friendly.fixLabel
-                ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''}>
-                    <span>${esc(busy ? t('actions.applying') : friendly.fixLabel)}</span>
-                  </button>`
-                : ''
-            return `
-              <div class="home-fix-row">
-                <div>
-                  <strong style="font-size:12.5px;">${esc(friendly.title)}</strong>
-                  <p class="setting-desc" style="margin:2px 0 0;">${esc(friendly.desc)}</p>
-                </div>
-                ${btn}
-              </div>`
-          })
-          .join('')}
-      </div>
+        <p class="home-quick-sub" id="home-ar-sub">${esc(arSub)}</p>
+      </article>
     </section>`
 }
 
@@ -1711,7 +1802,7 @@ function renderHeroPlayCard(): string {
       : runtimeBusy || (!runtimesChecked && !!config.paths.larpExe)
         ? t('play.prepLockedBtn')
         : t('actions.play')
-  const btnDisabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
+  const btnDisabled = stopping || starting || runtimeBusy || arabicBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
 
   return `
     <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
@@ -1755,6 +1846,7 @@ function renderPlay(): string {
       ${renderGameUpdateBanner()}
       ${renderHeroPlayCard()}
       ${renderHomePcFixAlert()}
+      ${renderHomeQuickStrip()}
       ${renderSmartTuneCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
@@ -2253,6 +2345,10 @@ async function refreshBindings(notify = false): Promise<void> {
   } finally {
     bindingsLoading = false
     if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+    else if (tab === 'Play' && ready) {
+      const card = el('home-prompts-card')
+      if (card) renderPane()
+    }
   }
 }
 
@@ -2313,6 +2409,10 @@ function commitCapturedKey(token: string): void {
 }
 
 function renderAppearanceSection(): string {
+  const activeFont: ArabicFont = arabicStatus?.activeFont ?? config.arabicFont ?? 'ibm_plex'
+  const arMode: ArabicMode = arabicStatus?.installed
+    ? arabicStatus.activeMode
+    : (config.arabicMode || 'off')
   return `
     <div class="adv-section">
       <h3 class="adv-section-title">${esc(t('settings.launcherSection'))}</h3>
@@ -2334,6 +2434,46 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
+              <span class="setting-label">${esc(t('settings.arabicFontLabel'))}</span>
+            </div>
+            <p class="setting-desc">${esc(t('settings.arabicFontDesc'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="group" aria-label="${esc(t('settings.arabicFontLabel'))}">
+              ${arabicFontOptions
+                .map(
+                  opt =>
+                    `<button type="button" class="seg-btn" data-arabic-font="${esc(opt.value)}" aria-pressed="${activeFont === opt.value}"${arabicBusy || !!process?.active || !config.paths.larpExe ? ' disabled' : ''}>${esc(trExact(opt.label))}</button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${esc(t('play.arabicTitle'))}</span>
+            </div>
+            <p class="setting-desc">${esc(arMode === 'full' ? t('play.arabicSubFull') : arMode === 'subtitles' ? t('play.arabicSubSubs') : t('play.arabicSubOff'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="group" aria-label="${esc(t('play.arabicTitle'))}">
+              ${([
+                ['off', t('play.arabicOff')],
+                ['subtitles', t('play.arabicSubs')],
+                ['full', t('play.arabicFull')],
+              ] as [ArabicMode, string][])
+                .map(
+                  ([val, lbl]) =>
+                    `<button type="button" class="seg-btn" data-home-arabic="${esc(val)}" aria-pressed="${arMode === val}"${arabicBusy || !!process?.active || !config.paths.larpExe ? ' disabled' : ''}>${esc(lbl)}</button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
               <label for="auto-update" class="setting-label">${esc(t('settings.autoUpdate'))}</label>
             </div>
             <p class="setting-desc">${esc(boot.updatesEnabled ? t('settings.autoUpdateOnDesc') : t('settings.autoUpdateOffDesc'))}</p>
@@ -2344,15 +2484,6 @@ function renderAppearanceSection(): string {
               <span class="switch-track"></span>
             </label>
           </div>
-        </div>
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row">
-              <span class="setting-label">${esc(t('settings.uiScale'))}</span>
-            </div>
-            <p class="setting-desc">${esc(t('settings.uiScaleDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">${renderUiScaleControl()}</div>
         </div>
       </div>
       <details class="dukkan-legal-details">
@@ -3158,7 +3289,10 @@ function renderPane(): void {
   const pane = el('pane')
   if (!canvas || !pane) return
 
+  const isHomeView = tab === 'Play' && ready
   canvas.classList.toggle('is-console', tab === 'Console')
+  canvas.classList.toggle('is-home', isHomeView)
+  canvas.closest<HTMLElement>('.workspace')?.classList.toggle('is-home-ready', isHomeView)
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
   switch (tab) {
@@ -3300,6 +3434,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimesChecked = false
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
+      void refreshArabicMod()
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
@@ -3507,6 +3642,124 @@ async function stopProcess(): Promise<void> {
   } catch (error) {
     stopping = false
     setNotice(error, true)
+    updateChrome()
+  }
+}
+
+function updateArabicProgressLive(): void {
+  const bar = el('home-ar-progress')
+  const fill = el('home-ar-progress-fill')
+  const badge = el('home-ar-badge')
+  const sub = el('home-ar-sub')
+  if (!bar || !fill || !arabicProgress) {
+    if (tab === 'Play' && arabicBusy) renderPane()
+    return
+  }
+  const pct =
+    arabicProgress.total && arabicProgress.total > 0
+      ? Math.min(100, Math.round((arabicProgress.bytes / arabicProgress.total) * 100))
+      : 22
+  bar.setAttribute('aria-valuenow', String(pct))
+  fill.style.width = `${pct}%`
+  if (badge) badge.textContent = t('play.arabicInstalling', { pct })
+  if (sub) {
+    sub.textContent = t('play.arabicDownloadingHint', {
+      detail:
+        arabicProgress.total && arabicProgress.total > 0
+          ? `${formatBytes(arabicProgress.bytes)} / ${formatBytes(arabicProgress.total)}`
+          : arabicProgress.bytes > 0
+            ? formatBytes(arabicProgress.bytes)
+            : t('play.arabicInstallingSimple'),
+    })
+  }
+}
+
+async function refreshArabicMod(): Promise<void> {
+  if (!config.paths.larpExe) {
+    arabicStatus = undefined
+    return
+  }
+  const req = ++arabicRequest
+  try {
+    const next = await invoke<ArabicModStatus>('arabic_mod_status', {
+      larpExe: config.paths.larpExe,
+      fallbackFont: config.arabicFont || 'ibm_plex',
+    })
+    if (req !== arabicRequest) return
+    arabicStatus = next
+    config.arabicMode = next.activeMode
+    config.arabicFont = next.activeFont
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  } catch {
+    // Keep last known Arabic state on inspect errors.
+  }
+}
+
+async function applyHomePrompts(style: PromptStyle): Promise<void> {
+  if (!bindingsState) {
+    await refreshBindings()
+  }
+  if (!bindingsState) {
+    setNotice(t('keybinds.loadError'), true)
+    return
+  }
+  bindingsState.prompts = style
+  if (tab === 'Play') renderPane()
+  else if (tab === 'Settings' && settingsTab === 'keybinds') drawSettingsTabContent()
+  const chosenLabel =
+    style === 'auto'
+      ? t('play.promptAuto')
+      : style === 'keys'
+        ? t('play.promptKeys')
+        : style === 'playstation'
+          ? t('play.promptPlaystation')
+          : t('play.promptXbox')
+  await persistBindings(`${t('keybinds.prompts')}: ${chosenLabel}`)
+}
+
+async function applyArabicLocalization(mode: ArabicMode, font?: ArabicFont): Promise<void> {
+  if (!config.paths.larpExe || arabicBusy) return
+  if (process?.active) {
+    setNotice(t('play.arabicWaitStop'), true)
+    return
+  }
+  const targetFont = font ?? config.arabicFont ?? 'ibm_plex'
+  arabicBusy = true
+  arabicProgress =
+    mode === 'off'
+      ? undefined
+      : { stage: 'checking', message: t('play.arabicInstallingSimple'), bytes: 0, total: null }
+  setNotice()
+  if (tab === 'Play') renderPane()
+  else if (tab === 'Settings') drawSettingsTabContent()
+  updateChrome()
+
+  try {
+    const status = await invoke<ArabicModStatus>('set_arabic_mod', {
+      larpExe: config.paths.larpExe,
+      mode,
+      font: targetFont,
+      downloadIfMissing: true,
+    })
+    arabicStatus = status
+    config.arabicMode = status.activeMode
+    config.arabicFont = status.activeFont
+    const modeLabel =
+      status.activeMode === 'full'
+        ? t('play.arabicFull')
+        : status.activeMode === 'subtitles'
+          ? t('play.arabicSubs')
+          : t('play.arabicOff')
+    flashSaved(t('play.arabicApplied', { mode: modeLabel }))
+  } catch (error) {
+    setNotice(error, true)
+    await refreshArabicMod()
+  } finally {
+    arabicBusy = false
+    arabicProgress = undefined
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings') drawSettingsTabContent()
     updateChrome()
   }
 }
@@ -4416,12 +4669,21 @@ function wireEvents(): void {
         void refreshReady()
         void refreshSetup()
         return
-      } else if (button.dataset.uiScale) {
-        writeUiScale(button.dataset.uiScale)
-        for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ui-scale]')) {
-          b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
+      } else if (button.dataset.homePrompts) {
+        await applyHomePrompts(button.dataset.homePrompts as PromptStyle)
+        return
+      } else if (button.dataset.homeArabic) {
+        await applyArabicLocalization(button.dataset.homeArabic as ArabicMode)
+        return
+      } else if (button.dataset.arabicFont) {
+        const nextFont = button.dataset.arabicFont as ArabicFont
+        config.arabicFont = nextFont
+        if (arabicStatus?.installed && (arabicStatus.activeMode === 'subtitles' || arabicStatus.activeMode === 'full')) {
+          await applyArabicLocalization(arabicStatus.activeMode, nextFont)
+        } else {
+          await saveConfig(t('settings.arabicFontLabel'))
+          if (tab === 'Settings') drawSettingsTabContent()
         }
-        await applyUiScale()
         return
       } else if (button.dataset.kbCancel) {
         capturingBind = null
@@ -4731,6 +4993,12 @@ function wireEvents(): void {
     void refreshSettings()
   })
 
+  app.addEventListener('dblclick', event => {
+    if ((event.target as HTMLElement | null)?.closest('.titlebar, [data-tauri-drag-region]')) {
+      event.preventDefault()
+    }
+  })
+
   window.setInterval(() => {
     if (!document.hidden && (tab === 'Settings' || tab === 'Play')) {
       void refreshSettings()
@@ -4750,90 +5018,8 @@ function wireEvents(): void {
 }
 
 /* ============================================================================
- * Shell Bootstrap
+ * Shell Bootstrap (Fixed 1080×700 Standard Size · Non-Resizable)
  * ============================================================================ */
-
-/* ============================================================================
- * UI Scale: the whole page zooms with the window (like a console launcher), so a
- * maximized window on a big screen gets bigger type and controls instead of empty
- * space. Design size 1040x700 = 100 %. A fixed scale can be picked in Appearance.
- * ============================================================================ */
-
-const UI_SCALE_KEY = 'dukkanPort.uiScale'
-const UI_SCALE_CHOICES: [string, string][] = [
-  ['auto', 'Auto'],
-  ['0.9', '90%'],
-  ['1', '100%'],
-  ['1.15', '115%'],
-  ['1.3', '130%'],
-]
-let appliedZoom = 0
-
-function readUiScale(): string {
-  try {
-    const value = localStorage.getItem(UI_SCALE_KEY)
-    return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
-  } catch {
-    return 'auto'
-  }
-}
-
-function writeUiScale(value: string): void {
-  try {
-    localStorage.setItem(UI_SCALE_KEY, value)
-  } catch {
-    // storage unavailable: the choice lasts for this session only
-  }
-}
-
-async function autoUiZoom(): Promise<number> {
-  try {
-    const win = getCurrentWindow()
-    const [size, factor] = await Promise.all([win.innerSize(), win.scaleFactor()])
-    const fit = Math.min(size.width / factor / 1020, size.height / factor / 660)
-    return Math.min(1.3, Math.max(0.85, Math.round(fit * 20) / 20))
-  } catch {
-    return 1
-  }
-}
-
-async function applyUiScale(): Promise<void> {
-  const pref = readUiScale()
-  const zoom = pref === 'auto' ? await autoUiZoom() : Number(pref)
-  if (!Number.isFinite(zoom) || Math.abs(zoom - appliedZoom) < 0.001) return
-  appliedZoom = zoom
-  try {
-    await getCurrentWebview().setZoom(zoom)
-  } catch {
-    // outside Tauri (vite dev in a browser): CSS zoom is close enough
-    document.documentElement.style.zoom = String(zoom)
-  }
-}
-
-function renderUiScaleControl(): string {
-  const current = readUiScale()
-  return `<div class="segmented" role="group" aria-label="${esc(t('settings.uiScale'))}">${UI_SCALE_CHOICES.map(
-    ([value, label]) =>
-      `<button type="button" class="seg-btn" data-ui-scale="${value}" aria-pressed="${value === current}">${esc(value === 'auto' ? t('settings.auto') : label)}</button>`,
-  ).join('')}</div>`
-}
-
-async function syncWindowMaxState(): Promise<void> {
-  try {
-    const maximized = await getCurrentWindow().isMaximized()
-    const frame = el('app-frame')
-    if (frame) frame.classList.toggle('is-maximized', maximized)
-    const btn = el<HTMLButtonElement>('win-max-btn')
-    if (btn) {
-      btn.innerHTML = maximized ? icons.winRestore : icons.winMax
-      const label = maximized ? t('window.restore') : t('window.maximize')
-      btn.setAttribute('aria-label', label)
-      btn.title = label
-    }
-  } catch {
-    // Ignore when running outside Tauri window context
-  }
-}
 
 function visibleNavTabs() {
   return config.simpleMode ? TABS.filter(item => item.id === 'Play' || item.id === 'Settings') : TABS
@@ -5001,6 +5187,10 @@ async function main(): Promise<void> {
       if (tab === 'Play') updateAutoPrepBannerLive()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
+    listen<ArabicProgress>('arabic-progress', ({ payload }) => {
+      arabicProgress = payload
+      if (tab === 'Play' && arabicBusy) updateArabicProgressLive()
+    }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload
       drawUpdateUi()
@@ -5013,7 +5203,6 @@ async function main(): Promise<void> {
   renderPane()
   updateAudioButtonUi()
   startHypeAudioOnce()
-  void applyUiScale()
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
@@ -5024,6 +5213,7 @@ async function main(): Promise<void> {
   settingsLoaded = true
   void refreshBindings()
   if (config.paths.larpExe) {
+    void refreshArabicMod()
     void refreshRuntimes(false).then(() => {
       if (!autoRuntimeAttempted && packages.some(p => p.status !== 'Verified')) {
         autoRuntimeAttempted = true
