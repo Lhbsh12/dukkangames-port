@@ -7,6 +7,7 @@ mod dukkan_config;
 mod hardware;
 mod pcsetup;
 mod process;
+mod receipt_gate;
 mod runtimes;
 mod settings;
 mod shader_prep;
@@ -225,6 +226,15 @@ fn start_process(
     let _settings = lock_unpoisoned(&state.settings_io);
     reply((|| {
         if kind == process::Kind::Play {
+            let act = receipt_gate::verify_local_receipt(Some(&state.base));
+            ensure!(
+                act.valid,
+                if act.reason == "pc_mismatch" {
+                    "ACTIVATION_PC_MISMATCH"
+                } else {
+                    "ACTIVATION_REQUIRED"
+                }
+            );
             let root = process::runtime_dir(&config.paths.larp_exe)?;
             let shader_status = shader_prep::check(&state.base, &config, &root);
             ensure!(shader_status.verified, "SHADER_PREP_REQUIRED");
@@ -476,6 +486,41 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
 }
 
 #[tauri::command]
+fn activation_status(state: State<'_, Launcher>) -> receipt_gate::ActivationStatus {
+    receipt_gate::verify_local_receipt(Some(&state.base))
+}
+
+#[tauri::command]
+async fn backup_saves(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    dest_zip: PathBuf,
+) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _settings = lock_unpoisoned(&state.settings_io);
+        reply(pcsetup::backup_saves_zip(&data_dir, &dest_zip))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn restore_saves(
+    state: State<'_, Launcher>,
+    src_zip: PathBuf,
+    data_dir: PathBuf,
+) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _settings = lock_unpoisoned(&state.settings_io);
+        reply(pcsetup::restore_saves_zip(&src_zip, &data_dir))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn open_runtime_folder(state: State<'_, Launcher>, larp_exe: PathBuf, folder: PathBuf) -> Reply<()> {
     reply((|| {
         let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
@@ -624,6 +669,9 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            activation_status,
+            backup_saves,
+            restore_saves,
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");

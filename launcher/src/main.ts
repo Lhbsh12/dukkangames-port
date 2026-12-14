@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   advancedGroup,
@@ -34,6 +34,7 @@ import { applyThemeToDocument } from './palette'
 import dukkanMarkUrl from './assets/dukkan-mark.png'
 import themeHypeUrl from './assets/theme-hype.mp3'
 import type {
+  ActivationStatus,
   ArabicFont,
   ArabicMode,
   ArabicModStatus,
@@ -124,6 +125,14 @@ let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let hardwareProfile: HardwareProfile | undefined
+let activationStatus: ActivationStatus = {
+  valid: true,
+  reason: 'unchecked',
+  codePrefix: null,
+  activatedAt: null,
+  receiptPath: '',
+}
+let savesZipBusy = false
 let autoRuntimeError = ''
 let autoRuntimeAttempted = false
 let settingsLoaded = false
@@ -883,6 +892,20 @@ function getPlayGateState(): {
       dotClass: 'warn',
     }
   }
+  if (!activationStatus.valid) {
+    const mismatch = activationStatus.reason === 'pc_mismatch'
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: mismatch ? 'activation_pc_mismatch' : 'activation_required',
+      statusText: mismatch ? t('play.activationMismatchBtn') : t('play.activationBlockedBtn'),
+      buttonLabel: mismatch ? t('play.activationMismatchBtn') : t('play.activationBlockedBtn'),
+      heroTitle: mismatch ? t('play.activationMismatchTitle') : t('play.activationNeededTitle'),
+      heroSub: mismatch ? t('play.activationMismatchSub') : t('play.activationNeededSub'),
+      dotClass: 'danger',
+    }
+  }
   if (runtimeBusy || !runtimesChecked) {
     return {
       canLaunchPlay: false,
@@ -1160,6 +1183,10 @@ function updateChrome(): void {
     } else if (process?.failed) {
       statusDot.classList.add('danger')
       statusText.textContent = t('status.lastRunFailed')
+    } else if (ready && !activationStatus.valid) {
+      statusDot.classList.add('danger')
+      statusText.textContent =
+        activationStatus.reason === 'pc_mismatch' ? t('play.activationMismatchBtn') : t('play.activationBlockedBtn')
     } else if (ready) {
       statusDot.classList.add('ok')
       statusText.textContent = t('status.ready')
@@ -1388,7 +1415,23 @@ function updateHeroLiveReadout(): void {
 }
 
 function renderHeroShaderArea(gate = getPlayGateState()): string {
-  if (!ready || !areRuntimesReady()) return ''
+  if (!ready) return ''
+  if (gate.reason === 'activation_required' || gate.reason === 'activation_pc_mismatch') {
+    return `
+      <div class="hero-shader-dock is-bad" id="hero-shader-dock" role="region" aria-label="${esc(gate.heroTitle)}">
+        <div class="hero-shader-head">
+          <div class="hero-shader-title-wrap">
+            <div class="hero-shader-title">${esc(t('play.activationBadgeInvalid'))}</div>
+            <div class="hero-shader-status">${esc(gate.buttonLabel)}</div>
+          </div>
+          <div class="hero-shader-actions">
+            <button type="button" class="btn sm" data-action="recheck-activation">${icons.refresh}<span>${esc(t('play.activationRecheck'))}</span></button>
+            <button type="button" class="btn sm primary" data-action="dukkan-support">${esc(t('play.activationSupportBtn'))}</button>
+          </div>
+        </div>
+      </div>`
+  }
+  if (!areRuntimesReady()) return ''
 
   if (shaderPrepChecked && shaderPrep.verified && gate.reason !== 'shaders_compiling') {
     return `
@@ -3133,6 +3176,35 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${esc(t('settings.nvProfileBtn'))}</span></button>
             </div>
           </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">${esc(t('settings.licenseRowTitle'))}</span>
+              </div>
+              <p class="setting-desc">${esc(
+                activationStatus.valid
+                  ? activationStatus.codePrefix
+                    ? t('play.activationBadgeActive', { prefix: activationStatus.codePrefix })
+                    : t('status.ready')
+                  : t('play.activationBadgeInvalid'),
+              )}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="recheck-activation">${icons.refresh}<span>${esc(t('play.activationRecheck'))}</span></button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">${esc(t('settings.savesSection'))}</span>
+              </div>
+              <p class="setting-desc">${esc(config.paths.dataDir ? t('settings.savesDesc') : t('settings.savesMissingDataDir'))}</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+              <button type="button" class="btn sm" data-action="backup-saves"${!config.paths.dataDir || savesZipBusy ? ' disabled' : ''}>${icons.download}<span>${esc(t('settings.backupSavesBtn'))}</span></button>
+              <button type="button" class="btn sm" data-action="restore-saves"${!config.paths.dataDir || savesZipBusy ? ' disabled' : ''}>${icons.folder}<span>${esc(t('settings.restoreSavesBtn'))}</span></button>
+            </div>
+          </div>
         </div>
       </div>`
     updateChrome()
@@ -3581,6 +3653,39 @@ function wireConsoleScroll(): void {
  * Backend Data Sync & IPC Actions
  * ============================================================================ */
 
+async function refreshActivationStatus(notify = false): Promise<void> {
+  try {
+    const next = await invoke<ActivationStatus>('activation_status')
+    if (next && typeof next.valid === 'boolean') {
+      const changed = activationStatus.valid !== next.valid || activationStatus.reason !== next.reason
+      activationStatus = next
+      if (notify) {
+        if (next.valid) {
+          setNotice(
+            next.codePrefix
+              ? t('play.activationBadgeActive', { prefix: next.codePrefix })
+              : t('status.ready'),
+          )
+        } else {
+          setNotice(
+            next.reason === 'pc_mismatch' ? t('play.activationMismatchSub') : t('play.activationNeededSub'),
+            true,
+          )
+        }
+      }
+      if (changed) {
+        if (tab === 'Play') renderPane()
+        else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+        else updateChrome()
+      } else if (tab === 'Settings' && settingsTab === 'game') {
+        drawSettingsTabContent()
+      }
+    }
+  } catch {
+    // Preserve permissive default when previewing outside Tauri runtime.
+  }
+}
+
 async function refreshReady(): Promise<void> {
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
   const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
@@ -3952,7 +4057,13 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   } catch (error) {
     telemetry.startedAt = null
     const raw = String(error)
-    if (raw.includes('SHADER_PREP_REQUIRED')) {
+    if (raw.includes('ACTIVATION_PC_MISMATCH')) {
+      void refreshActivationStatus()
+      setNotice(t('play.activationMismatchSub'), true)
+    } else if (raw.includes('ACTIVATION_REQUIRED')) {
+      void refreshActivationStatus()
+      setNotice(t('play.activationNeededSub'), true)
+    } else if (raw.includes('SHADER_PREP_REQUIRED')) {
       shaderPrep.verified = false
       shaderPrepChecked = true
       setNotice(t('play.heroLockedShadersSub'), true)
@@ -4827,6 +4938,55 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'check-update':
       await checkForUpdates(true)
       break
+    case 'recheck-activation':
+      await refreshActivationStatus(true)
+      break
+    case 'backup-saves': {
+      if (!config.paths.dataDir || savesZipBusy) break
+      const today = new Date().toISOString().slice(0, 10)
+      const destZip = await save({
+        title: t('settings.backupSavesTitle'),
+        defaultPath: `GTA6-Saves-Backup-${today}.zip`,
+        filters: [{ name: t('settings.savesZipFilter'), extensions: ['zip'] }],
+      })
+      if (typeof destZip === 'string' && destZip) {
+        savesZipBusy = true
+        if (tab === 'Settings') drawSettingsTabContent()
+        try {
+          const msg = await invoke<string>('backup_saves', { dataDir: config.paths.dataDir, destZip })
+          setNotice(msg)
+        } catch (error) {
+          setNotice(error, true)
+        } finally {
+          savesZipBusy = false
+          if (tab === 'Settings') drawSettingsTabContent()
+        }
+      }
+      break
+    }
+    case 'restore-saves': {
+      if (!config.paths.dataDir || savesZipBusy) break
+      const srcZip = await open({
+        title: t('settings.restoreSavesTitle'),
+        multiple: false,
+        directory: false,
+        filters: [{ name: t('settings.savesZipFilter'), extensions: ['zip'] }],
+      })
+      if (typeof srcZip === 'string' && srcZip) {
+        savesZipBusy = true
+        if (tab === 'Settings') drawSettingsTabContent()
+        try {
+          const msg = await invoke<string>('restore_saves', { srcZip, dataDir: config.paths.dataDir })
+          setNotice(msg)
+        } catch (error) {
+          setNotice(error, true)
+        } finally {
+          savesZipBusy = false
+          if (tab === 'Settings') drawSettingsTabContent()
+        }
+      }
+      break
+    }
     case 'install-update':
       await installUpdate()
       break
@@ -5580,6 +5740,7 @@ async function main(): Promise<void> {
   }
 
   const readyPromise = refreshReady()
+  void refreshActivationStatus()
   const settingsReady = refreshSettings().then(() => {
     settingsLoaded = true
   })

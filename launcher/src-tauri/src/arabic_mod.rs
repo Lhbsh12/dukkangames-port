@@ -15,8 +15,12 @@ use zip::ZipArchive;
 
 use crate::settings;
 
-pub const ARCHIVE_URL: &str =
+pub const ARCHIVE_CDN_URL: &str =
+    "https://cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.zip";
+pub const ARCHIVE_GITHUB_URL: &str =
     "https://github.com/Tetn5/GTA6-Arabic/releases/download/v0.8/GTA6-Arabic-v0.8.zip";
+#[allow(dead_code)]
+pub const ARCHIVE_URL: &str = ARCHIVE_CDN_URL;
 pub const ARCHIVE_SHA256: &str =
     "bdea2a9a2c2792ed7522e6519132589c8e8c04c6ba8347860b2092fed06645b9";
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
@@ -334,12 +338,24 @@ pub fn ensure_installed(app: &AppHandle, engine_root: &Path) -> Result<()> {
         ))
         .build()?;
 
-    let mut response = client
-        .get(ARCHIVE_URL)
-        .send()
-        .context("Downloading GTA VI Arabic localization pack")?
-        .error_for_status()
-        .context("Downloading GTA VI Arabic localization pack")?;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut response_opt = None;
+    for url in [ARCHIVE_CDN_URL, ARCHIVE_GITHUB_URL] {
+        match client.get(url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => {
+                response_opt = Some(resp);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(anyhow::Error::from(err).context(format!(
+                    "Downloading GTA VI Arabic localization pack from {url}"
+                )));
+            }
+        }
+    }
+    let mut response = response_opt.ok_or_else(|| {
+        last_err.unwrap_or_else(|| anyhow::anyhow!("Downloading GTA VI Arabic localization pack failed"))
+    })?;
     let total = response.content_length();
     ensure!(
         total.is_none_or(|b| b <= MAX_DOWNLOAD),

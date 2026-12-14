@@ -1049,6 +1049,160 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     Ok(format!("Imported {copied} save files.{note}"))
 }
 
+fn collect_zip_save_entries(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_zip_save_entries(root, &path, out)?;
+        } else if entry.file_type()?.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("saves/{rel}"), path));
+        }
+    }
+    Ok(())
+}
+
+/// Packages `<data_dir>/<TITLE>/saves` into a compressed `.zip` backup written atomically.
+pub fn backup_saves_zip(data_dir: &Path, dest_zip: &Path) -> Result<String> {
+    let saves_dir = data_dir.join(TITLE).join("saves");
+    if !saves_dir.is_dir() {
+        bail!("No saved game files were found to back up.");
+    }
+    let mut files = Vec::new();
+    collect_zip_save_entries(&saves_dir, &saves_dir, &mut files)?;
+    if files.is_empty() {
+        bail!("No saved game files were found to back up.");
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parent = dest_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = zip::ZipWriter::new(&mut tmp);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (arc_name, src_path) in &files {
+            writer.start_file(arc_name, options)?;
+            let mut src = fs::File::open(src_path)?;
+            std::io::copy(&mut src, &mut writer)?;
+        }
+        writer.finish()?;
+    }
+    tmp.persist(dest_zip)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Saving backup archive to {}", dest_zip.display()))?;
+    Ok(format!(
+        "Backed up {} save files to {}.",
+        files.len(),
+        dest_zip.display()
+    ))
+}
+
+/// Validates and restores a DukkanGames Port saves `.zip` archive into `<data_dir>/<TITLE>/saves`,
+/// preserving existing saves as `saves-backup-<timestamp>`.
+pub fn restore_saves_zip(src_zip: &Path, data_dir: &Path) -> Result<String> {
+    use std::io::Read;
+
+    const MAX_RESTORE_FILES: usize = 5000;
+    const MAX_RESTORE_BYTES: u64 = 256 * 1024 * 1024;
+
+    let file = fs::File::open(src_zip)
+        .with_context(|| format!("Opening backup archive {}", src_zip.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Reading ZIP archive {}", src_zip.display()))?;
+
+    let title = data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-staging-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    fs::create_dir_all(&staged)?;
+
+    let mut restored_files = 0usize;
+    let mut total_bytes = 0u64;
+    let extract_res = (|| -> Result<()> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                bail!("Save backup contains an invalid path");
+            };
+            let rel = match enclosed.strip_prefix("saves") {
+                Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
+                _ => enclosed,
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            restored_files += 1;
+            anyhow::ensure!(
+                restored_files <= MAX_RESTORE_FILES,
+                "Save backup contains too many files"
+            );
+            total_bytes = total_bytes.saturating_add(entry.size());
+            anyhow::ensure!(
+                total_bytes <= MAX_RESTORE_BYTES,
+                "Save backup exceeds 256 MB uncompressed safety limit"
+            );
+
+            let out_path = staged.join(&rel);
+            if let Some(p) = out_path.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            let mut limited = (&mut entry).take(MAX_RESTORE_BYTES + 1);
+            let written = std::io::copy(&mut limited, &mut out)?;
+            anyhow::ensure!(
+                written <= MAX_RESTORE_BYTES,
+                "Save backup entry exceeded size guard"
+            );
+        }
+        anyhow::ensure!(restored_files > 0, "No save files were found inside that ZIP.");
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+
+    let to = title.join("saves");
+    let mut note = String::new();
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = title.join(format!("saves-backup-{stamp}"));
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        note = format!(" Previous saves were kept in {}.", backup.display());
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            let _ = fs::rename(backup, &to);
+        }
+        return Err(err).context("Installing restored saves");
+    }
+    Ok(format!("Restored {restored_files} save files.{note}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1214,5 +1368,42 @@ mod tests {
         assert!(import_saves(temp.path(), temp.path()).is_err());
         let encoded = crate::process::encode_ps_utf16le_base64("abc");
         assert_eq!(encoded, "YQBiAGMA");
+    }
+
+    #[test]
+    fn backup_and_restore_saves_zip_roundtrips_and_backs_up_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("slot1");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("save.dat"), b"story-progress-v1").unwrap();
+
+        let zip_path = temp.path().join("backups").join("my-saves.zip");
+        let msg = backup_saves_zip(&data_dir, &zip_path).unwrap();
+        assert!(msg.contains("Backed up 1 save files"), "{msg}");
+        assert!(zip_path.is_file());
+
+        // Modify live saves and add old marker, then restore from zip
+        let saves_root = data_dir.join(TITLE).join("saves");
+        fs::write(slot.join("save.dat"), b"overwritten").unwrap();
+        fs::write(saves_root.join("extra.tmp"), b"old").unwrap();
+
+        let restore_msg = restore_saves_zip(&zip_path, &data_dir).unwrap();
+        assert!(restore_msg.contains("Restored 1 save files"), "{restore_msg}");
+        assert_eq!(
+            fs::read(slot.join("save.dat")).unwrap(),
+            b"story-progress-v1"
+        );
+        assert!(!saves_root.join("extra.tmp").exists());
+        let backups = fs::read_dir(data_dir.join(TITLE))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"))
+            .count();
+        assert_eq!(backups, 1);
     }
 }

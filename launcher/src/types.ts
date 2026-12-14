@@ -185,6 +185,8 @@ export interface ShaderPrepStatus {
 
 export type PlayGateReason =
   | 'missing_paths'
+  | 'activation_required'
+  | 'activation_pc_mismatch'
   | 'runtimes_installing'
   | 'runtimes_missing'
   | 'arabic_installing'
@@ -278,4 +280,12 @@ export interface SaveSource {
   label: string
   slots: number
   newest: number
+}
+
+export interface ActivationStatus {
+  valid: boolean
+  reason: string
+  codePrefix: string | null
+  activatedAt: number | null
+  receiptPath: string
 }

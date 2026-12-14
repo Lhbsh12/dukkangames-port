@@ -76,6 +76,47 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+#[cfg(windows)]
+struct SleepLockGuard;
+
+#[cfg(windows)]
+impl SleepLockGuard {
+    fn acquire() -> Self {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SleepLockGuard {
+    fn drop(&mut self) {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SleepLockGuard;
+
+#[cfg(not(windows))]
+impl SleepLockGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
 pub(crate) fn encode_ps_utf16le_base64(script: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::with_capacity(script.len() * 2);
@@ -793,6 +834,7 @@ impl Runner {
         let base_dir = base.to_path_buf();
         output.set_status(Some("starting"), format!("Starting {}", kind.label()));
         thread::spawn(move || {
+            let _sleep_guard = (kind == Kind::Shaders).then(SleepLockGuard::acquire);
             output.note(format!(
                 "{} • {}",
                 kind.label(),

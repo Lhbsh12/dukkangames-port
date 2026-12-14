@@ -1,5 +1,12 @@
 # DukkanGames Port changelog
 
+## 0.6.0
+
+- Enforced **offline Ed25519 1-PC activation receipt verification** before launching GTA VI (`%LOCALAPPDATA%\DukkanGames\Port\activation-receipt.json` bound to Hardware `MachineGuid` + SMBIOS UUID), with EN/AR status and Setup/Support actions when missing or on a mismatched PC.
+- Added **`SetThreadExecutionState` Sleep Lock** during mandatory one-time shader compilation so Windows stays awake until shaders finish, and updated the EN/AR shader notice to clarify the ~5–15 minute first-launch window.
+- Added **CDN Primary (`cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.zip`) + GitHub fallback** with identical SHA-256 verification for the native Arabic localization pack.
+- Added **1-Click Local Story Saves Backup & Restore (`.zip`)** inside **Settings -> Game & Paths**, preserving existing saves automatically before restoring.
+
 ## 0.5.0
 
 - Added a **mandatory one-time shader compilation gate** before launching GTA VI, with clear lay-person EN/AR explanations, hardware/driver/game/pack cache fingerprinting, live Pause / Resume / Retry controls directly inside the Home hero card, and a reminder about the brief in-game `"Compiling pipelines"` bar after clicking Play.
