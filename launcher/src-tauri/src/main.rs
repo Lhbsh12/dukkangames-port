@@ -106,6 +106,12 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 }
 
 #[tauri::command]
+fn recommend_hardware_profile(gpu: Option<String>, vram_bytes: Option<u64>) -> pcsetup::HardwareProfile {
+    let vram_gb = vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    pcsetup::recommend_hardware_profile(gpu.as_deref().unwrap_or(""), vram_gb)
+}
+
+#[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
 }
@@ -438,6 +444,7 @@ fn main() {
             bootstrap,
             set_language,
             hardware_info,
+            recommend_hardware_profile,
             check_path,
             save_config,
             load_settings,

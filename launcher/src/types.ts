@@ -2,6 +2,8 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type TuneMode = 'auto' | 'smooth' | 'quality' | 'custom'
+export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -54,6 +56,25 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  simpleMode: boolean
+  autoTuneMode: TuneMode
+  autoTunedSignature: string
+}
+
+export interface HardwareProfile {
+  tier: GpuTier
+  isRtx: boolean
+  supportsMfgSelector: boolean
+  console: string
+  texture: string
+  upscaler: string
+  upscalerMode: string
+  dlssPreset: string
+  dlssInt8: string
+  frameGeneration: string
+  frameGenerator: string
+  useMfgUnlocker: boolean
+  reflex: string
 }
 
 export interface Definition {

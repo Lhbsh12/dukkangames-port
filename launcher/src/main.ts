@@ -40,6 +40,7 @@ import type {
   Config,
   Definition,
   Hardware,
+  HardwareProfile,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
@@ -58,6 +59,7 @@ import type {
   SprintMode,
   StoredLogLine,
   Tab,
+  TuneMode,
   UpdateInfo,
   UpdateProgress,
   Values,
@@ -113,6 +115,10 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
+let hardwareProfile: HardwareProfile | undefined
+let autoRuntimeError = ''
+let autoRuntimeAttempted = false
+let settingsLoaded = false
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -530,6 +536,13 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
+  if (
+    ['upscaler', 'upscaler_mode', 'frame_generation', 'frame_generator', 'texture_detail', 'reflex'].includes(key) &&
+    config.autoTuneMode !== 'custom'
+  ) {
+    config.autoTuneMode = 'custom'
+    void saveConfig()
+  }
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
   if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
@@ -1278,6 +1291,204 @@ function updateFactsBar(): void {
   if (bar) bar.innerHTML = renderFactsBarInner()
 }
 
+function renderAutoPrepBanner(): string {
+  if (!config.paths.larpExe) return ''
+  const totalCount = packages.length || 9
+  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  if (runtimeBusy) {
+    return `
+      <section class="auto-prep-banner" id="auto-prep-banner" aria-live="polite">
+        <div class="auto-prep-head">
+          <div class="tune-title-wrap">
+            <span class="dot live"></span>
+            <strong>${esc(t('play.prepTitle'))}</strong>
+          </div>
+          <span class="runtime-tag">${esc(`${verifiedCount}/${totalCount}`)}</span>
+        </div>
+        <p class="setting-desc">${esc(runtimeProgress?.message || t('play.prepSub', { verified: verifiedCount, total: totalCount }))}</p>
+        <div class="progress-track indeterminate" role="progressbar">
+          <div class="progress-fill"></div>
+        </div>
+      </section>`
+  }
+  if (autoRuntimeError && runtimesChecked && verifiedCount < totalCount) {
+    return `
+      <section class="auto-prep-banner" id="auto-prep-banner" aria-live="polite">
+        <div class="auto-prep-head">
+          <div class="tune-title-wrap">
+            <span class="dot warn"></span>
+            <strong>${esc(t('play.prepNeedInternet'))}</strong>
+          </div>
+          <button type="button" class="btn sm primary" data-action="retry-auto-runtimes">
+            ${icons.refresh}<span>${esc(t('actions.retry'))}</span>
+          </button>
+        </div>
+        <p class="setting-desc">${esc(t('play.prepNeedInternetSub', { count: totalCount - verifiedCount }))}</p>
+      </section>`
+  }
+  return ''
+}
+
+function friendlyHomeCheck(check: SetupCheck): { title: string; desc: string; fixLabel: string; action: 'fix' | 'link' | 'none' } | null {
+  if (check.status !== 'warn' && check.status !== 'bad') return null
+  switch (check.id) {
+    case 'pagefile':
+      return {
+        title: t('play.pcFixPagefileTitle'),
+        desc: t('play.pcFixPagefileDesc'),
+        fixLabel: check.fix ? t('play.pcFixBtn') : '',
+        action: check.fix ? 'fix' : 'none',
+      }
+    case 'driver':
+      return {
+        title: t('play.pcFixDriverTitle'),
+        desc: t('play.pcFixDriverDesc'),
+        fixLabel: t('play.pcFixOpenGuide'),
+        action: 'link',
+      }
+    case 'gpupref':
+      return {
+        title: t('play.pcFixGpuPrefTitle'),
+        desc: t('play.pcFixGpuPrefDesc'),
+        fixLabel: t('play.pcFixBtn'),
+        action: 'fix',
+      }
+    case 'hags':
+      return {
+        title: t('play.pcFixHagsTitle'),
+        desc: t('play.pcFixHagsDesc'),
+        fixLabel: t('play.pcFixBtn'),
+        action: 'fix',
+      }
+    case 'nvprofile':
+      return {
+        title: t('play.pcFixNvProfileTitle'),
+        desc: t('play.pcFixNvProfileDesc'),
+        fixLabel: t('play.pcFixBtn'),
+        action: 'fix',
+      }
+    case 'gpu':
+      return {
+        title: t('play.pcFixGpuWarnTitle'),
+        desc: t('play.pcFixGpuWarnDesc'),
+        fixLabel: check.fix ? t('actions.openFolder') : '',
+        action: check.fix ? 'fix' : 'none',
+      }
+    default:
+      return null
+  }
+}
+
+function renderHomePcFixAlert(): string {
+  const actionable = setupChecks
+    .map(check => ({ check, friendly: friendlyHomeCheck(check) }))
+    .filter((entry): entry is { check: SetupCheck; friendly: NonNullable<ReturnType<typeof friendlyHomeCheck>> } =>
+      Boolean(entry.friendly),
+    )
+  if (!actionable.length) return ''
+
+  return `
+    <section class="home-fix-card" id="home-fix-card" aria-label="${esc(t('play.pcFixCardTitle'))}">
+      <div class="auto-prep-head">
+        <div class="tune-title-wrap">
+          <span class="dot warn"></span>
+          <strong>${esc(t('play.pcFixCardTitle'))}</strong>
+        </div>
+        ${
+          config.simpleMode
+            ? ''
+            : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreDetails'))}</span>${icons.arrowRight}</button>`
+        }
+      </div>
+      <div class="home-fix-list">
+        ${actionable
+          .map(({ check, friendly }) => {
+            const busy = setupBusy === check.id
+            const btn =
+              friendly.action !== 'none' && friendly.fixLabel
+                ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''}>
+                    <span>${esc(busy ? t('actions.applying') : friendly.fixLabel)}</span>
+                  </button>`
+                : ''
+            return `
+              <div class="home-fix-row">
+                <div>
+                  <strong style="font-size:12.5px;">${esc(friendly.title)}</strong>
+                  <p class="setting-desc" style="margin:2px 0 0;">${esc(friendly.desc)}</p>
+                </div>
+                ${btn}
+              </div>`
+          })
+          .join('')}
+      </div>
+    </section>`
+}
+
+function tuneSummaryLabel(): string {
+  if (!hardware) return t('play.tuneSummaryPending')
+  const gpuShort = compactGpuName(hardware.gpu)
+  const profile = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
+  const up = formatChoiceLabel(settingValue('upscaler') || 'dlss')
+  const fgVal = settingValue('frame_generation')
+  const gen = settingValue('frame_generator')
+  const fgLabel =
+    fgVal === 'off' || fgVal === 'default'
+      ? `${t('play.frameGeneration')}: ${t('settings.off')}`
+      : `${formatChoiceLabel(gen)} ${formatChoiceLabel(fgVal)}`
+  return t('play.tuneSummary', { gpu: gpuShort, profile, upscaler: up, fg: fgLabel })
+}
+
+function renderSmartTuneCard(): string {
+  const mode = config.autoTuneMode || 'auto'
+  const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector)
+  const activeFg = settingValue('frame_generation')
+  const currentGen = settingValue('frame_generator')
+  const mfgActiveBoost = currentGen === 'dlss' ? activeFg : ''
+
+  return `
+    <section class="tune-card" id="smart-tune-card" aria-label="${esc(t('play.smartTuneTitle'))}">
+      <div class="tune-head">
+        <div class="tune-title-wrap">
+          <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
+          <span class="tune-gpu-pill" id="tune-summary-pill" dir="ltr">${esc(tuneSummaryLabel())}</span>
+        </div>
+        <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
+          ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
+        </button>
+      </div>
+      <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
+      <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
+        <button type="button" class="tune-preset-btn" data-tune-preset="auto" aria-pressed="${mode === 'auto'}">
+          <strong>${esc(t('play.tuneAuto'))}</strong>
+          <span>${esc(t('play.tuneAutoDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="smooth" aria-pressed="${mode === 'smooth'}">
+          <strong>${esc(t('play.tuneSmooth'))}</strong>
+          <span>${esc(t('play.tuneSmoothDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="quality" aria-pressed="${mode === 'quality'}">
+          <strong>${esc(t('play.tuneQuality'))}</strong>
+          <span>${esc(t('play.tuneQualityDesc'))}</span>
+        </button>
+      </div>
+      ${
+        supportsMfg
+          ? `<div class="tune-boost-row">
+              <span class="quick-label">${esc(t('play.frameBoostLabel'))}</span>
+              <div class="segmented" dir="ltr" role="group" aria-label="${esc(t('play.frameBoostLabel'))}">
+                ${(['2x', '3x', '4x'] as const)
+                  .map(
+                    b =>
+                      `<button type="button" class="seg-btn" data-frame-boost="${b}" aria-pressed="${mfgActiveBoost === b}">${esc(formatChoiceLabel(b))}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+    </section>`
+}
+
 function renderHeroPlayCard(): string {
   const isRunning = !!process?.active
   const activePlay = isRunning && process?.kind === 'play'
@@ -1328,7 +1539,10 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
+      ${renderAutoPrepBanner()}
       ${renderHeroPlayCard()}
+      ${renderHomePcFixAlert()}
+      ${renderSmartTuneCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
         <div class="live-stat">
@@ -1367,7 +1581,7 @@ function renderPlay(): string {
           </dl>
         </div>
 
-      <section class="quick-card" aria-label="${esc(t('status.quickGraphicsLabel'))}">
+      ${config.simpleMode ? '' : `<section class="quick-card" aria-label="${esc(t('status.quickGraphicsLabel'))}">
         <div class="section-head">
           <h2 class="section-title">${esc(t('play.quickSettings'))}</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
@@ -1375,7 +1589,7 @@ function renderPlay(): string {
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
+      </section>`}
 
     </div>`
 }
@@ -2366,12 +2580,20 @@ function drawSettingsTabContent(): void {
     ${sections || `<div class="empty-state">${esc(t('settings.searchEmpty', { query: search.trim() }))}</div>`}`
 }
 
+function visibleSettingsTabs() {
+  return config.simpleMode ? settingsTabs.filter(item => item.id === 'keybinds' || item.id === 'game') : settingsTabs
+}
+
 function renderSettings(): string {
+  const activeTabs = visibleSettingsTabs()
+  if (!activeTabs.some(item => item.id === settingsTab)) {
+    settingsTab = activeTabs[0].id
+  }
   return `
     <div class="settings-shell">
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="${esc(t('nav.Settings'))}">
-          ${settingsTabs
+          ${activeTabs
             .map(
               tabItem => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${tabItem.id}" aria-selected="${settingsTab === tabItem.id}" tabindex="${settingsTab === tabItem.id ? '0' : '-1'}">${esc(t('settings.' + tabItem.id))}</button>`,
             )
@@ -2891,9 +3113,160 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
+async function resolveHardwareProfile(): Promise<HardwareProfile> {
+  if (hardwareProfile) return hardwareProfile
+  try {
+    hardwareProfile = await invoke<HardwareProfile>('recommend_hardware_profile', {
+      gpu: hardware?.gpu ?? null,
+      vramBytes: hardware?.vramBytes ?? null,
+    })
+    return hardwareProfile
+  } catch {
+    const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+    const gpuLower = (hardware?.gpu ?? '').toLowerCase()
+    const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
+    const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
+    const isRtx = is50 || is40 || gpuLower.includes('rtx')
+    const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
+    hardwareProfile = {
+      tier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: vramGb >= 11 ? 'series-x' : 'series-s',
+      texture: vramGb > 0 && vramGb < 7 ? '2 levels down' : 'default',
+      upscaler: isRtx ? 'dlss' : 'fsr',
+      upscalerMode: 'balanced',
+      dlssPreset: isRtx ? 'M' : 'default',
+      dlssInt8: tier === 'rtx2030' ? 'm-int8' : 'off',
+      frameGeneration: tier === 'rtx50' ? '3x' : '2x',
+      frameGenerator: tier === 'rtx50' || tier === 'rtx40' ? 'dlss' : 'xess',
+      useMfgUnlocker: tier === 'rtx50' || tier === 'rtx40',
+      reflex: isRtx ? 'on' : 'off',
+    }
+    return hardwareProfile
+  }
+}
+
+async function applyHardwareTune(
+  mode: 'auto' | 'smooth' | 'quality',
+  { silent = false, signature }: { silent?: boolean; signature?: string } = {},
+): Promise<void> {
+  const profile = await resolveHardwareProfile()
+  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+
+  let targetConsole = profile.console
+  let targetTexture = profile.texture
+  let targetUpscalerMode = profile.upscalerMode
+  let targetFg = profile.frameGeneration
+  const targetGen = profile.frameGenerator
+
+  if (mode === 'smooth') {
+    targetUpscalerMode = 'performance'
+    if (profile.supportsMfgSelector) targetFg = '4x'
+    if (vramGb > 0 && vramGb < 12) targetConsole = 'series-s'
+  } else if (mode === 'quality') {
+    targetUpscalerMode = 'quality'
+    targetTexture = 'default'
+    if (vramGb >= 10) targetConsole = 'series-x'
+    if (profile.tier === 'rtx2030') targetFg = 'off'
+  }
+
+  config.launch.console = targetConsole
+  config.launch.dlssPreset = profile.dlssPreset
+  config.launch.dlssInt8 = profile.dlssInt8
+  config.launch.useMfgUnlocker = profile.useMfgUnlocker
+  config.autoTuneMode = mode
+  if (signature) config.autoTunedSignature = signature
+  dropNativeOnSeriesS()
+
+  const applyVal = (k: string, v: string) => {
+    if (v === 'default') delete values[k]
+    else values[k] = v
+    pendingSettingWrites[k] = v
+  }
+  applyVal('upscaler', profile.upscaler)
+  applyVal('upscaler_mode', targetUpscalerMode)
+  applyVal('frame_generator', targetGen)
+  applyVal('frame_generation', targetFg)
+  applyVal('texture_detail', targetTexture)
+  applyVal('reflex', profile.reflex)
+
+  await saveConfig()
+  const summary = tuneSummaryLabel()
+  await flushSettingWrites(silent ? undefined : t('play.tuneApplied', { summary }))
+  if (tab === 'Play') renderPane()
+  else if (tab === 'Settings') drawSettingsTabContent()
+  void refreshSetup()
+}
+
+async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
+  const profile = await resolveHardwareProfile()
+  if (!profile.supportsMfgSelector) return
+  config.launch.useMfgUnlocker = true
+  config.autoTuneMode = 'custom'
+  values.frame_generator = 'dlss'
+  values.frame_generation = boost
+  pendingSettingWrites.frame_generator = 'dlss'
+  pendingSettingWrites.frame_generation = boost
+  await saveConfig()
+  await flushSettingWrites(`${t('play.frameGeneration')}: ${formatChoiceLabel(boost)}`)
+  if (tab === 'Play') renderPane()
+}
+
+async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean } = {}): Promise<boolean> {
+  if (!config.paths.larpExe || runtimeBusy || isBusyProcess()) return false
+  if (!runtimesChecked) {
+    await refreshRuntimes(false)
+  }
+  const missing = packages.filter(p => p.status !== 'Verified')
+  if (!missing.length) {
+    autoRuntimeError = ''
+    return true
+  }
+
+  runtimeBusy = true
+  runtimeRequest++
+  autoRuntimeError = ''
+  runtimeProgress = { id: '', message: t('actions.initializing'), bytes: 0, total: null }
+  if (tab === 'Play') renderPane()
+  else updateChrome()
+
+  try {
+    packages = await invoke<Package[]>('install_runtimes', { larpExe: config.paths.larpExe, id: null })
+    runtimesChecked = true
+    autoRuntimeError = ''
+    return packages.every(p => p.status === 'Verified')
+  } catch (error) {
+    autoRuntimeError = String(error)
+    await refreshRuntimes(false)
+    if (!silent) {
+      setNotice(error, true)
+    }
+    return false
+  } finally {
+    runtimeBusy = false
+    runtimeProgress = undefined
+    if (tab === 'Play') renderPane()
+    else updateChrome()
+  }
+}
+
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  if (kind === 'play') {
+    const missingAny = !runtimesChecked || packages.some(p => p.status !== 'Verified')
+    if (missingAny) {
+      setNotice(t('play.prepStartingNow'))
+      const ok = await ensureAllRuntimesInstalled({ silent: true })
+      const coreMissing = packages.some(p => (p.id === 'agility' || p.id === 'sdl') && p.status === 'Missing')
+      if (!ok && coreMissing) {
+        setNotice(t('play.prepNeedInternet'), true)
+        return
+      }
+      setNotice()
+    }
+  }
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -3455,6 +3828,36 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (process?.active) await stopProcess()
       else await launchProcess('play')
       break
+    case 'reset-auto-tune':
+      await applyHardwareTune('auto')
+      break
+    case 'retry-auto-runtimes':
+      autoRuntimeError = ''
+      await ensureAllRuntimesInstalled()
+      break
+    case 'toggle-simple-mode':
+      config.simpleMode = !config.simpleMode
+      if (config.simpleMode && !['Play', 'Settings'].includes(tab)) {
+        tab = 'Play'
+      }
+      if (config.simpleMode && !['keybinds', 'game'].includes(settingsTab)) {
+        settingsTab = 'keybinds'
+      }
+      await saveConfig()
+      mountShell()
+      renderPane()
+      renderNotice()
+      drawUpdateUi()
+      break
+    case 'home-setup-fix': {
+      const id = triggerBtn?.dataset.fix ?? ''
+      if (id) {
+        await applySetupFix(id)
+        await refreshSetup()
+        if (tab === 'Play') renderPane()
+      }
+      break
+    }
     case 'stop-process':
       await stopProcess()
       break
@@ -3834,6 +4237,10 @@ function wireEvents(): void {
         drawSettingsTabContent()
         void persistBindings(t('keybinds.autoCenter'))
         return
+      } else if (button.dataset.tunePreset) {
+        await applyHardwareTune(button.dataset.tunePreset as 'auto' | 'smooth' | 'quality')
+      } else if (button.dataset.frameBoost) {
+        await setFrameBoost(button.dataset.frameBoost as '2x' | '3x' | '4x')
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
@@ -4200,9 +4607,14 @@ async function syncWindowMaxState(): Promise<void> {
   }
 }
 
+function visibleNavTabs() {
+  return config.simpleMode ? TABS.filter(item => item.id === 'Play' || item.id === 'Settings') : TABS
+}
+
 function mountShell(): void {
   const nextLang = getLang() === 'ar' ? 'en' : 'ar'
   const nextLangLabel = getLang() === 'ar' ? t('brand.langEnglish') : t('brand.langArabic')
+  const navTabs = visibleNavTabs()
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
@@ -4229,21 +4641,29 @@ function mountShell(): void {
             </div>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${esc(t('nav.primaryViews'))}">
-            ${TABS.map(
-              item => `
+            ${navTabs
+              .map(
+                item => `
               <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
                 data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
                 ${item.icon}
-                <span class="nav-label">${esc(t('nav.' + item.id))}</span>
+                <span class="nav-label">${esc(config.simpleMode && item.id === 'Settings' ? t('nav.SimpleSettings') : t('nav.' + item.id))}</span>
                 <span class="nav-meta">
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                   ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
                   ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
                 </span>
               </button>`,
-            ).join('')}
+              )
+              .join('')}
           </nav>
           <div class="rail-footer">
+            <div class="rail-mode-row">
+              <span class="rail-mode-label">${esc(t('nav.advancedMode'))}</span>
+              <button type="button" class="switch" role="switch" aria-checked="${!config.simpleMode}" aria-label="${esc(t('nav.advancedMode'))}" data-action="toggle-simple-mode">
+                <span class="switch-track"></span>
+              </button>
+            </div>
             <div class="dukkan-brand-bar">
               <div class="dukkan-badge-row">
                 <span class="dukkan-badge-title">${esc(t('brand.badge'))}</span>
@@ -4369,33 +4789,39 @@ async function main(): Promise<void> {
   }
 
   void refreshReady()
-  void refreshSettings()
+  await refreshSettings()
+  settingsLoaded = true
   void refreshBindings()
   if (config.paths.larpExe) {
-    void refreshRuntimes(false)
+    void refreshRuntimes(false).then(() => {
+      if (!autoRuntimeAttempted && packages.some(p => p.status !== 'Verified')) {
+        autoRuntimeAttempted = true
+        void ensureAllRuntimesInstalled({ silent: true })
+      }
+    })
   }
   drawUpdateUi()
   window.setTimeout(() => {
     if (boot.updatesEnabled) void checkForUpdates(false)
   }, 1200)
 
-  // First start: open PC Setup once so new users see the recommended fixes.
-  let setupSeen = true
   try {
-    setupSeen = (localStorage.getItem('dukkanPort.setupSeen') ?? localStorage.getItem('whiskey.setupSeen')) === '1'
     localStorage.setItem('dukkanPort.setupSeen', '1')
-  } catch {
-    // No storage: skip the first-run jump.
-  }
-  if (!setupSeen) selectTab('Setup')
-  else void refreshSetup()
+  } catch {}
+  void refreshSetup().then(() => {
+    if (tab === 'Play') renderPane()
+  })
 
   void invoke<Hardware>('hardware_info')
-    .then(result => {
+    .then(async result => {
       hardware = result
+      await resolveHardwareProfile()
+      const sig = `${result.gpu ?? ''}|${result.vramBytes ?? 0}`
+      if (settingsLoaded && config.autoTunedSignature !== sig) {
+        await applyHardwareTune('auto', { silent: true, signature: sig })
+      }
       if (tab === 'Play') {
-        updateFactsBar()
-        updateQuickGraphics()
+        renderPane()
       } else if (tab === 'Settings' && settingsTab === 'upscaling') {
         drawSettingsTabContent()
       }

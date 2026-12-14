@@ -117,12 +117,39 @@ impl Default for Theme {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(default)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_tune_mode() -> String {
+    "auto".into()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    #[serde(default = "default_true")]
+    pub simple_mode: bool,
+    #[serde(default = "default_tune_mode")]
+    pub auto_tune_mode: String,
+    #[serde(default)]
+    pub auto_tuned_signature: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Paths::default(),
+            launch: LaunchOptions::default(),
+            theme: Theme::default(),
+            simple_mode: true,
+            auto_tune_mode: default_tune_mode(),
+            auto_tuned_signature: String::new(),
+        }
+    }
 }
 
 impl Config {
@@ -212,6 +239,13 @@ impl Config {
                     dirty = true;
                 }
                 if sanitize_launch_options(&mut config.launch) {
+                    dirty = true;
+                }
+                if !matches!(
+                    config.auto_tune_mode.as_str(),
+                    "auto" | "smooth" | "quality" | "custom"
+                ) {
+                    config.auto_tune_mode = default_tune_mode();
                     dirty = true;
                 }
                 if dirty {

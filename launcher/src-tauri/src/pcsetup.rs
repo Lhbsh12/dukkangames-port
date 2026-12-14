@@ -61,9 +61,156 @@ impl Check {
     }
 }
 
+/// Hardware tier for automatic optimization across NVIDIA RTX generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuTier {
+    Rtx50,
+    Rtx40,
+    Rtx2030,
+    Fallback,
+}
+
+/// Complete recommended launch + graphics profile for detected hardware.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub tier: GpuTier,
+    pub is_rtx: bool,
+    pub supports_mfg_selector: bool,
+    pub console: &'static str,
+    pub texture: &'static str,
+    pub upscaler: &'static str,
+    pub upscaler_mode: &'static str,
+    pub dlss_preset: &'static str,
+    pub dlss_int8: &'static str,
+    pub frame_generation: &'static str,
+    pub frame_generator: &'static str,
+    pub use_mfg_unlocker: bool,
+    pub reflex: &'static str,
+}
+
+/// Classifies GPU model names across consumer & workstation NVIDIA RTX families.
+pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
+    let lower = gpu.to_ascii_lowercase();
+    let is_50 = [
+        "rtx 50",
+        "rtx50",
+        "blackwell",
+        "rtx pro 6000",
+        "rtx pro 5000",
+        "rtx pro 4500",
+        "rtx pro 4000",
+        "rtx pro 2000",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_50 {
+        return GpuTier::Rtx50;
+    }
+    let is_40 = [
+        "rtx 40",
+        "rtx40",
+        " ada",
+        "l40",
+        "rtx 6000 ada",
+        "rtx 5000 ada",
+        "rtx 4000 ada",
+        "rtx 3500 ada",
+        "rtx 2000 ada",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_40 {
+        return GpuTier::Rtx40;
+    }
+    if lower.contains("rtx") {
+        return GpuTier::Rtx2030;
+    }
+    GpuTier::Fallback
+}
+
+/// Builds optimal DukkanGames Port defaults from GPU generation and dedicated VRAM:
+/// - `< 11 GB` VRAM -> `series-s` (`texture = "2 levels down"` when `< 7 GB`), `>= 11 GB` -> `series-x`
+/// - NVIDIA RTX -> `DLSS Balanced`, Preset `M`, NVIDIA Reflex `on`
+/// - RTX 20/30 -> INT8 `m-int8` + Intel XeSS `2x` Frame Generation
+/// - RTX 40 -> Native FP8 + DLSS Frame Generation `2x` (MFG 2x/3x/4x via unlocker)
+/// - RTX 50 -> Native FP8/FP4 + DLSS Multi-Frame Generation `3x` (2x/3x/4x)
+pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64) -> HardwareProfile {
+    let tier = classify_gpu_tier(gpu);
+    let console = if vram_gb >= 11.0 { "series-x" } else { "series-s" };
+    let texture = if vram_gb > 0.0 && vram_gb < 7.0 {
+        "2 levels down"
+    } else {
+        "default"
+    };
+    match tier {
+        GpuTier::Rtx50 => HardwareProfile {
+            tier,
+            is_rtx: true,
+            supports_mfg_selector: true,
+            console,
+            texture,
+            upscaler: "dlss",
+            upscaler_mode: "balanced",
+            dlss_preset: "M",
+            dlss_int8: "off",
+            frame_generation: "3x",
+            frame_generator: "dlss",
+            use_mfg_unlocker: true,
+            reflex: "on",
+        },
+        GpuTier::Rtx40 => HardwareProfile {
+            tier,
+            is_rtx: true,
+            supports_mfg_selector: true,
+            console,
+            texture,
+            upscaler: "dlss",
+            upscaler_mode: "balanced",
+            dlss_preset: "M",
+            dlss_int8: "off",
+            frame_generation: "2x",
+            frame_generator: "dlss",
+            use_mfg_unlocker: true,
+            reflex: "on",
+        },
+        GpuTier::Rtx2030 => HardwareProfile {
+            tier,
+            is_rtx: true,
+            supports_mfg_selector: false,
+            console,
+            texture,
+            upscaler: "dlss",
+            upscaler_mode: "balanced",
+            dlss_preset: "M",
+            dlss_int8: "m-int8",
+            frame_generation: "2x",
+            frame_generator: "xess",
+            use_mfg_unlocker: false,
+            reflex: "on",
+        },
+        GpuTier::Fallback => HardwareProfile {
+            tier,
+            is_rtx: false,
+            supports_mfg_selector: false,
+            console,
+            texture,
+            upscaler: "fsr",
+            upscaler_mode: "balanced",
+            dlss_preset: "default",
+            dlss_int8: "off",
+            frame_generation: "2x",
+            frame_generator: "xess",
+            use_mfg_unlocker: false,
+            reflex: "off",
+        },
+    }
+}
+
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
+/// `vram_gb` GB: Series S up to 10.9 GB (textures two levels down under 7 GB),
+/// and Series X from 11 GB upward.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
@@ -72,7 +219,7 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
     } else if vram_gb < 11.0 {
         Some(("series-s", "default"))
     } else {
-        None
+        Some(("series-x", "default"))
     }
 }
 
@@ -392,7 +539,11 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
     let wanted = if want_texture == "default" {
-        "Series S".to_owned()
+        if want_console == "series-x" {
+            "Series X".to_owned()
+        } else {
+            "Series S".to_owned()
+        }
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
@@ -942,9 +1093,63 @@ mod tests {
     fn presets_follow_vram() {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(12.0), None);
+        assert_eq!(recommended_preset(10.9), Some(("series-s", "default")));
+        assert_eq!(recommended_preset(11.0), Some(("series-x", "default")));
+        assert_eq!(recommended_preset(12.0), Some(("series-x", "default")));
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn hardware_profiles_optimize_each_rtx_tier_and_vram() {
+        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0);
+        assert_eq!(p2060.tier, GpuTier::Rtx2030);
+        assert_eq!(p2060.console, "series-s");
+        assert_eq!(p2060.texture, "2 levels down");
+        assert_eq!(p2060.upscaler, "dlss");
+        assert_eq!(p2060.upscaler_mode, "balanced");
+        assert_eq!(p2060.dlss_preset, "M");
+        assert_eq!(p2060.dlss_int8, "m-int8");
+        assert_eq!(p2060.frame_generator, "xess");
+        assert_eq!(p2060.frame_generation, "2x");
+        assert!(!p2060.use_mfg_unlocker);
+        assert!(!p2060.supports_mfg_selector);
+
+        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0);
+        assert_eq!(p3060.tier, GpuTier::Rtx2030);
+        assert_eq!(p3060.console, "series-x");
+        assert_eq!(p3060.texture, "default");
+        assert_eq!(p3060.dlss_int8, "m-int8");
+        assert_eq!(p3060.frame_generator, "xess");
+        assert_eq!(p3060.frame_generation, "2x");
+
+        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0);
+        assert_eq!(p4060.tier, GpuTier::Rtx40);
+        assert_eq!(p4060.console, "series-s");
+        assert_eq!(p4060.dlss_int8, "off");
+        assert_eq!(p4060.frame_generator, "dlss");
+        assert_eq!(p4060.frame_generation, "2x");
+        assert!(p4060.use_mfg_unlocker);
+        assert!(p4060.supports_mfg_selector);
+
+        let p4070ti = recommend_hardware_profile("NVIDIA GeForce RTX 4070 Ti", 12.0);
+        assert_eq!(p4070ti.console, "series-x");
+        assert_eq!(p4070ti.frame_generator, "dlss");
+        assert_eq!(p4070ti.frame_generation, "2x");
+
+        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0);
+        assert_eq!(p5080.tier, GpuTier::Rtx50);
+        assert_eq!(p5080.console, "series-x");
+        assert_eq!(p5080.dlss_preset, "M");
+        assert_eq!(p5080.dlss_int8, "off");
+        assert_eq!(p5080.frame_generator, "dlss");
+        assert_eq!(p5080.frame_generation, "3x");
+        assert!(p5080.use_mfg_unlocker);
+
+        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0);
+        assert_eq!(p_fallback.tier, GpuTier::Fallback);
+        assert_eq!(p_fallback.console, "series-x");
+        assert_eq!(p_fallback.upscaler, "fsr");
+        assert_eq!(p_fallback.frame_generator, "xess");
     }
 
     #[test]

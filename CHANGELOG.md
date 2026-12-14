@@ -1,5 +1,10 @@
 # Whiskey changelog
 
+## 0.2.1
+
+- Added **Simple Mode** by default with automatic SHA-256 verified installation of all runtimes on first open and before launch.
+- Added automatic per-GPU/VRAM hardware optimization (`< 11 GB` Series S / `>= 11 GB` Series X, DLSS Balanced + Preset M, INT8 M + XeSS 2x on RTX 20/30, DLSS 2x/3x/4x MFG on RTX 40/50), one-tap Home tuning presets, and 1-click Home PC fix alerts in full English & Arabic.
+
 ## 0.2.0
 
 - Full **DukkanGames Port** (`Lhbsh12/dukkangames-port`) rebrand, updated release package (`dukkangames-port-win64.zip`), and DukkanGames Launcher (`DukkanGamesLauncher.exe`) integration.
