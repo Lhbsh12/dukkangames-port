@@ -405,7 +405,19 @@
     "tipUpscalerPerf": "set Upscaler Quality to Balanced or Performance",
     "tipSeriesS": "use the Series S profile",
     "tipCheckWarn": "check {names} in PC Setup",
-    "tipCloseApps": "close browsers and overlays (Discord, RivaTuner, MSI Afterburner)"
+    "tipCloseApps": "close browsers and overlays (Discord, RivaTuner, MSI Afterburner)",
+    "unsupportedGpuExit78": "Unsupported GPU (exit 78): Your graphics card lacks hardware ray tracing (DXR) required by this build (NVIDIA RTX 20 series or newer).",
+    "watchdogTimeout0005": "30-Second Hang Watchdog (0xC0000005): A frame or shader compile stalled over 30s. Click Play again — compiled shaders are saved.",
+    "shaderPrepCrashed0005": "Shader preparation stopped (0xC0000005). Click Prepare Shaders again to continue from saved progress, update NVIDIA drivers, and set pagefile to System Managed.",
+    "amdShaderCrash0005": "AMD shader compiler crash (0xC0000005). Update your Radeon driver, clear the shader cache folder, or verify an NVIDIA RTX GPU.",
+    "nvidiaFgCrash0005": "Frame Generation / NVIDIA crash (0xC0000005). Try lowering Frame Boost or switching to XeSS / Off in Graphics settings.",
+    "gameCodeCrash0005": "Game crash (0xC0000005). Ensure Windows Virtual Memory (pagefile) is System Managed and verify your game files via DukkanGames Setup.",
+    "genericCrash0005": "Game access error (0xC0000005). Set Windows Pagefile to System Managed, close overlays, and share logs with Dukkan Support if it persists.",
+    "seriesSNativeAssert": "Series S mode cannot use Native / DLAA scaling (0x80000003). Switch to Balanced or Quality in Graphics settings.",
+    "watchdogAssert": "30-Second Hang Watchdog (0x80000003): First-time shader compile took over 30s. Click Play again — progress is already saved.",
+    "missingCorruptFilesAssert": "Missing or damaged game file (0x80000003). Open DukkanGames Setup and run Repair Files on your game folder.",
+    "genericAssert": "Game assertion stop (0x80000003). Open Logs Folder or verify your game files in DukkanGames Setup.",
+    "cppException0e06": "Graphics or runtime component error (0xE06D7363). Update your NVIDIA driver, verify Runtimes, and check PC Setup."
   },
   "exact": {}
 }

@@ -1,4 +1,10 @@
-# Whiskey changelog
+# DukkanGames Port changelog
+
+## 0.2.2
+
+- Fixed `Apply recommended` PC Setup action and Smooth preset VRAM threshold (`>= 11 GB` Series X / `< 11 GB` Series S consistency).
+- Restricted Simple Mode keyboard shortcuts (`Ctrl+K`, tab arrows, rail arrows) to visible Simple Mode controls and fixed Home GPU Fix button label.
+- Added full Arabic translations for advanced graphics descriptions, runtime descriptions, PC Setup dynamic checks, and crash banners, plus proper `Windows 10` version detection.
 
 ## 0.2.1
 

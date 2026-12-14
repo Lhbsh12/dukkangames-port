@@ -354,6 +354,10 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
   const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
   const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
   const isVramOrOom = !isPagefileOom && /0xc0000409|out of vram/i.test(raw)
+  const isAccessViolation = /0xc0000005/i.test(raw)
+  const isAssertion = /0x80000003/i.test(raw)
+  const isCppException = /0xe06d7363/i.test(raw)
+  const isUnsupportedGpu = /unsupported gpu \(exit 78\)|exit 78/i.test(raw)
   const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
@@ -429,6 +433,34 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
         { label: t('actions.openLogs'), action: 'open-logs' },
       ],
     }
+  }
+
+  if (isUnsupportedGpu) {
+    actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
+    return { text: t('errors.unsupportedGpuExit78'), actions }
+  }
+
+  if (isAccessViolation) {
+    actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
+    if (/hang watchdog/i.test(raw)) return { text: t('errors.watchdogTimeout0005'), actions }
+    if (/shader preparation crashed/i.test(raw)) return { text: t('errors.shaderPrepCrashed0005'), actions }
+    if (/amd shader compiler|amdxc64/i.test(raw)) return { text: t('errors.amdShaderCrash0005'), actions }
+    if (/frame gen|mfgunlocker|nvwgf2umx|sl\.interposer/i.test(raw)) return { text: t('errors.nvidiaFgCrash0005'), actions }
+    if (/inside game code|larp-image/i.test(raw)) return { text: t('errors.gameCodeCrash0005'), actions }
+    return { text: t('errors.genericCrash0005'), actions }
+  }
+
+  if (isAssertion) {
+    actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
+    if (/series s does not support native|dlaa/i.test(raw)) return { text: t('errors.seriesSNativeAssert'), actions }
+    if (/30-second hang watchdog/i.test(raw)) return { text: t('errors.watchdogAssert'), actions }
+    if (/ttdb_graphics|appdata0\.rpf|truncated \.rpf/i.test(raw)) return { text: t('errors.missingCorruptFilesAssert'), actions }
+    return { text: t('errors.genericAssert'), actions }
+  }
+
+  if (isCppException) {
+    actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
+    return { text: t('errors.cppException0e06'), actions }
   }
 
   actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
@@ -1371,7 +1403,7 @@ function friendlyHomeCheck(check: SetupCheck): { title: string; desc: string; fi
       return {
         title: t('play.pcFixGpuWarnTitle'),
         desc: t('play.pcFixGpuWarnDesc'),
-        fixLabel: check.fix ? t('actions.openFolder') : '',
+        fixLabel: check.fix ? trExact(check.fix) : '',
         action: check.fix ? 'fix' : 'none',
       }
     default:
@@ -3163,7 +3195,7 @@ async function applyHardwareTune(
   if (mode === 'smooth') {
     targetUpscalerMode = 'performance'
     if (profile.supportsMfgSelector) targetFg = '4x'
-    if (vramGb > 0 && vramGb < 12) targetConsole = 'series-s'
+    if (vramGb > 0 && vramGb < 11) targetConsole = 'series-s'
   } else if (mode === 'quality') {
     targetUpscalerMode = 'quality'
     targetTexture = 'default'
@@ -3594,7 +3626,7 @@ function recommendedPreset(): { console: string; texture: string } | null {
   if (gb <= 0) return null
   if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
   if (gb < 11) return { console: 'series-s', texture: 'default' }
-  return null
+  return { console: 'series-x', texture: 'default' }
 }
 
 async function refreshSetup(): Promise<void> {
@@ -4413,6 +4445,10 @@ function wireEvents(): void {
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
+      if (config.simpleMode) {
+        if (tab !== 'Settings') selectTab('Settings')
+        return
+      }
       settingsTab = 'advanced'
       if (tab !== 'Settings') selectTab('Settings')
       else drawSettingsTabContent()
@@ -4421,8 +4457,8 @@ function wireEvents(): void {
     }
 
     if (event.target instanceof HTMLElement && event.target.closest('.underline-tabs[role="tablist"]')) {
-      const tabs = settingsTabs.map(item => item.id)
-      const currentIdx = tabs.indexOf(settingsTab)
+      const tabs = visibleSettingsTabs().map(item => item.id)
+      const currentIdx = Math.max(0, tabs.indexOf(settingsTab))
       const isRtl = document.documentElement.dir === 'rtl'
       let nextIdx: number | null = null
       if (event.key === 'ArrowRight') nextIdx = (currentIdx + (isRtl ? tabs.length - 1 : 1)) % tabs.length
@@ -4440,8 +4476,8 @@ function wireEvents(): void {
     }
 
     if (!(event.target instanceof HTMLElement) || !event.target.closest('.rail-nav[role="tablist"]')) return
-    const tabIds = TABS.map(t => t.id)
-    const index = tabIds.indexOf(tab)
+    const tabIds = visibleNavTabs().map(t => t.id)
+    const index = Math.max(0, tabIds.indexOf(tab))
     switch (event.key) {
       case 'ArrowUp':
       case 'ArrowLeft':

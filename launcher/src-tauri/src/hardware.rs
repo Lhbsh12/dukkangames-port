@@ -55,6 +55,8 @@ pub fn detect() -> Hardware {
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
+        } else if version.dwBuildNumber >= 10240 {
+            "Windows 10"
         } else {
             "Windows"
         };
