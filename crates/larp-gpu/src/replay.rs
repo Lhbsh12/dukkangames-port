@@ -1,9 +1,9 @@
-//! Deterministic GPU Replay Laboratory (`WHISKEY_REPLAY_V1` / `WRP1`).
+//! Deterministic GPU Replay Laboratory (`DUKKAN_REPLAY_V1` / `WRP1`).
 //!
 //! Captures compute dispatch inputs, root constants, shader bytecode, and
 //! bounded CPU-visible snapshots into a BLAKE3-verified `.wrp1`
 //! bundle. Incomplete live captures are inspection-only. Enable with (`LARP_REPLAY_CAPTURE=<dir>`), and replays them offline on an isolated
-//! D3D12 device (`whiskey replay <bundle.wrp1>`) with GPU timestamp statistics,
+//! D3D12 device (`DukkanGamesEngine replay <bundle.wrp1>`) with GPU timestamp statistics,
 //! optional `--override-dxil` paired A/B timing, and exact/ULP output validation.
 //!
 //! Zero hot-path overhead when `LARP_REPLAY_CAPTURE` is unset (one `OnceLock`
@@ -381,7 +381,7 @@ fn enqueue_write(path: PathBuf, bundle: CaptureBundle) {
     let tx = WRITER_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<(PathBuf, CaptureBundle)>();
         let _ = std::thread::Builder::new()
-            .name("whiskey-replay-writer".to_owned())
+            .name("dukkan-replay-writer".to_owned())
             .spawn(move || {
                 while let Ok((path, bundle)) = rx.recv() {
                     match bundle.write_to_file(&path) {
@@ -778,7 +778,7 @@ fn output_tolerance(bundle: &CaptureBundle, idx: usize, requested: u32) -> u32 {
     if bundle.meta.iter().any(|(k, v)| k == &key && v == "1") { requested.min(2) } else { 0 }
 }
 
-/// CLI entrypoint for `whiskey replay`.
+/// CLI entrypoint for `DukkanGamesEngine replay`.
 pub fn cli_run(opts: &ReplayOptions) -> Result<()> {
     let bundle = CaptureBundle::read_from_file(&opts.bundle_path)?;
     if opts.inspect_only {

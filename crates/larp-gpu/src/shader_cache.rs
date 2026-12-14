@@ -947,7 +947,7 @@ mod tests {
 
     #[test]
     fn failed_publication_preserves_shaders_but_never_hides_translation_errors() {
-        let root = std::env::temp_dir().join(format!("whiskey-cache-failure-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("dukkan-cache-failure-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let cache = Cache::open(&root).unwrap();
         // A file in place of the root causes a real failure even for administrators.

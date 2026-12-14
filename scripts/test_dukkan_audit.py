@@ -3,7 +3,7 @@ import runpy
 import unittest
 from pathlib import Path
 
-audit = runpy.run_path(str(Path(__file__).with_name("whiskey-audit.py")))["audit"]
+audit = runpy.run_path(str(Path(__file__).with_name("dukkan-audit.py")))["audit"]
 
 
 class AuditTests(unittest.TestCase):

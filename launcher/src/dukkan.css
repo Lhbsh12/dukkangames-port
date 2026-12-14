@@ -47,12 +47,14 @@
   display: none;
 }
 
-/* Brand surfaces matching dukkangames.com */
+/* Brand surfaces matching dukkangames.com + GTA VI Vice City backdrop */
 .workspace {
   position: relative;
   background:
-    radial-gradient(ellipse at 14% 0%, rgba(31, 101, 242, 0.16), transparent 52%),
-    linear-gradient(180deg, #0b1428 0%, #070b14 100%);
+    radial-gradient(ellipse at 12% 0%, rgba(255, 94, 168, 0.14), transparent 46%),
+    radial-gradient(ellipse at 86% 4%, rgba(54, 214, 255, 0.13), transparent 48%),
+    linear-gradient(180deg, rgba(7, 11, 20, 0.80) 0%, rgba(8, 14, 25, 0.90) 58%, rgba(7, 11, 20, 0.95) 100%),
+    url('./assets/gta-vi-hero.webp') center 20% / cover no-repeat;
   border-top: 1px solid var(--border);
   border-inline-start: 1px solid var(--border);
 }
@@ -152,6 +154,45 @@
   text-underline-offset: 3px;
 }
 
+/* Titlebar speaker mute toggle & controls */
+.titlebar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-audio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(114, 166, 255, 0.24);
+  border-radius: 6px;
+  background: rgba(15, 25, 45, 0.72);
+  color: #cfe0ff;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease, color 150ms ease;
+}
+
+.titlebar-audio:hover {
+  border-color: rgba(255, 94, 168, 0.55);
+  background: rgba(24, 38, 68, 0.9);
+  color: #ffffff;
+}
+
+.titlebar-audio.is-muted {
+  color: #7b8ca8;
+  border-color: rgba(123, 140, 168, 0.22);
+}
+
+.titlebar-audio svg {
+  width: 14px;
+  height: 14px;
+}
+
 /* Primary & Launch buttons matching Website .button-accent */
 .btn.primary,
 .btn.primary.btn-launch {
@@ -174,41 +215,42 @@
   color: var(--fg);
 }
 
-/* Elevated midnight-navy cards */
+/* Elevated midnight-navy dark-glass cards */
 .quick-card,
 .onboarding-card,
 .facts-bar,
 .live-panel,
 .shader-drawer,
 .runtimes-header-bar {
-  background: linear-gradient(145deg, #132139, #0e1727);
-  border: 1px solid var(--border);
+  background: linear-gradient(145deg, rgba(14, 24, 44, 0.86), rgba(9, 15, 29, 0.92));
+  border: 1px solid rgba(90, 148, 255, 0.22);
+  backdrop-filter: blur(12px);
   border-radius: 16px;
 }
 
 .quick-card {
-  padding: 14px 18px 10px;
+  padding: 13px 16px 10px;
 }
 
 .onboarding-card {
-  padding: 16px 20px;
+  padding: 15px 18px;
 }
 
-/* Home compact layout so Hero + Facts + Quick Settings fit smoothly at 1040x700 */
+/* Home compact layout so Hero + Auto-Prep + Auto-Tune + Facts fit cleanly at 1020x660 */
 .page-head {
-  padding: 16px var(--page-inset) 12px;
+  padding: 14px var(--page-inset) 10px;
 }
 
 .play-stack {
-  gap: 12px;
+  gap: 10px;
 }
 
 .quick-item {
-  min-height: 46px;
+  min-height: 44px;
   padding: 4px 0;
 }
 
-/* Dukkan Home Hero Play Card */
+/* Dukkan Home Hero Play Card with subtle Vice pink/cyan rim accent */
 .dukkan-hero-card {
   position: relative;
   overflow: hidden;
@@ -216,14 +258,16 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 16px;
-  padding: 18px 22px;
-  border: 1px solid rgba(79, 134, 247, 0.42);
+  gap: 14px;
+  padding: 16px 20px;
+  border: 1px solid rgba(255, 94, 168, 0.34);
   border-radius: 18px;
   background:
-    radial-gradient(ellipse at 12% 0%, rgba(31, 101, 242, 0.3), transparent 58%),
-    linear-gradient(145deg, #13233e 0%, #0b1428 100%);
-  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.34), 0 0 36px rgba(31, 101, 242, 0.14);
+    radial-gradient(ellipse at 8% 0%, rgba(255, 94, 168, 0.18), transparent 48%),
+    radial-gradient(ellipse at 92% 100%, rgba(54, 214, 255, 0.14), transparent 50%),
+    linear-gradient(145deg, rgba(14, 25, 48, 0.88) 0%, rgba(8, 15, 30, 0.94) 100%);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.42), 0 0 28px rgba(31, 101, 242, 0.14);
 }
 
 .dukkan-hero-copy {
@@ -634,18 +678,39 @@
 
 .auto-prep-banner,
 .home-fix-card,
-.tune-card {
+.tune-card,
+.game-update-banner {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
+  gap: 9px;
+  padding: 13px 16px;
   border-radius: 14px;
-  border: 1px solid rgba(49, 86, 150, 0.45);
-  background: linear-gradient(145deg, rgba(13, 24, 48, 0.92), rgba(7, 13, 26, 0.96));
+  border: 1px solid rgba(64, 114, 196, 0.4);
+  background: linear-gradient(145deg, rgba(12, 22, 44, 0.88), rgba(7, 13, 26, 0.94));
+  backdrop-filter: blur(12px);
 }
 
 .auto-prep-banner {
-  border-color: rgba(52, 120, 246, 0.55);
+  border-color: rgba(54, 214, 255, 0.48);
+}
+
+.auto-prep-banner .progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(15, 28, 52, 0.9);
+  overflow: hidden;
+}
+
+.auto-prep-banner .progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #1f65f2 0%, #36d6ff 65%, #ff5ea8 100%);
+  transition: width 220ms ease;
+}
+
+.game-update-banner {
+  border-color: rgba(255, 94, 168, 0.42);
+  background: linear-gradient(145deg, rgba(36, 16, 40, 0.72), rgba(10, 18, 34, 0.92));
 }
 
 .home-fix-card {

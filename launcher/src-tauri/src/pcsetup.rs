@@ -562,7 +562,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for whiskey.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for DukkanGamesEngine.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -577,7 +577,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "GPU used by whiskey.exe";
+    let title = "GPU used by DukkanGamesEngine.exe";
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
@@ -622,10 +622,10 @@ fn check_game_files(game_dir: &Path) -> Check {
     }
 }
 
-/// Summary of files inside `shader-replace/` compared against Whiskey's own shipped list.
+/// Summary of files inside `shader-replace/` compared against DukkanGames Port's shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
-    pub whiskey_files: usize,
+    pub shipped_files: usize,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -644,7 +644,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into Whiskey's `shader-replace/`).
+/// mixed into DukkanGames Port's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -658,7 +658,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
-        audit.whiskey_files = files.len();
+        audit.shipped_files = files.len();
         return audit;
     }
     for path in files {
@@ -667,7 +667,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         };
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.whiskey_files += 1;
+            audit.shipped_files += 1;
         } else {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
@@ -689,7 +689,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "Missing shader-replace folder next to whiskey.exe. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive into one folder.",
+            "Missing shader-replace folder next to DukkanGamesEngine.exe. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive into one folder.",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -716,7 +716,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.whiskey_files == 0 && !audit.is_source_tree {
+    if audit.shipped_files == 0 && !audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
@@ -728,7 +728,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} DukkanGames Port shader files, no foreign shader packs).", audit.whiskey_files),
+        format!("Clean ({} DukkanGames Port shader files, no foreign shader packs).", audit.shipped_files),
     )
 }
 
@@ -906,7 +906,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if !status.success() {
                 bail!("Windows refused the GPU preference.");
             }
-            Ok("whiskey.exe now runs on the High performance GPU.".into())
+            Ok("DukkanGamesEngine.exe now runs on the High performance GPU.".into())
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -975,7 +975,7 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 
 /// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). Whiskey's own `current` is left out.
+/// `extra` (a folder the user picked). DukkanGames Port's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -1177,8 +1177,8 @@ mod tests {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\whiskey.exe    REG_SZ    GpuPreference=2;\r\n";
-        assert_eq!(parse_reg_value(text, "F:\\Games\\whiskey.exe").as_deref(), Some("GpuPreference=2;"));
+        let text = "    F:\\Games\\DukkanGamesEngine.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\DukkanGamesEngine.exe").as_deref(), Some("GpuPreference=2;"));
     }
 
     #[test]
@@ -1197,18 +1197,18 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let whiskey = temp.path().join("whiskey");
-        let own = whiskey.join(TITLE).join("saves").join("old");
+        let port_dir = temp.path().join("port");
+        let own = port_dir.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&whiskey, Some(&larp));
+        let found = find_saves(&port_dir, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
-        let message = import_saves(&larp, &whiskey).unwrap();
+        let message = import_saves(&larp, &port_dir).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
-        assert!(whiskey.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(whiskey.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        assert!(port_dir.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        let backups = fs::read_dir(port_dir.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
     }
 
@@ -1219,7 +1219,7 @@ mod tests {
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"whiskey").unwrap();
+        fs::write(dir.join(shipped), b"dukkan").unwrap();
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -1236,7 +1236,7 @@ mod tests {
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "Whiskey's shipped file must remain");
+        assert!(dir.join(shipped).is_file(), "Shipped shader file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
 

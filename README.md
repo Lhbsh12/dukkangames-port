@@ -1,10 +1,10 @@
 # DukkanGames Port (دكّان الألعاب بورت)
 
 **Windows x64 · Bilingual Arabic (RTL) & English (LTR) · NVIDIA RTX · Direct3D 12**  
-Maintained by [Dukkan Games](https://dukkangames.com) · Upstream Whiskey by [@frizzynero on X](https://x.com/frizzynero)  
+Maintained by [Dukkan Games](https://dukkangames.com) · Upstream compatibility layer by [@frizzynero on X](https://x.com/frizzynero)  
 Credit goes to Skuza and Vodka for the foundation.
 
-DukkanGames Port is Dukkan Games' bilingual Arabic/English fork of the GPL-3.0 Xbox Series compatibility layer (upstream `nerofrizzy/Whiskey` v0.1.1 on the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0)).
+DukkanGames Port is Dukkan Games' bilingual Arabic/English fork of the GPL-3.0 Xbox Series compatibility layer on the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0).
 
 **Bring your own legally obtained game files.** This independent open-source project includes no game installation, saves, shader cache, or proprietary runtime downloads. It has no affiliation with the publisher or platform holder.
 
@@ -36,8 +36,8 @@ These measurements are from the earlier v0.1.0 renderer with a warm cache. Hardw
 Most customers should install via the bilingual [DukkanGamesLauncher.exe guide](https://dukkangames.com/launcher-guide). For manual portable installation:
 
 1. Download **dukkangames-port-win64.zip**, **SHA256SUMS.txt**, and **SHA256SUMS.txt.sig** from the same release. Compare the ZIP's SHA-256 with the matching entry before extraction.
-2. Extract everything into a writable folder outside your game installation. Keep both executables (`whiskey.exe` and `whiskey-launcher.exe`), the shader folder, and the support files together.
-3. Open **whiskey-launcher.exe** (or your **DukkanGames Port** Desktop shortcut). Select your game folder in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
+2. Extract everything into a writable folder outside your game installation (or install cleanly via `DukkanGamesLauncher.exe` into `<Drive>\GTA 6\DukkanGames Port`). Keep both executables (`DukkanGamesEngine.exe` and `DukkanGamesPort.exe`), the shader folder, and the support files together.
+3. Open **DukkanGamesPort.exe** (or your **DukkanGames Port** Desktop shortcut). If placed inside `<Drive>\GTA 6\DukkanGames Port` beside `<Drive>\GTA 6\Game Files`, your game folder is detected automatically; otherwise select it in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
 4. Install Direct3D 12 Agility and SDL3 through the runtime manager. Leave free space for the shader and pipeline caches. Initial preparation can take several minutes. If the cache drive fills up, exit and free space before trying again.
 5. Choose a console preset and resolution, then select **Play**. Use **F9** for performance and **F10** for the in-game menu.
 
@@ -72,7 +72,7 @@ The packaging script uses a clean Git commit for the build ID. If starting from 
 ```powershell
 git init -b main
 git add --all
-git -c user.name=Builder -c user.email=builder@localhost commit -m "Import Whiskey 0.1.1"
+git -c user.name=Builder -c user.email=builder@localhost commit -m "Import DukkanGames Port source"
 ```
 
 From a clean checkout run the following command.
@@ -81,7 +81,7 @@ From a clean checkout run the following command.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 ```
 
-Find the Windows package in `dist`. Builds use a fresh identifier each time. Official updates use the pinned public key in the launcher and the nerofrizzy/Whiskey repository. The publisher signs the ZIP digests using scripts/sign-release.ps1. Forks must use their own repository, key pair and signing manifest.
+Find the Windows package in `dist`. Builds use a fresh identifier each time. Official updates use the pinned public key in the launcher and the `Lhbsh12/dukkangames-port` repository. The publisher signs the SHA-256 digests (`SHA256SUMS.txt.sig`) using `scripts/sign-ed25519.mjs`. Forks must use their own repository, key pair and signing manifest.
 
 ## Project history
 
@@ -89,7 +89,7 @@ The native UHD lighting dispatch correction and the stable renderer carry over f
 
 ## License and credits
 
-Whiskey is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+DukkanGames Port is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).

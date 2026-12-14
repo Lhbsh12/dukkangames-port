@@ -232,7 +232,7 @@ impl Look {
 }
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the Whiskey launcher's CSS
+/// menu, and pipeline compilation banner). Mirrors the DukkanGames Port launcher's CSS
 /// design tokens (`launcher/src/theme.css`), defaulting to **Bourbon** (dark
 /// oak, cream and amber) and overridable via `LARP_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

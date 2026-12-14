@@ -1,7 +1,11 @@
 [package]
-name = "larp-launcher"
-version = "0.2.2"
+name = "dukkangames-port"
+version = "0.3.0"
 edition = "2024"
+
+[[bin]]
+name = "DukkanGamesPort"
+path = "src/main.rs"
 
 [workspace]
 

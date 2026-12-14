@@ -41,14 +41,14 @@ fn main() {
     build_id();
 }
 
-/// Embeds `WHISKEY_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// Embeds `DUKKAN_PORT_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
 /// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
 /// release script looks for that exact text in the executable it packages,
 /// so it cannot ship an executable left over from an earlier build.
 fn build_id() {
-    println!("cargo:rerun-if-env-changed=WHISKEY_BUILD_ID");
-    let id = std::env::var("WHISKEY_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=WHISKEY_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_BUILD_ID");
+    let id = std::env::var("DUKKAN_PORT_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.

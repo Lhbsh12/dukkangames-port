@@ -2824,7 +2824,7 @@ mod tests {
         assert!(!stages.trim().is_empty());
         crate::shader_replace::open().expect("shader replacements");
         pipeline::use_pipeline_cache(root.join("pipelines"));
-        let cache = std::env::temp_dir().join(format!("whiskey-no-store-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("dukkan-no-store-{}", std::process::id()));
         std::fs::create_dir(&cache).unwrap();
         crate::shader_cache::use_shader_cache(cache.clone());
         std::fs::remove_dir(&cache).unwrap();

@@ -21,6 +21,10 @@
     "close": "Close",
     "controlsLabel": "Window controls"
   },
+  "audio": {
+    "mute": "Mute music",
+    "unmute": "Unmute music"
+  },
   "nav": {
     "label": "Launcher navigation",
     "primaryViews": "Primary views",
@@ -207,9 +211,15 @@
     "frameBoostLabel": "Frame Boost (RTX 40/50):",
     "prepTitle": "Preparing Your Game Files…",
     "prepSub": "Automatic download & safety check ({verified}/{total}) — just a moment.",
+    "prepProgress": "{pct}% · {verified}/{total} verified",
+    "prepLockedBtn": "Preparing…",
     "prepNeedInternet": "Automatic setup needs an internet connection to finish",
     "prepNeedInternetSub": "Your PC is missing {count} required file package(s). Connect to Wi-Fi and click Retry.",
     "prepStartingNow": "Finishing required files before launching…",
+    "gameUpdateTitle": "Game Update Available (v{version})",
+    "gameUpdateDesc": "Open DukkanGames Setup to update changed game files safely without redownloading the whole game.",
+    "gameUpdateBtn": "Update Game Files",
+    "gameUpdateGuideBtn": "Open Update Guide",
     "pcFixCardTitle": "Quick PC Fix Recommended",
     "pcFixPagefileTitle": "Enable Automatic Windows Memory (Pagefile)",
     "pcFixPagefileDesc": "Prevents sudden game crashes during busy city scenes (requires one quick Windows restart).",
@@ -252,7 +262,7 @@
     "nvProfileDesc": "Applies NVIDIA driver shader optimizations (may ask for admin rights).",
     "nvProfileBtn": "Apply NV Profile",
     "legalTitle": "Open-Source License (GPL-3.0)",
-    "legalBody": "DukkanGames Port includes open-source components licensed under GNU GPL v3 (including upstream Whiskey compatibility tooling). Full license text and source attribution remain included in the distribution repository.",
+    "legalBody": "DukkanGames Port includes open-source components licensed under GNU GPL v3 (compatibility runtime and shader tooling). Full license text and source attribution remain included in the distribution repository.",
     "autoDesktop": "Auto (Desktop)",
     "auto": "Auto",
     "off": "Off",

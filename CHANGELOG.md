@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.3.0
+
+- Complete binary & workspace rebrand to **`DukkanGamesPort.exe`** and **`DukkanGamesEngine.exe`** with clean Vice City key-art theme, fixed borderless studio window, and synced start hype clip + mute control.
+- Automatic sibling `<Drive>\GTA 6\Game Files` auto-discovery, determinate startup runtime verification progress bar locking `PLAY` until verified, and non-blocking `data-manifest.json` game update notice.
+- Upgraded self-updater (`SHA256SUMS.txt.sig` + Ed25519) for `DukkanGamesPort.exe` and `DukkanGamesEngine.exe`.
+
 ## 0.2.2
 
 - Fixed `Apply recommended` PC Setup action and Smooth preset VRAM threshold (`>= 11 GB` Series X / `< 11 GB` Series S consistency).
@@ -18,14 +24,14 @@
 ## 0.1.1
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.
-- Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskey’s launcher and signed updates.
+- Updated the engine to the VODKA v0.7.0 foundation while keeping signed launcher updates.
 - Kept translated shaders available on disk write failures, corrected masked pipeline fallback and expanded pipeline preloading.
 - Added a link to [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) in PC Setup. This optional add-on is distributed separately.
 
 ## 0.1.0
 
 - Verify new releases against the publisher key and archive checksum before installation.
-- First Whiskey preview for Windows x64 with the Bourbon launcher and @frizzynero creator credit.
+- First Windows x64 preview with @frizzynero creator credit and VODKA engine foundation.
 - Includes the native UHD lighting dispatch correction, shader replacement set and hardware ray tracing support from the playtested renderer.
 - The release ships source and a separate archive of performance research. Frame drops in gunfights and texture flicker near trees remain open.
 

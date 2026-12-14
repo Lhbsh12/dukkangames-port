@@ -91,11 +91,19 @@ export interface Bootstrap {
   appVersion: string
   updatesEnabled: boolean
   language?: 'en' | 'ar'
+  audioMuted?: boolean
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+}
+
+export interface GameUpdateStatus {
+  updateAvailable: boolean
+  installedVersion: string | null
+  latestVersion: string
+  setupExeFound: boolean
 }
 
 export interface UpdateInfo {

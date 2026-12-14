@@ -162,13 +162,21 @@ impl Config {
         let cwd = env::current_dir().ok();
         let launcher = env::current_exe().ok();
         let beside = launcher.as_deref().and_then(Path::parent);
+        let beside_game = beside.map(|d| d.join("Game Files"));
+        let parent_game = beside.and_then(Path::parent).map(|p| p.join("Game Files"));
         let game_dir = from_env("LARP_GAME_DIR")
             .or_else(|| {
-                [cwd.as_deref(), beside, beside.and_then(Path::parent)]
-                    .into_iter()
-                    .flatten()
-                    .find(|dir| dir.join(GAME_EXE).is_file())
-                    .map(Path::to_owned)
+                [
+                    cwd.as_deref(),
+                    beside,
+                    beside_game.as_deref(),
+                    beside.and_then(Path::parent),
+                    parent_game.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|dir| dir.join(GAME_EXE).is_file())
+                .map(Path::to_owned)
             })
             .unwrap_or_default();
         let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
@@ -177,8 +185,8 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 [
-                    dir.join("whiskey.exe"),
-                    dir.join("bin").join("whiskey.exe"),
+                    dir.join("DukkanGamesEngine.exe"),
+                    dir.join("bin").join("DukkanGamesEngine.exe"),
                     dir.join("larp.exe"),
                     dir.join("bin").join("larp.exe"),
                 ]
@@ -396,7 +404,7 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("whiskey-launcher.exe")
+            n.eq_ignore_ascii_case("DukkanGamesPort.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")
         });
@@ -423,11 +431,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the DukkanGames Port engine executable (whiskey.exe)"
+                "Select the DukkanGames Port engine executable (DukkanGamesEngine.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself. Select the engine file (whiskey.exe) instead."
+                "That is the launcher itself. Select the engine file (DukkanGamesEngine.exe) instead."
             );
         }
         "dataDir" => {
@@ -467,7 +475,7 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("whiskey.exe");
+        let sibling = parent.join("DukkanGamesEngine.exe");
         if sibling.is_file() {
             paths.larp_exe = sibling;
             return true;
@@ -476,7 +484,10 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        for candidate in [dir.join("whiskey.exe"), dir.join("bin").join("whiskey.exe")] {
+        for candidate in [
+            dir.join("DukkanGamesEngine.exe"),
+            dir.join("bin").join("DukkanGamesEngine.exe"),
+        ] {
             if candidate.is_file() {
                 paths.larp_exe = candidate;
                 return true;
@@ -605,18 +616,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_whiskey_exe() {
+    fn migrates_legacy_larp_exe_to_engine_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let whiskey = dir.path().join("whiskey.exe");
+        let engine = dir.path().join("DukkanGamesEngine.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&whiskey, b"new").unwrap();
+        fs::write(&engine, b"new").unwrap();
         let mut paths = Paths {
             larp_exe: legacy,
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, whiskey);
+        assert_eq!(paths.larp_exe, engine);
     }
 
     #[test]
@@ -670,11 +681,11 @@ mod tests {
     }
 
     #[test]
-    fn migrate_core_exe_checks_beside_bin_whiskey() {
+    fn migrate_core_exe_checks_beside_bin_engine() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
-        let exe = bin.join("whiskey.exe");
+        let exe = bin.join("DukkanGamesEngine.exe");
         fs::write(&exe, b"ok").unwrap();
         let mut paths = Paths::default();
         assert!(migrate_core_exe(&mut paths, Some(dir.path())));

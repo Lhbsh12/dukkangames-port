@@ -16,12 +16,12 @@ use zip::ZipArchive;
 
 use crate::process;
 
-pub const REPO: &str = env!("WHISKEY_UPDATE_REPO");
+pub const REPO: &str = env!("DUKKAN_PORT_UPDATE_REPO");
 pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
 const LEGACY_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
-pub const CURRENT_VERSION: &str = env!("WHISKEY_APP_VERSION");
+pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
@@ -648,7 +648,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "whiskey.exe" | "whiskey-launcher.exe" | "LICENSE" | "README.md"
+            "DukkanGamesEngine.exe" | "DukkanGamesPort.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -751,7 +751,7 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut remaining = 512 * 1024 * 1024u64;
     let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_whiskey_exe = false;
+    let mut installed_engine_exe = false;
 
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
@@ -780,13 +780,13 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
         remaining = remaining
             .checked_sub(bytes.len() as u64)
             .context("DukkanGames Port archive exceeds the unpacked size limit")?;
-        if rel == Path::new("whiskey-launcher.exe") {
+        if rel == Path::new("DukkanGamesPort.exe") {
             ensure!(launcher_bytes.is_none(), "Duplicate DukkanGames Port launcher");
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("whiskey.exe") {
-                ensure!(!installed_whiskey_exe && !bytes.is_empty(), "Invalid DukkanGames Port core");
-                installed_whiskey_exe = true;
+            if rel == Path::new("DukkanGamesEngine.exe") {
+                ensure!(!installed_engine_exe && !bytes.is_empty(), "Invalid DukkanGames Port core");
+                installed_engine_exe = true;
             }
             entries.push((rel, bytes));
         }
@@ -795,9 +795,9 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
     let launcher = launcher_bytes
         .filter(|bytes| !bytes.is_empty())
         .context("DukkanGames Port release is missing the launcher")?;
-    ensure!(installed_whiskey_exe, "DukkanGames Port release is missing the core");
+    ensure!(installed_engine_exe, "DukkanGames Port release is missing the core");
 
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
+    entries.sort_by_key(|(rel, _)| if rel == Path::new("DukkanGamesEngine.exe") { 0 } else { 1 });
 
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, _) in &entries {
@@ -858,16 +858,16 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     let install_dir = current_exe
         .parent()
         .context("Missing DukkanGames Port install directory")?;
-    let local_core = install_dir.join("whiskey.exe");
+    let local_core = install_dir.join("DukkanGamesEngine.exe");
     ensure!(
         current_exe
             .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
+            .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesPort.exe"))
             && local_core.is_file()
             && (core_exe.as_os_str().is_empty()
                 || (core_exe.canonicalize().ok() == local_core.canonicalize().ok()
                     && local_core.exists())),
-        "Keep DukkanGames Port beside whiskey.exe and select that copy before updating."
+        "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before updating."
     );
 
     let client = http_client(Duration::from_secs(1800), false)?;
@@ -909,6 +909,123 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
         .with_context(|| format!("Relaunching {}", current_exe.display()))?;
     app.exit(0);
     Ok(info)
+}
+
+const DEFAULT_GAME_MANIFEST_URL: &str = "https://cdn.dukkangames.com/data/data-manifest.json";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalGameMeta {
+    #[serde(default)]
+    data_version: String,
+    #[serde(default)]
+    roots_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteGameManifestSummary {
+    #[serde(default)]
+    data_version: String,
+    #[serde(default)]
+    roots_hash: String,
+    #[serde(default)]
+    min_client_version: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameUpdateStatus {
+    pub update_available: bool,
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub setup_exe_found: bool,
+}
+
+pub fn find_setup_executable(game_dir: &Path) -> Option<PathBuf> {
+    let local_app = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("DukkanGames").join("Setup").join("DukkanGamesLauncher.exe"));
+    let downloads = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join("Downloads").join("DukkanGamesLauncher.exe"));
+    let beside_game = game_dir.parent().map(|p| p.join("DukkanGamesLauncher.exe"));
+    let beside_port = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(Path::parent).map(|d| d.join("DukkanGamesLauncher.exe")));
+
+    [beside_port, beside_game, local_app, downloads]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+}
+
+pub fn compare_game_meta(
+    installed_version: Option<&str>,
+    installed_roots_hash: Option<&str>,
+    latest_version: &str,
+    latest_roots_hash: &str,
+) -> bool {
+    let ver = installed_version.map(str::trim).filter(|s| !s.is_empty());
+    let Some(cur_ver) = ver else {
+        return false;
+    };
+    if !latest_version.trim().is_empty() && cur_ver != latest_version.trim() {
+        return true;
+    }
+    let cur_hash = installed_roots_hash.map(str::trim).filter(|s| !s.is_empty());
+    let lat_hash = latest_roots_hash.trim();
+    matches!((cur_hash, lat_hash.is_empty()), (Some(h), false) if !h.eq_ignore_ascii_case(lat_hash))
+}
+
+pub fn check_game_update(game_dir: &Path) -> Result<GameUpdateStatus> {
+    let meta_path = game_dir.join(".dukkan-game-meta.json");
+    let local_meta: Option<LocalGameMeta> = fs::read(&meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("DukkanGames-Port/{CURRENT_VERSION}"))
+        .build()
+        .context("Creating HTTP client for game manifest check")?;
+    let resp = client
+        .get(DEFAULT_GAME_MANIFEST_URL)
+        .send()
+        .context("Checking DukkanGames data manifest")?
+        .error_for_status()
+        .context("Game manifest endpoint returned error")?;
+    let mut raw = String::new();
+    resp.take(4 * 1024 * 1024)
+        .read_to_string(&mut raw)
+        .context("Reading game manifest header")?;
+    let remote: RemoteGameManifestSummary =
+        serde_json::from_str(&raw).context("Parsing remote game manifest")?;
+
+    let installed_version = local_meta
+        .as_ref()
+        .map(|m| m.data_version.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let installed_roots_hash = local_meta
+        .as_ref()
+        .map(|m| m.roots_hash.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let update_available = compare_game_meta(
+        installed_version.as_deref(),
+        installed_roots_hash.as_deref(),
+        &remote.data_version,
+        &remote.roots_hash,
+    );
+    let _ = remote.min_client_version;
+
+    Ok(GameUpdateStatus {
+        update_available,
+        installed_version,
+        latest_version: remote.data_version,
+        setup_exe_found: find_setup_executable(game_dir).is_some(),
+    })
 }
 
 #[cfg(test)]
@@ -1129,9 +1246,9 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("whiskey.exe", opts).unwrap();
-            zw.write_all(b"NEW-WHISKEY-CORE").unwrap();
-            zw.start_file("whiskey-launcher.exe", opts).unwrap();
+            zw.start_file("DukkanGamesEngine.exe", opts).unwrap();
+            zw.write_all(b"NEW-DUKKAN-ENGINE").unwrap();
+            zw.start_file("DukkanGamesPort.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -1145,7 +1262,7 @@ mod tests {
 
         let launcher = apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert_eq!(launcher.as_slice(), b"NEW-LAUNCHER");
-        assert_eq!(fs::read(dir.path().join("whiskey.exe")).unwrap(), b"NEW-WHISKEY-CORE");
+        assert_eq!(fs::read(dir.path().join("DukkanGamesEngine.exe")).unwrap(), b"NEW-DUKKAN-ENGINE");
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
@@ -1159,7 +1276,7 @@ mod tests {
         assert_eq!(REPO, "Lhbsh12/dukkangames-port");
         let url = "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.2.0-dukkangames.1/dukkangames-port-win64.zip";
         assert!(release_asset("Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.1", ASSET_NAME, url));
-        assert!(!release_asset("nerofrizzy/Whiskey", "v0.2.0-dukkangames.1", ASSET_NAME, url));
+        assert!(!release_asset("example-org/upstream-port", "v0.2.0-dukkangames.1", ASSET_NAME, url));
         assert!(!release_asset("Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.2", ASSET_NAME, url));
         assert!(!release_asset("Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.1", CHECKSUMS_NAME, url));
         assert!(allowed_release_entry("vodka.exe").is_none());
@@ -1203,5 +1320,9 @@ mod tests {
         assert!(is_newer("0.1.1-dukkan.9", "0.2.0-dukkangames.1"));
         assert!(is_newer("0.1.1_dukkan.4", "0.1.1-dukkan.5"));
         assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.10"));
+        assert!(!compare_game_meta(None, None, "2026.12.14", "abc"));
+        assert!(!compare_game_meta(Some("2026.12.14"), Some("abc"), "2026.12.14", "ABC"));
+        assert!(compare_game_meta(Some("2026.12.13"), Some("abc"), "2026.12.14", "abc"));
+        assert!(compare_game_meta(Some("2026.12.14"), Some("abc"), "2026.12.14", "def"));
     }
 }

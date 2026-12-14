@@ -25,7 +25,7 @@ class Trace:
         params["_meta"] = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "WhiskeyTrace", "version": "1"},
+            "io.modelcontextprotocol/clientInfo": {"name": "DukkanTrace", "version": "1"},
         }
         msg = dict(jsonrpc="2.0", id=self.request_id, method=method, params=params)
         self.process.stdin.write(json.dumps(msg).encode() + b"\n")

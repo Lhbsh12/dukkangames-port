@@ -51,15 +51,15 @@ jobs:
       - name: Run Rust launcher tests
         working-directory: launcher/src-tauri
         env:
-          WHISKEY_UPDATE_REPO: ${{ github.repository }}
-          WHISKEY_APP_VERSION: ${{ github.ref_name }}
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
         run: cargo test --locked
 
       - name: Build x64 release executables & dukkangames-port-win64.zip
         shell: pwsh
         env:
-          WHISKEY_UPDATE_REPO: ${{ github.repository }}
-          WHISKEY_APP_VERSION: ${{ github.ref_name }}
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
         run: |
           ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64"
 
@@ -76,7 +76,7 @@ jobs:
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
               Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found on runner' }
-            foreach ($bin in @('dist/dukkangames-port-win64/whiskey.exe', 'dist/dukkangames-port-win64/whiskey-launcher.exe')) {
+            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe')) {
               & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
               & $signtool verify /pa $bin

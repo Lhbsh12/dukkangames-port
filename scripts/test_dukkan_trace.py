@@ -1,9 +1,9 @@
-"""Offline regression cases for whiskey-trace.py, no GPU required."""
+"""Offline regression cases for dukkan-trace.py, no GPU required."""
 import runpy
 from pathlib import Path
 import unittest
 
-audit = runpy.run_path(str(Path(__file__).with_name("whiskey-trace.py")))
+audit = runpy.run_path(str(Path(__file__).with_name("dukkan-trace.py")))
 
 
 def action(family, index, start, end):

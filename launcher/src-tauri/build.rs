@@ -40,19 +40,19 @@ fn emit_shipped_shaders() {
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
-    println!("cargo:rerun-if-env-changed=WHISKEY_BUILD_ID");
-    let id = env::var("WHISKEY_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=WHISKEY_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
-    println!("cargo:rerun-if-env-changed=WHISKEY_UPDATE_REPO");
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_BUILD_ID");
+    let id = env::var("DUKKAN_PORT_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_UPDATE_REPO");
     println!("cargo:rerun-if-env-changed=GITHUB_REPOSITORY");
-    println!("cargo:rerun-if-env-changed=WHISKEY_APP_VERSION");
-    let app_version = env::var("WHISKEY_APP_VERSION")
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_APP_VERSION");
+    let app_version = env::var("DUKKAN_PORT_APP_VERSION")
         .ok()
         .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_owned()));
-    println!("cargo:rustc-env=WHISKEY_APP_VERSION={app_version}");
-    let repo = ["WHISKEY_UPDATE_REPO", "GITHUB_REPOSITORY"]
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_owned()));
+    println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION={app_version}");
+    let repo = ["DUKKAN_PORT_UPDATE_REPO", "GITHUB_REPOSITORY"]
         .into_iter()
         .filter_map(|key| env::var(key).ok())
         .find(|v| !v.is_empty())
@@ -62,11 +62,11 @@ fn main() {
         for part in [owner, project] {
             assert!(!matches!(part, "" | "." | "..")
                 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-                "Invalid Whiskey update repository");
+                "Invalid DukkanGames Port update repository");
         }
-        assert!(!repo.eq_ignore_ascii_case("skuza-oss/vodka"), "Use your Whiskey fork");
+        assert!(!repo.eq_ignore_ascii_case("skuza-oss/vodka"), "Use your DukkanGames Port fork");
     }
-    println!("cargo:rustc-env=WHISKEY_UPDATE_REPO={repo}");
+    println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO={repo}");
     emit_shipped_shaders();
     tauri_build::build();
 }

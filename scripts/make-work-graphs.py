@@ -19,17 +19,17 @@ def compile_shader(dxc, source, output, library=False, *defines):
 
 def broadcast(source):
     pattern = r"(?im)^([ \t]*(?:\[WaveSize\([^\n]+\)\]\s*)?\[numthreads\([^\n]+\)\]\s*)void\s+main\s*\("
-    prefix = """struct WhiskeyGrid { uint3 dims : SV_DispatchGrid; };
+    prefix = """struct DukkanGrid { uint3 dims : SV_DispatchGrid; };
 [Shader("node")]
 [NodeLaunch("broadcasting")]
 [NodeIsProgramEntry]
 [NodeMaxDispatchGrid(4096,4095,1)]
 """
     text, n = re.subn(pattern, lambda m: prefix + m[1] +
-                      "void WhiskeyMain(DispatchNodeInputRecord<WhiskeyGrid> job, ", source)
+                      "void DukkanMain(DispatchNodeInputRecord<DukkanGrid> job, ", source)
     if n != 1:
         raise ValueError("expected one compute entry with explicit numthreads")
-    entry = re.search(r"void WhiskeyMain\(([^)]*)\)\s*\{", text)
+    entry = re.search(r"void DukkanMain\(([^)]*)\)\s*\{", text)
     group = re.search(r"uint3\s+(\w+)\s*:\s*SV_GroupID\b", entry[1]) if entry else None
     if not group or "SV_DispatchThreadID" in entry[1]:
         return b"WGD1", text
@@ -41,9 +41,9 @@ def broadcast(source):
     text = (text[:start] + prelude + prefix[prefix.index('[Shader'):].replace(
         '[NodeIsProgramEntry]\n', '').replace("4096,4095,1", "65535,1,1") +
         text[start + len(prefix):entry.start()] +
-        "void WhiskeyKernel(" + entry[1].replace("WhiskeyGrid", "WhiskeyWork").replace(
-            group[0], "uint3 whiskeyRow : SV_GroupID") + ")\n{\n    uint3 " +
-        coord + " = uint3(whiskeyRow.x, job.Get().yz);" + text[entry.end():])
+        "void DukkanKernel(" + entry[1].replace("DukkanGrid", "DukkanWork").replace(
+            group[0], "uint3 dukkanRow : SV_GroupID") + ")\n{\n    uint3 " +
+        coord + " = uint3(dukkanRow.x, job.Get().yz);" + text[entry.end():])
     return b"WGI1", text
 
 

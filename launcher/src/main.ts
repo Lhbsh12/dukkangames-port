@@ -32,6 +32,7 @@ import {
 } from './controls'
 import { applyThemeToDocument } from './palette'
 import dukkanMarkUrl from './assets/dukkan-mark.png'
+import themeHypeUrl from './assets/theme-hype.mp3'
 import type {
   AutoCenterMode,
   Bindings,
@@ -39,6 +40,7 @@ import type {
   Bootstrap,
   Config,
   Definition,
+  GameUpdateStatus,
   Hardware,
   HardwareProfile,
   LaunchOptions,
@@ -132,6 +134,12 @@ let updateChecking = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let gameUpdateInfo: GameUpdateStatus | undefined
+let gameUpdateDismissed = false
+let audioMuted = false
+let hypeAudio: HTMLAudioElement | undefined
+let hypePlayed = false
+let hypeFadeTimer: number | undefined
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -700,6 +708,117 @@ function getTopbarSubtitle(): string {
   }
 }
 
+function areRuntimesReady(): boolean {
+  return runtimesChecked && packages.length > 0 && packages.every(p => p.status === 'Verified')
+}
+
+function playBlockedReason(isRunning: boolean): boolean {
+  if (isRunning) return false
+  return !ready || !areRuntimesReady()
+}
+
+function updateAudioButtonUi(): void {
+  const btn = el<HTMLButtonElement>('titlebar-audio-btn')
+  if (!btn) return
+  btn.innerHTML = audioMuted ? icons.volumeOff : icons.volumeOn
+  btn.classList.toggle('is-muted', audioMuted)
+  const label = audioMuted ? t('audio.unmute') : t('audio.mute')
+  btn.title = label
+  btn.setAttribute('aria-label', label)
+  btn.setAttribute('aria-pressed', String(audioMuted))
+}
+
+function fadeStopHypeAudio(durationMs = 350): void {
+  window.clearInterval(hypeFadeTimer)
+  hypeFadeTimer = undefined
+  const audio = hypeAudio
+  if (!audio || audio.paused) return
+  if (durationMs <= 0) {
+    audio.pause()
+    audio.currentTime = 0
+    return
+  }
+  const startVol = audio.volume
+  const steps = 10
+  let step = 0
+  hypeFadeTimer = window.setInterval(() => {
+    step++
+    if (!hypeAudio || step >= steps) {
+      window.clearInterval(hypeFadeTimer)
+      hypeFadeTimer = undefined
+      if (hypeAudio) {
+        hypeAudio.pause()
+        hypeAudio.currentTime = 0
+      }
+      return
+    }
+    hypeAudio.volume = Math.max(0, startVol * (1 - step / steps))
+  }, Math.max(20, Math.round(durationMs / steps)))
+}
+
+function startHypeAudioOnce(): void {
+  if (audioMuted || hypePlayed || process?.active || starting) return
+  if (!hypeAudio) {
+    hypeAudio = new Audio(themeHypeUrl)
+    hypeAudio.preload = 'auto'
+    hypeAudio.loop = false
+  }
+  const TARGET_VOL = 0.26
+  hypeAudio.volume = 0
+  const fadeUp = () => {
+    window.clearInterval(hypeFadeTimer)
+    let step = 0
+    hypeFadeTimer = window.setInterval(() => {
+      step++
+      if (!hypeAudio || audioMuted || hypeAudio.paused) {
+        window.clearInterval(hypeFadeTimer)
+        hypeFadeTimer = undefined
+        return
+      }
+      hypeAudio.volume = Math.min(TARGET_VOL, (TARGET_VOL * step) / 10)
+      if (step >= 10) {
+        window.clearInterval(hypeFadeTimer)
+        hypeFadeTimer = undefined
+      }
+    }, 55)
+  }
+  void hypeAudio
+    .play()
+    .then(() => {
+      hypePlayed = true
+      fadeUp()
+    })
+    .catch(() => {
+      const resumeOnInput = () => {
+        window.removeEventListener('pointerdown', resumeOnInput, true)
+        window.removeEventListener('keydown', resumeOnInput, true)
+        if (!audioMuted && !hypePlayed && !process?.active && !starting && hypeAudio) {
+          hypeAudio.volume = 0
+          void hypeAudio.play().then(() => {
+            hypePlayed = true
+            fadeUp()
+          }).catch(() => {})
+        }
+      }
+      window.addEventListener('pointerdown', resumeOnInput, true)
+      window.addEventListener('keydown', resumeOnInput, true)
+    })
+}
+
+async function toggleAudioMuted(): Promise<void> {
+  const next = !audioMuted
+  audioMuted = next
+  updateAudioButtonUi()
+  if (next) {
+    fadeStopHypeAudio(240)
+  } else if (!hypePlayed && !process?.active && !starting) {
+    startHypeAudioOnce()
+  }
+  try {
+    await invoke<boolean>('set_audio_muted', { muted: next })
+  } catch {}
+}
+
 function updateTopbarLiveChip(): void {
   const chip = el('topbar-live-chip')
   if (!chip) return
@@ -812,7 +931,7 @@ function updateChrome(): void {
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.hidden = tab === 'Play' && ready
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || playBlockedReason(isRunning)
     quickLaunch.title = !isRunning && !ready ? t('actions.finishSetupFirst') : ''
   }
 
@@ -966,17 +1085,20 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 function updateHeroButtons(): void {
   const heroLaunch = el<HTMLButtonElement>('hero-launch')
   const isRunning = !!process?.active
+  const runtimesReady = areRuntimesReady()
   const label = isRunning
     ? stopping
       ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
       : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
     : starting
       ? t('actions.starting')
-      : t('actions.play')
+      : runtimeBusy || (!runtimesChecked && !!config.paths.larpExe)
+        ? t('play.prepLockedBtn')
+        : t('actions.play')
   if (heroLaunch) {
     heroLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     heroLaunch.classList.toggle('is-running', isRunning)
-    heroLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    heroLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
   }
 
   const pill = el('hero-status-pill')
@@ -1323,11 +1445,45 @@ function updateFactsBar(): void {
   if (bar) bar.innerHTML = renderFactsBarInner()
 }
 
+function autoPrepPct(): number {
+  const totalCount = packages.length || 9
+  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  if (verifiedCount >= totalCount) return 100
+  const stepShare = 100 / totalCount
+  const fileFrac =
+    runtimeProgress?.total && runtimeProgress.total > 0
+      ? Math.min(1, runtimeProgress.bytes / runtimeProgress.total)
+      : runtimeBusy
+        ? 0.25
+        : 0
+  return Math.max(4, Math.min(99, Math.round((verifiedCount + fileFrac) * stepShare)))
+}
+
+function updateAutoPrepBannerLive(): void {
+  const fill = el('auto-prep-fill')
+  const msg = el('auto-prep-msg')
+  const tag = el('auto-prep-tag')
+  const totalCount = packages.length || 9
+  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const pct = autoPrepPct()
+  if (fill) fill.style.width = `${pct}%`
+  if (msg) {
+    msg.textContent = runtimeProgress?.message
+      ? trExact(runtimeProgress.message)
+      : t('play.prepSub', { verified: verifiedCount, total: totalCount })
+  }
+  if (tag) tag.textContent = t('play.prepProgress', { pct, verified: verifiedCount, total: totalCount })
+}
+
 function renderAutoPrepBanner(): string {
   if (!config.paths.larpExe) return ''
   const totalCount = packages.length || 9
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  if (runtimeBusy) {
+  if (runtimeBusy || (!runtimesChecked && ready)) {
+    const pct = autoPrepPct()
+    const msg = runtimeProgress?.message
+      ? trExact(runtimeProgress.message)
+      : t('play.prepSub', { verified: verifiedCount, total: totalCount })
     return `
       <section class="auto-prep-banner" id="auto-prep-banner" aria-live="polite">
         <div class="auto-prep-head">
@@ -1335,15 +1491,15 @@ function renderAutoPrepBanner(): string {
             <span class="dot live"></span>
             <strong>${esc(t('play.prepTitle'))}</strong>
           </div>
-          <span class="runtime-tag">${esc(`${verifiedCount}/${totalCount}`)}</span>
+          <span class="runtime-tag" id="auto-prep-tag">${esc(t('play.prepProgress', { pct, verified: verifiedCount, total: totalCount }))}</span>
         </div>
-        <p class="setting-desc">${esc(runtimeProgress?.message || t('play.prepSub', { verified: verifiedCount, total: totalCount }))}</p>
-        <div class="progress-track indeterminate" role="progressbar">
-          <div class="progress-fill"></div>
+        <p class="setting-desc" id="auto-prep-msg">${esc(msg)}</p>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+          <div class="progress-fill" id="auto-prep-fill" style="width:${pct}%"></div>
         </div>
       </section>`
   }
-  if (autoRuntimeError && runtimesChecked && verifiedCount < totalCount) {
+  if (runtimesChecked && verifiedCount < totalCount) {
     return `
       <section class="auto-prep-banner" id="auto-prep-banner" aria-live="polite">
         <div class="auto-prep-head">
@@ -1355,10 +1511,31 @@ function renderAutoPrepBanner(): string {
             ${icons.refresh}<span>${esc(t('actions.retry'))}</span>
           </button>
         </div>
-        <p class="setting-desc">${esc(t('play.prepNeedInternetSub', { count: totalCount - verifiedCount }))}</p>
+        <p class="setting-desc">${esc(autoRuntimeError ? autoRuntimeError : t('play.prepNeedInternetSub', { count: totalCount - verifiedCount }))}</p>
       </section>`
   }
   return ''
+}
+
+function renderGameUpdateBanner(): string {
+  if (!gameUpdateInfo?.updateAvailable || gameUpdateDismissed) return ''
+  const btnLabel = gameUpdateInfo.setupExeFound ? t('play.gameUpdateBtn') : t('play.gameUpdateGuideBtn')
+  return `
+    <section class="game-update-banner" id="game-update-banner" aria-live="polite">
+      <div class="home-fix-row">
+        <div class="tune-title-wrap">
+          <span class="dot live"></span>
+          <div>
+            <strong>${esc(t('play.gameUpdateTitle', { version: gameUpdateInfo.latestVersion }))}</strong>
+            <p class="setting-desc">${esc(t('play.gameUpdateDesc'))}</p>
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn sm ghost" data-action="dismiss-game-update">${esc(t('actions.later'))}</button>
+          <button type="button" class="btn sm primary" data-action="update-game-files">${esc(btnLabel)}</button>
+        </div>
+      </div>
+    </section>`
 }
 
 function friendlyHomeCheck(check: SetupCheck): { title: string; desc: string; fixLabel: string; action: 'fix' | 'link' | 'none' } | null {
@@ -1524,14 +1701,17 @@ function renderSmartTuneCard(): string {
 function renderHeroPlayCard(): string {
   const isRunning = !!process?.active
   const activePlay = isRunning && process?.kind === 'play'
+  const runtimesReady = areRuntimesReady()
   const btnLabel = isRunning
     ? stopping
       ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
       : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
     : starting
       ? t('actions.starting')
-      : t('actions.play')
-  const btnDisabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+      : runtimeBusy || (!runtimesChecked && !!config.paths.larpExe)
+        ? t('play.prepLockedBtn')
+        : t('actions.play')
+  const btnDisabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
 
   return `
     <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
@@ -1572,6 +1752,7 @@ function renderPlay(): string {
   return `
     <div class="play-stack">
       ${renderAutoPrepBanner()}
+      ${renderGameUpdateBanner()}
       ${renderHeroPlayCard()}
       ${renderHomePcFixAlert()}
       ${renderSmartTuneCard()}
@@ -3287,12 +3468,12 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   if (kind === 'play') {
+    fadeStopHypeAudio(350)
     const missingAny = !runtimesChecked || packages.some(p => p.status !== 'Verified')
     if (missingAny) {
       setNotice(t('play.prepStartingNow'))
       const ok = await ensureAllRuntimesInstalled({ silent: true })
-      const coreMissing = packages.some(p => (p.id === 'agility' || p.id === 'sdl') && p.status === 'Missing')
-      if (!ok && coreMissing) {
+      if (!ok) {
         setNotice(t('play.prepNeedInternet'), true)
         return
       }
@@ -3347,8 +3528,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       runtimeLoading = false
       if (tab === 'Runtimes') renderPane()
       else if (tab === 'Play') {
-        updateQuickGraphics()
-        updateFactsBar()
+        renderPane()
       } else if (tab === 'Settings' && settingsTab === 'upscaling') {
         drawSettingsTabContent()
         updateChrome()
@@ -3867,6 +4047,24 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       autoRuntimeError = ''
       await ensureAllRuntimesInstalled()
       break
+    case 'toggle-audio':
+      await toggleAudioMuted()
+      break
+    case 'update-game-files': {
+      try {
+        const launched = await invoke<boolean>('launch_setup_updater', { gameDir: config.paths.gameDir })
+        if (!launched) {
+          await invoke<void>('open_link', { name: 'dukkan-support' })
+        }
+      } catch (err) {
+        setNotice(err, true)
+      }
+      break
+    }
+    case 'dismiss-game-update':
+      gameUpdateDismissed = true
+      if (tab === 'Play') renderPane()
+      break
     case 'toggle-simple-mode':
       config.simpleMode = !config.simpleMode
       if (config.simpleMode && !['Play', 'Settings'].includes(tab)) {
@@ -3899,10 +4097,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'win-min':
       await getCurrentWindow().minimize()
-      break
-    case 'win-max':
-      await getCurrentWindow().toggleMaximize()
-      await syncWindowMaxState()
       break
     case 'win-close':
       await getCurrentWindow().close()
@@ -4062,11 +4256,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 const AUTO_UPDATE_KEY = 'dukkanPort.autoUpdate'
-const LEGACY_AUTO_UPDATE_KEY = 'whiskey.autoUpdate'
 
 function autoUpdateEnabled(): boolean {
   try {
-    return (localStorage.getItem(AUTO_UPDATE_KEY) ?? localStorage.getItem(LEGACY_AUTO_UPDATE_KEY)) === '1'
+    return localStorage.getItem(AUTO_UPDATE_KEY) === '1'
   } catch {
     return false
   }
@@ -4567,7 +4760,6 @@ function wireEvents(): void {
  * ============================================================================ */
 
 const UI_SCALE_KEY = 'dukkanPort.uiScale'
-const LEGACY_UI_SCALE_KEY = 'whiskey.uiScale'
 const UI_SCALE_CHOICES: [string, string][] = [
   ['auto', 'Auto'],
   ['0.9', '90%'],
@@ -4579,7 +4771,7 @@ let appliedZoom = 0
 
 function readUiScale(): string {
   try {
-    const value = localStorage.getItem(UI_SCALE_KEY) ?? localStorage.getItem(LEGACY_UI_SCALE_KEY)
+    const value = localStorage.getItem(UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
   } catch {
     return 'auto'
@@ -4598,8 +4790,8 @@ async function autoUiZoom(): Promise<number> {
   try {
     const win = getCurrentWindow()
     const [size, factor] = await Promise.all([win.innerSize(), win.scaleFactor()])
-    const fit = Math.min(size.width / factor / 1040, size.height / factor / 700)
-    return Math.min(1.5, Math.max(0.85, Math.round(fit * 20) / 20))
+    const fit = Math.min(size.width / factor / 1020, size.height / factor / 660)
+    return Math.min(1.3, Math.max(0.85, Math.round(fit * 20) / 20))
   } catch {
     return 1
   }
@@ -4658,10 +4850,14 @@ function mountShell(): void {
           <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
           <span>${esc(t('brand.websitePill'))}</span>
         </button>
-        <div class="win-controls" aria-label="${esc(t('window.controlsLabel'))}">
-          <button type="button" class="win-btn" data-action="win-min" title="${esc(t('window.minimize'))}" aria-label="${esc(t('window.minimize'))}">${icons.winMin}</button>
-          <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="${esc(t('window.maximize'))}" aria-label="${esc(t('window.maximize'))}">${icons.winMax}</button>
-          <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('window.close'))}" aria-label="${esc(t('window.close'))}">${icons.winClose}</button>
+        <div class="titlebar-right">
+          <button type="button" class="titlebar-audio${audioMuted ? ' is-muted' : ''}" id="titlebar-audio-btn" data-action="toggle-audio" title="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-label="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-pressed="${audioMuted}">
+            ${audioMuted ? icons.volumeOff : icons.volumeOn}
+          </button>
+          <div class="win-controls" aria-label="${esc(t('window.controlsLabel'))}">
+            <button type="button" class="win-btn" data-action="win-min" title="${esc(t('window.minimize'))}" aria-label="${esc(t('window.minimize'))}">${icons.winMin}</button>
+            <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('window.close'))}" aria-label="${esc(t('window.close'))}">${icons.winClose}</button>
+          </div>
         </div>
       </div>
 
@@ -4802,6 +4998,7 @@ async function main(): Promise<void> {
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload
       updateTopbarLiveChip()
+      if (tab === 'Play') updateAutoPrepBannerLive()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
@@ -4811,14 +5008,12 @@ async function main(): Promise<void> {
   ])
 
   applyThemeToDocument(config.theme)
+  audioMuted = Boolean(boot.audioMuted)
   wireEvents()
   renderPane()
-  void syncWindowMaxState()
+  updateAudioButtonUi()
+  startHypeAudioOnce()
   void applyUiScale()
-  window.addEventListener('resize', () => {
-    void syncWindowMaxState()
-    void applyUiScale()
-  })
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
@@ -4839,6 +5034,14 @@ async function main(): Promise<void> {
   drawUpdateUi()
   window.setTimeout(() => {
     if (boot.updatesEnabled) void checkForUpdates(false)
+    if (config.paths.gameDir) {
+      void invoke<GameUpdateStatus>('check_game_update', { gameDir: config.paths.gameDir })
+        .then(status => {
+          gameUpdateInfo = status
+          if (status.updateAvailable && tab === 'Play') renderPane()
+        })
+        .catch(() => {})
+    }
   }, 1200)
 
   try {

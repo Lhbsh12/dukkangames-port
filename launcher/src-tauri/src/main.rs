@@ -46,6 +46,7 @@ struct Bootstrap {
     app_version: String,
     updates_enabled: bool,
     language: Option<String>,
+    audio_muted: bool,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -61,20 +62,31 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    let beside_game = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().and_then(Path::parent).map(|p| p.join("Game Files")));
     let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
-    if !dukkan_game_dir.as_os_str().is_empty() && dukkan_game_dir.join(config::GAME_EXE).is_file() {
+    let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
+        && dukkan_game_dir.join(config::GAME_EXE).is_file()
+    {
+        Some(dukkan_game_dir)
+    } else {
+        beside_game.filter(|d| d.join(config::GAME_EXE).is_file())
+    };
+    if let Some(found_game_dir) = fallback_game_dir {
         let current_valid = !config.paths.game_dir.as_os_str().is_empty()
             && config.paths.game_dir.join(config::GAME_EXE).is_file();
         if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
-            config.paths.game_dir = dukkan_game_dir.clone();
-            let game_data = dukkan_game_dir.join("data");
+            config.paths.game_dir = found_game_dir.clone();
+            let _ = dukkan_config::sync_game_path_default(&found_game_dir);
+            let game_data = found_game_dir.join("data");
             if (config.paths.data_dir.as_os_str().is_empty()
                 || config.paths.data_dir == state.base.join("data"))
                 && game_data.is_dir()
             {
                 config.paths.data_dir = game_data;
             }
-            let game_bindings = dukkan_game_dir.join("bindings.ini");
+            let game_bindings = found_game_dir.join("bindings.ini");
             if config.paths.bindings.as_os_str().is_empty() && game_bindings.is_file() {
                 config.paths.bindings = game_bindings;
             }
@@ -84,6 +96,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         updates_enabled: !updater::REPO.is_empty(),
         language: saved_language,
+        audio_muted: dukkan_cfg.audio_muted,
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
@@ -96,6 +109,17 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 fn set_language(state: State<'_, Launcher>, language: String) -> Reply<String> {
     let _lock = lock_unpoisoned(&state.settings_io);
     reply(dukkan_config::update_language_default(&language))
+}
+
+#[tauri::command]
+fn get_audio_muted() -> bool {
+    dukkan_config::saved_audio_muted_default()
+}
+
+#[tauri::command]
+fn set_audio_muted(state: State<'_, Launcher>, muted: bool) -> Reply<bool> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(dukkan_config::update_audio_muted_default(muted))
 }
 
 #[tauri::command]
@@ -287,6 +311,26 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+async fn check_game_update(game_dir: PathBuf) -> Reply<updater::GameUpdateStatus> {
+    async_runtime::spawn_blocking(move || reply(updater::check_game_update(&game_dir)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn launch_setup_updater(game_dir: PathBuf) -> Reply<bool> {
+    reply((|| {
+        let Some(setup_exe) = updater::find_setup_executable(&game_dir) else {
+            return Ok(false);
+        };
+        process::command(&setup_exe)
+            .spawn()
+            .with_context(|| format!("Launching {}", setup_exe.display()))?;
+        Ok(true)
+    })())
+}
+
 /// External setup links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-home", "https://dukkangames.com/"),
@@ -296,8 +340,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder `whiskey.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when whiskey.exe is not chosen yet.
+/// The folder `DukkanGamesEngine.exe` runs from (its runtimes, the MFG ini), or the
+/// launcher's own folder when DukkanGamesEngine.exe is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
@@ -395,9 +439,9 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 /// The build's identity (`build.rs`), kept in the executable as
-/// `WHISKEY-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+/// `DUKKAN-PORT-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
-static BUILD_ID: &str = concat!("WHISKEY-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD_ID"), ";");
 
 fn main() {
     std::hint::black_box(BUILD_ID);
@@ -412,10 +456,15 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             updater::cleanup_old_launcher();
-            let portable = std::env::current_exe()
+            let beside = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| dir.join("launcher-config.json").is_file());
+                .and_then(|exe| exe.parent().map(Path::to_owned));
+            let portable = beside.filter(|dir| {
+                dir.join("launcher-config.json").is_file()
+                    || dir
+                        .parent()
+                        .is_some_and(|p| p.join("Game Files").join(config::GAME_EXE).is_file())
+            });
             let base = if let Some(dir) = portable {
                 dir
             } else {
@@ -443,6 +492,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             set_language,
+            get_audio_muted,
+            set_audio_muted,
             hardware_info,
             recommend_hardware_profile,
             check_path,
@@ -459,6 +510,8 @@ fn main() {
             import_runtime,
             check_update,
             install_update,
+            check_game_update,
+            launch_setup_updater,
             open_logs,
             open_link,
             open_runtime_folder,

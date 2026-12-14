@@ -121,7 +121,7 @@ impl Graph {
                 pGlobalRootSignature: std::mem::transmute_copy(root),
             };
             let graph = D3D12_WORK_GRAPH_DESC {
-                ProgramName: w!("Whiskey"),
+                ProgramName: w!("DukkanEngine"),
                 Flags: D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES,
                 ..Default::default()
             };
@@ -161,7 +161,7 @@ impl Graph {
                 Name: if rect {
                     w!("Classify")
                 } else {
-                    w!("WhiskeyMain")
+                    w!("DukkanMain")
                 },
                 ArrayIndex: 0,
             };

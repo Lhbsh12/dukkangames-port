@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (whiskey.exe and whiskey-launcher.exe).
+Builds and packages the portable Windows x64 release (DukkanGamesEngine.exe and DukkanGamesPort.exe).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
 the script checks that both executables carry that ID, so an executable left over from an
-earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
-whiskey.exe that way). It also refuses a checkout with uncommitted changes and versions that
+earlier build or another target folder can never be packaged.
+It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
@@ -17,7 +17,7 @@ of this script.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (test builds only).
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir F:\DevCaches\whiskey-fat
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\dukkan-port-fat
 #>
 [CmdletBinding()]
 param(
@@ -60,10 +60,10 @@ function Find-Dxc {
     throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
 }
 
-# The build IDs (`WHISKEY-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
+# The build IDs (`DUKKAN-PORT-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
-    @([regex]::Matches($text, 'WHISKEY-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
+    @([regex]::Matches($text, 'DUKKAN-PORT-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
         Select-Object -Unique)
 }
 
@@ -132,8 +132,8 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\whiskey.exe"
-$launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
+$exe = Join-Path $TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
+$launcherExe = Join-Path $launcherTargetDir 'release\DukkanGamesPort.exe'
 
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
@@ -178,7 +178,7 @@ if ($SkipBuild) {
     $stripHome = "--remap-path-prefix=$HOME=build"
     $appFlags = @('-C','target-cpu=x86-64-v3',$stripHome) -join [char]31
 
-    # whiskey.exe: fat LTO and one codegen unit, as the published builds are.
+    # DukkanGamesEngine.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = $null
@@ -187,11 +187,11 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-        WHISKEY_BUILD_ID = $buildId
+        DUKKAN_PORT_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
     # Only use this fork's origin. A local checkout without a feed stays offline.
-    $updateRepo = $env:WHISKEY_UPDATE_REPO
+    $updateRepo = $env:DUKKAN_PORT_UPDATE_REPO
     if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
     if (-not $updateRepo -and ((& git -C $repo remote) -contains 'origin')) {
         $origin = & git -C $repo remote get-url origin
@@ -202,7 +202,7 @@ if ($SkipBuild) {
     if (-not $updateRepo) { $updateRepo = "Lhbsh12/dukkangames-port" }
     Write-Host "DukkanGames Port release feed is $updateRepo"
 
-    # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
+    # DukkanGamesPort.exe: the web UI, then the Tauri program that embeds it.
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -210,13 +210,13 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = $stripHome
         CARGO_PROFILE_RELEASE_DEBUG = '0'
         CARGO_TARGET_DIR = $launcherTargetDir
-        WHISKEY_UPDATE_REPO = $updateRepo
-        WHISKEY_BUILD_ID = $buildId
+        DUKKAN_PORT_UPDATE_REPO = $updateRepo
+        DUKKAN_PORT_BUILD_ID = $buildId
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'whiskey.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'whiskey-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'DukkanGamesEngine.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+Assert-BuildId 'DukkanGamesPort.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -268,7 +268,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('whiskey.exe', 'whiskey-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -325,8 +325,8 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'whiskey.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'whiskey-launcher.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'DukkanGamesEngine.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'DukkanGamesPort.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -339,7 +339,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('whiskey.exe', 'whiskey-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -358,7 +358,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('whiskey.exe', 'whiskey-launcher.exe')) {
+        foreach ($name in @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
