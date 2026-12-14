@@ -428,56 +428,68 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn is_crockford_char(c: char) -> bool {
-    matches!(c, '0'..='9' | 'A'..='H' | 'J'..='K' | 'M'..='N' | 'P'..='T' | 'V'..='Z')
+const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+fn map_digit_char(c: char) -> char {
+    match c {
+        '\u{0660}'..='\u{0669}' => char::from_u32(('0' as u32) + (c as u32 - 0x0660)).unwrap_or(c),
+        '\u{06F0}'..='\u{06F9}' => char::from_u32(('0' as u32) + (c as u32 - 0x06F0)).unwrap_or(c),
+        _ => c,
+    }
 }
 
-fn normalize_unicode_code_chars(raw: &str) -> String {
-    raw.chars()
-        .filter_map(|c| match c {
-            '٠'..='٩' => char::from_digit((c as u32) - ('٠' as u32), 10),
-            '۰'..='۹' => char::from_digit((c as u32) - ('۰' as u32), 10),
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => Some('-'),
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' => None,
-            _ => Some(c),
-        })
-        .collect()
+fn is_ignorable_code_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '-' | '\u{2010}'..='\u{2015}'
+                | '\u{2212}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Normalize freeform input (whitespace, dashes, lowercase, Arabic digits) into `DKN-XXXX-XXXX-XXXX`.
 pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
-    let cleaned = normalize_unicode_code_chars(raw).to_ascii_uppercase();
+    let cleaned: String = raw
+        .chars()
+        .map(map_digit_char)
+        .filter(|c| !is_ignorable_code_char(*c))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
     for (idx, _) in cleaned.match_indices("DKN") {
-        let alnum: Vec<char> = cleaned[idx..]
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(15)
-            .collect();
-        if alnum.len() == 15
-            && alnum[0] == 'D'
-            && alnum[1] == 'K'
-            && alnum[2] == 'N'
-            && alnum[3..].iter().all(|c| is_crockford_char(*c))
-        {
-            let g1: String = alnum[3..7].iter().collect();
-            let g2: String = alnum[7..11].iter().collect();
-            let g3: String = alnum[11..15].iter().collect();
-            if g1 == "XXXX" && g2 == "XXXX" && g3 == "XXXX" {
-                continue;
-            }
-            let normalized = format!("DKN-{g1}-{g2}-{g3}");
-            let prefix = format!("DKN-{g1}");
-            return Some((normalized, prefix));
+        let chars: Vec<char> = cleaned[idx..].chars().take(15).collect();
+        if chars.len() < 15 {
+            continue;
         }
+        let body = &chars[3..15];
+        if !body.iter().all(|c| c.is_ascii() && CODE_ALPHABET.contains(*c)) {
+            continue;
+        }
+        let b1: String = body[0..4].iter().collect();
+        let b2: String = body[4..8].iter().collect();
+        let b3: String = body[8..12].iter().collect();
+        if b1 == "XXXX" && b2 == "XXXX" && b3 == "XXXX" {
+            continue;
+        }
+        let normalized = format!("DKN-{b1}-{b2}-{b3}");
+        let prefix = format!("DKN-{b1}");
+        return Some((normalized, prefix));
     }
     None
 }
 
 pub fn contains_ambiguous_chars(raw: &str) -> bool {
-    let cleaned = normalize_unicode_code_chars(raw).to_ascii_uppercase();
-    let stripped: String = cleaned.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let tail = stripped.strip_prefix("DKN").unwrap_or(&stripped);
-    tail.chars().any(|c| matches!(c, 'O' | 'I' | 'L'))
+    let cleaned: String = raw
+        .chars()
+        .map(map_digit_char)
+        .filter(|c| !is_ignorable_code_char(*c))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let body = cleaned.strip_prefix("DKN").unwrap_or(&cleaned);
+    body.chars().any(|c| matches!(c, '0' | 'O' | '1' | 'I' | 'L'))
 }
 
 pub fn build_whatsapp_support_url(code_prefix: &str) -> String {
@@ -551,8 +563,8 @@ pub fn activate_code_with_api(
                 retry: false,
                 code_prefix: None,
                 whatsapp_url: None,
-                message_en: "Activation codes never use letters O, I, or L. Use digits 0/1 or re-paste directly from your order page.".to_owned(),
-                message_ar: "أكواد التفعيل لا تستخدم الحروف O أو I أو L أبداً. تأكد من الأرقام أو انسخ الكود مباشرة من صفحة طلبك.".to_owned(),
+                message_en: "Activation codes only use letters (no O, I, L) and digits 2-9 (no 0 or 1). Re-paste directly from your order page.".to_owned(),
+                message_ar: "أكواد التفعيل لا تستخدم الحروف O أو I أو L ولا الأرقام 0 أو 1 أبداً. انسخ الكود مباشرة من صفحة طلبك.".to_owned(),
                 activation: current,
             };
         }
@@ -930,6 +942,11 @@ mod tests {
         assert_eq!(
             normalize_activation_code(" dkn abcd 2345 efgh "),
             Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
+        );
+        // Canonical Dukkan alphabet includes 'U' (e.g. DKN-SCUK-WAZD-ARDJ) and excludes 0/O/1/I/L
+        assert_eq!(
+            normalize_activation_code("DKN-SCUK-WAZD-ARDJ"),
+            Some(("DKN-SCUK-WAZD-ARDJ".to_owned(), "DKN-SCUK".to_owned()))
         );
         assert_eq!(
             normalize_activation_code("كود التفعيل:\u{200F} DKN–ABCD—٢٣٤٥−EFGH\u{200E}"),

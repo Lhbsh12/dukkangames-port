@@ -1,5 +1,9 @@
 # DukkanGames Port changelog
 
+## 0.6.2
+
+- Fixed local `DKN-XXXX-XXXX-XXXX` code normalization in `receipt_gate.rs` to match Dukkan's exact backend alphabet (`ABCDEFGHJKMNPQRSTUVWXYZ23456789`), restoring full acceptance of codes containing `U` (e.g. `DKN-SCUK-WAZD-ARDJ`) while still catching ambiguous `0/1/O/I/L` characters cleanly.
+
 ## 0.6.1
 
 - Added **Direct In-Port 1-PC Code Activation (`DKN-XXXX-XXXX-XXXX`)** directly inside the Home activation dock and **Settings -> Game & Paths**, with clipboard **Paste**, **Enter** submission, Arabic/Unicode digit normalization, instant online verification against `dukkangames.com/api/launcher/activate`, atomic Ed25519 receipt creation (`%LOCALAPPDATA%\DukkanGames\Port\activation-receipt.json`), and pre-filled WhatsApp binding-reset links (`409` / `403`).
