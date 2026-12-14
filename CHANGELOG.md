@@ -1,5 +1,9 @@
 # DukkanGames Port changelog
 
+## 0.3.1
+
+- Streamlined Simple Mode Play card (removed technical "Prepare Shaders" button from the primary hero in Simple Mode; still available in Advanced Mode) and enabled unconditional WebView2 startup audio playback for the opening hype track.
+
 ## 0.3.0
 
 - Complete binary & workspace rebrand to **`DukkanGamesPort.exe`** and **`DukkanGamesEngine.exe`** with clean Vice City key-art theme, fixed borderless studio window, and synced start hype clip + mute control.

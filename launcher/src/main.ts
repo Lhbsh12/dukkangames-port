@@ -942,7 +942,7 @@ function updateChrome(): void {
   drawUpdateUi()
 
   const footShaders = document.querySelector<HTMLButtonElement>('.actionbar [data-process="shaders"]')
-  if (footShaders) footShaders.hidden = tab === 'Play' && ready
+  if (footShaders) footShaders.hidden = config.simpleMode || (tab === 'Play' && ready)
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process
@@ -1733,9 +1733,9 @@ function renderHeroPlayCard(): string {
         <button type="button" class="btn primary btn-launch btn-hero-play${isRunning ? ' is-running' : ''}" id="hero-launch" data-action="hero-play"${btnDisabled ? ' disabled' : ''}>
           ${isRunning ? icons.stop : icons.play}<span>${esc(btnLabel)}</span>
         </button>
-        <button type="button" class="btn" id="hero-shaders-btn" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
+        ${config.simpleMode ? '' : `<button type="button" class="btn" id="hero-shaders-btn" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
           ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
-        </button>
+        </button>`}
       </div>
     </section>`
 }

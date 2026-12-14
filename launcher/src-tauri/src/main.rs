@@ -479,9 +479,14 @@ fn main() {
                 runner: process::Runner::default(),
             });
             let window = &app.config().app.windows[0];
-            tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build()?;
+            #[allow(unused_mut)]
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
+                .data_directory(webview_data);
+            #[cfg(windows)]
+            {
+                builder = builder.additional_browser_args("--autoplay-policy=no-user-gesture-required");
+            }
+            builder.build()?;
             Ok(())
         })
         .on_window_event(|window, event| {
