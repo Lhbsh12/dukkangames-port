@@ -179,7 +179,7 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
         .parent()
-        .context("The Dukkan Port engine needs a parent directory")?
+        .context("The DukkanGames Port engine needs a parent directory")?
         .to_owned())
 }
 
@@ -314,7 +314,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "Dukkan Port engine executable is set to the launcher itself. Select whiskey.exe in Settings -> Game & Paths."
+        "DukkanGames Port engine executable is set to the launcher itself. Select whiskey.exe in Settings -> Game & Paths."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
@@ -348,7 +348,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Reinstall Dukkan Port via DukkanSetup.exe or extract the full dukkan-port-win64.zip archive, or fix Shader Replacements in Settings -> Advanced.",
+                "The configured shader-replace folder does not exist: {}. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive, or fix Shader Replacements in Settings -> Advanced.",
                 paths.shader_replace.display()
             );
         }
@@ -360,7 +360,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     let Some(dir) = shader_replace else {
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to whiskey.exe ({}). Reinstall Dukkan Port via DukkanSetup.exe or extract the full dukkan-port-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to whiskey.exe ({}). Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
     };
@@ -798,7 +798,7 @@ impl Runner {
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
         let mut active = self.lock_active();
         ensure!(!active.cancelled, "Operation canceled");
-        let mut child = command.spawn().context("Starting the Dukkan Port engine")?;
+        let mut child = command.spawn().context("Starting the DukkanGames Port engine")?;
         let stdout = child.stdout.take().context("Missing engine stdout pipe")?;
         let stderr = child.stderr.take().context("Missing engine stderr pipe")?;
         active.child = Some(child);
@@ -951,7 +951,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal Dukkan Port error{code}: {at}. Update Dukkan Port to the latest version; if it still happens, contact Dukkan Support with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal DukkanGames Port error{code}: {at}. Update DukkanGames Port to the latest version; if it still happens, contact Dukkan Support with your logs (Console → Open Logs Folder).",
         kind.label()
     )
 }
@@ -1084,7 +1084,7 @@ mod tests {
             Some(101),
             "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
         );
-        assert!(text.contains("internal Dukkan Port error (0x00000065)"));
+        assert!(text.contains("internal DukkanGames Port error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
     }

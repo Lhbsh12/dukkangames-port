@@ -1,18 +1,18 @@
-# Dukkan Port (دكّان بورت)
+# DukkanGames Port (دكّان الألعاب بورت)
 
 **Windows x64 · Bilingual Arabic (RTL) & English (LTR) · NVIDIA RTX · Direct3D 12**  
 Maintained by [Dukkan Games](https://dukkangames.com) · Upstream Whiskey by [@frizzynero on X](https://x.com/frizzynero)  
 Credit goes to Skuza and Vodka for the foundation.
 
-Dukkan Port is Dukkan Games' bilingual Arabic/English fork of the GPL-3.0 Xbox Series compatibility layer (upstream `nerofrizzy/Whiskey` v0.1.1 on the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0)).
+DukkanGames Port is Dukkan Games' bilingual Arabic/English fork of the GPL-3.0 Xbox Series compatibility layer (upstream `nerofrizzy/Whiskey` v0.1.1 on the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0)).
 
 **Bring your own legally obtained game files.** This independent open-source project includes no game installation, saves, shader cache, or proprietary runtime downloads. It has no affiliation with the publisher or platform holder.
 
-**[Easy Setup Guide & Installer (DukkanSetup.exe)](https://dukkangames.com/launcher-guide)** · **[Download Dukkan Port x64](https://github.com/Lhbsh12/dukkan-port/releases/latest/download/dukkan-port-win64.zip)** · [Releases](https://github.com/Lhbsh12/dukkan-port/releases)
+**[Easy Setup Guide & Launcher (DukkanGamesLauncher.exe)](https://dukkangames.com/launcher-guide)** · **[Download DukkanGames Port x64](https://github.com/Lhbsh12/dukkangames-port/releases/latest/download/dukkangames-port-win64.zip)** · [Releases](https://github.com/Lhbsh12/dukkangames-port/releases)
 
 ## Visual hotfix
 
-Version 0.1.1 fixes the flickering black squares on sunlit surfaces. In **PC Setup**, the optional [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) link opens the third-party release page. The add-on requires a separate installation and has not been verified with Dukkan Port.
+Version 0.1.1 fixes the flickering black squares on sunlit surfaces. In **PC Setup**, the optional [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) link opens the third-party release page. The add-on requires a separate installation and has not been verified with DukkanGames Port.
 
 ## Graphics and performance from v0.1.0
 
@@ -33,11 +33,11 @@ These measurements are from the earlier v0.1.0 renderer with a warm cache. Hardw
 
 ## Start playing
 
-Most customers should install via the bilingual [DukkanSetup.exe guide](https://dukkangames.com/launcher-guide). For manual portable installation:
+Most customers should install via the bilingual [DukkanGamesLauncher.exe guide](https://dukkangames.com/launcher-guide). For manual portable installation:
 
-1. Download **dukkan-port-win64.zip**, **SHA256SUMS.txt**, and **SHA256SUMS.txt.sig** from the same release. Compare the ZIP's SHA-256 with the matching entry before extraction.
+1. Download **dukkangames-port-win64.zip**, **SHA256SUMS.txt**, and **SHA256SUMS.txt.sig** from the same release. Compare the ZIP's SHA-256 with the matching entry before extraction.
 2. Extract everything into a writable folder outside your game installation. Keep both executables (`whiskey.exe` and `whiskey-launcher.exe`), the shader folder, and the support files together.
-3. Open **whiskey-launcher.exe** (or your **Dukkan Port** Desktop shortcut). Select your game folder in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
+3. Open **whiskey-launcher.exe** (or your **DukkanGames Port** Desktop shortcut). Select your game folder in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
 4. Install Direct3D 12 Agility and SDL3 through the runtime manager. Leave free space for the shader and pipeline caches. Initial preparation can take several minutes. If the cache drive fills up, exit and free space before trying again.
 5. Choose a console preset and resolution, then select **Play**. Use **F9** for performance and **F10** for the in-game menu.
 
@@ -50,17 +50,17 @@ Use Windows 10 or 11 x64, a CPU with x86-64-v3 support, Microsoft Edge WebView2 
 
 ## Updates
 
-Dukkan Port checks [Dukkan Port GitHub Releases](https://github.com/Lhbsh12/dukkan-port/releases) at startup. Choose **Update & Restart** when prompted or enable **Automatic updates** under **Settings → Game & Paths** to install while idle. The launcher verifies the pinned Ed25519 signature (`SHA256SUMS.txt.sig`) on the versioned manifest and the SHA-256 of the downloaded ZIP. Keep both executables together.
+DukkanGames Port checks [DukkanGames Port GitHub Releases](https://github.com/Lhbsh12/dukkangames-port/releases) at startup. Choose **Update & Restart** when prompted or enable **Automatic updates** under **Settings → Game & Paths** to install while idle. The launcher verifies the pinned Ed25519 signature (`SHA256SUMS.txt.sig`) on the versioned manifest and the SHA-256 of the downloaded ZIP. Keep both executables together.
 
 If reporting a problem, include the scene, camera movement, GPU, driver, settings and whether the shader cache was warm. Remove local paths and personal information from logs.
 
 ## Downloads and development
 
-- **dukkan-port-win64.zip** contains the launcher, engine and replacement shaders.
-- **dukkan-port-source.zip** contains the corresponding buildable source and dependency locks (GPL-3.0).
+- **dukkangames-port-win64.zip** contains the launcher, engine and replacement shaders.
+- **dukkangames-port-source.zip** contains the corresponding buildable source and dependency locks (GPL-3.0).
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\dukkan-port-win64.zip
+Get-FileHash -Algorithm SHA256 .\dukkangames-port-win64.zip
 ```
 
 ## Build from source

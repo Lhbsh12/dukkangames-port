@@ -19,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Dukkan Port Engine',
+    label: 'DukkanGames Port Engine',
     shortLabel: 'Engine',
     ext: 'exe',
-    help: 'Path to Dukkan Port Engine executable',
+    help: 'Path to DukkanGames Port Engine executable',
   },
   {
     key: 'dataDir',

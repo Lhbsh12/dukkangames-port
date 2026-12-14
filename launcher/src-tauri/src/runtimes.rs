@@ -565,7 +565,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent(format!("Dukkan-Port-Launcher/{}", crate::updater::CURRENT_VERSION))
+        .user_agent(format!("DukkanGames-Port-Launcher/{}", crate::updater::CURRENT_VERSION))
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;

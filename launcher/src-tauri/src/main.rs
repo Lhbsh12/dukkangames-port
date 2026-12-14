@@ -208,7 +208,7 @@ fn runtime_operation(
         .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
     ensure!(
         !state.runner.busy(),
-        "Stop the current Dukkan Port operation before installing runtimes"
+        "Stop the current DukkanGames Port operation before installing runtimes"
     );
     let root = process::runtime_dir(exe)?;
     action(&root)?;
@@ -272,7 +272,7 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop Dukkan Port before installing an update"
+                "Stop DukkanGames Port before installing an update"
             );
             updater::install_and_restart(&app, &larp_exe)
         })())
@@ -338,7 +338,7 @@ fn open_runtime_folder(state: State<'_, Launcher>, larp_exe: PathBuf, folder: Pa
         let canon_root = fs::canonicalize(&root).context("Resolving runtime root folder")?;
         let canon_folder = fs::canonicalize(&folder).with_context(|| format!("Opening {}", folder.display()))?;
         ensure!(canon_folder.is_dir(), "Runtime folder does not exist");
-        ensure!(canon_folder.starts_with(&canon_root), "Folder is outside the Dukkan Port runtime directory");
+        ensure!(canon_folder.starts_with(&canon_root), "Folder is outside the DukkanGames Port runtime directory");
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .context("The Windows folder could not be located")?
@@ -461,5 +461,5 @@ fn main() {
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("Dukkan Port failed to start");
+        .expect("DukkanGames Port failed to start");
 }

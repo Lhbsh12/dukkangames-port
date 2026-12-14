@@ -363,10 +363,10 @@ fn check_gpu(facts: &Facts) -> Check {
             "gpu",
             title,
             Status::Warn,
-            format!("{vram}. Dukkan Port is tuned and tested on NVIDIA GPUs; AMD cards may crash in the shader compiler. Review the Dukkan Guide or enable FSR."),
+            format!("{vram}. DukkanGames Port is tuned and tested on NVIDIA GPUs; AMD cards may crash in the shader compiler. Review the Dukkan Guide or enable FSR."),
         )
         .fix("Open Dukkan Guide", false, false),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Dukkan Port is tuned and tested on NVIDIA only.")),
+        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. DukkanGames Port is tuned and tested on NVIDIA only.")),
     }
 }
 
@@ -538,7 +538,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "Missing shader-replace folder next to whiskey.exe. Reinstall Dukkan Port via DukkanSetup.exe or extract the full dukkan-port-win64.zip archive into one folder.",
+            "Missing shader-replace folder next to whiskey.exe. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive into one folder.",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -555,7 +555,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only Dukkan Port's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only DukkanGames Port's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -570,14 +570,14 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "The shader-replace folder has no Dukkan Port shader files. Reinstall via DukkanSetup.exe or re-extract shader-replace from dukkan-port-win64.zip.",
+            "The shader-replace folder has no DukkanGames Port shader files. Reinstall via DukkanGamesLauncher.exe or re-extract shader-replace from dukkangames-port-win64.zip.",
         );
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} Dukkan Port shader files, no foreign shader packs).", audit.whiskey_files),
+        format!("Clean ({} DukkanGames Port shader files, no foreign shader packs).", audit.whiskey_files),
     )
 }
 
@@ -608,7 +608,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for Dukkan Port (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for DukkanGames Port (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -616,7 +616,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Dukkan Port reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (DukkanGames Port reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -883,14 +883,14 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copies the saves of `source` (a `data` folder) into Dukkan Port's `data_dir`,
+/// Copies the saves of `source` (a `data` folder) into DukkanGames Port's `data_dir`,
 /// after moving existing saves to `saves-backup-<time>` beside them safely via staging.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let canon_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_owned());
     let canon_dest = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned());
     anyhow::ensure!(
         canon_source != canon_dest,
-        "Choose a different folder than Dukkan Port's own data directory"
+        "Choose a different folder than DukkanGames Port's own data directory"
     );
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
@@ -921,7 +921,7 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
             let _ = fs::remove_dir_all(&staged);
             return Err(err).with_context(|| format!("Backing up {}", to.display()));
         }
-        note = format!(" Your previous Dukkan Port saves were kept in {}.", backup.display());
+        note = format!(" Your previous DukkanGames Port saves were kept in {}.", backup.display());
         backup_path = Some(backup);
     }
     if let Err(err) = fs::rename(&staged, &to) {

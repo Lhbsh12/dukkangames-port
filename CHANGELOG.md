@@ -1,5 +1,9 @@
 # Whiskey changelog
 
+## 0.2.0
+
+- Full **DukkanGames Port** (`Lhbsh12/dukkangames-port`) rebrand, updated release package (`dukkangames-port-win64.zip`), and DukkanGames Launcher (`DukkanGamesLauncher.exe`) integration.
+
 ## 0.1.1
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.

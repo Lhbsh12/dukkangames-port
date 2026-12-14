@@ -389,7 +389,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the Dukkan Port engine executable (whiskey.exe)"
+                "Select the DukkanGames Port engine executable (whiskey.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
