@@ -243,8 +243,8 @@ function frameGenerationOptions(): SegmentedOption[] {
   const fsrOnly2x = gen === 'fsr'
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
   const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+    ? t('play.fgFsrOnlyTip')
+    : t('play.fgXessOnlyTip')
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -309,28 +309,28 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const gen = settingValue('frame_generator')
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
-    if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
+    if (up === 'off') return { disabled: true, offHint: t('settings.upscalerEnabledHint') }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
+      return { disabled: true, offHint: t('settings.dlssOnlyHint') }
     }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).' }
+      return { disabled: true, offHint: t('settings.dlssSharpenerHint') }
     }
     const sharp = settingValue('upscaler_sharpening')
     if (sharp === 'off') {
-      return { disabled: true, offHint: 'Turn on Upscaler Sharpening above to choose RCAS or CAS.' }
+      return { disabled: true, offHint: t('settings.sharpeningFirstHint') }
     }
   }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
+    if (fgOff) return { disabled: true, offHint: t('settings.fgFirstHint') }
   }
   if (key === 'useMfgUnlocker') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+    if (fgOff) return { disabled: true, offHint: t('settings.mfgFgFirstHint') }
+    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('settings.mfgDlssOnlyHint') }
   }
   return { disabled: false }
 }
@@ -353,28 +353,28 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
 
   const actions: NoticeAction[] = []
   if (missingFixes.length > 0) {
-    actions.push({ label: `Apply missing fixes (${missingFixes.length})`, action: 'setup-apply-all', primary: true })
-    actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
+    actions.push({ label: t('errors.applyFixes', { count: missingFixes.length }), action: 'setup-apply-all', primary: true })
+    actions.push({ label: t('errors.openPcSetup'), action: 'notice-open-setup' })
   }
 
   if (isPagefileOom) {
     const pf = setupChecks.find(c => c.id === 'pagefile')
     if (pf?.fix) {
       return {
-        text: `Windows ran out of virtual memory / pagefile (os error 1455): ${pf.detail} Click below to set your pagefile to System Managed, then restart Windows.`,
+        text: t('errors.pagefileFixable'),
         actions: [
-          { label: 'Set Pagefile to System Managed', action: 'setup-apply-all', primary: true },
-          { label: 'Open PC Setup', action: 'notice-open-setup' },
-          { label: 'Open Logs Folder', action: 'open-logs' },
+          { label: t('errors.setPagefileBtn'), action: 'setup-apply-all', primary: true },
+          { label: t('errors.openPcSetup'), action: 'notice-open-setup' },
+          { label: t('actions.openLogs'), action: 'open-logs' },
         ],
       }
     }
-    const detail = pf?.status === 'warn' ? ` ${pf.detail}` : ' Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.'
+    const extra = pf?.status === 'warn' ? ` ${trExact(pf.detail)}` : ''
     return {
-      text: `Windows ran out of virtual memory / pagefile (os error 1455): Commit limit was exhausted.${detail}`,
+      text: t('errors.pagefileExhausted', { extra }),
       actions: [
-        { label: 'Open PC Setup', action: 'notice-open-setup' },
-        { label: 'Open Logs Folder', action: 'open-logs' },
+        { label: t('errors.openPcSetup'), action: 'notice-open-setup' },
+        { label: t('actions.openLogs'), action: 'open-logs' },
       ],
     }
   }
@@ -387,47 +387,45 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
         : isVramOrOom
           ? '0xC0000409'
           : '0x887A0005'
-    const prefix = isVramOrOom
-      ? `Out of VRAM / memory (${code})`
-      : `GPU Driver Reset / Device Removed (${code})`
+    const prefix = `${isVramOrOom ? t('errors.outOfVramPrefix') : t('errors.gpuResetPrefix')} (${code})`
 
     if (missingFixes.length > 0) {
-      const names = missingFixes.map(c => c.title).join(', ')
+      const names = missingFixes.map(c => trExact(c.title)).join(', ')
       return {
-        text: `${prefix}: ${missingFixes.length} PC Setup ${missingFixes.length === 1 ? 'fix is' : 'fixes are'} not applied yet (${names}). Apply them below and try again.`,
-        actions: [...actions, { label: 'Open Logs Folder', action: 'open-logs' }],
+        text: t('errors.fixesPendingBody', { prefix, count: missingFixes.length, names }),
+        actions: [...actions, { label: t('actions.openLogs'), action: 'open-logs' }],
       }
     }
 
     // All PC Setup fixes are already applied — only suggest settings not yet lowered.
     const tips: string[] = []
     const tex = String(settingValue('texture_detail') ?? 'default').toLowerCase()
-    if (tex === 'default' || tex === 'full' || tex === '0') tips.push('lower Texture Detail (-1 or -2)')
+    if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('errors.tipLowerTex'))
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
-    if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push('try Frame Generation Off')
+    if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('errors.tipFgOff'))
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
     if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
-      tips.push('lower Upscaler Mode to Balanced or Performance')
+      tips.push(t('errors.tipUpscalerPerf'))
     }
     if (config.launch.console === 'series-x') {
-      tips.push('try Series S profile to cut VRAM usage')
+      tips.push(t('errors.tipSeriesS'))
     }
     if (warnings.length > 0) {
-      tips.push(`check ${warnings.map(w => w.title).join(', ')} in PC Setup`)
+      tips.push(t('errors.tipCheckWarn', { names: warnings.map(w => trExact(w.title)).join(', ') }))
     }
-    tips.push('close browsers and overlays (Discord, GeForce Experience, RivaTuner)')
+    tips.push(t('errors.tipCloseApps'))
 
-    const nextStep = tips.length > 0 ? `To reduce GPU memory pressure: ${tips.join('; ')}.` : ''
+    const nextStep = tips.length > 0 ? t('errors.reduceVramTips', { tips: tips.join('; ') }) : ''
     return {
-      text: `${prefix}: your PC Setup checks already pass. ${nextStep} If it keeps happening, share your logs from Open Logs Folder.`,
+      text: t('errors.checksPassTipsBody', { prefix, tips: nextStep }),
       actions: [
-        { label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true },
-        { label: 'Open Logs Folder', action: 'open-logs' },
+        { label: t('errors.openGraphics'), action: 'notice-open-graphics', primary: true },
+        { label: t('actions.openLogs'), action: 'open-logs' },
       ],
     }
   }
 
-  actions.push({ label: 'Open Logs Folder', action: 'open-logs' })
+  actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
   return { text: raw, actions }
 }
 
@@ -440,13 +438,14 @@ function renderNotice(): void {
   }
   host.hidden = false
   host.classList.toggle('error', notice.error)
+  host.setAttribute('role', notice.error ? 'alert' : 'status')
   const actionsHtml = notice.actions?.length
     ? `<div class="notice-actions">${notice.actions
         .map(a => `<button type="button" class="btn sm${a.primary ? ' primary' : ''}" data-action="${esc(a.action)}"><span>${esc(a.label)}</span></button>`)
         .join('')}</div>`
     : ''
   host.innerHTML = `<div class="notice-body"><span>${esc(notice.text)}</span>${actionsHtml}</div>
-    <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="Dismiss notice">${icons.close}</button>`
+    <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="${esc(t('actions.dismissNotice'))}">${icons.close}</button>`
 }
 
 function flashSaved(label: string): void {
@@ -483,7 +482,7 @@ function saveConfig(flashLabel?: string): Promise<void> {
   const write = configQueue.then(() => invoke<void>('save_config', { config: snapshot }))
   configQueue = write
     .then(() => {
-      if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
+      if (flashLabel) flashSaved(t('status.savedPrefix', { label: flashLabel }))
     })
     .catch(error => setNotice(error, true))
     .finally(() => {
@@ -502,7 +501,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   pendingSettingWrites = {}
 
   if (!config.paths.dataDir) {
-    setNotice('Configure Data Directory in Settings → Game & Paths to save settings.ini.', true)
+    setNotice(t('settings.missingDataDir'), true)
     return Promise.resolve()
   }
 
@@ -514,7 +513,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   settingsQueue = write
     .then(result => {
       values = result
-      if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
+      if (flashLabel) flashSaved(t('status.savedPrefix', { label: flashLabel }))
     })
     .catch(error => {
       setNotice(error, true)
@@ -541,8 +540,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     }
   }
 
-  const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
+  const readable = label ?? trExact(definitions.get(key)?.label ?? key)
+  const valLabel = nextValue === 'default' ? t('settings.auto') : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
   if (debounceMs > 0) {
@@ -775,10 +774,21 @@ function updateChrome(): void {
   updateHeroButtons()
   updateShaderDrawer()
   updateSyncPill()
+  updateSetupBadge()
   drawUpdateUi()
 
+  const footShaders = document.querySelector<HTMLButtonElement>('.actionbar [data-process="shaders"]')
+  if (footShaders) footShaders.hidden = tab === 'Play' && ready
+
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    const kind = btn.dataset.process
+    btn.disabled =
+      isBusyProcess() ||
+      runtimeBusy ||
+      updateInstalling ||
+      !config.paths.larpExe ||
+      (kind === 'shaders' && !ready) ||
+      (kind === 'profile' && !isNvidiaGpu())
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -805,13 +815,15 @@ function renderSegmentedHtml(
   current: string,
   options: SegmentedOption[],
   disabled = false,
+  ariaLabel?: string,
 ): string {
-  return `<div class="segmented" role="radiogroup" aria-label="${esc(key)}">${options
+  const groupLabel = ariaLabel ?? trExact(definitions.get(key)?.label ?? key)
+  return `<div class="segmented" role="group" aria-label="${esc(groupLabel)}">${options
     .map(opt => {
       const pressed = opt.matches ? opt.matches.includes(current) : current === opt.value
       const isDisabled = disabled || Boolean(opt.disabled)
       const titleAttr = opt.title ? ` title="${esc(opt.title)}"` : ''
-      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(trExact(opt.label))}</button>`
     })
     .join('')}</div>`
 }
@@ -822,8 +834,8 @@ function formatSliderReadout(
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
-    if (val === 'off') return { text: 'Off', isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
+    if (val === 'default') return { text: `${t('settings.auto')} (0.2)`, isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
+    if (val === 'off') return { text: t('settings.off'), isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
     const idx = Math.max(0, steps.indexOf(val))
     const numeric = Number.parseFloat(val)
     return {
@@ -836,7 +848,7 @@ function formatSliderReadout(
     }
   }
   if (val === 'default') {
-    return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
+    return { text: `${t('settings.auto')} (2.40)`, isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
   }
   const num = Number.parseInt(val, 10)
   const clamped = Number.isFinite(num) ? Math.min(30, Math.max(0, num)) : 15
@@ -881,7 +893,7 @@ function choicesFor(key: string, choices: string[]): string[] {
 /** On Series S a saved Native / DLAA becomes Quality. */
 function dropNativeOnSeriesS(): void {
   if (isSeriesS() && settingValue('upscaler_mode') === 'native') {
-    saveTitleSetting('upscaler_mode', 'quality', 'Upscaler Mode (Native is Series X only)')
+    saveTitleSetting('upscaler_mode', 'quality', trExact('Upscaler mode'))
   }
 }
 
@@ -1034,20 +1046,20 @@ function renderFirstRunSetup(): string {
   const step2Done = pathStates.larpExe.state === 'ok'
   const extraIssue =
     pathStates.dataDir.state !== 'ok'
-      ? `Data directory: ${pathStates.dataDir.detail}`
+      ? t('status.dataDirHint', { detail: trExact(pathStates.dataDir.detail) })
       : pathStates.cacheDir.state !== 'ok'
-        ? `Cache directory: ${pathStates.cacheDir.detail}`
+        ? t('status.cacheDirHint', { detail: trExact(pathStates.cacheDir.detail) })
         : ''
 
   return `
-    <section class="onboarding-card" aria-label="First-time setup">
+    <section class="onboarding-card" aria-label="${esc(t('status.firstRunLabel'))}">
       <ol class="setup-steps">
         <li class="setup-step ${step1Done ? 'done' : 'now'}">
           <span class="step-num">${step1Done ? icons.check : '1'}</span>
           <div class="step-copy">
             <strong>${esc(t('play.step1Title'))}</strong>
-            <small class="${pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? pathStates.gameDir.detail : t('play.step1Default'),
+            <small class="${step1Done ? 'is-ltr-path' : pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
+              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? trExact(pathStates.gameDir.detail) : t('play.step1Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
@@ -1058,8 +1070,8 @@ function renderFirstRunSetup(): string {
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
             <strong>${esc(t('play.step2Title'))}</strong>
-            <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : t('play.step2Default'),
+            <small class="${step2Done ? 'is-ltr-path' : pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
+              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? trExact(pathStates.larpExe.detail) : t('play.step2Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
@@ -1112,8 +1124,8 @@ function renderMfgBannerOnPlay(): string {
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">${esc(t('play.enableDlssFg'))}</button>`
               : ''
           }
-          <label class="switch" title="Toggle built-in MFG-Unlocker">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
+          <label class="switch" title="${esc(t('play.mfgToggleLabel'))}">
+            <input type="checkbox" data-option="useMfgUnlocker" aria-label="${esc(t('play.mfgToggleLabel'))}"${enabled ? ' checked' : ''}>
             <span class="switch-track"></span>
           </label>
         </div>
@@ -1186,16 +1198,23 @@ function renderQuickGraphicsInner(): string {
       ${row(
         t('play.consoleProfile'),
         t('play.consoleProfileHint'),
-        renderSegmentedHtml('option', 'console', config.launch.console, [
-          { value: 'series-s', label: 'Series S' },
-          { value: 'series-x', label: 'Series X' },
-        ]),
+        renderSegmentedHtml(
+          'option',
+          'console',
+          config.launch.console,
+          [
+            { value: 'series-s', label: 'Series S' },
+            { value: 'series-x', label: 'Series X' },
+          ],
+          false,
+          t('play.consoleProfile'),
+        ),
       )}
       ${row(t('play.resolution'), t('play.resolutionHint'), renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         t('play.upscaler'),
         t('play.upscalerHint'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler, false, t('play.upscaler')) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
@@ -1205,13 +1224,13 @@ function renderQuickGraphicsInner(): string {
           : !fgOff && gen === 'fsr'
             ? t('play.frameGenFsrHint')
             : t('play.frameGenHint'),
-        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions(), false, t('play.frameGeneration')) +
+          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff, trExact('Frame generator')),
       )}
       ${row(
         t('play.fpsCap'),
         t('play.fpsCapHint'),
-        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
+        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate, false, t('play.fpsCap')),
       )}
     </div>
     ${renderXessBannerOnPlay()}
@@ -1275,10 +1294,10 @@ function renderHeroPlayCard(): string {
     <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
       <div class="dukkan-hero-copy">
         <div class="dukkan-hero-top">
-          <button type="button" class="dukkan-hero-eyebrow" data-action="dukkan-home">
+          <span class="dukkan-hero-eyebrow">
             <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
-            <span>${esc(t('play.heroEyebrow'))}</span>
-          </button>
+            <span>${esc(t('brand.heroBadge'))}</span>
+          </span>
           <span class="dukkan-hero-status" id="hero-status-pill">
             <span class="dot ${isRunning ? 'live' : 'ok'}"></span>
             <span>${esc(isRunning ? t('status.running', { elapsed: '00:00' }) : t('status.ready'))}</span>
@@ -1311,7 +1330,7 @@ function renderPlay(): string {
     <div class="play-stack">
       ${renderHeroPlayCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
-      <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
+      <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${esc(t('play.frameRateLabel'))}</span>
           <span class="live-stat-val" id="telemetry-fps">—</span>
@@ -1325,7 +1344,7 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
-        <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
+        <div class="shader-drawer" id="shader-drawer" aria-label="${esc(t('status.shaderPrepLabel'))}" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
@@ -1337,7 +1356,7 @@ function renderPlay(): string {
               <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${esc(t('actions.cancel'))}</button>
             </div>
           </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="Shader preparation progress">
+          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${esc(t('status.shaderProgressLabel'))}">
             <div class="progress-fill" id="shader-fill"></div>
           </div>
           <dl class="shader-counters">
@@ -1348,7 +1367,7 @@ function renderPlay(): string {
           </dl>
         </div>
 
-      <section class="quick-card" aria-label="Quick graphics settings">
+      <section class="quick-card" aria-label="${esc(t('status.quickGraphicsLabel'))}">
         <div class="section-head">
           <h2 class="section-title">${esc(t('play.quickSettings'))}</h2>
           <button type="button" class="link-btn" data-jump-settings="graphics">
@@ -1382,7 +1401,7 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="slider-control">
         <input type="range" id="${id}" class="slider-input ${sl.isDefault ? 'is-default' : ''}"
           data-slider="${esc(def.key)}" min="${sl.min}" max="${sl.max}" step="1" value="${sl.index}"
-          style="--fill:${sl.pct}%" aria-label="${esc(def.label)}"${dim.disabled ? ' disabled' : ''}>
+          style="--fill:${sl.pct}%" aria-label="${esc(trExact(def.label))}"${dim.disabled ? ' disabled' : ''}>
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
@@ -1421,19 +1440,21 @@ function renderTitleSettingRow(def: Definition): string {
       </div>`
   }
 
+  const defLabel = trExact(def.label)
+  const resetTitle = t('actions.resetField', { label: defLabel })
   return `
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(trExact(def.label))}</label>
-          <span class="mod-dot" title="Modified from default"></span>
+          <label class="setting-label" for="${id}">${esc(defLabel)}</label>
+          <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="${isRes ? 'option' : 'setting'}" data-revert-key="${esc(def.key)}"
-          title="Reset ${esc(def.label)}" aria-label="Reset ${esc(def.label)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="${esc(resetTitle)}" aria-label="${esc(resetTitle)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
     </div>`
@@ -1452,34 +1473,36 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const stack = dlssFgStackState()
     if (stack.checked) {
       if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
+        desc = t('settings.mfgVerifiedDesc')
       } else {
-        desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
+        desc = t('settings.mfgNeedsRuntimeDesc')
+        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>${esc(t('actions.install'))}</span></button>`
       }
     }
   }
 
   if (field.control === 'dll') {
     const strVal = String(val ?? '')
+    const fieldLabel = trExact(field.label)
+    const clearLabel = t('actions.clearField', { label: fieldLabel })
     return `
       <div class="setting-row is-path-row ${modified ? 'is-modified' : ''}" data-row-key="${esc(field.key)}">
         <div class="setting-path-head">
           <div class="setting-info">
             <div class="setting-label-row">
-              <label class="setting-label" for="${id}">${esc(trExact(field.label))}</label>
-              <span class="mod-dot" title="Modified from default"></span>
+              <label class="setting-label" for="${id}">${esc(fieldLabel)}</label>
+              <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
             </div>
             <p class="setting-desc">${esc(trExact(desc))}</p>
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
-            title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}">${icons.revert}</button>
+            title="${esc(clearLabel)}" aria-label="${esc(clearLabel)}">${icons.revert}</button>
         </div>
         <div class="path-input-group">
           <input class="input" id="${id}" data-path="mfgUnlocker" spellcheck="false"
-            value="${esc(strVal)}" placeholder="Auto · uses built-in mfg/MFGUnlocker.dll" title="${esc(strVal)}">
-          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="Clear override" aria-label="Clear override">${icons.close}</button>` : ''}
+            value="${esc(strVal)}" placeholder="${esc(t('settings.mfgCustomPlaceholder'))}" title="${esc(strVal)}">
+          ${strVal ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="mfgUnlocker" title="${esc(t('actions.clearOverride'))}" aria-label="${esc(t('actions.clearOverride'))}">${icons.close}</button>` : ''}
           <button type="button" class="btn sm" data-pick="mfgUnlocker">${icons.folder}<span>${esc(t('actions.browse'))}</span></button>
         </div>
       </div>`
@@ -1495,13 +1518,14 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       String(val),
       field.choices.map(([v, l]) => ({ value: v, label: l })),
       dim.disabled,
+      trExact(field.label),
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(trExact(l))}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -1521,24 +1545,26 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           ${field.min != null ? `min="${field.min}"` : ''}
           ${field.max != null ? `max="${field.max}"` : ''}
           step="${field.control === 'integer' ? '1' : 'any'}"
-          placeholder="${esc(field.placeholder ?? '')}"${dim.disabled ? ' disabled' : ''}>
+          placeholder="${esc(trExact(field.placeholder ?? ''))}"${dim.disabled ? ' disabled' : ''}>
         ${field.unit ? `<span class="num-unit">${esc(field.unit)}</span>` : ''}
       </div>`
   }
 
+  const fieldLabel = trExact(field.label)
+  const resetTitle = t('actions.resetField', { label: fieldLabel })
   return `
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(trExact(field.label))}</label>
-          <span class="mod-dot" title="Modified from default"></span>
+          <label class="setting-label" for="${id}">${esc(fieldLabel)}</label>
+          <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="option" data-revert-key="${esc(field.key)}"
-          title="Reset ${esc(field.label)}" aria-label="Reset ${esc(field.label)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="${esc(resetTitle)}" aria-label="${esc(resetTitle)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
     </div>`
@@ -1550,9 +1576,12 @@ function renderPathSettingRow(key: keyof Paths): string {
   const st = pathStates[key]
   const dotCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? 'hollow' : 'warn'
   const stateCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? '' : 'warn'
+  const fieldLabel = trExact(field.label)
+  const fieldHelp = trExact(field.help)
+  const clearLabel = t('actions.clearField', { label: fieldLabel })
   const clearBtn =
     field.optional && val
-      ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}">${icons.close}</button>`
+      ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="${esc(clearLabel)}" aria-label="${esc(clearLabel)}">${icons.close}</button>`
       : ''
 
   return `
@@ -1561,15 +1590,15 @@ function renderPathSettingRow(key: keyof Paths): string {
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="dot ${dotCls}" id="path-dot-${field.key}"></span>
-            <label class="setting-label" for="path-${field.key}">${esc(trExact(field.label))}</label>
-            <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(st.detail)}</span>
+            <label class="setting-label" for="path-${field.key}">${esc(fieldLabel)}</label>
+            <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(trExact(st.detail))}</span>
           </div>
-          <p class="setting-desc">${esc(field.help)}</p>
+          <p class="setting-desc">${esc(fieldHelp)}</p>
         </div>
       </div>
       <div class="path-input-group">
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
-          value="${esc(val)}" placeholder="${esc(field.help)}" title="${esc(val)}">
+          value="${esc(val)}" placeholder="${esc(fieldHelp)}" title="${esc(val)}">
         ${clearBtn}
         <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>${esc(t('actions.browse'))}</span></button>
       </div>
@@ -1637,16 +1666,17 @@ function renderDlssRuntimeCallouts(): string {
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
   return features
-    .filter(({ enabled, id }) => enabled && packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
-    .map(({ id, label }) => `
+    .map(f => ({ ...f, pkg: packages.find(pkg => pkg.id === f.id && pkg.status !== 'Verified') }))
+    .filter(({ enabled, pkg }) => enabled && !!pkg)
+    .map(({ id, label, pkg }) => `
       <div class="callout" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">Install the <strong>${esc(label)}</strong> runtime to use this setting.</p>
+          <p class="callout-text">${esc(t('play.installRuntimeForSetting', { label }))}</p>
         </div>
         <div class="callout-actions">
           <button type="button" class="btn sm primary" data-runtime="${esc(id)}" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-            ${icons.download}<span>Install ${esc(label)}</span>
+            ${icons.download}<span>${esc(pkg?.status === 'Installed' ? t('actions.repair') : t('actions.install'))} ${esc(label)}</span>
           </button>
         </div>
       </div>`)
@@ -1789,7 +1819,7 @@ async function refreshBindings(notify = false): Promise<void> {
     bindingsState = payload.bindings
     bindingsPath = payload.path
     bindingsExists = payload.exists
-    if (notify) setNotice('Reloaded bindings.ini from disk.')
+    if (notify) setNotice(t('settings.bindingsReloaded'))
   } catch (error) {
     bindingsError = error instanceof Error ? error.message : String(error)
     if (notify) setNotice(error, true)
@@ -1799,7 +1829,7 @@ async function refreshBindings(notify = false): Promise<void> {
   }
 }
 
-async function persistBindings(label = 'Saved'): Promise<void> {
+async function persistBindings(label = t('status.autoSaved')): Promise<void> {
   if (!bindingsState) return
   savingCount++
   updateSyncPill()
@@ -1815,7 +1845,8 @@ async function persistBindings(label = 'Saved'): Promise<void> {
     bindingsError = undefined
     if (!config.paths.bindings && payload.path) {
       config.paths.bindings = payload.path
-      await invoke<void>('save_config', { config })
+      await saveConfig()
+      void refreshReady()
     }
     flashSaved(label)
   } catch (error) {
@@ -1851,7 +1882,7 @@ function commitCapturedKey(token: string): void {
   }
   bindingsState.keys[action] = current
   drawSettingsTabContent()
-  void persistBindings('Keybind saved')
+  void persistBindings(t('status.autoSaved'))
 }
 
 function renderAppearanceSection(): string {
@@ -1867,7 +1898,7 @@ function renderAppearanceSection(): string {
             <p class="setting-desc">${esc(t('brand.languageDesc'))}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="${esc(t('brand.languageLabel'))}">
+            <div class="segmented" role="group" aria-label="${esc(t('brand.languageLabel'))}">
               <button type="button" class="seg-btn" data-set-lang="ar" aria-pressed="${getLang() === 'ar'}">${esc(t('brand.langArabic'))}</button>
               <button type="button" class="seg-btn" data-set-lang="en" aria-pressed="${getLang() === 'en'}">${esc(t('brand.langEnglish'))}</button>
             </div>
@@ -1906,11 +1937,11 @@ function renderAppearanceSection(): string {
 
 function renderKeybindsTab(): string {
   if (bindingsLoading && !bindingsState) {
-    return `<div class="empty-state">Loading bindings.ini…</div>`
+    return `<div class="empty-state">${esc(t('keybinds.loading'))}</div>`
   }
   if (!bindingsState) {
-    return `<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
-      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
+    return `<div class="empty-state">${esc(bindingsError || t('keybinds.loadError'))}
+      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>${esc(t('actions.retry'))}</span></button></div>
     </div>`
   }
   const b = bindingsState
@@ -1923,18 +1954,20 @@ function renderKeybindsTab(): string {
         .map(action => {
           const bound = b.keys[action.key] ?? []
           const isCapturingHere = capturingBind?.action === action.key
+          const actionLabel = trExact(action.label)
+          const actionDesc = trExact(action.description)
           const pillsHtml = bound
             .map((token, idx) => {
               if (isCapturingHere && capturingBind?.index === idx) {
                 return `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouse…</span>
-                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
-                  <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
+                  <span class="kb-capture-prompt">${esc(t('keybinds.pressKey'))}</span>
+                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${esc(t('actions.bindEscTip'))}">Esc</button>
+                  <button type="button" class="btn sm ghost" data-kb-cancel="1">${esc(t('actions.cancel'))}</button>
                 </span>`
               }
               return `<span class="kb-pill">
-                <button type="button" class="kb-pill-key" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="Click to rebind (${esc(token)})">${esc(formatKeyLabel(token))}</button>
-                <button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="Remove ${esc(token)} from ${esc(action.label)}">${icons.close}</button>
+                <button type="button" class="kb-pill-key" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="${esc(t('actions.rebindTip', { token }))}">${esc(formatKeyLabel(token))}</button>
+                <button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="${esc(t('actions.removeBinding', { token, label: actionLabel }))}">${icons.close}</button>
               </span>`
             })
             .join('')
@@ -1942,20 +1975,20 @@ function renderKeybindsTab(): string {
           const addCaptureHtml =
             isCapturingHere && capturingBind?.index === null
               ? `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouse…</span>
-                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
-                  <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
+                  <span class="kb-capture-prompt">${esc(t('keybinds.pressKey'))}</span>
+                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${esc(t('actions.bindEscTip'))}">Esc</button>
+                  <button type="button" class="btn sm ghost" data-kb-cancel="1">${esc(t('actions.cancel'))}</button>
                 </span>`
-              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${bound.length ? '+ Add' : '+ Bind'}</button>`
+              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${esc(bound.length ? t('actions.addBind') : t('actions.newBind'))}</button>`
 
           return `
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-label-row">
-                  <span class="setting-label">${esc(action.label)}</span>
+                  <span class="setting-label">${esc(actionLabel)}</span>
                   <span class="kb-pad-tag">${esc(action.pad)}</span>
                 </div>
-                <p class="setting-desc">${esc(action.description)}</p>
+                <p class="setting-desc">${esc(actionDesc)}</p>
               </div>
               <div class="setting-control-cell">
                 <div class="kb-pills">${pillsHtml}${addCaptureHtml}</div>
@@ -1969,8 +2002,8 @@ function renderKeybindsTab(): string {
           <details class="card adv-disclosure" id="kb-look-disclosure"${lookKeysOpen ? ' open' : ''}>
             <summary>
               <span class="card-head-left">
-                <span class="card-title">${esc(group.title)}</span>
-                <span class="card-subtitle">Hold Alt + mouse or use I/J/K/L for 360° minigames (hotwiring, lockpicking, fishing)</span>
+                <span class="card-title">${esc(trExact(group.title))}</span>
+                <span class="card-subtitle">${esc(t('keybinds.minigameSub'))}</span>
               </span>
               <span class="chevron">${icons.chevron}</span>
             </summary>
@@ -1980,7 +2013,7 @@ function renderKeybindsTab(): string {
 
       return `
         <div class="adv-section">
-          <h3 class="adv-section-title">${esc(group.title)}</h3>
+          <h3 class="adv-section-title">${esc(trExact(group.title))}</h3>
           <div class="flat-rows">${rowsHtml}</div>
         </div>`
     })
@@ -1989,37 +2022,37 @@ function renderKeybindsTab(): string {
   return `
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
-        <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ' (will be created on edit)'}</span>
-        <span class="kb-toolbar-hint">Click any binding to rebind with keyboard, mouse buttons (LMB–MB5), or scroll wheel. Esc cancels capture.</span>
+        <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ` ${t('keybinds.willCreate')}`}</span>
+        <span class="kb-toolbar-hint">${esc(t('keybinds.toolbarHint'))}</span>
       </div>
-      <button type="button" class="btn sm ghost" data-action="reload-bindings" title="Reload bindings.ini from disk">
-        ${icons.refresh}<span>Reload</span>
+      <button type="button" class="btn sm ghost" data-action="reload-bindings" title="${esc(t('actions.reload'))}">
+        ${icons.refresh}<span>${esc(t('actions.reload'))}</span>
       </button>
     </div>
 
-    <div class="callout">
+    <div class="callout" role="note">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>${esc(t('keybinds.calloutTitle'))}</strong> ${esc(t('keybinds.calloutBody'))}</span>
       </div>
     </div>
 
     <div class="adv-section">
-      <h3 class="adv-section-title">DualSense Controller</h3>
+      <h3 class="adv-section-title">${esc(t('keybinds.sectionDualSense'))}</h3>
       <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>
 
     <div class="adv-section">
-      <h3 class="adv-section-title">Mouse, Aim &amp; Sprint</h3>
+      <h3 class="adv-section-title">${esc(t('keybinds.sectionMouseAim'))}</h3>
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Native 1:1 Mouse Aim</span></div>
-            <p class="setting-desc">Hooks the game camera for raw 1:1 mouse input without stick acceleration.</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-native-aim">${esc(t('keybinds.nativeAim'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.nativeAimDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
+              <input id="kb-native-aim" type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2027,42 +2060,42 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">1:1 Aim Sensitivity</span></div>
-            <p class="setting-desc">Radians per mouse count when Native 1:1 Aim is enabled (default 0.0015).</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-aim-sens">${esc(t('keybinds.aimSens'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.aimSensDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
-              <input type="range" class="range" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
+              <input id="kb-aim-sens" type="range" class="slider-input" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
                 value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
               <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
-                value="${b.aimSensitivity}">
+                aria-label="${esc(t('keybinds.aimSens'))}" value="${b.aimSensitivity}">
             </div>
           </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Stick Look Sensitivity</span></div>
-            <p class="setting-desc">Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-stick-sens">${esc(t('keybinds.stickSens'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.stickSensDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
-              <input type="range" class="range" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
+              <input id="kb-stick-sens" type="range" class="slider-input" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
                 value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
               <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
-                value="${b.sensitivity}">
+                aria-label="${esc(t('keybinds.stickSens'))}" value="${b.sensitivity}">
             </div>
           </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Invert Y-Axis</span></div>
-            <p class="setting-desc">Swaps vertical up and down look direction for 1:1 mouse aim.</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-invert-y">${esc(t('keybinds.invertY'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.invertYDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
+              <input id="kb-invert-y" type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2070,12 +2103,12 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Menu &amp; Map Mouse Cursor</span></div>
-            <p class="setting-desc">Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-menu-mouse">${esc(t('keybinds.menuMouse'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.menuMouseDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
+              <input id="kb-menu-mouse" type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2083,14 +2116,14 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">On-Screen Button Prompts</span></div>
-            <p class="setting-desc">Shows PC keyboard key caps matching your bindings.ini, PlayStation symbols, or Xbox icons (applies on next launch).</p>
+            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.prompts'))}</span></div>
+            <p class="setting-desc">${esc(t('keybinds.promptsDesc'))}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="Button Prompts">${promptStyleOptions
+            <div class="segmented" role="group" aria-label="${esc(t('keybinds.prompts'))}">${promptStyleOptions
               .map(
                 opt =>
-                  `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${b.prompts === opt.value}">${esc(opt.label)}</button>`,
+                  `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${b.prompts === opt.value}">${esc(trExact(opt.label))}</button>`,
               )
               .join('')}</div>
           </div>
@@ -2098,12 +2131,12 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Native PC Actions</span></div>
-            <p class="setting-desc">Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-native-actions">${esc(t('keybinds.nativeActions'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.nativeActionsDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
+              <input id="kb-native-actions" type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2111,12 +2144,12 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Scroll-Wheel Weapon Switch</span></div>
-            <p class="setting-desc">Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-wheel-weapon">${esc(t('keybinds.wheelWeapon'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.wheelWeaponDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
+              <input id="kb-wheel-weapon" type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2124,12 +2157,12 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Per-Seat Keyboard Driving &amp; Aircraft</span></div>
-            <p class="setting-desc">W/S gas &amp; brake, Space handbrake (cars) / boat jump (boats) / Auto Drive (Cinematic), Q/E aircraft yaw. F5 toggles off live.</p>
+            <div class="setting-label-row"><label class="setting-label" for="kb-driving">${esc(t('keybinds.kbDriving'))}</label></div>
+            <p class="setting-desc">${esc(t('keybinds.kbDrivingDesc'))}</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
-              <input type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
+              <input id="kb-driving" type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2137,14 +2170,14 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Vehicle Camera Auto-Center</span></div>
-            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.</p>
+            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.autoCenter'))}</span></div>
+            <p class="setting-desc">${esc(t('keybinds.autoCenterDesc'))}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="Vehicle Camera Auto-Center">${autoCenterOptions
+            <div class="segmented" role="group" aria-label="${esc(t('keybinds.autoCenter'))}">${autoCenterOptions
               .map(
                 opt =>
-                  `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${esc(opt.label)}</button>`,
+                  `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${esc(trExact(opt.label))}</button>`,
               )
               .join('')}</div>
           </div>
@@ -2152,14 +2185,14 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">Sprint Mode</span></div>
-            <p class="setting-desc">Only used if you bind an extra Auto-Sprint key (Shift already sprints on Classic via A).</p>
+            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.sprintMode'))}</span></div>
+            <p class="setting-desc">${esc(t('keybinds.sprintModeDesc'))}</p>
           </div>
           <div class="setting-control-cell">
-            <div class="segmented" role="radiogroup" aria-label="Sprint Mode">${sprintModeOptions
+            <div class="segmented" role="group" aria-label="${esc(t('keybinds.sprintMode'))}">${sprintModeOptions
               .map(
                 opt =>
-                  `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${esc(opt.label)}</button>`,
+                  `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${esc(trExact(opt.label))}</button>`,
               )
               .join('')}</div>
           </div>
@@ -2178,6 +2211,7 @@ function drawSettingsTabContent(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
     btn.setAttribute('aria-selected', String(active))
+    btn.tabIndex = active ? 0 : -1
   }
 
   // Update Reset Tab button label/visibility
@@ -2282,7 +2316,7 @@ function drawSettingsTabContent(): void {
       )
       if (!defs.length) return ''
       untestedCount += defs.length
-      return `<div class="adv-group-title">${esc(group)} · ${defs.length}</div>
+      return `<div class="adv-group-title">${esc(trExact(group))} · ${defs.length}</div>
         <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
     })
     .join('')
@@ -2291,14 +2325,14 @@ function drawSettingsTabContent(): void {
   if (engineHtml) {
     sections += `
       <div class="adv-section">
-        <h3 class="adv-section-title">Engine &amp; Performance Tuning</h3>
+        <h3 class="adv-section-title">${esc(t('settings.engineSection'))}</h3>
         <div class="flat-rows">${engineHtml}</div>
       </div>`
   }
   if (overridesHtml) {
     sections += `
       <div class="adv-section">
-        <h3 class="adv-section-title">Overrides &amp; Entitlements</h3>
+        <h3 class="adv-section-title">${esc(t('settings.overridesSection'))}</h3>
         <div class="flat-rows">${overridesHtml}</div>
       </div>`
   }
@@ -2308,8 +2342,8 @@ function drawSettingsTabContent(): void {
       <details class="card adv-disclosure" id="advanced-disclosure"${isOpen ? ' open' : ''}>
         <summary>
           <span class="card-head-left">
-            <span class="card-title">Untested Title Graphics</span>
-            <span class="card-subtitle">${untestedCount} raw engine settings · host effect untested</span>
+            <span class="card-title">${esc(t('settings.untestedTitle'))}</span>
+            <span class="card-subtitle">${esc(t('settings.untestedSubtitle', { count: untestedCount }))}</span>
           </span>
           <span class="chevron">${icons.chevron}</span>
         </summary>
@@ -2339,7 +2373,7 @@ function renderSettings(): string {
         <div class="underline-tabs" role="tablist" aria-label="${esc(t('nav.Settings'))}">
           ${settingsTabs
             .map(
-              tabItem => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${tabItem.id}" aria-selected="${settingsTab === tabItem.id}">${esc(t('settings.' + tabItem.id))}</button>`,
+              tabItem => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${tabItem.id}" aria-selected="${settingsTab === tabItem.id}" tabindex="${settingsTab === tabItem.id ? '0' : '-1'}">${esc(t('settings.' + tabItem.id))}</button>`,
             )
             .join('')}
         </div>
@@ -2413,9 +2447,9 @@ function renderRuntimeBadgeHtml(status: string): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = packages.filter(p => p.status === 'Missing').length
+  const needCount = packages.filter(p => p.status !== 'Verified').length
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const canInstallAll = missingCount > 0 && !!config.paths.larpExe
+  const canInstallAll = needCount > 0 && !!config.paths.larpExe
 
   const listHtml = packages.length
     ? packages
@@ -2442,10 +2476,10 @@ function renderRuntimes(): string {
                 <div class="runtime-title-line">
                   <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
                   <h2 class="runtime-title">${esc(pkg.title)}</h2>
-                  ${highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
+                  ${highlight ? `<span class="runtime-tag">${esc(trExact(highlight))}</span>` : ''}
                   <span class="runtime-folder-tag">${esc(folderDisp)}</span>
                 </div>
-                <p class="runtime-detail">${esc(pkg.detail)}</p>
+                <p class="runtime-detail">${esc(trExact(pkg.detail))}</p>
                 ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
                 ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
               </div>
@@ -2453,13 +2487,13 @@ function renderRuntimes(): string {
                 <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
                 ${
                   pkg.status !== 'Verified'
-                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
+                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${esc(installLabel)}</span></button>`
                     : ''
                 }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
+                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="${esc(t('actions.importRuntimeTip'))}">
                   ${icons.upload}<span>${esc(t('actions.import'))}</span>
                 </button>
-                <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
+                <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${esc(t('actions.openTargetFolderTip', { target: runtimeFolderFor(pkg) || t('actions.runtimeFolderLabel') }))}">
                   ${icons.folder}<span>${esc(t('actions.folder'))}</span>
                 </button>
               </div>
@@ -2485,11 +2519,11 @@ function renderRuntimes(): string {
             <span class="card-title">${esc(t('runtimes.headerTitle'))}</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${esc(t('runtimes.verifiedSummary', { verified: verifiedCount, total: packages.length || 8 }))}</span>
+              <span>${esc(t('runtimes.verifiedSummary', { verified: verifiedCount, total: packages.length || 9 }))}</span>
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || t('status.notSet'))}">${esc(root || t('runtimes.dirMissing'))}</span>
+            <span class="runtimes-dir-text${root ? ' is-ltr-path' : ''}" title="${esc(root || t('status.notSet'))}">${esc(root || t('runtimes.dirMissing'))}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="${esc(t('actions.copy'))}" aria-label="${esc(t('actions.copy'))}">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -2501,12 +2535,12 @@ function renderRuntimes(): string {
             ${icons.folder}<span>${esc(t('actions.openFolder'))}</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${esc(missingCount > 0 ? t('runtimes.installAllMissing', { count: missingCount }) : t('runtimes.allVerified'))}</span>
+            ${icons.download}<span>${esc(needCount > 0 ? t('runtimes.installAllMissing', { count: needCount }) : t('runtimes.allVerified'))}</span>
           </button>
         </div>
       </section>
 
-      <section class="card" id="runtime-list" aria-label="Runtime packages">
+      <section class="card" id="runtime-list" aria-label="${esc(t('status.runtimePackagesLabel'))}">
         ${listHtml}
       </section>
     </div>`
@@ -2619,7 +2653,7 @@ function renderConsole(): string {
   return `
     <div class="console-shell">
       <div class="console-toolbar">
-        <div class="pill-bar" role="group" aria-label="Console output filter">
+        <div class="pill-bar" role="group" aria-label="${esc(t('nav.Console'))}">
           <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
             <span>${esc(t('console.all'))}</span><span class="filter-pill-count" id="log-count-all">${counts.all}</span>
           </button>
@@ -2640,7 +2674,7 @@ function renderConsole(): string {
         </div>
       </div>
       <div class="console-surface">
-        <div class="console-output" id="log-console" role="log" aria-label="Process output" tabindex="0"></div>
+        <div class="console-output" id="log-console" role="log" aria-label="${esc(t('nav.Console'))}" tabindex="0"></div>
         <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>${esc(t('actions.jumpLatest'))}</button>
       </div>
     </div>`
@@ -2655,7 +2689,8 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   if (reset) {
     output.replaceChildren()
     if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">No ${logFilter === 'all' ? '' : logFilter + ' '}output yet. Launch the game or prepare shaders to stream live logs.</div>`
+      const filterName = logFilter === 'all' ? '' : `${t('console.' + logFilter)} `
+      output.innerHTML = `<div class="console-empty">${esc(t('console.empty', { filter: filterName }))}</div>`
       return
     }
   } else {
@@ -2755,15 +2790,15 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
+        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? t('status.auto') : t('status.optional') }
       } else {
-        pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
+        pathStates[key] = { state: 'ok', detail: field.optional ? t('status.active') : t('status.readyShort') }
       }
     } else {
-      const reason = String(res.reason ?? 'Invalid path')
+      const reason = String(res.reason ?? t('status.invalidPath'))
       pathStates[key] = {
         state: raw ? 'error' : 'missing',
-        detail: raw ? reason : 'Not set',
+        detail: raw ? reason : t('status.notSet'),
       }
     }
   })
@@ -2794,7 +2829,7 @@ async function refreshSettings(report = false): Promise<void> {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
     }
-    if (report) setNotice('Reloaded settings.ini from disk.')
+    if (report) setNotice(t('settings.settingsReloaded'))
   } catch (error) {
     if (report && request === settingsRequest) setNotice(error, true)
   }
@@ -2811,14 +2846,14 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     else config.paths[key] = value
     if (input) input.value = input.title = value
     setNotice()
-    await saveConfig(key === 'mfgUnlocker' ? 'Custom MFG DLL' : pathFields.find(f => f.key === key)?.label)
+    await saveConfig(key === 'mfgUnlocker' ? t('settings.customMfgLabel') : trExact(pathFields.find(f => f.key === key)?.label ?? ''))
 
     if (key === 'dataDir') {
       settingsRequest++
       values = {}
       await refreshSettings()
       if (previous) {
-        setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
+        setNotice(t('settings.dataDirChanged', { dir: previous }))
       }
     }
     if (key === 'bindings' || key === 'gameDir') {
@@ -2845,8 +2880,9 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   const field = pathFields.find(f => f.key === key)
   const ext = key === 'mfgUnlocker' ? 'dll' : field?.ext
   const current = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
+  const targetLabel = key === 'mfgUnlocker' ? t('settings.customMfgLabel') : trExact(field?.label ?? '')
   const chosen = await open({
-    title: 'Select ' + (field?.label ?? 'MFG-Unlocker DLL'),
+    title: t('settings.pickFolderTitle', { label: targetLabel }),
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
@@ -2929,13 +2965,13 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
   try {
     const larpExe = config.paths.larpExe
     for (const id of ids) {
-      runtimeProgress = { id, message: `Installing ${id}…`, bytes: 0, total: null }
+      runtimeProgress = { id, message: t('runtimes.installingItem', { id }), bytes: 0, total: null }
       updateChrome()
       drawRuntimeProgress()
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice(t('runtimes.installedFgOk'))
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -2960,9 +2996,9 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   let files: string[] = []
   if (act === 'import') {
     const selection = await open({
-      title: 'Import runtime files',
+      title: t('runtimes.importDialogTitle'),
       multiple: true,
-      filters: [{ name: 'Runtime files', extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
+      filters: [{ name: t('runtimes.runtimeFilesFilter'), extensions: ['dll', 'zip', 'nupkg', 'txt'] }],
     })
     files = Array.isArray(selection) ? selection : selection ? [selection] : []
     if (!files.length || runtimeBusy || isBusyProcess()) return
@@ -2973,7 +3009,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   runtimeLoading = false
   runtimeProgress = {
     id: id ?? (act === 'all' ? '' : act),
-    message: 'Preparing…',
+    message: t('actions.initializing'),
     bytes: 0,
     total: null,
   }
@@ -2988,7 +3024,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
         ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
         : await invoke<Package[]>('install_runtimes', { larpExe, id: act === 'all' ? null : act })
     runtimesChecked = true
-    setNotice(act === 'import' ? 'Verified and imported runtime files.' : 'Runtime installation complete.')
+    setNotice(act === 'import' ? t('runtimes.importedOk') : t('runtimes.installedOk'))
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3015,14 +3051,14 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
   try {
     await open({
-      title: pkg ? `${pkg.title} — ${targetDir}` : `Runtime Directory — ${root}`,
+      title: pkg ? `${pkg.title} — ${targetDir}` : t('runtimes.runtimeDirTitle', { dir: root }),
       directory: true,
       multiple: false,
       defaultPath: targetDir,
     })
   } catch {
     await open({
-      title: `Runtime Directory — ${root}`,
+      title: t('runtimes.runtimeDirTitle', { dir: root }),
       directory: true,
       multiple: false,
       defaultPath: root,
@@ -3038,8 +3074,8 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const label = key === 'resolution' ? trExact('Resolution') : trExact(field?.label ?? key)
+  const valStr = typeof value === 'boolean' ? (value ? t('settings.on') : t('settings.off')) : value == null ? trExact('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3058,7 +3094,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     typeof value === 'number' &&
     (!Number.isFinite(value) || (field?.control === 'integer' && !Number.isSafeInteger(value)))
   ) {
-    setNotice(`Enter a valid number for ${field?.label ?? key}.`, true)
+    setNotice(t('settings.invalidNumber', { label: trExact(field?.label ?? key) }), true)
     return
   }
   setLaunchOptionValue(key, value)
@@ -3068,7 +3104,7 @@ function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
     config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    void saveConfig(`${trExact('Built-in MFG-Unlocker')}: ${t('settings.on')}`).catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -3079,7 +3115,7 @@ function applyBestPreset(): void {
     values.frame_generation = '2x'
     values.frame_generator = 'dlss'
     values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
+    void flushSettingWrites(t('settings.presetAppliedRtx'))
   } else {
     pendingSettingWrites.upscaler = 'fsr'
     pendingSettingWrites.upscaler_mode = 'quality'
@@ -3089,7 +3125,7 @@ function applyBestPreset(): void {
     values.upscaler_mode = 'quality'
     values.frame_generation = '2x'
     values.frame_generator = 'fsr'
-    void flushSettingWrites('FSR Quality + FSR FG 2×')
+    void flushSettingWrites(t('settings.presetAppliedFsr'))
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -3110,10 +3146,11 @@ async function resetActiveSettingsTab(): Promise<void> {
       bindingsError = undefined
       if (!config.paths.bindings && payload.path) {
         config.paths.bindings = payload.path
-        await invoke<void>('save_config', { config })
+        await saveConfig()
+        void refreshReady()
       }
       drawSettingsTabContent()
-      flashSaved('Keybinds reset')
+      flashSaved(t('settings.keybindsReset'))
     } catch (error) {
       setNotice(error, true)
     } finally {
@@ -3146,13 +3183,13 @@ async function resetActiveSettingsTab(): Promise<void> {
   let launchChanged = false
   let tabLabel = ''
   if (settingsTab === 'graphics') {
-    tabLabel = 'Graphics'
+    tabLabel = t('settings.graphics')
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
-    tabLabel = 'Upscaling & Frame Gen'
+    tabLabel = t('settings.upscaling')
     launchChanged = resetKeys(upscalingTabFields)
   } else if (settingsTab === 'advanced') {
-    tabLabel = 'Advanced'
+    tabLabel = t('settings.advanced')
     const allAdv = [
       ...advancedEngineFields,
       ...advancedOverrideFields,
@@ -3162,8 +3199,9 @@ async function resetActiveSettingsTab(): Promise<void> {
   }
 
   drawSettingsTabContent()
-  if (launchChanged) await saveConfig(`${tabLabel} reset`)
-  await flushSettingWrites(`${tabLabel} reset`)
+  const resetMsg = t('settings.tabReset', { label: tabLabel })
+  if (launchChanged) await saveConfig(resetMsg)
+  await flushSettingWrites(resetMsg)
 }
 
 /* ============================================================================
@@ -3229,17 +3267,17 @@ async function applySetupFix(id: string): Promise<boolean> {
       if (preset) {
         if (config.launch.console !== preset.console) {
           config.launch.console = preset.console
-          await saveConfig('Console: Series S')
+          await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-s' ? 'Series S' : 'Series X'}`)
         }
         dropNativeOnSeriesS()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
-          saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
-          await flushSettingWrites('Recommended settings')
+          saveTitleSetting('texture_detail', preset.texture, trExact('Texture detail'))
+          await flushSettingWrites(t('setup.presetApplied'))
         }
       }
-      setupResults[id] = 'Recommended settings applied.'
+      setupResults[id] = t('setup.presetApplied')
     } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
+      await invoke<void>('open_link', { name: 'dukkan-support' })
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
@@ -3260,7 +3298,7 @@ async function applyAllSetupFixes(): Promise<void> {
   for (const check of fixable) await applySetupFix(check.id)
   await refreshSetup()
   const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? 'Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.' : 'Recommended fixes applied.')
+  setNotice(reboot ? t('setup.fixesAppliedReboot') : t('setup.fixesAppliedDone'))
 }
 
 function renderSetupRow(check: SetupCheck): string {
@@ -3274,17 +3312,17 @@ function renderSetupRow(check: SetupCheck): string {
       <div class="runtime-info">
         <div class="runtime-title-line">
           <span class="dot ${dot}"></span>
-          <h2 class="runtime-title">${esc(check.title)}</h2>
-          <span class="runtime-tag setup-tag-${esc(check.status)}">${label}</span>
+          <h2 class="runtime-title">${esc(trExact(check.title))}</h2>
+          <span class="runtime-tag setup-tag-${esc(check.status)}">${esc(label)}</span>
         </div>
-        <p class="runtime-detail">${esc(check.detail)}</p>
-        ${result ? `<p class="runtime-files-note">${esc(result)}</p>` : ''}
+        <p class="runtime-detail">${esc(trExact(check.detail))}</p>
+        ${result ? `<p class="runtime-files-note">${esc(trExact(result))}</p>` : ''}
       </div>
       <div class="runtime-actions">
         ${
           check.fix
             ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : check.fix)}</span>
+                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? t('actions.applying') : trExact(check.fix))}</span>
               </button>`
             : ''
         }
@@ -3299,17 +3337,18 @@ function renderSaves(): string {
   const rows = list.length
     ? list
         .map(src => {
-          const when = src.newest ? new Date(src.newest * 1000).toLocaleString() : 'unknown date'
+          const when = src.newest ? new Date(src.newest * 1000).toLocaleString() : t('setup.unknownDate')
+          const slotsLabel = src.slots === 1 ? t('setup.saveSlotsSingular') : t('setup.saveSlotsPlural', { count: src.slots })
           return `
             <article class="runtime-row">
               <div class="runtime-info">
                 <div class="runtime-title-line">
                   <span class="dot ok"></span>
-                  <h2 class="runtime-title">${esc(src.label)}</h2>
-                  <span class="runtime-tag">${src.slots} save${src.slots === 1 ? '' : 's'}</span>
+                  <h2 class="runtime-title">${esc(trExact(src.label))}</h2>
+                  <span class="runtime-tag">${esc(slotsLabel)}</span>
                 </div>
-                <p class="runtime-detail">${esc(src.dataDir)} · newest ${esc(when)}</p>
-                ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
+                <p class="runtime-detail">${esc(t('setup.newestMeta', { dir: src.dataDir, date: when }))}</p>
+                ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(trExact(setupResults['saves:' + src.dataDir]))}</p>` : ''}
               </div>
               <div class="runtime-actions">
                 <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
@@ -3326,7 +3365,7 @@ function renderSaves(): string {
         <div class="runtimes-summary-top">
           <span class="card-title">${esc(t('setup.savesHeading'))}</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(t('setup.savesSub'))}</span></div>
+        <div class="runtimes-dir"><span class="setup-header-sub">${esc(t('setup.savesSub'))}</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>${esc(t('setup.pickFolder'))}</span></button>
@@ -3353,7 +3392,7 @@ function renderSetup(): string {
               <span>${esc(setupLoading ? t('actions.checking') : problems.length ? t('setup.toLookAt', { count: problems.length }) : setupChecks.length ? t('setup.allGood') : t('setup.notChecked'))}</span>
             </span>
           </div>
-          <div class="runtimes-dir"><span class="runtimes-dir-text">${esc((needsAdmin ? t('setup.adminPrefix') : '') + t('setup.noticeHint'))}</span></div>
+          <div class="runtimes-dir"><span class="setup-header-sub">${esc((needsAdmin ? t('setup.adminPrefix') : '') + t('setup.noticeHint'))}</span></div>
         </div>
         <div class="runtimes-top-actions">
           <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
@@ -3362,8 +3401,8 @@ function renderSetup(): string {
           </button>
         </div>
       </section>
-      <section class="card" aria-label="PC checks">${list}</section>
-      <section class="card" aria-label="Optional add-ons">
+      <section class="card" aria-label="${esc(t('status.pcChecksLabel'))}">${list}</section>
+      <section class="card" aria-label="${esc(t('status.optionalAddonsLabel'))}">
         <article class="runtime-row">
           <div class="runtime-info">
             <div class="runtime-title-line">
@@ -3373,7 +3412,7 @@ function renderSetup(): string {
             <p class="runtime-detail">${esc(t('setup.addonsDesc'))}</p>
           </div>
           <div class="runtime-actions">
-            <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">${esc(t('setup.viewGithub'))}</button>
+            <button type="button" class="btn sm" data-action="spotify-radio" title="${esc(t('setup.openAddonTip'))}">${esc(t('setup.viewGithub'))}</button>
           </div>
         </article>
       </section>
@@ -3472,7 +3511,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const dir = larpRootDir()
       if (!dir) break
       await navigator.clipboard.writeText(dir)
-      setNotice('Copied runtime directory path.')
+      setNotice(t('status.copiedRuntimeDir'))
       break
     }
     case 'toggle-autoscroll': {
@@ -3502,7 +3541,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await navigator.clipboard.writeText(visible.map(formatPlainLog).join(''))
       if (triggerBtn) {
         const prev = triggerBtn.innerHTML
-        triggerBtn.innerHTML = `${icons.check}<span>Copied</span>`
+        triggerBtn.innerHTML = `${icons.check}<span>${esc(t('actions.copied'))}</span>`
         window.setTimeout(() => {
           triggerBtn.innerHTML = prev
         }, 1400)
@@ -3534,11 +3573,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await applyAllSetupFixes()
       break
     case 'saves-browse': {
-      const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
+      const chosen = await open({ title: t('setup.pickPreviousSavesTitle'), directory: true, multiple: false })
       if (typeof chosen === 'string') {
         savesExtra = chosen
         await refreshSetup()
-        if (!(saveSources ?? []).length) setNotice('No saves found in that folder (looked for data\\7952987A\\saves).', true)
+        if (!(saveSources ?? []).length) setNotice(t('setup.noSavesInFolder'), true)
       }
       break
     }
@@ -3587,11 +3626,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * Auto-Updater (GitHub Releases)
  * ============================================================================ */
 
-const AUTO_UPDATE_KEY = 'whiskey.autoUpdate'
+const AUTO_UPDATE_KEY = 'dukkanPort.autoUpdate'
+const LEGACY_AUTO_UPDATE_KEY = 'whiskey.autoUpdate'
 
 function autoUpdateEnabled(): boolean {
   try {
-    return localStorage.getItem(AUTO_UPDATE_KEY) === '1'
+    return (localStorage.getItem(AUTO_UPDATE_KEY) ?? localStorage.getItem(LEGACY_AUTO_UPDATE_KEY)) === '1'
   } catch {
     return false
   }
@@ -3607,11 +3647,11 @@ function drawUpdateUi(): void {
       railBtn.title = t('actions.localBuild')
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.localBuild'))}</span>`
     } else if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updating'))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-row"><span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updating'))}</span></span>`
     } else if (updateChecking) {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.checking'))}</span>`
     } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updateAvailableLabel', { version: updateInfo.latestVersion }))}</span>`
+      railBtn.innerHTML = `<span class="rail-update-row"><span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updateAvailableLabel', { version: updateInfo.latestVersion }))}</span></span>`
       railBtn.title = t('updates.availableTitle', { version: updateInfo.latestVersion })
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>`
@@ -3627,7 +3667,7 @@ function drawUpdateUi(): void {
 
   if (updateInstalling) {
     const p = updateProgress
-    const msg = p?.message || 'Preparing update…'
+    const msg = p?.message ? trExact(p.message) : t('updates.preparing')
     const hasTotal = p?.total != null && p.total > 0
     const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
     const detail =
@@ -3745,6 +3785,8 @@ function wireEvents(): void {
         applyThemeToDocument(config.theme)
         renderPane()
         renderNotice()
+        void refreshReady()
+        void refreshSetup()
         return
       } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
@@ -3774,23 +3816,23 @@ function wireEvents(): void {
           list.splice(idx, 1)
           bindingsState.keys[action] = list
           drawSettingsTabContent()
-          void persistBindings('Keybind removed')
+          void persistBindings(t('status.autoSaved'))
         }
         return
       } else if (button.dataset.kbSprint && bindingsState) {
         bindingsState.sprintMode = button.dataset.kbSprint as SprintMode
         drawSettingsTabContent()
-        void persistBindings('Sprint mode saved')
+        void persistBindings(t('keybinds.sprintMode'))
         return
       } else if (button.dataset.kbPrompts && bindingsState) {
         bindingsState.prompts = button.dataset.kbPrompts as PromptStyle
         drawSettingsTabContent()
-        void persistBindings('Button prompts saved')
+        void persistBindings(t('keybinds.prompts'))
         return
       } else if (button.dataset.kbAutocenter && bindingsState) {
         bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
         drawSettingsTabContent()
-        void persistBindings('Vehicle auto-center saved')
+        void persistBindings(t('keybinds.autoCenter'))
         return
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
@@ -3858,7 +3900,7 @@ function wireEvents(): void {
         localStorage.setItem(AUTO_UPDATE_KEY, target.checked ? '1' : '0')
       } catch {
         target.checked = autoUpdateEnabled()
-        setNotice('Could not save the automatic update preference.', true)
+        setNotice(t('settings.autoUpdateSaveError'), true)
       }
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
@@ -3876,7 +3918,7 @@ function wireEvents(): void {
         | 'nativeActions'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
-      void persistBindings('Saved')
+      void persistBindings(t('status.autoSaved'))
     } else if (target.dataset.kbNum && bindingsState) {
       const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
       const parsed = Number.parseFloat(target.value)
@@ -3886,7 +3928,7 @@ function wireEvents(): void {
             ? Math.min(0.05, Math.max(0.00005, parsed))
             : Math.min(5, Math.max(0.005, parsed))
         drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
+        void persistBindings(t('status.savedPrefix', { label: trExact(key === 'aimSensitivity' ? '1:1 Aim Sensitivity' : 'Stick Look Sensitivity') }))
       } else {
         target.value = String(bindingsState[key])
       }
@@ -3928,30 +3970,7 @@ function wireEvents(): void {
         target.style.setProperty('--fill', `${pct}%`)
         const numInput = document.querySelector<HTMLInputElement>(`input[data-kb-num="${key}"]`)
         if (numInput) numInput.value = String(parsed)
-        scheduleBindingsSave('Sensitivity saved')
-      }
-    } else if (target.dataset.kbBool && bindingsState) {
-      const key = target.dataset.kbBool as
-        | 'nativeAim'
-        | 'invertY'
-        | 'menuMouse'
-        | 'keyboardDriving'
-        | 'nativeActions'
-        | 'wheelWeaponSwitch'
-      bindingsState[key] = (target as HTMLInputElement).checked
-      void persistBindings('Saved')
-    } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
-      const parsed = Number.parseFloat(target.value)
-      if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] =
-          key === 'aimSensitivity'
-            ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
-        drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
-      } else {
-        target.value = String(bindingsState[key])
+        scheduleBindingsSave(t('status.autoSaved'))
       }
     }
   })
@@ -3992,6 +4011,25 @@ function wireEvents(): void {
       else drawSettingsTabContent()
       el<HTMLInputElement>('setting-search')?.focus()
       return
+    }
+
+    if (event.target instanceof HTMLElement && event.target.closest('.underline-tabs[role="tablist"]')) {
+      const tabs = settingsTabs.map(item => item.id)
+      const currentIdx = tabs.indexOf(settingsTab)
+      const isRtl = document.documentElement.dir === 'rtl'
+      let nextIdx: number | null = null
+      if (event.key === 'ArrowRight') nextIdx = (currentIdx + (isRtl ? tabs.length - 1 : 1)) % tabs.length
+      else if (event.key === 'ArrowLeft') nextIdx = (currentIdx + (isRtl ? 1 : tabs.length - 1)) % tabs.length
+      else if (event.key === 'Home') nextIdx = 0
+      else if (event.key === 'End') nextIdx = tabs.length - 1
+      if (nextIdx !== null) {
+        event.preventDefault()
+        capturingBind = null
+        settingsTab = tabs[nextIdx]
+        drawSettingsTabContent()
+        document.querySelector<HTMLButtonElement>(`[data-settings-tab="${settingsTab}"]`)?.focus()
+        return
+      }
     }
 
     if (!(event.target instanceof HTMLElement) || !event.target.closest('.rail-nav[role="tablist"]')) return
@@ -4070,7 +4108,7 @@ function wireEvents(): void {
     updateShaderDrawer()
     const statusText = el('rail-status-text')
     if (statusText && process.kind === 'play') {
-      statusText.textContent = `Running · ${formatDuration(Date.now() - telemetry.startedAt)}`
+      statusText.textContent = t('status.running', { elapsed: formatDuration(Date.now() - telemetry.startedAt) })
     }
   }, 1000)
 }
@@ -4085,7 +4123,8 @@ function wireEvents(): void {
  * space. Design size 1040x700 = 100 %. A fixed scale can be picked in Appearance.
  * ============================================================================ */
 
-const UI_SCALE_KEY = 'whiskey.uiScale'
+const UI_SCALE_KEY = 'dukkanPort.uiScale'
+const LEGACY_UI_SCALE_KEY = 'whiskey.uiScale'
 const UI_SCALE_CHOICES: [string, string][] = [
   ['auto', 'Auto'],
   ['0.9', '90%'],
@@ -4097,7 +4136,7 @@ let appliedZoom = 0
 
 function readUiScale(): string {
   try {
-    const value = localStorage.getItem(UI_SCALE_KEY)
+    const value = localStorage.getItem(UI_SCALE_KEY) ?? localStorage.getItem(LEGACY_UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
   } catch {
     return 'auto'
@@ -4138,9 +4177,9 @@ async function applyUiScale(): Promise<void> {
 
 function renderUiScaleControl(): string {
   const current = readUiScale()
-  return `<div class="segmented" role="radiogroup" aria-label="Interface size">${UI_SCALE_CHOICES.map(
+  return `<div class="segmented" role="group" aria-label="${esc(t('settings.uiScale'))}">${UI_SCALE_CHOICES.map(
     ([value, label]) =>
-      `<button type="button" class="seg-btn" data-ui-scale="${value}" aria-pressed="${value === current}">${label}</button>`,
+      `<button type="button" class="seg-btn" data-ui-scale="${value}" aria-pressed="${value === current}">${esc(value === 'auto' ? t('settings.auto') : label)}</button>`,
   ).join('')}</div>`
 }
 
@@ -4152,8 +4191,9 @@ async function syncWindowMaxState(): Promise<void> {
     const btn = el<HTMLButtonElement>('win-max-btn')
     if (btn) {
       btn.innerHTML = maximized ? icons.winRestore : icons.winMax
-      btn.setAttribute('aria-label', maximized ? 'Restore window' : 'Maximize window')
-      btn.title = maximized ? 'Restore' : 'Maximize'
+      const label = maximized ? t('window.restore') : t('window.maximize')
+      btn.setAttribute('aria-label', label)
+      btn.title = label
     }
   } catch {
     // Ignore when running outside Tauri window context
@@ -4207,7 +4247,7 @@ function mountShell(): void {
             <div class="dukkan-brand-bar">
               <div class="dukkan-badge-row">
                 <span class="dukkan-badge-title">${esc(t('brand.badge'))}</span>
-                <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}">${esc(nextLangLabel)}</button>
+                <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}"><span class="lang-full">${esc(nextLangLabel)}</span><span class="lang-short" aria-hidden="true">${nextLang === 'en' ? 'EN' : 'ع'}</span></button>
               </div>
               <div class="dukkan-links-row">
                 <button type="button" class="dukkan-ext-link" data-action="dukkan-home">${esc(t('brand.websiteLink'))}</button>
@@ -4342,8 +4382,8 @@ async function main(): Promise<void> {
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true
   try {
-    setupSeen = localStorage.getItem('whiskey.setupSeen') === '1'
-    localStorage.setItem('whiskey.setupSeen', '1')
+    setupSeen = (localStorage.getItem('dukkanPort.setupSeen') ?? localStorage.getItem('whiskey.setupSeen')) === '1'
+    localStorage.setItem('dukkanPort.setupSeen', '1')
   } catch {
     // No storage: skip the first-run jump.
   }

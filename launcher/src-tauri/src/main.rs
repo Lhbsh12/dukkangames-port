@@ -36,12 +36,16 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
     result.map_err(|error| format!("{error:#}"))
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
     updates_enabled: bool,
-    language: String,
+    language: Option<String>,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -52,24 +56,34 @@ struct Bootstrap {
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let dukkan_cfg = dukkan_config::load_default();
+    let saved_language = dukkan_config::saved_language_default();
     let (mut config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
-    if !dukkan_game_dir.as_os_str().is_empty() {
+    if !dukkan_game_dir.as_os_str().is_empty() && dukkan_game_dir.join(config::GAME_EXE).is_file() {
         let current_valid = !config.paths.game_dir.as_os_str().is_empty()
             && config.paths.game_dir.join(config::GAME_EXE).is_file();
-        if config.paths.game_dir.as_os_str().is_empty()
-            || (!current_valid && dukkan_game_dir.is_dir())
-        {
-            config.paths.game_dir = dukkan_game_dir;
+        if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
+            config.paths.game_dir = dukkan_game_dir.clone();
+            let game_data = dukkan_game_dir.join("data");
+            if (config.paths.data_dir.as_os_str().is_empty()
+                || config.paths.data_dir == state.base.join("data"))
+                && game_data.is_dir()
+            {
+                config.paths.data_dir = game_data;
+            }
+            let game_bindings = dukkan_game_dir.join("bindings.ini");
+            if config.paths.bindings.as_os_str().is_empty() && game_bindings.is_file() {
+                config.paths.bindings = game_bindings;
+            }
         }
     }
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         updates_enabled: !updater::REPO.is_empty(),
-        language: dukkan_cfg.language,
+        language: saved_language,
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
@@ -80,13 +94,15 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 
 #[tauri::command]
 fn set_language(state: State<'_, Launcher>, language: String) -> Reply<String> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     reply(dukkan_config::update_language_default(&language))
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -96,7 +112,7 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 
 #[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     reply((|| {
         config.save(&state.base)?;
         let _ = dukkan_config::sync_game_path_default(&config.paths.game_dir);
@@ -106,13 +122,13 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
 
 #[tauri::command]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
 }
 
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
 }
 
@@ -122,7 +138,7 @@ fn load_bindings(
     bindings_path: PathBuf,
     game_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
     reply(bindings::load(&target))
 }
@@ -134,7 +150,7 @@ fn save_bindings(
     game_dir: PathBuf,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
     reply(bindings::save(&target, bindings))
 }
@@ -145,7 +161,7 @@ fn reset_bindings(
     bindings_path: PathBuf,
     game_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
-    let _lock = state.settings_io.lock().unwrap();
+    let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
@@ -162,7 +178,7 @@ fn start_process(
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let _settings = lock_unpoisoned(&state.settings_io);
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
 
@@ -192,7 +208,7 @@ fn runtime_operation(
         .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
     ensure!(
         !state.runner.busy(),
-        "Stop the current LARP operation before installing runtimes"
+        "Stop the current Dukkan Port operation before installing runtimes"
     );
     let root = process::runtime_dir(exe)?;
     action(&root)?;
@@ -271,7 +287,6 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-support", "https://dukkangames.com/launcher-guide"),
     ("dukkan-whatsapp", "https://wa.me/962776473265"),
     ("spotify-radio", "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1"),
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
@@ -299,14 +314,41 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 }
 
 #[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+async fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Reply<Vec<pcsetup::SaveSource>> {
+    async_runtime::spawn_blocking(move || pcsetup::find_saves(&data_dir, extra.as_deref()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    let _settings = state.settings_io.lock().unwrap();
-    reply(pcsetup::import_saves(&source, &data_dir))
+async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _settings = lock_unpoisoned(&state.settings_io);
+        reply(pcsetup::import_saves(&source, &data_dir))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_runtime_folder(state: State<'_, Launcher>, larp_exe: PathBuf, folder: PathBuf) -> Reply<()> {
+    reply((|| {
+        let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
+        let canon_root = fs::canonicalize(&root).context("Resolving runtime root folder")?;
+        let canon_folder = fs::canonicalize(&folder).with_context(|| format!("Opening {}", folder.display()))?;
+        ensure!(canon_folder.is_dir(), "Runtime folder does not exist");
+        ensure!(canon_folder.starts_with(&canon_root), "Folder is outside the Dukkan Port runtime directory");
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(canon_folder)
+            .spawn()
+            .context("Opening the runtime folder")?;
+        Ok(())
+    })())
 }
 
 #[tauri::command]
@@ -353,19 +395,23 @@ static BUILD_ID: &str = concat!("WHISKEY-BUILD-ID:", env!("WHISKEY_BUILD_ID"), "
 
 fn main() {
     std::hint::black_box(BUILD_ID);
+    if let Some(ms) = std::env::args()
+        .skip_while(|a| a != "--wait-ms")
+        .nth(1)
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(2000)));
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| dir.join("launcher-config.json").is_file());
             let base = if let Some(dir) = portable {
                 dir
-            } else if user_data.is_dir() {
-                user_data.join("whiskey-launcher")
             } else {
                 app.path().app_config_dir()?
             };
@@ -408,6 +454,7 @@ fn main() {
             install_update,
             open_logs,
             open_link,
+            open_runtime_folder,
             pc_checks,
             pc_fix,
             find_saves,

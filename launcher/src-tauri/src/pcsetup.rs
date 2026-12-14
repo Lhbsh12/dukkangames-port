@@ -16,7 +16,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::Config, process::command};
+use crate::{
+    config::Config,
+    process::{command, encode_ps_utf16le_base64},
+};
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
@@ -113,12 +116,13 @@ fn processes() -> Vec<String> {
 
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
+    let encoded_inner = encode_ps_utf16le_base64(script);
     let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); exit $p.ExitCode"
     );
+    let encoded_outer = encode_ps_utf16le_base64(&outer);
     let status = command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded_outer])
         .status()
         .context("Starting PowerShell")?;
     if !status.success() {
@@ -359,9 +363,9 @@ fn check_gpu(facts: &Facts) -> Check {
             "gpu",
             title,
             Status::Warn,
-            format!("{vram}. Dukkan Port is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
+            format!("{vram}. Dukkan Port is tuned and tested on NVIDIA GPUs; AMD cards may crash in the shader compiler. Review the Dukkan Guide or enable FSR."),
         )
-        .fix("Open LarpCity releases", false, false),
+        .fix("Open Dukkan Guide", false, false),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Dukkan Port is tuned and tested on NVIDIA only.")),
     }
 }
@@ -633,9 +637,36 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
 
 #[cfg(windows)]
 fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let probe = path
+        .ancestors()
+        .find(|p| p.exists())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    if probe.as_os_str().is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_avail: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then(|| free_avail as f64 / (1u64 << 30) as f64)
 }
 
 #[cfg(not(windows))]
@@ -691,7 +722,14 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let drive = raw_drive.trim();
+            anyhow::ensure!(
+                drive.len() == 2
+                    && drive.as_bytes()[0].is_ascii_alphabetic()
+                    && drive.as_bytes()[1] == b':',
+                "Unexpected SystemDrive value"
+            );
             elevated_powershell(&format!(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
             ))?;
@@ -790,7 +828,7 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
+        candidates.push((local.join("larp").join("data"), "Legacy saves (AppData)".into()));
         for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
@@ -845,9 +883,15 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copies the saves of `source` (a `data` folder) into Whiskey's `data_dir`,
-/// after moving Whiskey's own saves to `saves-backup-<time>` beside them.
+/// Copies the saves of `source` (a `data` folder) into Dukkan Port's `data_dir`,
+/// after moving existing saves to `saves-backup-<time>` beside them safely via staging.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
+    let canon_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_owned());
+    let canon_dest = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned());
+    anyhow::ensure!(
+        canon_source != canon_dest,
+        "Choose a different folder than Dukkan Port's own data directory"
+    );
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
         bail!("No saves in {}", source.display());
@@ -855,14 +899,38 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let title = data_dir.join(TITLE);
     fs::create_dir_all(&title)?;
     let to = title.join("saves");
-    let mut note = String::new();
-    if to.exists() {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let backup = title.join(format!("saves-backup-{stamp}"));
-        fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-        note = format!(" Your previous Dukkan Port saves were kept in {}.", backup.display());
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-staging-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
     }
-    let copied = copy_tree(&from, &to).context("Copying the saves")?;
+    let copied = match copy_tree(&from, &staged) {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).context("Copying the saves");
+        }
+    };
+    let mut note = String::new();
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = title.join(format!("saves-backup-{stamp}"));
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        note = format!(" Your previous Dukkan Port saves were kept in {}.", backup.display());
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            let _ = fs::rename(backup, &to);
+        }
+        return Err(err).context("Installing imported saves");
+    }
     Ok(format!("Imported {copied} save files.{note}"))
 }
 
@@ -969,5 +1037,13 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn import_saves_rejects_same_directory_and_encodes_utf16le_ps() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(import_saves(temp.path(), temp.path()).is_err());
+        let encoded = crate::process::encode_ps_utf16le_base64("abc");
+        assert_eq!(encoded, "YQBiAGMA");
     }
 }

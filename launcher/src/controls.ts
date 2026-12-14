@@ -159,7 +159,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound. Off by default.',
     control: 'toggle',
   },
   {
@@ -246,13 +246,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'ultimateEdition',
     label: 'Ultimate Edition',
-    description: 'Owned add-on entitlement · 9PN4LLBR8RCH',
+    description: 'Unlocks Ultimate Edition bonus content.',
     control: 'toggle',
   },
   {
     key: 'viceCityPack',
     label: 'Vice City Pack',
-    description: 'Owned add-on entitlement · 9PLVSSH8849X',
+    description: 'Unlocks Vice City bonus pack content.',
     control: 'toggle',
   },
 ]
@@ -380,6 +380,7 @@ export const graphicsTabFields: string[] = [
   'texture_detail',
   'gamma',
   'perfOverlay',
+  'panel_scale',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -414,7 +415,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix', 'first_person', 'first_person_fov']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

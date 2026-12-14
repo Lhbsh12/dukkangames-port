@@ -6,8 +6,6 @@ export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
-export type PresetId = 'dukkan'
-export type BackendPresetId = 'dukkan'
 
 export interface Paths {
   gameDir: string
@@ -89,6 +87,7 @@ export interface UpdateInfo {
   assetUrl: string | null
   assetSize: number | null
   checksumsUrl: string | null
+  checksumsSigUrl: string | null
   source?: string
 }
 

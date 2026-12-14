@@ -74,8 +74,40 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+pub(crate) fn encode_ps_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    format!(
+        "'{}'",
+        text.replace('\'', "''")
+            .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''")
+    )
 }
 
 #[cfg(windows)]
@@ -85,8 +117,9 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
+    let encoded = encode_ps_utf16le_base64(&script);
     command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
         .status()
         .is_ok_and(|s| s.success() || s.code() == Some(3))
 }
@@ -146,7 +179,7 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
         .parent()
-        .context("The LARP executable needs a parent directory")?
+        .context("The Dukkan Port engine needs a parent directory")?
         .to_owned())
 }
 
@@ -281,7 +314,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "Dukkan Port engine executable is set to whiskey-launcher.exe (the launcher itself). Select whiskey.exe in Settings -> Game & Paths."
+        "Dukkan Port engine executable is set to the launcher itself. Select whiskey.exe in Settings -> Game & Paths."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
@@ -416,8 +449,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     if launch.resolution != DEFAULT {
-        let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), &launch.resolution);
+        let resolution = SETTINGS
+            .iter()
+            .find(|def| def.key == "resolution")
+            .context("Missing resolution setting definition")?;
+        let env_key = resolution
+            .env
+            .context("Missing environment variable for resolution setting")?;
+        child.env(env_key, &launch.resolution);
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
@@ -591,18 +630,22 @@ impl Output {
 }
 
 impl Runner {
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, Active> {
+        self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn busy(&self) -> bool {
-        self.active.lock().unwrap().kind.is_some()
+        self.lock_active().kind.is_some()
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.lock_active();
         if active.kind.is_some() {
             active.cancelled = true;
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping whiskey.exe")?;
+                child.kill().context("Stopping the game engine")?;
             }
         }
         Ok(())
@@ -616,7 +659,7 @@ impl Runner {
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.lock_active();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
@@ -722,7 +765,7 @@ impl Runner {
         let report = self.execute(first, output)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
-            && !self.active.lock().unwrap().cancelled
+            && !self.lock_active().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
@@ -734,12 +777,12 @@ impl Runner {
         if kind == Kind::Shaders
             && !report.exit.success()
             && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled
+            && !self.lock_active().cancelled
         {
             output.status.done = None;
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
-            output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
+            output.note("This engine build uses translate --pipelines. Compatibility mode checks shader and pipeline compilation.");
             let mut fallback = prepare_command(config, root, kind)?;
             fallback
                 .arg("translate")
@@ -753,11 +796,11 @@ impl Runner {
     }
 
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.lock_active();
         ensure!(!active.cancelled, "Operation canceled");
-        let mut child = command.spawn().context("Starting whiskey.exe")?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+        let mut child = command.spawn().context("Starting the Dukkan Port engine")?;
+        let stdout = child.stdout.take().context("Missing engine stdout pipe")?;
+        let stderr = child.stderr.take().context("Missing engine stderr pipe")?;
         active.child = Some(child);
         drop(active);
 
@@ -831,12 +874,10 @@ impl Runner {
             }
             if exit.is_none() {
                 exit = self
-                    .active
-                    .lock()
-                    .unwrap()
+                    .lock_active()
                     .child
                     .as_mut()
-                    .unwrap()
+                    .context("Active child missing while waiting for exit")?
                     .try_wait()?;
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
@@ -849,9 +890,10 @@ impl Runner {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
+        self.lock_active().child = None;
+        let exit = exit.context("Engine process status unavailable after exit wait")?;
         Ok(RunReport {
-            exit: exit.unwrap(),
+            exit,
             unknown_prepare,
             compatibility_mode: false,
             panic,
@@ -966,7 +1008,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your graphics card does not support DirectX 12 Hardware Ray Tracing (DXR), which this title requires (RTX 20-series / RX 6000-series or newer).".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }

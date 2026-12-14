@@ -18,8 +18,16 @@
   --fg-muted: #a8b7cc;
   --fg-subtle: #7e93ae;
   --accent: #1f65f2;
+  --accent-text: #83b6ff;
   --accent-fg: #ffffff;
   --ok: #7addbb;
   --warn: #f3c18a;
   --danger: #ff647c;
+  --in-oklab: ;
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
 }

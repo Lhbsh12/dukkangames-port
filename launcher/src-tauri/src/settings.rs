@@ -30,6 +30,7 @@ pub struct Definition {
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
+        .filter(|def| !def.ini_only())
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -180,7 +181,9 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
 
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
-                let (prefix, value) = line.split_once('=').unwrap();
+                let (prefix, value) = line
+                    .split_once('=')
+                    .context("Missing '=' while updating setting line")?;
                 let after_indent = value.trim_start();
                 let whitespace = &value[..value.len() - after_indent.len()];
                 let suffix = after_indent.find([';', '#']).map_or("", |pos| {

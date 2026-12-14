@@ -83,6 +83,33 @@ struct SemVer {
     pre: String,
 }
 
+fn cmp_pre_part(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(pa), Some(pb)) => {
+                let ord = cmp_pre_part(pa, pb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -91,7 +118,7 @@ impl Ord for SemVer {
                 (true, true) => self.dukkan_rev.cmp(&other.dukkan_rev),
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => cmp_prerelease(&self.pre, &other.pre),
             })
     }
 }
@@ -108,7 +135,7 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let (core, suffix) = match stripped.split_once('-') {
+    let (core, suffix) = match stripped.split_once(['-', '_']) {
         Some((c, p)) => (c, p),
         None => (stripped, ""),
     };
@@ -281,6 +308,19 @@ fn http_client(timeout: Duration, allow_local_http: bool) -> Result<Client> {
         .context("Creating HTTP client for updater")
 }
 
+fn remove_file_with_retry(path: &Path) {
+    for _ in 0..10 {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 /// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update.
 pub fn cleanup_old_launcher() {
     let Ok(exe) = std::env::current_exe() else {
@@ -288,11 +328,11 @@ pub fn cleanup_old_launcher() {
     };
     let old = append_suffix(&exe, ".old");
     if old.is_file() {
-        let _ = fs::remove_file(&old);
+        remove_file_with_retry(&old);
     }
     let staged = append_suffix(&exe, ".new");
     if staged.is_file() {
-        let _ = fs::remove_file(&staged);
+        remove_file_with_retry(&staged);
     }
 }
 
@@ -625,17 +665,35 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
         Ok(_) => Ok(()),
         Err(err) => {
             let file = err.file;
-            if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
+            let backup = append_suffix(dest, ".bak");
+            if backup.exists() {
+                let _ = fs::remove_file(&backup);
+            }
+            let backed_up = if dest.exists() {
+                fs::rename(dest, &backup).with_context(|| {
                     format!(
                         "Could not replace {} — close Dukkan Port / the game before updating",
                         dest.display()
                     )
                 })?;
+                true
+            } else {
+                false
+            };
+            match file.persist(dest) {
+                Ok(_) => {
+                    if backed_up {
+                        let _ = fs::remove_file(&backup);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if backed_up {
+                        let _ = fs::rename(&backup, dest);
+                    }
+                    Err(anyhow!("Replacing {}: {}", dest.display(), e.error))
+                }
             }
-            file.persist(dest)
-                .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
         }
     }
 }
@@ -675,7 +733,13 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
+struct ExtractedArchive {
+    entries: Vec<(PathBuf, Vec<u8>)>,
+    launcher: Vec<u8>,
+    new_shader_files: std::collections::HashSet<String>,
+}
+
+fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut remaining = 512 * 1024 * 1024u64;
@@ -729,16 +793,27 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
 
     let mut new_shader_files = std::collections::HashSet::new();
-    for (rel, bytes) in entries {
+    for (rel, _) in &entries {
         if let Ok(inner) = rel.strip_prefix("shader-replace")
             && let Some(name) = inner.file_name()
         {
-            new_shader_files.insert(name.to_ascii_lowercase());
+            new_shader_files.insert(name.to_string_lossy().to_ascii_lowercase());
         }
-        let dest = install_dir.join(&rel);
-        write_atomic_file(&dest, &bytes)?;
     }
-    if !new_shader_files.is_empty() {
+
+    Ok(ExtractedArchive {
+        entries,
+        launcher,
+        new_shader_files,
+    })
+}
+
+fn write_release_entries(extracted: &ExtractedArchive, install_dir: &Path) -> Result<()> {
+    for (rel, bytes) in &extracted.entries {
+        let dest = install_dir.join(rel);
+        write_atomic_file(&dest, bytes)?;
+    }
+    if !extracted.new_shader_files.is_empty() {
         let shader_dir = install_dir.join("shader-replace");
         if let Ok(read_dir) = fs::read_dir(&shader_dir) {
             for entry in read_dir.flatten() {
@@ -748,15 +823,21 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
                     && crate::pcsetup::SHIPPED_SHADERS
                         .binary_search(&filename.as_str())
                         .is_ok()
-                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
+                    && !extracted.new_shader_files.contains(&filename)
                 {
                     let _ = fs::remove_file(&path);
                 }
             }
         }
     }
+    Ok(())
+}
 
-    Ok(launcher)
+#[cfg(test)]
+fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
+    let extracted = read_release_archive(archive_file)?;
+    write_release_entries(&extracted, install_dir)?;
+    Ok(extracted.launcher)
 }
 
 /// Download, Ed25519 + SHA-256 verify, extract, self-replace, and relaunch Dukkan Port.
@@ -776,8 +857,10 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
             && local_core.is_file()
-            && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
-        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating."
+            && (core_exe.as_os_str().is_empty()
+                || (core_exe.canonicalize().ok() == local_core.canonicalize().ok()
+                    && local_core.exists())),
+        "Keep Dukkan Port beside whiskey.exe and select that copy before updating."
     );
 
     let client = http_client(Duration::from_secs(1800), false)?;
@@ -793,9 +876,17 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     let archive_file = temp
         .reopen()
         .context("Reopening downloaded update archive")?;
-    let launcher = apply_archive(archive_file, install_dir)?;
+    let extracted = read_release_archive(archive_file)?;
     drop(temp);
-    self_replace_executable(&current_exe, &launcher)?;
+    self_replace_executable(&current_exe, &extracted.launcher)?;
+    if let Err(err) = write_release_entries(&extracted, install_dir) {
+        let backup = append_suffix(&current_exe, ".old");
+        if backup.is_file() {
+            let _ = fs::remove_file(&current_exe);
+            let _ = fs::rename(&backup, &current_exe);
+        }
+        return Err(err);
+    }
 
     emit_progress(
         app,
@@ -806,6 +897,7 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     );
 
     process::command(&current_exe)
+        .args(["--wait-ms", "350"])
         .spawn()
         .with_context(|| format!("Relaunching {}", current_exe.display()))?;
     app.exit(0);
@@ -1095,5 +1187,8 @@ mod tests {
             extract_tag_from_release_url("Lhbsh12/dukkan-port", "https://github.com/Lhbsh12/دكّان"),
             None
         );
+        assert!(is_newer("0.1.1-dukkan.8", "0.1.1-dukkan.9"));
+        assert!(is_newer("0.1.1_dukkan.4", "0.1.1-dukkan.5"));
+        assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.10"));
     }
 }

@@ -291,14 +291,15 @@ pub fn parse(text: &str) -> Result<Bindings> {
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
-        sprint_mode: "click".to_owned(),
+        sprint_mode: defaults.sprint_mode.clone(),
         keys: ACTION_KEYS
             .iter()
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
-    for (idx, raw_line) in text.lines().enumerate() {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (idx, raw_line) in stripped.lines().enumerate() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -317,7 +318,7 @@ pub fn parse(text: &str) -> Result<Bindings> {
             let parsed: f32 = val
                 .parse()
                 .ok()
-                .filter(|v: &f32| v.is_finite() && *v > 0.0)
+                .filter(|v: &f32| v.is_finite() && (0.005..=5.0).contains(v))
                 .with_context(|| format!("bindings.ini line {line_no}: invalid Sensitivity"))?;
             b.sensitivity = parsed;
             continue;
@@ -413,7 +414,7 @@ pub fn parse(text: &str) -> Result<Bindings> {
 
 pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
     ensure!(
-        b.sensitivity.is_finite() && b.sensitivity > 0.0 && b.sensitivity <= 5.0,
+        b.sensitivity.is_finite() && (0.005..=5.0).contains(&b.sensitivity),
         "Stick sensitivity must be between 0.005 and 5.0"
     );
     ensure!(
@@ -603,5 +604,17 @@ mod tests {
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());
         assert!(normalize_key("NotAKey").is_err());
+    }
+
+    #[test]
+    fn strips_utf8_bom_and_enforces_sensitivity_bounds() {
+        let bom_ini = "\u{feff}Sensitivity = 0.15\nMoveUp = W\n";
+        let parsed = parse(bom_ini).expect("BOM-prefixed bindings.ini should parse");
+        assert!((parsed.sensitivity - 0.15).abs() < 1e-6);
+        assert_eq!(parsed.sprint_mode, Bindings::default().sprint_mode);
+
+        let mut bad = Bindings::default();
+        bad.sensitivity = 0.001;
+        assert!(validate_and_normalize(bad).is_err());
     }
 }

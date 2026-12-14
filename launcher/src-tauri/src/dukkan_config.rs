@@ -125,10 +125,48 @@ pub fn load_default() -> DukkanConfig {
     )
 }
 
+pub fn saved_language_default() -> Option<String> {
+    let primary = default_config_path();
+    let legacy = effective_legacy_config_path();
+    if let Some(path) = primary.as_deref()
+        && path.is_file()
+        && let Ok(cfg) = load_from_path(path)
+    {
+        return Some(cfg.language);
+    }
+    if let Some(path) = legacy.as_deref()
+        && path.is_file()
+        && let Ok(cfg) = load_from_path(path)
+    {
+        return Some(cfg.language);
+    }
+    None
+}
+
+fn load_or_init_for_update(primary: &Path, legacy: Option<&Path>) -> Result<DukkanConfig> {
+    if primary.is_file() {
+        let mut cfg = load_from_path(primary)?;
+        if cfg.game_path.trim().is_empty()
+            && let Some(legacy_path) = legacy.filter(|p| p.is_file())
+            && let Ok(legacy_cfg) = load_from_path(legacy_path)
+            && !legacy_cfg.game_path.trim().is_empty()
+        {
+            cfg.game_path = legacy_cfg.game_path;
+        }
+        return Ok(cfg);
+    }
+    if let Some(legacy_path) = legacy.filter(|p| p.is_file())
+        && let Ok(cfg) = load_from_path(legacy_path)
+    {
+        return Ok(cfg);
+    }
+    Ok(DukkanConfig::default())
+}
+
 fn update_language_at(primary: Option<&Path>, legacy: Option<&Path>, lang: &str) -> Result<String> {
     let normalized = normalize_language(lang);
     if let Some(path) = primary {
-        let mut cfg = load_from_paths(Some(path), legacy);
+        let mut cfg = load_or_init_for_update(path, legacy)?;
         cfg.language = normalized.clone();
         save_to_path(path, &cfg)?;
     }
@@ -148,7 +186,7 @@ fn sync_game_path_at(primary: Option<&Path>, legacy: Option<&Path>, game_dir: &P
         return Ok(());
     }
     if let Some(path) = primary {
-        let mut cfg = load_from_paths(Some(path), legacy);
+        let mut cfg = load_or_init_for_update(path, legacy)?;
         let next = game_dir.to_string_lossy().into_owned();
         if cfg.game_path != next || !path.is_file() {
             cfg.game_path = next;

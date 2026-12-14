@@ -565,7 +565,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent("LARP Launcher/0.1")
+        .user_agent(format!("Dukkan-Port-Launcher/{}", crate::updater::CURRENT_VERSION))
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
@@ -578,7 +578,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     let mut errors = Vec::new();
     for package in PACKAGES {
         let current = status(root, package);
-        if current.status == State::Missing
+        if current.status != State::Verified
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));

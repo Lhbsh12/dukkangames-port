@@ -211,6 +211,9 @@ impl Config {
                     config.theme.colors.clear();
                     dirty = true;
                 }
+                if sanitize_launch_options(&mut config.launch) {
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -266,8 +269,22 @@ impl Config {
             "Choose a supported DLSS INT8 mode"
         );
         ensure!(
-            matches!(options.rt.as_str(), "hardware" | "off"),
+            matches!(options.rt.as_str(), "hardware"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(
+                options.ds_trigger_strength.as_str(),
+                "strong" | "medium" | "weak" | "off"
+            ),
+            "Choose a supported DualSense trigger strength"
+        );
+        ensure!(
+            matches!(
+                options.ds_lightbar.as_str(),
+                "dynamic" | "off" | "blue" | "red" | "amber" | "magenta" | "white"
+            ),
+            "Choose a supported DualSense lightbar mode"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
@@ -293,10 +310,7 @@ impl Config {
             "DirectStorage cache cap is too large"
         );
         ensure!(
-            matches!(
-                self.theme.preset.as_str(),
-                "dukkan" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
-            ),
+            self.theme.preset == "dukkan",
             "Unknown theme"
         );
         for (key, value) in &self.theme.colors {
@@ -332,7 +346,7 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
     ensure!(
         !is_in_source_tree(&resolved),
-        "Choose a folder outside the LARP source tree"
+        "Choose a folder outside the source tree"
     );
     Ok(path)
 }
@@ -379,7 +393,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (whiskey-launcher.exe). Select the engine file (whiskey.exe) instead."
+                "That is the launcher itself. Select the engine file (whiskey.exe) instead."
             );
         }
         "dataDir" => {
@@ -428,13 +442,92 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_whiskey = dir.join("whiskey.exe");
-        if beside_whiskey.is_file() {
-            paths.larp_exe = beside_whiskey;
-            return true;
+        for candidate in [dir.join("whiskey.exe"), dir.join("bin").join("whiskey.exe")] {
+            if candidate.is_file() {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false
+}
+
+fn sanitize_launch_options(options: &mut LaunchOptions) -> bool {
+    let defaults = LaunchOptions::default();
+    let mut changed = false;
+    if !matches!(options.console.as_str(), "series-x" | "series-s") {
+        options.console = defaults.console;
+        changed = true;
+    }
+    let resolution_valid = options.resolution == DEFAULT
+        || SETTINGS.iter().any(|def| {
+            def.key == "resolution"
+                && def.choices.iter().any(|choice| choice.text == options.resolution)
+        });
+    if !resolution_valid {
+        options.resolution = defaults.resolution;
+        changed = true;
+    }
+    if !matches!(
+        options.dlss_preset.as_str(),
+        "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+    ) {
+        options.dlss_preset = defaults.dlss_preset;
+        changed = true;
+    }
+    if !matches!(
+        options.dlss_int8.as_str(),
+        "off"
+            | "auto-precision"
+            | "auto-performance"
+            | "m-int8"
+            | "m-perf"
+            | "l-int8"
+            | "l-perf"
+    ) {
+        options.dlss_int8 = defaults.dlss_int8;
+        changed = true;
+    }
+    if !matches!(
+        options.ds_trigger_strength.as_str(),
+        "strong" | "medium" | "weak" | "off"
+    ) {
+        options.ds_trigger_strength = defaults.ds_trigger_strength;
+        changed = true;
+    }
+    if !matches!(
+        options.ds_lightbar.as_str(),
+        "dynamic" | "off" | "blue" | "red" | "amber" | "magenta" | "white"
+    ) {
+        options.ds_lightbar = defaults.ds_lightbar;
+        changed = true;
+    }
+    if options.mip_bias.is_some_and(|v| !v.is_finite()) {
+        options.mip_bias = None;
+        changed = true;
+    }
+    if options
+        .stream_budget
+        .is_some_and(|amount| !(1..=(u64::MAX >> 20)).contains(&amount))
+    {
+        options.stream_budget = None;
+        changed = true;
+    }
+    if options
+        .card_budget
+        .is_some_and(|amount| !(1..=(u64::MAX >> 20)).contains(&amount))
+    {
+        options.card_budget = None;
+        changed = true;
+    }
+    if options
+        .dstorage_cache_gb
+        .is_some_and(|amount| amount > (u64::MAX >> 30))
+    {
+        options.dstorage_cache_gb = None;
+        changed = true;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -523,5 +616,34 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.preset,
             "dukkan"
         );
+    }
+
+    #[test]
+    fn load_sanitizes_corrupt_launch_fields_to_saveable_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"console": "ps4", "resolution": "999x999", "streamBudget": 0, "dsLightbar": "neon", "subrenderWorkers": 99}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.console, "series-s");
+        assert_eq!(loaded.launch.resolution, "default");
+        assert_eq!(loaded.launch.stream_budget, None);
+        assert_eq!(loaded.launch.ds_lightbar, "dynamic");
+        assert_eq!(loaded.launch.subrender_workers, 8);
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn migrate_core_exe_checks_beside_bin_whiskey() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("whiskey.exe");
+        fs::write(&exe, b"ok").unwrap();
+        let mut paths = Paths::default();
+        assert!(migrate_core_exe(&mut paths, Some(dir.path())));
+        assert_eq!(paths.larp_exe, exe);
     }
 }

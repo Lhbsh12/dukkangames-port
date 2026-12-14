@@ -6,6 +6,47 @@
   --font-display: "Cairo", "Tajawal", "Noto Kufi Arabic", "Segoe UI Variable Display", "Segoe UI", "Tahoma", system-ui, sans-serif;
 }
 
+/* Scope non-selection strictly to interactive chrome so logs, paths, and errors copy cleanly */
+.titlebar,
+.rail,
+.rail button,
+.underline-tab,
+.seg-btn {
+  user-select: none;
+}
+
+/* Keep technical paths, console output, and version tags strictly LTR in Arabic mode */
+.path-input-group .input,
+.kb-toolbar-path,
+.console-output,
+.runtime-folder-tag,
+.is-ltr-path {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
+.setup-header-sub {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.runtime-detail,
+.runtime-files-note {
+  unicode-bidi: plaintext;
+}
+
+.readiness-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dukkan-lang-toggle .lang-short {
+  display: none;
+}
+
 /* Brand surfaces matching dukkangames.com */
 .workspace {
   position: relative;
@@ -139,12 +180,32 @@
 .facts-bar,
 .live-panel,
 .shader-drawer,
-.setting-group,
-.runtimes-summary,
-.runtime-card,
-.setup-card {
+.runtimes-header-bar {
   background: linear-gradient(145deg, #132139, #0e1727);
-  border-color: var(--border);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+
+.quick-card {
+  padding: 14px 18px 10px;
+}
+
+.onboarding-card {
+  padding: 16px 20px;
+}
+
+/* Home compact layout so Hero + Facts + Quick Settings fit smoothly at 1040x700 */
+.page-head {
+  padding: 16px var(--page-inset) 12px;
+}
+
+.play-stack {
+  gap: 12px;
+}
+
+.quick-item {
+  min-height: 46px;
+  padding: 4px 0;
 }
 
 /* Dukkan Home Hero Play Card */
@@ -155,8 +216,8 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 20px;
-  padding: 24px 26px;
+  gap: 16px;
+  padding: 18px 22px;
   border: 1px solid rgba(79, 134, 247, 0.42);
   border-radius: 18px;
   background:
@@ -191,12 +252,6 @@
   color: #8bb8ff;
   font-size: 11px;
   font-weight: 750;
-  cursor: pointer;
-}
-
-.dukkan-hero-eyebrow:hover {
-  border-color: #8bb8ff;
-  color: #ffffff;
 }
 
 .dukkan-hero-eyebrow img {
@@ -350,10 +405,18 @@
   border: 1px solid var(--border-strong);
 }
 
+.rail-update-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .rail-update-ver {
   font-size: 11px;
   font-weight: 750;
-  color: #83b6ff;
+  color: var(--accent-text);
   line-height: 1.2;
 }
 
@@ -411,20 +474,21 @@
 }
 
 :root[dir="rtl"] .nav-item,
-:root[dir="rtl"] .rail-status-btn,
 :root[dir="rtl"] .foot-status {
   text-align: start;
 }
 
+:root[dir="rtl"] .nav-item[aria-selected="true"] {
+  background: linear-gradient(270deg, rgba(31, 101, 242, 0.22), rgba(16, 26, 42, 0.92));
+}
+
 :root[dir="rtl"] .foot-status {
-  padding: 0 4px 0 10px;
-  margin-left: 0;
+  padding-inline: 4px 10px;
   margin-inline-start: -4px;
 }
 
-:root[dir="rtl"] .nav-item[aria-selected="true"]::before {
-  left: auto;
-  inset-inline-start: -1px;
+:root[dir="rtl"] .link-btn svg {
+  transform: scaleX(-1);
 }
 
 :root[dir="rtl"] .notice,
@@ -434,22 +498,16 @@
 :root[dir="rtl"] .live-stat:first-child {
   box-shadow: inset -3px 0 0 var(--accent);
   border-left: 0;
-  border-inline-start: 2px solid var(--accent);
+  border-inline-start: 0;
 }
 
 :root[dir="rtl"] .notice.error {
   box-shadow: inset -3px 0 0 var(--danger);
-  border-inline-start-color: var(--danger);
-}
-
-:root[dir="rtl"] .notice {
-  padding: 12px 18px 12px 14px;
 }
 
 :root[dir="rtl"] .select-native {
-  padding-right: 12px;
-  padding-inline-end: 34px;
   padding-inline-start: 12px;
+  padding-inline-end: 34px;
 }
 
 :root[dir="rtl"] .select-chevron {
@@ -467,8 +525,8 @@
 }
 
 :root[dir="rtl"] .search-wrap .input {
-  padding-left: 12px;
   padding-inline-start: 34px;
+  padding-inline-end: 30px;
 }
 
 :root[dir="rtl"] .search-icon {
@@ -481,17 +539,58 @@
   inset-inline-end: 5px;
 }
 
-:root[dir="rtl"] .link-btn {
-  margin-right: 0;
-  margin-inline-end: -8px;
-}
-
 :root[dir="rtl"] .kb-pill-remove {
   border-left: 0;
-  border-inline-start: 1px solid var(--line);
+  border-inline-start: 1px solid var(--border);
 }
 
 :root[dir="rtl"] .live-stat-val small {
   margin-left: 0;
   margin-inline-start: 5px;
+}
+
+/* Final cascade override for collapsed 68px sidebar at compact <= 820px width */
+@media (max-width: 820px) {
+  .wordmark-copy,
+  .dukkan-badge-title,
+  .dukkan-links-row,
+  .rail-update-btn:not(.has-update),
+  .rail-update-ver,
+  .rail-update-label,
+  .dukkan-lang-toggle .lang-full {
+    display: none;
+  }
+
+  .dukkan-lang-toggle .lang-short {
+    display: inline;
+  }
+
+  .dukkan-brand-bar {
+    padding: 4px;
+    background: transparent;
+    border: 0;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+
+  .dukkan-badge-row {
+    justify-content: center;
+    width: 100%;
+  }
+
+  .dukkan-lang-toggle {
+    width: 42px;
+    min-width: 42px;
+    height: 32px;
+    padding: 0;
+    font-size: 12px;
+  }
+
+  .rail-update-btn.has-update {
+    width: 42px;
+    min-height: 32px;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+  }
 }
