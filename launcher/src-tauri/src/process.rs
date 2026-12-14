@@ -40,10 +40,12 @@ impl Kind {
 struct Status {
     kind: Kind,
     active: bool,
+    code: Option<&'static str>,
     message: String,
     done: Option<u64>,
     total: Option<u64>,
     failed: bool,
+    shader_verified: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -155,9 +157,8 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 /// `DukkanGamesEngine.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
-    let is_nvidia = crate::hardware::detect()
-        .gpu
-        .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
+    let hw = crate::hardware::detect_gpu_driver();
+    let is_nvidia = hw.vendor == 0x10de || hw.gpu.to_ascii_lowercase().contains("nvidia");
     if !is_nvidia || !exe.is_file() {
         return;
     }
@@ -165,7 +166,10 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
         return;
     };
     if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
+        output.set_status(
+            Some("nvprofile_uac"),
+            "Applying NVIDIA driver shader profile (UAC prompt)…",
+        );
         output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
         if run_nvprofile_elevated(exe, root) {
             output.note("NVIDIA driver shader heap profile applied.");
@@ -609,9 +613,19 @@ struct Output {
 }
 
 impl Output {
+    fn emit(&self) {
+        let _ = self.app.emit("process-status", &self.status);
+    }
+
+    fn set_status(&mut self, code: Option<&'static str>, message: impl Into<String>) {
+        self.status.code = code;
+        self.status.message = message.into();
+        self.emit();
+    }
+
     fn message(&mut self, message: impl Into<String>) {
         self.status.message = message.into();
-        let _ = self.app.emit("process-status", &self.status);
+        self.emit();
     }
 
     fn lines(&mut self, lines: &[Line]) {
@@ -626,6 +640,87 @@ impl Output {
             source: "launcher",
             text: text.into(),
         }]);
+    }
+}
+
+struct ShaderFinalizeOutcome {
+    code: &'static str,
+    message: String,
+    failed: bool,
+    shader_verified: Option<bool>,
+}
+
+fn finalize_shader_prep_with_hardware(
+    base: &Path,
+    config: &Config,
+    root: &Path,
+    hw: &crate::hardware::GpuDriverInfo,
+    settings_io: &Mutex<()>,
+    cancelled: bool,
+    result: Result<&RunReport>,
+    done: Option<u64>,
+    total: Option<u64>,
+    diagnose_error: impl FnOnce(&RunReport) -> String,
+) -> ShaderFinalizeOutcome {
+    if cancelled {
+        return ShaderFinalizeOutcome {
+            code: "canceled",
+            message: "Operation canceled".into(),
+            failed: false,
+            shader_verified: None,
+        };
+    }
+    match result {
+        Ok(report) if report.exit.success() && report.compatibility_mode => ShaderFinalizeOutcome {
+            code: "shaders_compat_finished",
+            message: "Shader translation finished in compatibility mode".into(),
+            failed: false,
+            shader_verified: Some(false),
+        },
+        Ok(report) if report.exit.success() => {
+            if crate::shader_prep::shader_cache_has_entries(&config.paths.cache_dir) {
+                let _guard = settings_io
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match crate::shader_prep::save_receipt_with_hardware(
+                    base, config, root, hw, done, total, total,
+                ) {
+                    Ok(_) => ShaderFinalizeOutcome {
+                        code: "shaders_finished",
+                        message: "Prepare Shaders finished".into(),
+                        failed: false,
+                        shader_verified: Some(true),
+                    },
+                    Err(error) => ShaderFinalizeOutcome {
+                        code: "shaders_receipt_failed",
+                        message: format!(
+                            "Shaders finished, but verification receipt could not be saved: {error:#}"
+                        ),
+                        failed: true,
+                        shader_verified: Some(false),
+                    },
+                }
+            } else {
+                ShaderFinalizeOutcome {
+                    code: "shaders_empty_cache",
+                    message: "Prepare Shaders completed without writing any shader cache files. Run Retry Shaders or check disk space and permissions.".into(),
+                    failed: true,
+                    shader_verified: Some(false),
+                }
+            }
+        }
+        Ok(report) => ShaderFinalizeOutcome {
+            code: "failed",
+            message: diagnose_error(report),
+            failed: true,
+            shader_verified: Some(false),
+        },
+        Err(error) => ShaderFinalizeOutcome {
+            code: "failed",
+            message: format!("{error:#}"),
+            failed: true,
+            shader_verified: Some(false),
+        },
     }
 }
 
@@ -658,6 +753,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        settings_io: Arc<Mutex<()>>,
     ) -> Result<()> {
         let mut active = self.lock_active();
         ensure!(active.kind.is_none(), "An operation is already running");
@@ -679,10 +775,12 @@ impl Runner {
             status: Status {
                 kind,
                 active: true,
+                code: Some("starting"),
                 message: String::new(),
                 done: None,
                 total: None,
                 failed: false,
+                shader_verified: None,
             },
         };
         *active = Active {
@@ -692,7 +790,8 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
-        output.message(format!("Starting {}", kind.label()));
+        let base_dir = base.to_path_buf();
+        output.set_status(Some("starting"), format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!(
                 "{} • {}",
@@ -700,40 +799,73 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, &mut output);
-            let mut active = runner.active.lock().unwrap();
+            let cancelled = runner.lock_active().cancelled;
             output.status.active = false;
-            let message = if active.cancelled {
+
+            if kind == Kind::Shaders {
+                let hw = crate::hardware::detect_gpu_driver();
+                let outcome = finalize_shader_prep_with_hardware(
+                    &base_dir,
+                    &config,
+                    &root,
+                    &hw,
+                    &settings_io,
+                    cancelled,
+                    result.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")),
+                    output.status.done,
+                    output.status.total,
+                    |report| diagnose_exit(kind, report, &root, &config.paths.data_dir),
+                );
+                output.status.code = Some(outcome.code);
+                output.status.message = outcome.message.clone();
+                output.status.failed = outcome.failed;
+                output.status.shader_verified = outcome.shader_verified;
+                *runner.lock_active() = Active::default();
+                output.note(&outcome.message);
+                output.emit();
+                return;
+            }
+
+            let (code, message) = if cancelled {
                 if kind == Kind::Play {
-                    "Game stopped".into()
+                    (Some("stopped"), "Game stopped".into())
                 } else {
-                    "Operation canceled".into()
+                    (Some("canceled"), "Operation canceled".into())
                 }
             } else {
                 match result {
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
-                        "Shader translation finished in compatibility mode".into()
+                    Ok(report) if report.exit.success() => {
+                        (Some("finished"), format!("{} finished", kind.label()))
                     }
-                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
-                        "NVIDIA shader profile needs no changes".into()
-                    }
+                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => (
+                        Some("nvprofile_unchanged"),
+                        "NVIDIA shader profile needs no changes".into(),
+                    ),
                     Ok(report) => {
                         output.status.failed = true;
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
-                            "NVIDIA shader profile requires administrator rights".into()
+                            (
+                                Some("nvprofile_admin_required"),
+                                "NVIDIA shader profile requires administrator rights".into(),
+                            )
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            (
+                                Some("failed"),
+                                diagnose_exit(kind, &report, &root, &config.paths.data_dir),
+                            )
                         }
                     }
                     Err(error) => {
                         output.status.failed = true;
-                        format!("{error:#}")
+                        (Some("failed"), format!("{error:#}"))
                     }
                 }
             };
+            output.status.code = code;
+            output.status.message = message.clone();
+            *runner.lock_active() = Active::default();
             output.note(&message);
-            output.message(message);
-            *active = Active::default();
+            output.emit();
         });
         Ok(())
     }
@@ -767,7 +899,10 @@ impl Runner {
             && report.exit.code() == Some(2)
             && !self.lock_active().cancelled
         {
-            output.message("Applying NVIDIA shader profile (UAC prompt)…");
+            output.set_status(
+                Some("nvprofile_uac"),
+                "Applying NVIDIA shader profile (UAC prompt)…",
+            );
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
@@ -781,7 +916,10 @@ impl Runner {
         {
             output.status.done = None;
             output.status.total = None;
-            output.message("Translating shaders in compatibility mode");
+            output.set_status(
+                Some("shaders_compat_running"),
+                "Translating shaders in compatibility mode",
+            );
             output.note("This engine build uses translate --pipelines. Compatibility mode checks shader and pipeline compilation.");
             let mut fallback = prepare_command(config, root, kind)?;
             fallback
@@ -805,11 +943,14 @@ impl Runner {
         drop(active);
 
         if output.status.kind == Kind::Play {
-            output.message("Game running");
+            output.set_status(Some("running"), "Game running");
         } else if output.status.kind == Kind::Profile {
-            output.message("Applying NVIDIA shader profile");
-        } else if !output.status.message.starts_with("Translating") {
-            output.message("Preparing shaders");
+            output.set_status(
+                Some("nvprofile_running"),
+                "Applying NVIDIA shader profile",
+            );
+        } else if output.status.code != Some("shaders_compat_running") {
+            output.set_status(Some("shaders_running"), "Preparing shaders");
         }
         let (send, receive) = mpsc::channel();
         let error_send = send.clone();
@@ -986,7 +1127,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Game & Paths (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set DukkanGamesEngine.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1041,7 +1182,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Game & Paths, use Series S on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set DukkanGamesEngine.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
@@ -1284,5 +1425,99 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+
+    #[cfg(windows)]
+    fn ok_exit(code: u32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_prep_finalization_enforces_receipt_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let cache = temp.path().join("cache");
+        let data = temp.path().join("data");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let exe = root.join("DukkanGamesEngine.exe");
+        fs::write(&exe, b"engine").unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: exe,
+                data_dir: data,
+                cache_dir: cache.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hw = crate::hardware::GpuDriverInfo {
+            gpu: "NVIDIA GeForce RTX 4080".into(),
+            vendor: 0x10de,
+            vram_bytes: 16 << 30,
+            driver_id: "572.16".into(),
+            nvidia_driver: Some((572, 16)),
+            adapters: 1,
+        };
+        let lock = Mutex::new(());
+
+        // Canceled -> no receipt
+        let report_ok = RunReport {
+            exit: ok_exit(0),
+            unknown_prepare: false,
+            compatibility_mode: false,
+            panic: None,
+            fault: Vec::new(),
+        };
+        let canceled = finalize_shader_prep_with_hardware(
+            &base, &config, &root, &hw, &lock, true, Ok(&report_ok), Some(5), Some(10), |_| String::new(),
+        );
+        assert_eq!(canceled.code, "canceled");
+        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
+
+        // Compatibility mode -> no receipt
+        let report_compat = RunReport {
+            exit: ok_exit(0),
+            unknown_prepare: true,
+            compatibility_mode: true,
+            panic: None,
+            fault: Vec::new(),
+        };
+        let compat = finalize_shader_prep_with_hardware(
+            &base, &config, &root, &hw, &lock, false, Ok(&report_compat), Some(10), Some(10), |_| String::new(),
+        );
+        assert_eq!(compat.code, "shaders_compat_finished");
+        assert_eq!(compat.shader_verified, Some(false));
+        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
+
+        // Exit 0 with empty cache -> failed + no receipt
+        let empty = finalize_shader_prep_with_hardware(
+            &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
+        );
+        assert_eq!(empty.code, "shaders_empty_cache");
+        assert!(empty.failed);
+        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
+
+        // Populate 2-level cache -> saves receipt & verifies cleanly
+        let bucket = cache.join("shaders").join("ab");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join("deadbeef01"), b"dxil").unwrap();
+        let verified = finalize_shader_prep_with_hardware(
+            &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
+        );
+        assert_eq!(verified.code, "shaders_finished");
+        assert!(!verified.failed);
+        assert_eq!(verified.shader_verified, Some(true));
+        assert!(crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
     }
 }

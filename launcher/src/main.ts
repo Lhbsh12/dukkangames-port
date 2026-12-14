@@ -54,6 +54,7 @@ import type {
   Package,
   PathCheckState,
   Paths,
+  PlayGateReason,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -61,6 +62,7 @@ import type {
   SaveSource,
   SetupCheck,
   SettingsTab,
+  ShaderPrepStatus,
   ShaderStats,
   SprintMode,
   StoredLogLine,
@@ -129,10 +131,24 @@ let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
 let starting = false
+let launchingKind: ProcessKind | null = null
 let stopping = false
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
+let shaderPrep: ShaderPrepStatus = {
+  verified: false,
+  reason: 'never_prepared',
+  cacheHasEntries: false,
+  completedAtUnix: null,
+}
+let shaderPrepChecked = false
+let shaderPrepChecking = false
+let shaderPrepRequest = 0
+let shaderAutoAttempted = false
+let shaderUserCanceled = false
+let scrollStepperFrame = 0
+let lastRenderedGateReason: PlayGateReason | null = null
 let updateInfo: UpdateInfo | undefined
 let updateChecking = false
 let updateInstalling = false
@@ -168,6 +184,20 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
 }
+const pathStatusCodes: Record<keyof Paths, 'checkingShort' | 'optional' | 'auto' | 'readyShort' | 'active' | 'notSet' | 'raw'> = {
+  gameDir: 'checkingShort',
+  larpExe: 'checkingShort',
+  dataDir: 'checkingShort',
+  cacheDir: 'checkingShort',
+  bindings: 'optional',
+  shaderReplace: 'auto',
+}
+
+function formatPathDetail(key: keyof Paths): string {
+  const code = pathStatusCodes[key]
+  return code === 'raw' ? trExact(pathStates[key].detail) : t('status.' + code)
+}
+
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
@@ -680,7 +710,7 @@ function ingestLogMetrics(line: LogLine): void {
         changed = true
       }
     }
-    if (changed) updateShaderDrawer()
+    if (changed) updateHeroShaderDock()
   }
 }
 
@@ -720,9 +750,228 @@ function areRuntimesReady(): boolean {
   return runtimesChecked && packages.length > 0 && packages.every(p => p.status === 'Verified')
 }
 
-function playBlockedReason(isRunning: boolean): boolean {
-  if (isRunning) return false
-  return !ready || !areRuntimesReady() || arabicBusy
+function isPlayingGameNow(): boolean {
+  return (!!process?.active && process.kind === 'play') || (starting && launchingKind === 'play')
+}
+
+function localizeProcessMessage(status: ProcessStatus): string {
+  const code = status.code
+  if (code && code !== 'failed') {
+    const kindLabel =
+      status.kind === 'play'
+        ? t('process.kindPlay')
+        : status.kind === 'shaders'
+          ? t('process.kindShaders')
+          : t('process.kindProfile')
+    const key = `process.${code}`
+    const localized = t(key, { label: kindLabel })
+    if (localized !== key) return localized
+  }
+  return status.message ? trExact(status.message) : ''
+}
+
+function shaderReasonSummary(reason: ShaderPrepStatus['reason']): string {
+  switch (reason) {
+    case 'gpu_changed':
+      return t('play.shaderReasonGpu')
+    case 'driver_changed':
+      return t('play.shaderReasonDriver')
+    case 'engine_updated':
+      return t('play.shaderReasonEngine')
+    case 'shader_replace_changed':
+      return t('play.shaderReasonPacks')
+    case 'game_changed':
+      return t('play.shaderReasonGame')
+    case 'cache_empty':
+      return t('play.shaderReasonEmpty')
+    case 'cache_dir_changed':
+      return t('play.shaderReasonCacheDir')
+    default:
+      return t('play.shaderReasonNever')
+  }
+}
+
+function getPlayGateState(): {
+  canLaunchPlay: boolean
+  canStopActive: boolean
+  activeKind: ProcessKind | null
+  reason: PlayGateReason
+  statusText: string
+  buttonLabel: string
+  heroTitle: string
+  heroSub: string
+  dotClass: 'live' | 'ok' | 'warn' | 'danger'
+} {
+  const isRunning = !!process?.active
+  const runtimesReady = areRuntimesReady()
+  if (isRunning && process?.kind === 'play') {
+    const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+    return {
+      canLaunchPlay: false,
+      canStopActive: !stopping,
+      activeKind: 'play',
+      reason: 'playing',
+      statusText: stopping ? t('actions.stopping') : t('status.running', { elapsed }),
+      buttonLabel: stopping ? t('actions.stopping') : t('actions.stop'),
+      heroTitle: t('play.heroRunningTitle'),
+      heroSub: t('play.heroRunningSub'),
+      dotClass: stopping ? 'warn' : 'live',
+    }
+  }
+  if (isRunning && process?.kind === 'shaders') {
+    return {
+      canLaunchPlay: false,
+      canStopActive: !stopping,
+      activeKind: 'shaders',
+      reason: 'shaders_compiling',
+      statusText: stopping ? t('actions.canceling') : t('status.shaders', { pct: '' }),
+      buttonLabel: stopping ? t('actions.canceling') : t('play.shaderBlockedBtn'),
+      heroTitle: t('play.heroShadersTitle'),
+      heroSub: t('play.heroShadersSub'),
+      dotClass: stopping ? 'warn' : 'live',
+    }
+  }
+  if (isRunning && process?.kind === 'profile') {
+    return {
+      canLaunchPlay: false,
+      canStopActive: !stopping,
+      activeKind: 'profile',
+      reason: 'profile_running',
+      statusText: stopping ? t('actions.stopping') : t('status.nvProfile'),
+      buttonLabel: t('play.prepLockedBtn'),
+      heroTitle: t('play.heroProfileTitle'),
+      heroSub: t('play.heroProfileSub'),
+      dotClass: 'live',
+    }
+  }
+  if (starting && launchingKind === 'play') {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'playing',
+      statusText: t('actions.starting'),
+      buttonLabel: t('actions.starting'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: 'live',
+    }
+  }
+  if (starting && launchingKind === 'shaders') {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'shaders_compiling',
+      statusText: t('actions.starting'),
+      buttonLabel: t('play.shaderBlockedBtn'),
+      heroTitle: t('play.heroShadersTitle'),
+      heroSub: t('play.heroShadersSub'),
+      dotClass: 'live',
+    }
+  }
+  if (!ready) {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'missing_paths',
+      statusText: t('status.setupRequired'),
+      buttonLabel: t('actions.play'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: 'warn',
+    }
+  }
+  if (runtimeBusy || !runtimesChecked) {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'runtimes_installing',
+      statusText: t('status.installing'),
+      buttonLabel: t('play.prepLockedBtn'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: 'live',
+    }
+  }
+  if (!runtimesReady) {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'runtimes_missing',
+      statusText: t('status.setupRequired'),
+      buttonLabel: t('play.prepLockedBtn'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: 'warn',
+    }
+  }
+  if (arabicBusy) {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'arabic_installing',
+      statusText: t('play.arabicInstallingSimple'),
+      buttonLabel: t('play.prepLockedBtn'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: 'live',
+    }
+  }
+  if (!shaderPrepChecked) {
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'shaders_checking',
+      statusText: t('actions.checking'),
+      buttonLabel: t('play.prepLockedBtn'),
+      heroTitle: t('play.heroLockedShadersTitle'),
+      heroSub: t('play.heroLockedShadersSub'),
+      dotClass: 'live',
+    }
+  }
+  if (!shaderPrep.verified) {
+    const failedShaderRun =
+      !!process &&
+      !process.active &&
+      process.kind === 'shaders' &&
+      (process.failed ||
+        process.code === 'shaders_empty_cache' ||
+        process.code === 'shaders_compat_finished' ||
+        process.code === 'shaders_receipt_failed')
+    const reason: PlayGateReason = shaderUserCanceled
+      ? 'shaders_canceled'
+      : failedShaderRun
+        ? 'shaders_failed'
+        : 'shaders_needed'
+    return {
+      canLaunchPlay: false,
+      canStopActive: false,
+      activeKind: null,
+      reason,
+      statusText: reason === 'shaders_failed' ? t('status.lastRunFailed') : t('play.heroLockedShadersTitle'),
+      buttonLabel: t('play.shaderBlockedResumeBtn'),
+      heroTitle: t('play.heroLockedShadersTitle'),
+      heroSub: t('play.heroLockedShadersSub'),
+      dotClass: reason === 'shaders_failed' ? 'danger' : 'warn',
+    }
+  }
+  return {
+    canLaunchPlay: !updateInstalling,
+    canStopActive: false,
+    activeKind: null,
+    reason: 'ready',
+    statusText: process?.failed ? t('status.lastRunFailed') : t('status.ready'),
+    buttonLabel: t('actions.play'),
+    heroTitle: t('play.heroTitle'),
+    heroSub: t('play.heroSub'),
+    dotClass: process?.failed ? 'danger' : 'ok',
+  }
 }
 
 function updateAudioButtonUi(): void {
@@ -765,7 +1014,7 @@ function fadeStopHypeAudio(durationMs = 350): void {
 }
 
 function startHypeAudioOnce(): void {
-  if (audioMuted || hypePlayed || process?.active || starting) return
+  if (audioMuted || hypePlayed || isPlayingGameNow()) return
   if (!hypeAudio) {
     hypeAudio = new Audio(themeHypeUrl)
     hypeAudio.preload = 'auto'
@@ -800,7 +1049,7 @@ function startHypeAudioOnce(): void {
       const resumeOnInput = () => {
         window.removeEventListener('pointerdown', resumeOnInput, true)
         window.removeEventListener('keydown', resumeOnInput, true)
-        if (!audioMuted && !hypePlayed && !process?.active && !starting && hypeAudio) {
+        if (!audioMuted && !hypePlayed && !isPlayingGameNow() && hypeAudio) {
           hypeAudio.volume = 0
           void hypeAudio.play().then(() => {
             hypePlayed = true
@@ -819,7 +1068,7 @@ async function toggleAudioMuted(): Promise<void> {
   updateAudioButtonUi()
   if (next) {
     fadeStopHypeAudio(240)
-  } else if (!hypePlayed && !process?.active && !starting) {
+  } else if (!hypePlayed && !isPlayingGameNow()) {
     startHypeAudioOnce()
   }
   try {
@@ -926,25 +1175,24 @@ function updateChrome(): void {
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
 
+  const gate = getPlayGateState()
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
-    const isRunning = !!process?.active
-    const label = isRunning
-      ? stopping
-        ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
-        : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
-      : starting
-        ? t('actions.starting')
-        : t('actions.play')
-    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
-    quickLaunch.classList.toggle('is-running', isRunning)
+    const isPlaying = !!process?.active && process.kind === 'play'
+    const icon = isPlaying ? icons.stop : icons.play
+    const stateKey = `${isPlaying ? '1' : '0'}|${gate.buttonLabel}`
+    if (quickLaunch.dataset.stateKey !== stateKey) {
+      quickLaunch.dataset.stateKey = stateKey
+      quickLaunch.innerHTML = `${icon}<span>${esc(gate.buttonLabel)}</span>`
+    }
+    quickLaunch.classList.toggle('is-running', isPlaying)
     quickLaunch.hidden = tab === 'Play' && ready
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || playBlockedReason(isRunning)
-    quickLaunch.title = !isRunning && !ready ? t('actions.finishSetupFirst') : ''
+    quickLaunch.disabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
+    quickLaunch.title = !ready ? t('actions.finishSetupFirst') : ''
   }
 
   updateHeroButtons()
-  updateShaderDrawer()
+  updateHeroShaderDock()
   updateSyncPill()
   updateSetupBadge()
   drawUpdateUi()
@@ -1091,56 +1339,29 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
  * ============================================================================ */
 
 function updateHeroButtons(): void {
+  const gate = getPlayGateState()
+  const isPlaying = !!process?.active && process.kind === 'play'
   const heroLaunch = el<HTMLButtonElement>('hero-launch')
-  const isRunning = !!process?.active
-  const runtimesReady = areRuntimesReady()
-  const label = isRunning
-    ? stopping
-      ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
-      : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
-    : starting
-      ? t('actions.starting')
-      : runtimeBusy || (!runtimesChecked && !!config.paths.larpExe)
-        ? t('play.prepLockedBtn')
-        : t('actions.play')
   if (heroLaunch) {
-    heroLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
-    heroLaunch.classList.toggle('is-running', isRunning)
-    heroLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
+    const icon = isPlaying ? icons.stop : icons.play
+    const stateKey = `${isPlaying ? '1' : '0'}|${gate.buttonLabel}`
+    if (heroLaunch.dataset.stateKey !== stateKey) {
+      heroLaunch.dataset.stateKey = stateKey
+      heroLaunch.innerHTML = `${icon}<span>${esc(gate.buttonLabel)}</span>`
+    }
+    heroLaunch.classList.toggle('is-running', isPlaying)
+    heroLaunch.disabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
   }
 
   const pill = el('hero-status-pill')
   if (pill) {
-    const dotClass = stopping
-      ? 'warn'
-      : isRunning || starting || updateInstalling || runtimeBusy
-        ? 'live'
-        : process?.failed
-          ? 'danger'
-          : ready
-            ? 'ok'
-            : 'warn'
-    const statusText = stopping
-      ? t('actions.stopping')
-      : process?.active
-        ? process.kind === 'play'
-          ? t('status.running', { elapsed: telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00' })
-          : process.kind === 'shaders'
-            ? t('status.shaders', { pct: '' })
-            : t('status.nvProfile')
-        : starting
-          ? t('actions.starting')
-          : ready
-            ? t('status.ready')
-            : t('status.setupRequired')
-    pill.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(statusText)}</span>`
+    pill.innerHTML = `<span class="dot ${gate.dotClass}"></span><span>${esc(gate.statusText)}</span>`
   }
 
   const title = el('hero-title')
   const sub = el('hero-sub')
-  const activePlay = isRunning && process?.kind === 'play'
-  if (title) title.textContent = activePlay ? t('play.heroRunningTitle') : t('play.heroTitle')
-  if (sub) sub.textContent = activePlay ? t('play.heroRunningSub') : t('play.heroSub')
+  if (title) title.textContent = gate.heroTitle
+  if (sub) sub.textContent = gate.heroSub
 
   updateHeroLiveReadout()
 }
@@ -1166,54 +1387,143 @@ function updateHeroLiveReadout(): void {
   }
 }
 
-function updateShaderDrawer(): void {
-  const drawer = el('shader-drawer')
-  if (!drawer) return
-  const show = !!process?.active && process.kind === 'shaders'
-  drawer.hidden = !show
-  if (!show || !process) return
+function renderHeroShaderArea(gate = getPlayGateState()): string {
+  if (!ready || !areRuntimesReady()) return ''
 
-  const msgEl = el('shader-msg')
-  const pctEl = el('shader-pct')
-  const track = el('shader-track')
-  const fill = el('shader-fill')
-  const cTrans = el('shader-c-translated')
-  const cCached = el('shader-c-cached')
-  const cPipes = el('shader-c-pipelines')
-  const cElapsed = el('shader-c-elapsed')
-  const cancelBtn = el<HTMLButtonElement>('shader-cancel')
+  if (shaderPrepChecked && shaderPrep.verified && gate.reason !== 'shaders_compiling') {
+    return `
+      <div class="hero-shader-ready-note" id="hero-shader-ready-note">
+        <span class="hero-shader-ready-dot"></span>
+        <span>${esc(t('play.shaderGateReadyLine'))}</span>
+      </div>`
+  }
 
-  const done = process.done ?? shaderStats.translated
-  const total = process.total ?? shaderStats.total
+  const compiling = gate.reason === 'shaders_compiling'
+  const canceled = gate.reason === 'shaders_canceled'
+  const failed = gate.reason === 'shaders_failed'
+  const checking = gate.reason === 'shaders_checking'
+
+  const dockClass = failed ? ' is-bad' : canceled ? ' is-warn' : ''
+  const title = compiling
+    ? t('play.shaderGateRunningTitle')
+    : canceled
+      ? t('play.shaderGateCanceledTitle')
+      : failed
+        ? t('play.shaderGateFailedTitle')
+        : checking
+          ? t('play.shaderGateCheckingTitle')
+          : t('play.shaderGateNeededTitle')
+
+  const done = process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated
+  const total = process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total
   const hasDeterminate = done != null && total != null && total > 0
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
 
+  let statusLine = shaderReasonSummary(shaderPrep.reason)
+  if (compiling) {
+    if (hasDeterminate) {
+      statusLine = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
+    } else if (process?.code === 'shaders_compat_running') {
+      statusLine = t('process.shaders_compat_running')
+    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
+      statusLine = t('play.shaderGateStartingStatus')
+    } else {
+      statusLine = trExact(process.message)
+    }
+  } else if (canceled) {
+    statusLine = t('process.canceled')
+  } else if (failed && process) {
+    statusLine = localizeProcessMessage(process)
+  }
+
+  const actionHtml = compiling
+    ? `<button type="button" class="btn sm" id="hero-shader-pause-btn" data-action="pause-shaders"${stopping || !process?.active ? ' disabled' : ''}>${icons.stop}<span>${esc(t('actions.pauseShaders'))}</span></button>`
+    : canceled
+      ? `<button type="button" class="btn sm primary" data-action="resume-shaders">${icons.play}<span>${esc(t('actions.resumeShaders'))}</span></button>`
+      : failed || gate.reason === 'shaders_needed'
+        ? `<button type="button" class="btn sm primary" data-action="retry-shaders">${icons.refresh}<span>${esc(failed ? t('actions.retryShaders') : t('actions.prepareShaders'))}</span></button>`
+        : ''
+
+  const showCounters = compiling || shaderStats.translated != null || shaderStats.cached != null || shaderStats.pipelines != null
+
+  return `
+    <div class="hero-shader-dock${dockClass}" id="hero-shader-dock" role="region" aria-label="${esc(t('status.shaderPrepLabel'))}">
+      <div class="hero-shader-head">
+        <div class="hero-shader-title-wrap">
+          <div class="hero-shader-title">${esc(title)}</div>
+          <div class="hero-shader-status" id="hero-shader-msg">${esc(statusLine)}</div>
+        </div>
+        <div class="hero-shader-actions">
+          <span class="shader-pct" id="hero-shader-pct">${pct != null ? `${pct}%` : compiling ? '…' : ''}</span>
+          ${actionHtml}
+        </div>
+      </div>
+      <div class="hero-shader-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}" aria-label="${esc(t('status.shaderProgressLabel'))}">
+        <div class="hero-shader-progress-fill${!hasDeterminate && (compiling || checking) ? ' is-indeterminate' : ''}" id="hero-shader-fill" style="width:${pct != null ? `${pct}%` : '0%'}"></div>
+      </div>
+      ${
+        showCounters
+          ? `<div class="hero-shader-stats">
+              <span>${esc(t('play.translated'))}: <strong id="hero-shader-c-translated">${done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'}</strong></span>
+              <span>${esc(t('play.cached'))}: <strong id="hero-shader-c-cached">${shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'}</strong></span>
+              <span>${esc(t('play.pipelines'))}: <strong id="hero-shader-c-pipelines">${shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'}</strong></span>
+              <span>${esc(t('play.elapsed'))}: <strong id="hero-shader-c-elapsed">${telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'}</strong></span>
+            </div>`
+          : ''
+      }
+      <p class="hero-shader-explain" style="margin:0;">${esc(t('play.shaderGateExplainShort'))}</p>
+    </div>`
+}
+
+function updateHeroShaderDock(): void {
+  const host = el('hero-shader-area')
+  if (!host) return
+  const gate = getPlayGateState()
+  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}`
+  if (host.dataset.stateSig !== stateSig || lastRenderedGateReason !== gate.reason) {
+    lastRenderedGateReason = gate.reason
+    host.dataset.stateSig = stateSig
+    host.innerHTML = renderHeroShaderArea(gate)
+    return
+  }
+
+  const pauseBtn = el<HTMLButtonElement>('hero-shader-pause-btn')
+  if (pauseBtn) pauseBtn.disabled = stopping || !process?.active
+
+  if (gate.reason !== 'shaders_compiling') return
+
+  const done = process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated
+  const total = process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total
+  const hasDeterminate = done != null && total != null && total > 0
+  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+
+  const msgEl = el('hero-shader-msg')
   if (msgEl) {
     if (hasDeterminate) {
       msgEl.textContent = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
-    } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
-      msgEl.textContent = t('play.scanningShaders')
+    } else if (process?.code === 'shaders_compat_running') {
+      msgEl.textContent = t('process.shaders_compat_running')
+    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
+      msgEl.textContent = t('play.shaderGateStartingStatus')
     } else {
-      msgEl.textContent = process.message
+      msgEl.textContent = trExact(process.message)
     }
   }
-  if (cancelBtn) cancelBtn.disabled = stopping
-
+  const pctEl = el('hero-shader-pct')
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
-  if (track && fill) {
-    track.classList.toggle('indeterminate', !hasDeterminate)
+  const fill = el('hero-shader-fill')
+  if (fill) {
+    fill.classList.toggle('is-indeterminate', !hasDeterminate)
     fill.style.width = pct != null ? `${pct}%` : '34%'
   }
-
-  if (cTrans) {
-    cTrans.textContent =
-      done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
-  }
+  const cTrans = el('hero-shader-c-translated')
+  if (cTrans) cTrans.textContent = done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
+  const cCached = el('hero-shader-c-cached')
   if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
+  const cPipes = el('hero-shader-c-pipelines')
   if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'
-  if (cElapsed) {
-    cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-  }
+  const cElapsed = el('hero-shader-c-elapsed')
+  if (cElapsed) cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
 }
 
 function renderFirstRunSetup(): string {
@@ -1221,9 +1531,9 @@ function renderFirstRunSetup(): string {
   const step2Done = pathStates.larpExe.state === 'ok'
   const extraIssue =
     pathStates.dataDir.state !== 'ok'
-      ? t('status.dataDirHint', { detail: trExact(pathStates.dataDir.detail) })
+      ? t('status.dataDirHint', { detail: formatPathDetail('dataDir') })
       : pathStates.cacheDir.state !== 'ok'
-        ? t('status.cacheDirHint', { detail: trExact(pathStates.cacheDir.detail) })
+        ? t('status.cacheDirHint', { detail: formatPathDetail('cacheDir') })
         : ''
 
   return `
@@ -1234,7 +1544,7 @@ function renderFirstRunSetup(): string {
           <div class="step-copy">
             <strong>${esc(t('play.step1Title'))}</strong>
             <small class="${step1Done ? 'is-ltr-path' : pathStates.gameDir.state === 'error' ? 'bad' : ''}">${esc(
-              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? trExact(pathStates.gameDir.detail) : t('play.step1Default'),
+              step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? formatPathDetail('gameDir') : t('play.step1Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
@@ -1246,7 +1556,7 @@ function renderFirstRunSetup(): string {
           <div class="step-copy">
             <strong>${esc(t('play.step2Title'))}</strong>
             <small class="${step2Done ? 'is-ltr-path' : pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? trExact(pathStates.larpExe.detail) : t('play.step2Default'),
+              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? formatPathDetail('larpExe') : t('play.step2Default'),
             )}</small>
           </div>
           <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
@@ -1266,156 +1576,45 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
-function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
-  const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
-
-  if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = config.launch.useMfgUnlocker
-    return `
-      <div class="mfg-inline-bar">
-        <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
-          <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${esc(
-              enabled
-                ? usingDlssFg
-                  ? t('play.mfgActive')
-                  : t('play.mfgReady')
-                : t('play.mfgOff'),
-            )}</span>
-          </span>
-        </div>
-        <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">${esc(t('play.enableDlssFg'))}</button>`
-              : ''
-          }
-          <label class="switch" title="${esc(t('play.mfgToggleLabel'))}">
-            <input type="checkbox" data-option="useMfgUnlocker" aria-label="${esc(t('play.mfgToggleLabel'))}"${enabled ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-      </div>`
-  }
-
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>${esc(t('play.unlockDlssFg'))}</strong>
-          <span class="mfg-inline-sub">${esc(t('play.unlockDlssFgSub'))}</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>${esc(t('play.installAndUnlock'))}</span>
-        </button>
-      </div>
-    </div>`
+function renderSectionJumpBar(items: { target: string; label: string }[]): string {
+  return `<nav class="section-jump-bar" aria-label="${esc(t('nav.Settings'))}">${items
+    .map(
+      item =>
+        `<button type="button" class="section-jump-pill" data-scroll-target="${esc(item.target)}">${esc(item.label)}</button>`,
+    )
+    .join('')}</nav>`
 }
 
-function renderXessBannerOnPlay(): string {
-  if (!runtimesChecked) return ''
-  const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const gen = settingValue('frame_generator')
-  const wantsXess = up === 'xess' || (fgActive && gen === 'xess')
-  if (!wantsXess) return ''
-  const missing = packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')
-  if (!missing) return ''
-  const unavailable = !config.paths.larpExe
-  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>${esc(t('play.xessRequired'))}</strong>
-          <span class="mfg-inline-sub">${esc(t('play.xessRequiredSub'))}</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-runtime="xess" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
-          ${icons.download}<span>${esc(t('play.installXess'))}</span>
-        </button>
-      </div>
-    </div>`
+function updateScrollStepper(): void {
+  const nav = el('canvas-scroll-nav')
+  const canvas = el('canvas')
+  if (!nav || !canvas) return
+  const canScroll = !canvas.classList.contains('is-console') && canvas.scrollHeight > canvas.clientHeight + 48
+  nav.hidden = !canScroll
+  if (!canScroll) return
+  const upBtn = el<HTMLButtonElement>('scroll-nav-up')
+  const topBtn = el<HTMLButtonElement>('scroll-nav-top')
+  const downBtn = el<HTMLButtonElement>('scroll-nav-down')
+  const atTop = canvas.scrollTop <= 8
+  const atBottom = canvas.scrollTop + canvas.clientHeight >= canvas.scrollHeight - 8
+  if (upBtn) upBtn.disabled = atTop
+  if (topBtn) topBtn.disabled = atTop
+  if (downBtn) downBtn.disabled = atBottom
 }
 
-function renderQuickGraphicsInner(): string {
-  const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
-  const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
-
-  const row = (label: string, hint: string, control: string): string => `
-      <div class="quick-item">
-        <div class="quick-copy">
-          <span class="quick-label">${label}</span>
-          <small class="quick-hint">${hint}</small>
-        </div>
-        <div class="quick-pair">${control}</div>
-      </div>`
-
-  return `
-    <div class="quick-grid">
-      ${row(
-        t('play.consoleProfile'),
-        t('play.consoleProfileHint'),
-        renderSegmentedHtml(
-          'option',
-          'console',
-          config.launch.console,
-          [
-            { value: 'series-s', label: 'Series S' },
-            { value: 'series-x', label: 'Series X' },
-          ],
-          false,
-          t('play.consoleProfile'),
-        ),
-      )}
-      ${row(t('play.resolution'), t('play.resolutionHint'), renderResolutionSelectHtml('quick-resolution'))}
-      ${row(
-        t('play.upscaler'),
-        t('play.upscalerHint'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler, false, t('play.upscaler')) +
-          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
-      )}
-      ${row(
-        t('play.frameGeneration'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('play.frameGenXessHint')
-          : !fgOff && gen === 'fsr'
-            ? t('play.frameGenFsrHint')
-            : t('play.frameGenHint'),
-        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions(), false, t('play.frameGeneration')) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff, trExact('Frame generator')),
-      )}
-      ${row(
-        t('play.fpsCap'),
-        t('play.fpsCapHint'),
-        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate, false, t('play.fpsCap')),
-      )}
-    </div>
-    ${renderXessBannerOnPlay()}
-    ${renderMfgBannerOnPlay()}`
+function scheduleScrollStepperUpdate(): void {
+  if (scrollStepperFrame) return
+  scrollStepperFrame = window.requestAnimationFrame(() => {
+    scrollStepperFrame = 0
+    updateScrollStepper()
+  })
 }
 
 function updateQuickGraphics(): void {
-  const host = el('quick-graphics-body')
-  if (host) host.innerHTML = renderQuickGraphicsInner()
+  const pill = el('tune-summary-pill')
+  if (pill) pill.innerHTML = tuneSummaryLabelHtml()
   updateChrome()
+  scheduleScrollStepperUpdate()
 }
 
 function renderFactsBarInner(): string {
@@ -1584,6 +1783,13 @@ function friendlyHomeCheck(check: SetupCheck): { title: string; desc: string; fi
         fixLabel: t('play.pcFixBtn'),
         action: 'fix',
       }
+    case 'shaders':
+      return {
+        title: t('play.pcFixShaderPackTitle'),
+        desc: t('play.pcFixShaderPackDesc'),
+        fixLabel: check.fix ? trExact(check.fix) : '',
+        action: check.fix ? 'fix' : 'none',
+      }
     case 'gpu':
       return {
         title: t('play.pcFixGpuWarnTitle'),
@@ -1602,10 +1808,16 @@ function renderHomePcFixAlert(): string {
     .filter((entry): entry is { check: SetupCheck; friendly: NonNullable<ReturnType<typeof friendlyHomeCheck>> } =>
       Boolean(entry.friendly),
     )
+    .sort((a, b) => {
+      const sev = (s: SetupCheck['status']) => (s === 'bad' ? 0 : 1)
+      const act = (f: typeof a.friendly) => (f.action === 'fix' ? 0 : 1)
+      return sev(a.check.status) - sev(b.check.status) || act(a.friendly) - act(b.friendly)
+    })
   if (!actionable.length) return ''
 
   const lead = actionable[0]
   const restCount = actionable.length - 1
+  const fixableCount = actionable.filter(e => e.friendly.action === 'fix').length
   const busy = setupBusy === lead.check.id
   const fixBtn =
     lead.friendly.action !== 'none' && lead.friendly.fixLabel
@@ -1614,8 +1826,12 @@ function renderHomePcFixAlert(): string {
         </button>`
       : ''
   const moreBtn =
-    !config.simpleMode && restCount > 0
-      ? `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
+    restCount > 0
+      ? config.simpleMode
+        ? fixableCount > 1
+          ? `<button type="button" class="btn sm primary" data-action="setup-apply-all"${setupBusy ? ' disabled' : ''}><span>${esc(t('actions.applyAll', { count: fixableCount }))}</span></button>`
+          : ''
+        : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
       : ''
 
   return `
@@ -1738,6 +1954,24 @@ function tuneSummaryLabel(): string {
   return t('play.tuneSummary', { gpu: gpuShort, profile, upscaler: up, fg: fgLabel })
 }
 
+function tuneSummaryLabelHtml(): string {
+  if (!hardware) return esc(t('play.tuneSummaryPending'))
+  const gpuShort = compactGpuName(hardware.gpu)
+  const profile = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
+  const up = formatChoiceLabel(settingValue('upscaler') || 'dlss')
+  const fgVal = settingValue('frame_generation')
+  const gen = settingValue('frame_generator')
+  const fgLabel =
+    fgVal === 'off' || fgVal === 'default'
+      ? `${t('play.frameGeneration')}: ${t('settings.off')}`
+      : `${formatChoiceLabel(gen)} ${formatChoiceLabel(fgVal)}`
+  return esc(t('play.tuneSummary', { gpu: '__GPU__', profile: '__PROF__', upscaler: '__UP__', fg: '__FG__' }))
+    .replace('__GPU__', `<bdi dir="ltr">${esc(gpuShort)}</bdi>`)
+    .replace('__PROF__', `<bdi dir="ltr">${esc(profile)}</bdi>`)
+    .replace('__UP__', `<bdi dir="ltr">${esc(up)}</bdi>`)
+    .replace('__FG__', `<bdi dir="ltr">${esc(fgLabel)}</bdi>`)
+}
+
 function renderSmartTuneCard(): string {
   const mode = config.autoTuneMode || 'auto'
   const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector)
@@ -1750,7 +1984,7 @@ function renderSmartTuneCard(): string {
       <div class="tune-head">
         <div class="tune-title-wrap">
           <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
-          <span class="tune-gpu-pill" id="tune-summary-pill" dir="ltr">${esc(tuneSummaryLabel())}</span>
+          <span class="tune-gpu-pill" id="tune-summary-pill" dir="auto">${tuneSummaryLabelHtml()}</span>
         </div>
         <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
           ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
@@ -1790,44 +2024,39 @@ function renderSmartTuneCard(): string {
 }
 
 function renderHeroPlayCard(): string {
-  const isRunning = !!process?.active
-  const activePlay = isRunning && process?.kind === 'play'
-  const runtimesReady = areRuntimesReady()
-  const btnLabel = isRunning
-    ? stopping
-      ? process?.kind === 'play' ? t('actions.stopping') : t('actions.canceling')
-      : process?.kind === 'play' ? t('actions.stop') : t('actions.cancel')
-    : starting
-      ? t('actions.starting')
-      : runtimeBusy || (!runtimesChecked && !!config.paths.larpExe)
-        ? t('play.prepLockedBtn')
-        : t('actions.play')
-  const btnDisabled = stopping || starting || runtimeBusy || arabicBusy || updateInstalling || (!isRunning && (!ready || !runtimesReady))
+  const gate = getPlayGateState()
+  const isPlaying = !!process?.active && process.kind === 'play'
+  const btnDisabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
+  lastRenderedGateReason = gate.reason
+  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}`
 
   return `
     <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
-      <div class="dukkan-hero-copy">
-        <div class="dukkan-hero-top">
-          <span class="dukkan-hero-eyebrow">
-            <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
-            <span>${esc(t('brand.heroBadge'))}</span>
-          </span>
-          <span class="dukkan-hero-status" id="hero-status-pill">
-            <span class="dot ${isRunning ? 'live' : 'ok'}"></span>
-            <span>${esc(isRunning ? t('status.running', { elapsed: '00:00' }) : t('status.ready'))}</span>
-          </span>
+      <div class="dukkan-hero-row">
+        <div class="dukkan-hero-copy">
+          <div class="dukkan-hero-top">
+            <span class="dukkan-hero-eyebrow">
+              <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
+              <span>${esc(t('brand.heroBadge'))}</span>
+            </span>
+            <span class="dukkan-hero-status" id="hero-status-pill">
+              <span class="dot ${gate.dotClass}"></span>
+              <span>${esc(gate.statusText)}</span>
+            </span>
+          </div>
+          <h2 class="dukkan-hero-title" id="hero-title">${esc(gate.heroTitle)}</h2>
+          <p class="dukkan-hero-sub" id="hero-sub">${esc(gate.heroSub)}</p>
         </div>
-        <h2 class="dukkan-hero-title" id="hero-title">${esc(activePlay ? t('play.heroRunningTitle') : t('play.heroTitle'))}</h2>
-        <p class="dukkan-hero-sub" id="hero-sub">${esc(activePlay ? t('play.heroRunningSub') : t('play.heroSub'))}</p>
+        <div class="dukkan-hero-actions">
+          <button type="button" class="btn primary btn-launch btn-hero-play${isPlaying ? ' is-running' : ''}" id="hero-launch" data-action="hero-play" data-state-key="${esc(`${isPlaying ? '1' : '0'}|${gate.buttonLabel}`)}"${btnDisabled ? ' disabled' : ''}>
+            ${isPlaying ? icons.stop : icons.play}<span>${esc(gate.buttonLabel)}</span>
+          </button>
+          ${config.simpleMode ? '' : `<button type="button" class="btn sm" id="hero-graphics-btn" data-jump-settings="graphics">
+            ${icons.settings}<span>${esc(t('actions.openGraphicsEngine'))}</span>
+          </button>`}
+        </div>
       </div>
-      <div class="dukkan-hero-actions">
-        <button type="button" class="btn primary btn-launch btn-hero-play${isRunning ? ' is-running' : ''}" id="hero-launch" data-action="hero-play"${btnDisabled ? ' disabled' : ''}>
-          ${isRunning ? icons.stop : icons.play}<span>${esc(btnLabel)}</span>
-        </button>
-        ${config.simpleMode ? '' : `<button type="button" class="btn" id="hero-shaders-btn" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
-          ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
-        </button>`}
-      </div>
+      <div id="hero-shader-area" data-state-sig="${esc(stateSig)}">${renderHeroShaderArea(gate)}</div>
     </section>`
 }
 
@@ -1863,39 +2092,6 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${esc(t('status.shaderPrepLabel'))}" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span>${esc(t('play.preparingShaders'))}</span>
-              <span class="shader-drawer-msg" id="shader-msg">${esc(t('actions.starting'))}</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${esc(t('actions.cancel'))}</button>
-            </div>
-          </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${esc(t('status.shaderProgressLabel'))}">
-            <div class="progress-fill" id="shader-fill"></div>
-          </div>
-          <dl class="shader-counters">
-            <div class="shader-counter"><dt>${esc(t('play.translated'))}</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('play.cached'))}</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('play.pipelines'))}</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>${esc(t('play.elapsed'))}</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
-        </div>
-
-      ${config.simpleMode ? '' : `<section class="quick-card" aria-label="${esc(t('status.quickGraphicsLabel'))}">
-        <div class="section-head">
-          <h2 class="section-title">${esc(t('play.quickSettings'))}</h2>
-          <button type="button" class="link-btn" data-jump-settings="graphics">
-            <span>${esc(t('actions.allSettings'))}</span>${icons.arrowRight}
-          </button>
-        </div>
-        <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>`}
-
     </div>`
 }
 
@@ -2110,7 +2306,7 @@ function renderPathSettingRow(key: keyof Paths): string {
           <div class="setting-label-row">
             <span class="dot ${dotCls}" id="path-dot-${field.key}"></span>
             <label class="setting-label" for="path-${field.key}">${esc(fieldLabel)}</label>
-            <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(trExact(st.detail))}</span>
+            <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(formatPathDetail(field.key))}</span>
           </div>
           <p class="setting-desc">${esc(fieldHelp)}</p>
         </div>
@@ -2285,7 +2481,6 @@ function domKeyToToken(event: KeyboardEvent): string | null {
     return 'Num' + code.slice(6)
   }
   const extraVk: Record<string, number> = {
-    CapsLock: 0x14,
     PageUp: 0x21,
     PageDown: 0x22,
     End: 0x23,
@@ -2380,7 +2575,7 @@ async function persistBindings(label = t('status.autoSaved')): Promise<void> {
   }
 }
 
-function scheduleBindingsSave(label = 'Saved', delay = 180): void {
+function scheduleBindingsSave(label = t('status.saved'), delay = 180): void {
   window.clearTimeout(bindingsSaveTimer)
   bindingsSaveTimer = window.setTimeout(() => {
     void persistBindings(label)
@@ -2578,6 +2773,11 @@ function renderKeybindsTab(): string {
     .join('')
 
   return `
+    ${renderSectionJumpBar([
+      { target: 'kb-sec-dualsense', label: t('keybinds.sectionDualSense') },
+      { target: 'kb-sec-mouse', label: t('keybinds.sectionMouseAim') },
+      { target: 'kb-sec-actions', label: t('settings.jumpActions') },
+    ])}
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ` ${t('keybinds.willCreate')}`}</span>
@@ -2595,12 +2795,12 @@ function renderKeybindsTab(): string {
       </div>
     </div>
 
-    <div class="adv-section">
+    <div class="adv-section" id="kb-sec-dualsense">
       <h3 class="adv-section-title">${esc(t('keybinds.sectionDualSense'))}</h3>
       <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>
 
-    <div class="adv-section">
+    <div class="adv-section" id="kb-sec-mouse">
       <h3 class="adv-section-title">${esc(t('keybinds.sectionMouseAim'))}</h3>
       <div class="flat-rows">
         <div class="setting-row">
@@ -2758,7 +2958,99 @@ function renderKeybindsTab(): string {
       </div>
     </div>
 
-    ${groupsHtml}`
+    <div class="adv-section" id="kb-sec-actions">
+      ${groupsHtml}
+    </div>`
+}
+
+function renderAdvancedResultsHtml(): string {
+  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const matches = (...parts: string[]): boolean => {
+    if (!words.length) return true
+    const hay = parts
+      .flatMap(p => [p, trExact(p)])
+      .join(' ')
+      .toLowerCase()
+    return words.every(w => hay.includes(w))
+  }
+
+  const filterKeys = (keys: string[], groupLabel: string): string =>
+    keys
+      .map(key => {
+        const def = definitions.get(key)
+        if (def && matches(groupLabel, key, def.label, def.description, ...def.choices)) {
+          return renderTitleSettingRow(def)
+        }
+        const lf = launchFields.find(f => f.key === key)
+        if (lf && matches(groupLabel, key, lf.label, lf.description, ...(lf.choices?.map(c => c[1]) ?? []))) {
+          return renderLaunchFieldRow(lf)
+        }
+        return ''
+      })
+      .join('')
+
+  const engineHtml = filterKeys(advancedEngineFields, `${t('settings.engineSection')} engine performance tuning`)
+  const overridesHtml =
+    filterKeys(advancedOverrideFields, `${t('settings.overridesSection')} overrides entitlements mfg unlocker`) +
+    (matches('shader replacements folder override', t('settings.jumpEngine'), 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
+
+  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
+  let untestedCount = 0
+  const untestedGroupsHtml = advancedGroups
+    .map(group => {
+      const defs = advancedDefs.filter(
+        def =>
+          advancedGroup(def) === group &&
+          matches('untested engine graphics', t('settings.untestedTitle'), group, def.key, def.label, def.description, ...def.choices),
+      )
+      if (!defs.length) return ''
+      untestedCount += defs.length
+      return `<div class="adv-group-title">${esc(trExact(group))} · ${defs.length}</div>
+        <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
+    })
+    .join('')
+
+  let sections = ''
+  if (engineHtml) {
+    sections += `
+      <div class="adv-section" id="adv-engine">
+        <h3 class="adv-section-title">${esc(t('settings.engineSection'))}</h3>
+        <div class="flat-rows">${engineHtml}</div>
+      </div>`
+  }
+  if (overridesHtml) {
+    sections += `
+      <div class="adv-section" id="adv-overrides">
+        <h3 class="adv-section-title">${esc(t('settings.overridesSection'))}</h3>
+        <div class="flat-rows">${overridesHtml}</div>
+      </div>`
+  }
+  if (untestedGroupsHtml) {
+    const isOpen = words.length > 0 || untestedOpen
+    sections += `
+      <div id="adv-untested">
+        <details class="card adv-disclosure" id="advanced-disclosure"${isOpen ? ' open' : ''}>
+          <summary>
+            <span class="card-head-left">
+              <span class="card-title">${esc(t('settings.untestedTitle'))}</span>
+              <span class="card-subtitle">${esc(t('settings.untestedSubtitle', { count: untestedCount }))}</span>
+            </span>
+            <span class="chevron">${icons.chevron}</span>
+          </summary>
+          ${untestedGroupsHtml}
+        </details>
+      </div>`
+  }
+
+  return sections || `<div class="empty-state">${esc(t('settings.searchEmpty', { query: search.trim() }))}</div>`
+}
+
+function renderAdvancedResultsOnly(): void {
+  const resHost = el('adv-results')
+  if (resHost) resHost.innerHTML = renderAdvancedResultsHtml()
+  const clearBtn = el<HTMLButtonElement>('search-clear')
+  if (clearBtn) clearBtn.hidden = !search
+  scheduleScrollStepperUpdate()
 }
 
 function drawSettingsTabContent(): void {
@@ -2780,15 +3072,21 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
-      <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
-      <div class="adv-section">
+      ${renderSectionJumpBar([
+        { target: 'gfx-display', label: t('settings.jumpDisplay') },
+        { target: 'gfx-postfx', label: t('settings.jumpPostfx') },
+        { target: 'gfx-world', label: t('settings.jumpWorld') },
+      ])}
+      <div class="flat-rows" id="gfx-display">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
+      <div class="adv-section" id="gfx-postfx">
         <h3 class="adv-section-title">${esc(t('settings.postfxSection'))}</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>
-      <div class="adv-section">
+      <div class="adv-section" id="gfx-world">
         <h3 class="adv-section-title">${esc(t('settings.worldSection'))}</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
+    scheduleScrollStepperUpdate()
     return
   }
 
@@ -2797,6 +3095,7 @@ function drawSettingsTabContent(): void {
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+    scheduleScrollStepperUpdate()
     return
   }
 
@@ -2805,16 +3104,21 @@ function drawSettingsTabContent(): void {
       void refreshBindings()
     }
     host.innerHTML = renderKeybindsTab()
+    scheduleScrollStepperUpdate()
     return
   }
 
   if (settingsTab === 'game') {
     host.innerHTML = `
-      <div class="flat-rows">
+      ${renderSectionJumpBar([
+        { target: 'game-general', label: t('settings.jumpSystem') },
+        { target: 'game-paths', label: t('settings.jumpPaths') },
+      ])}
+      <div class="flat-rows" id="game-general">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       ${renderAppearanceSection()}
-      <div class="adv-section">
+      <div class="adv-section" id="game-paths">
         <h3 class="adv-section-title">${esc(t('settings.pathsSection'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
@@ -2832,96 +3136,31 @@ function drawSettingsTabContent(): void {
         </div>
       </div>`
     updateChrome()
+    scheduleScrollStepperUpdate()
     return
   }
 
-  // Advanced tab: search bar + Engine Tuning + Overrides + Untested 65 engine fields
-  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
-  const matches = (...parts: string[]): boolean => {
-    if (!words.length) return true
-    const hay = parts.join(' ').toLowerCase()
-    return words.every(w => hay.includes(w))
-  }
-
-  const filterKeys = (keys: string[], groupLabel: string): string =>
-    keys
-      .map(key => {
-        const def = definitions.get(key)
-        if (def && matches(groupLabel, key, def.label, def.description, ...def.choices)) {
-          return renderTitleSettingRow(def)
-        }
-        const lf = launchFields.find(f => f.key === key)
-        if (lf && matches(groupLabel, key, lf.label, lf.description, ...(lf.choices?.map(c => c[1]) ?? []))) {
-          return renderLaunchFieldRow(lf)
-        }
-        return ''
-      })
-      .join('')
-
-  const engineHtml = filterKeys(advancedEngineFields, 'engine performance tuning')
-  const overridesHtml =
-    filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
-    (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
-
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
-  let untestedCount = 0
-  const untestedGroupsHtml = advancedGroups
-    .map(group => {
-      const defs = advancedDefs.filter(
-        def =>
-          advancedGroup(def) === group &&
-          matches('untested engine graphics', group, def.key, def.label, def.description, ...def.choices),
-      )
-      if (!defs.length) return ''
-      untestedCount += defs.length
-      return `<div class="adv-group-title">${esc(trExact(group))} · ${defs.length}</div>
-        <div class="flat-rows inset">${defs.map(renderTitleSettingRow).join('')}</div>`
-    })
-    .join('')
-
-  let sections = ''
-  if (engineHtml) {
-    sections += `
-      <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('settings.engineSection'))}</h3>
-        <div class="flat-rows">${engineHtml}</div>
-      </div>`
-  }
-  if (overridesHtml) {
-    sections += `
-      <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('settings.overridesSection'))}</h3>
-        <div class="flat-rows">${overridesHtml}</div>
-      </div>`
-  }
-  if (untestedGroupsHtml) {
-    const isOpen = words.length > 0 || untestedOpen
-    sections += `
-      <details class="card adv-disclosure" id="advanced-disclosure"${isOpen ? ' open' : ''}>
-        <summary>
-          <span class="card-head-left">
-            <span class="card-title">${esc(t('settings.untestedTitle'))}</span>
-            <span class="card-subtitle">${esc(t('settings.untestedSubtitle', { count: untestedCount }))}</span>
-          </span>
-          <span class="chevron">${icons.chevron}</span>
-        </summary>
-        ${untestedGroupsHtml}
-      </details>`
-  }
-
   host.innerHTML = `
-    <div class="adv-search-row">
-      <div class="search-wrap">
-        <span class="search-icon">${icons.search}</span>
-        <input type="text" class="input" id="setting-search" value="${esc(search)}"
-          placeholder="${esc(t('settings.searchPlaceholder'))}" autocomplete="off" spellcheck="false" aria-label="${esc(t('settings.searchPlaceholder'))}">
-        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${esc(t('actions.clear'))}"${search ? '' : ' hidden'}>${icons.close}</button>
+    <div class="adv-toolbar" id="adv-toolbar">
+      <div class="adv-toolbar-row">
+        <div class="search-wrap">
+          <span class="search-icon">${icons.search}</span>
+          <input type="text" class="input" id="setting-search" value="${esc(search)}"
+            placeholder="${esc(t('settings.searchPlaceholder'))}" autocomplete="off" spellcheck="false" aria-label="${esc(t('settings.searchPlaceholder'))}">
+          <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${esc(t('actions.clear'))}"${search ? '' : ' hidden'}>${icons.close}</button>
+        </div>
+        <button type="button" class="btn sm ghost" data-action="reload-settings" title="${esc(t('actions.reloadIni'))}">
+          ${icons.refresh}<span>${esc(t('actions.reloadIni'))}</span>
+        </button>
       </div>
-      <button type="button" class="btn sm ghost" data-action="reload-settings" title="${esc(t('actions.reloadIni'))}">
-        ${icons.refresh}<span>${esc(t('actions.reloadIni'))}</span>
-      </button>
+      <div class="adv-toolbar-jumps">
+        <button type="button" class="section-jump-pill" data-scroll-target="adv-engine">${esc(t('settings.jumpEngine'))}</button>
+        <button type="button" class="section-jump-pill" data-scroll-target="adv-overrides">${esc(t('settings.jumpOverrides'))}</button>
+        <button type="button" class="section-jump-pill" data-scroll-target="adv-untested">${esc(t('settings.jumpUntested'))}</button>
+      </div>
     </div>
-    ${sections || `<div class="empty-state">${esc(t('settings.searchEmpty', { query: search.trim() }))}</div>`}`
+    <div id="adv-results">${renderAdvancedResultsHtml()}</div>`
+  scheduleScrollStepperUpdate()
 }
 
 function visibleSettingsTabs() {
@@ -3318,6 +3557,7 @@ function renderPane(): void {
   }
 
   updateChrome()
+  scheduleScrollStepperUpdate()
 }
 
 function wireConsoleScroll(): void {
@@ -3359,15 +3599,18 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? t('status.auto') : t('status.optional') }
+        pathStatusCodes[key] = key === 'shaderReplace' ? 'auto' : 'optional'
+        pathStates[key] = { state: 'optional', detail: '' }
       } else {
-        pathStates[key] = { state: 'ok', detail: field.optional ? t('status.active') : t('status.readyShort') }
+        pathStatusCodes[key] = field.optional ? 'active' : 'readyShort'
+        pathStates[key] = { state: 'ok', detail: '' }
       }
     } else {
-      const reason = String(res.reason ?? t('status.invalidPath'))
+      const reason = String(res.reason ?? '')
+      pathStatusCodes[key] = raw ? 'raw' : 'notSet'
       pathStates[key] = {
         state: raw ? 'error' : 'missing',
-        detail: raw ? reason : t('status.notSet'),
+        detail: reason,
       }
     }
   })
@@ -3383,6 +3626,9 @@ async function refreshReady(): Promise<void> {
     updateChrome()
   } else {
     updateChrome()
+  }
+  if (ready && (!shaderPrepChecked || wasReady !== ready)) {
+    void refreshShaderPrepStatus(true)
   }
 }
 
@@ -3436,11 +3682,20 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       void refreshRuntimes(tab === 'Runtimes')
       void refreshArabicMod()
     }
+    if (key !== 'bindings') {
+      shaderAutoAttempted = false
+      shaderUserCanceled = false
+      shaderPrepChecked = false
+    }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
+    if (key !== 'bindings' && ready) {
+      await refreshShaderPrepStatus(true)
+    }
   } catch (error) {
     if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
       input.value = previous
+      input.title = previous
     }
     setNotice(error, true)
   }
@@ -3456,7 +3711,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
     directory: !ext,
     multiple: false,
     defaultPath: current || undefined,
-    filters: ext ? [{ name: ext.toUpperCase() + ' files', extensions: [ext] }] : undefined,
+    filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined,
   })
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
@@ -3481,7 +3736,7 @@ async function resolveHardwareProfile(): Promise<HardwareProfile> {
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: vramGb >= 11 ? 'series-x' : 'series-s',
-      texture: vramGb > 0 && vramGb < 7 ? '2 levels down' : 'default',
+      texture: 'default',
       upscaler: isRtx ? 'dlss' : 'fsr',
       upscalerMode: 'balanced',
       dlssPreset: isRtx ? 'M' : 'default',
@@ -3503,7 +3758,7 @@ async function applyHardwareTune(
   const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
 
   let targetConsole = profile.console
-  let targetTexture = profile.texture
+  const targetTexture = 'default'
   let targetUpscalerMode = profile.upscalerMode
   let targetFg = profile.frameGeneration
   const targetGen = profile.frameGenerator
@@ -3514,7 +3769,6 @@ async function applyHardwareTune(
     if (vramGb > 0 && vramGb < 11) targetConsole = 'series-s'
   } else if (mode === 'quality') {
     targetUpscalerMode = 'quality'
-    targetTexture = 'default'
     if (vramGb >= 10) targetConsole = 'series-x'
     if (profile.tier === 'rtx2030') targetFg = 'off'
   }
@@ -3583,7 +3837,11 @@ async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean
     packages = await invoke<Package[]>('install_runtimes', { larpExe: config.paths.larpExe, id: null })
     runtimesChecked = true
     autoRuntimeError = ''
-    return packages.every(p => p.status === 'Verified')
+    const allOk = packages.every(p => p.status === 'Verified')
+    if (allOk && ready) {
+      void refreshShaderPrepStatus(true)
+    }
+    return allOk
   } catch (error) {
     autoRuntimeError = String(error)
     await refreshRuntimes(false)
@@ -3599,11 +3857,65 @@ async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean
   }
 }
 
+async function refreshShaderPrepStatus(triggerAutoStart = false): Promise<ShaderPrepStatus> {
+  if (!ready || !config.paths.larpExe || !config.paths.gameDir || !config.paths.cacheDir) {
+    shaderPrep = {
+      verified: false,
+      reason: 'missing_paths',
+      cacheHasEntries: false,
+      completedAtUnix: null,
+    }
+    shaderPrepChecked = true
+    updateChrome()
+    return shaderPrep
+  }
+  const request = ++shaderPrepRequest
+  shaderPrepChecking = true
+  try {
+    const next = await invoke<ShaderPrepStatus>('shader_prep_status', { config })
+    if (request !== shaderPrepRequest) return shaderPrep
+    shaderPrep = next
+    shaderPrepChecked = true
+    if (tab === 'Play') updateHeroShaderDock()
+    updateChrome()
+    if (triggerAutoStart && !shaderPrep.verified) {
+      void maybeAutoStartShaderPrep()
+    }
+    return next
+  } catch {
+    if (request === shaderPrepRequest) {
+      shaderPrepChecked = true
+      updateChrome()
+    }
+    return shaderPrep
+  } finally {
+    if (request === shaderPrepRequest) shaderPrepChecking = false
+  }
+}
+
+async function maybeAutoStartShaderPrep(): Promise<void> {
+  if (
+    !ready ||
+    !areRuntimesReady() ||
+    !shaderPrepChecked ||
+    shaderPrep.verified ||
+    shaderAutoAttempted ||
+    shaderUserCanceled ||
+    isBusyProcess() ||
+    runtimeBusy ||
+    arabicBusy ||
+    updateInstalling
+  ) {
+    return
+  }
+  shaderAutoAttempted = true
+  await launchProcess('shaders')
+}
+
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   if (kind === 'play') {
-    fadeStopHypeAudio(350)
     const missingAny = !runtimesChecked || packages.some(p => p.status !== 'Verified')
     if (missingAny) {
       setNotice(t('play.prepStartingNow'))
@@ -3614,8 +3926,21 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
       }
       setNotice()
     }
+    if (!shaderPrepChecked && !shaderPrepChecking) {
+      await refreshShaderPrepStatus(false)
+    }
+    if (!shaderPrep.verified) {
+      shaderUserCanceled = false
+      await launchProcess('shaders')
+      return
+    }
+    fadeStopHypeAudio(350)
+  }
+  if (kind === 'shaders') {
+    shaderUserCanceled = false
   }
   starting = true
+  launchingKind = kind
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
@@ -3626,9 +3951,17 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
-    setNotice(error, true)
+    const raw = String(error)
+    if (raw.includes('SHADER_PREP_REQUIRED')) {
+      shaderPrep.verified = false
+      shaderPrepChecked = true
+      setNotice(t('play.heroLockedShadersSub'), true)
+    } else {
+      setNotice(error, true)
+    }
   } finally {
     starting = false
+    launchingKind = null
     updateChrome()
   }
 }
@@ -3736,6 +4069,7 @@ async function applyArabicLocalization(mode: ArabicMode, font?: ArabicFont): Pro
   updateChrome()
 
   try {
+    await configQueue
     const status = await invoke<ArabicModStatus>('set_arabic_mod', {
       larpExe: config.paths.larpExe,
       mode,
@@ -3788,6 +4122,9 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       } else {
         updateChrome()
       }
+      if (ready && areRuntimesReady()) {
+        void refreshShaderPrepStatus(true)
+      }
     }
   }
 }
@@ -3810,6 +4147,9 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
     }
     runtimesChecked = true
     setNotice(t('runtimes.installedFgOk'))
+    if (ready && areRuntimesReady()) {
+      void refreshShaderPrepStatus(true)
+    }
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3863,6 +4203,9 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
         : await invoke<Package[]>('install_runtimes', { larpExe, id: act === 'all' ? null : act })
     runtimesChecked = true
     setNotice(act === 'import' ? t('runtimes.importedOk') : t('runtimes.installedOk'))
+    if (ready && areRuntimesReady()) {
+      void refreshShaderPrepStatus(true)
+    }
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3884,23 +4227,17 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
 
 async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const root = larpRootDir()
-  if (!root) return
+  if (!root || !config.paths.larpExe) return
   const pkg = packages.find(p => p.id === pkgId)
   const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
   try {
-    await open({
-      title: pkg ? `${pkg.title} — ${targetDir}` : t('runtimes.runtimeDirTitle', { dir: root }),
-      directory: true,
-      multiple: false,
-      defaultPath: targetDir,
-    })
+    await invoke<void>('open_runtime_folder', { larpExe: config.paths.larpExe, folder: targetDir })
   } catch {
-    await open({
-      title: t('runtimes.runtimeDirTitle', { dir: root }),
-      directory: true,
-      multiple: false,
-      defaultPath: root,
-    })
+    try {
+      await invoke<void>('open_runtime_folder', { larpExe: config.paths.larpExe, folder: root })
+    } catch (error) {
+      setNotice(error, true)
+    }
   }
 }
 
@@ -3938,34 +4275,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig(`${trExact('Built-in MFG-Unlocker')}: ${t('settings.on')}`).catch(() => undefined)
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'dlss'
-    pendingSettingWrites.reflex = 'on'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'dlss'
-    values.reflex = 'on'
-    void flushSettingWrites(t('settings.presetAppliedRtx'))
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'fsr'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'fsr'
-    void flushSettingWrites(t('settings.presetAppliedFsr'))
-  }
-  refreshSettingsViewPreservingFocus()
+async function applyBestPreset(): Promise<void> {
+  await applyHardwareTune('auto')
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -4023,9 +4334,13 @@ async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'graphics') {
     tabLabel = t('settings.graphics')
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    config.autoTuneMode = 'custom'
+    launchChanged = true
   } else if (settingsTab === 'upscaling') {
     tabLabel = t('settings.upscaling')
     launchChanged = resetKeys(upscalingTabFields)
+    config.autoTuneMode = 'custom'
+    launchChanged = true
   } else if (settingsTab === 'advanced') {
     tabLabel = t('settings.advanced')
     const allAdv = [
@@ -4053,11 +4368,10 @@ let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
+/** Mirrors `pcsetup::recommended_preset` (Rust): console profile by VRAM, Texture Detail Full by default. */
 function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
   if (gb < 11) return { console: 'series-s', texture: 'default' }
   return { console: 'series-x', texture: 'default' }
 }
@@ -4108,10 +4422,6 @@ async function applySetupFix(id: string): Promise<boolean> {
           await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-s' ? 'Series S' : 'Series X'}`)
         }
         dropNativeOnSeriesS()
-        if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
-          saveTitleSetting('texture_detail', preset.texture, trExact('Texture detail'))
-          await flushSettingWrites(t('setup.presetApplied'))
-        }
       }
       setupResults[id] = t('setup.presetApplied')
     } else if (id === 'gpu') {
@@ -4290,9 +4600,32 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'hero-play':
     case 'topbar-launch':
-      if (process?.active) await stopProcess()
+      if (process?.active && process.kind === 'play') await stopProcess()
       else await launchProcess('play')
       break
+    case 'pause-shaders':
+      if (process?.active && process.kind === 'shaders') await stopProcess()
+      break
+    case 'resume-shaders':
+    case 'retry-shaders':
+      shaderUserCanceled = false
+      await launchProcess('shaders')
+      break
+    case 'scroll-up': {
+      const canvas = el('canvas')
+      canvas?.scrollBy({ top: -Math.round(canvas.clientHeight * 0.72), behavior: 'smooth' })
+      break
+    }
+    case 'scroll-down': {
+      const canvas = el('canvas')
+      canvas?.scrollBy({ top: Math.round(canvas.clientHeight * 0.72), behavior: 'smooth' })
+      break
+    }
+    case 'scroll-top': {
+      const canvas = el('canvas')
+      canvas?.scrollTo({ top: 0, behavior: 'smooth' })
+      break
+    }
     case 'reset-auto-tune':
       await applyHardwareTune('auto')
       break
@@ -4361,18 +4694,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         inp.value = ''
         inp.focus()
       }
-      drawSettingsTabContent()
+      renderAdvancedResultsOnly()
       break
     }
     case 'apply-best-preset':
-      applyBestPreset()
+      await applyBestPreset()
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
       if (isNvidiaGpu()) {
-        applyBestPreset()
+        await applyBestPreset()
       }
       break
     }
@@ -4666,8 +4999,16 @@ function wireEvents(): void {
         applyThemeToDocument(config.theme)
         renderPane()
         renderNotice()
-        void refreshReady()
-        void refreshSetup()
+        return
+      } else if (button.dataset.scrollTarget) {
+        const targetId = button.dataset.scrollTarget
+        if (targetId === 'adv-untested') {
+          untestedOpen = true
+          const disc = el<HTMLDetailsElement>('advanced-disclosure')
+          if (disc) disc.open = true
+        }
+        document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        scheduleScrollStepperUpdate()
         return
       } else if (button.dataset.homePrompts) {
         await applyHomePrompts(button.dataset.homePrompts as PromptStyle)
@@ -4822,7 +5163,7 @@ function wireEvents(): void {
             ? Math.min(0.05, Math.max(0.00005, parsed))
             : Math.min(5, Math.max(0.005, parsed))
         drawSettingsTabContent()
-        void persistBindings(t('status.savedPrefix', { label: trExact(key === 'aimSensitivity' ? '1:1 Aim Sensitivity' : 'Stick Look Sensitivity') }))
+        void persistBindings(t('status.savedPrefix', { label: t(key === 'aimSensitivity' ? 'keybinds.aimSens' : 'keybinds.stickSens') }))
       } else {
         target.value = String(bindingsState[key])
       }
@@ -4835,13 +5176,7 @@ function wireEvents(): void {
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
-      const caret = target.selectionStart
-      drawSettingsTabContent()
-      const nextInp = el<HTMLInputElement>('setting-search')
-      if (nextInp) {
-        nextInp.focus()
-        if (caret != null) nextInp.setSelectionRange(caret, caret)
-      }
+      renderAdvancedResultsOnly()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -4999,8 +5334,11 @@ function wireEvents(): void {
     }
   })
 
+  el('canvas')?.addEventListener('scroll', scheduleScrollStepperUpdate, { passive: true })
+  window.addEventListener('resize', scheduleScrollStepperUpdate, { passive: true })
+
   window.setInterval(() => {
-    if (!document.hidden && (tab === 'Settings' || tab === 'Play')) {
+    if (!document.hidden && process?.active && process.kind === 'play') {
       void refreshSettings()
     }
   }, 2500)
@@ -5009,7 +5347,7 @@ function wireEvents(): void {
     if (!process?.active || !telemetry.startedAt) return
     updateTopbarLiveChip()
     updateHeroLiveReadout()
-    updateShaderDrawer()
+    updateHeroShaderDock()
     const statusText = el('rail-status-text')
     if (statusText && process.kind === 'play') {
       statusText.textContent = t('status.running', { elapsed: formatDuration(Date.now() - telemetry.startedAt) })
@@ -5117,6 +5455,11 @@ function mountShell(): void {
               <div id="pane" role="tabpanel"></div>
             </div>
           </main>
+          <div class="canvas-scroll-nav" id="canvas-scroll-nav" hidden>
+            <button type="button" class="btn sm ghost" id="scroll-nav-up" data-action="scroll-up" title="${esc(t('actions.scrollUp'))}">▲ ${esc(t('actions.scrollUp'))}</button>
+            <button type="button" class="btn sm ghost" id="scroll-nav-down" data-action="scroll-down" title="${esc(t('actions.scrollDown'))}">▼ ${esc(t('actions.scrollDown'))}</button>
+            <button type="button" class="btn sm" id="scroll-nav-top" data-action="scroll-top" title="${esc(t('actions.scrollTop'))}">⤒ ${esc(t('actions.scrollTop'))}</button>
+          </div>
           <footer class="actionbar">
             <button type="button" class="foot-status" data-action="rail-status" title="${esc(t('actions.showDetails'))}">
               <span class="dot" id="rail-status-dot"></span>
@@ -5144,21 +5487,49 @@ async function main(): Promise<void> {
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
+      const prevActive = !!process?.active
+      const prevKind = process?.kind
+      const prevCode = process?.code
+      const prevFailed = !!process?.failed
       process = payload
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      if (process.active && !prevActive) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null
+        if (process.kind === 'shaders') {
+          if (process.code === 'canceled') {
+            shaderUserCanceled = true
+          } else if (process.code === 'shaders_finished' && process.shaderVerified) {
+            shaderUserCanceled = false
+            shaderPrep = { ...shaderPrep, verified: true, reason: 'verified', cacheHasEntries: true }
+            shaderPrepChecked = true
+          }
+          void refreshShaderPrepStatus(false)
+        }
+        const localizedMsg = localizeProcessMessage(process)
         if (process.failed && process.message) {
-          const refined = refineFailureNotice(process.message)
-          setNotice(refined.text, true, refined.actions)
+          if (process.code === 'failed') {
+            const refined = refineFailureNotice(process.message)
+            setNotice(refined.text, true, refined.actions)
+          } else {
+            setNotice(localizedMsg, true)
+          }
         } else {
-          setNotice(process.message, process.failed)
+          setNotice(localizedMsg, process.failed)
         }
         if (process.kind === 'play') void refreshSettings()
       }
-      updateChrome()
+      const structuralChange =
+        prevActive !== payload.active ||
+        prevKind !== payload.kind ||
+        prevCode !== payload.code ||
+        prevFailed !== payload.failed
+      if (structuralChange) {
+        updateChrome()
+      } else {
+        updateTopbarLiveChip()
+        updateHeroShaderDock()
+      }
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
@@ -5208,16 +5579,23 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
-  void refreshReady()
-  await refreshSettings()
-  settingsLoaded = true
+  const readyPromise = refreshReady()
+  const settingsReady = refreshSettings().then(() => {
+    settingsLoaded = true
+  })
+  void readyPromise
+  await settingsReady
   void refreshBindings()
   if (config.paths.larpExe) {
     void refreshArabicMod()
-    void refreshRuntimes(false).then(() => {
+    void refreshRuntimes(false).then(async () => {
+      await readyPromise
       if (!autoRuntimeAttempted && packages.some(p => p.status !== 'Verified')) {
         autoRuntimeAttempted = true
-        void ensureAllRuntimesInstalled({ silent: true })
+        await ensureAllRuntimesInstalled({ silent: true })
+      }
+      if (ready && areRuntimesReady()) {
+        void refreshShaderPrepStatus(true)
       }
     })
   }
@@ -5244,10 +5622,14 @@ async function main(): Promise<void> {
   void invoke<Hardware>('hardware_info')
     .then(async result => {
       hardware = result
+      await settingsReady
       await resolveHardwareProfile()
-      const sig = `${result.gpu ?? ''}|${result.vramBytes ?? 0}`
-      if (settingsLoaded && config.autoTunedSignature !== sig) {
+      const sig = `v2|${result.gpu ?? ''}|${result.vramBytes ?? 0}`
+      if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
         await applyHardwareTune('auto', { silent: true, signature: sig })
+      } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {
+        config.autoTunedSignature = sig
+        void saveConfig()
       }
       if (tab === 'Play') {
         renderPane()

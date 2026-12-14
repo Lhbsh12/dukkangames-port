@@ -135,7 +135,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'ultrawide',
     label: 'Ultrawide',
-    description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
+    description: 'Loads the bundled VI-Ultrawide mod: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
     control: 'toggle',
   },
   {

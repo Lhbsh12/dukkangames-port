@@ -1,0 +1,496 @@
+//! Mandatory pre-compiled shader verification and completion receipt storage.
+//!
+//! Pre-compilation (`DukkanGamesEngine.exe prepare-shaders --pipelines`) warms
+//! the two-level disk cache `<cacheDir>/shaders/<2-hex>/<62-hex>`. Completion is
+//! recorded atomically in `<base>/shader-prep-receipt.json` and re-required only
+//! when GPU/driver, Port engine build, `shader-replace/`, game files, or cache
+//! paths change, or when the shader cache folder becomes empty.
+//! Note: per-shader PostFX toggles (`depth_of_field`, `vignette`, `dark_edges`,
+//! `heat_haze`) are keyed lazily at runtime and do NOT invalidate this receipt.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    config::{self, Config, GAME_EXE},
+    hardware::GpuDriverInfo,
+    pcsetup, settings,
+};
+
+pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
+const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderPrepFingerprint {
+    pub schema_version: u32,
+    pub gpu: String,
+    pub driver_id: String,
+    pub build_id: String,
+    pub engine_identity: String,
+    pub shader_replace_sig: String,
+    pub game_sig: String,
+    pub cache_dir: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderPrepReceipt {
+    pub fingerprint: ShaderPrepFingerprint,
+    pub completed_at_unix: u64,
+    pub translated: Option<u64>,
+    pub total: Option<u64>,
+    pub pipelines: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderPrepStatus {
+    pub verified: bool,
+    pub reason: &'static str,
+    pub cache_has_entries: bool,
+    pub completed_at_unix: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LocalGameMeta {
+    data_version: String,
+    roots_hash: String,
+}
+
+pub fn receipt_path(base: &Path) -> PathBuf {
+    base.join(RECEIPT_FILENAME)
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    (meta.len(), mtime)
+}
+
+fn shader_replace_signature(config: &Config, root: &Path) -> String {
+    let Some(dir) = pcsetup::resolve_shader_replace_dir(config, root) else {
+        return String::from("missing");
+    };
+    let dir_key = normalize_path_key(&dir);
+    let mut entries: Vec<(String, u64, u64)> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            Some((name, meta.len(), mtime))
+        })
+        .collect();
+    entries.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(dir_key.as_bytes());
+    for (name, len, mtime) in entries {
+        hasher.update(b"\0");
+        hasher.update(name.as_bytes());
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime.to_le_bytes());
+    }
+    format!("{dir_key}|{:x}", hasher.finalize())
+}
+
+fn game_signature(game_dir: &Path) -> String {
+    let dir_key = normalize_path_key(game_dir);
+    let (exe_len, exe_mtime) = file_stamp(&game_dir.join(GAME_EXE));
+    let meta: LocalGameMeta = fs::read(game_dir.join(".dukkan-game-meta.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    format!(
+        "{dir_key}|{}|{}|{exe_len}:{exe_mtime}",
+        meta.data_version.trim(),
+        meta.roots_hash.trim()
+    )
+}
+
+/// Computes the deterministic shader-preparation fingerprint for `config`.
+pub fn compute_fingerprint_with_hardware(
+    config: &Config,
+    root: &Path,
+    hw: &GpuDriverInfo,
+) -> ShaderPrepFingerprint {
+    let exe_key = normalize_path_key(&config.paths.larp_exe);
+    let (exe_len, exe_mtime) = file_stamp(&config.paths.larp_exe);
+    let cache_abs = config::absolute(&config.paths.cache_dir)
+        .unwrap_or_else(|_| config.paths.cache_dir.clone());
+    ShaderPrepFingerprint {
+        schema_version: RECEIPT_SCHEMA_VERSION,
+        gpu: hw.gpu.trim().to_owned(),
+        driver_id: hw.driver_id.trim().to_owned(),
+        build_id: env!("DUKKAN_PORT_BUILD_ID").to_owned(),
+        engine_identity: format!("{exe_key}|{exe_len}:{exe_mtime}"),
+        shader_replace_sig: shader_replace_signature(config, root),
+        game_sig: game_signature(&config.paths.game_dir),
+        cache_dir: normalize_path_key(&cache_abs),
+    }
+}
+
+#[allow(dead_code)]
+pub fn compute_fingerprint(config: &Config, root: &Path) -> ShaderPrepFingerprint {
+    let hw = crate::hardware::detect_gpu_driver();
+    compute_fingerprint_with_hardware(config, root, &hw)
+}
+
+/// Checks whether `<cacheDir>/shaders` contains at least one non-empty committed
+/// shader cache entry in the 2-level fanout (`<cache>/shaders/<2-hex>/<62-hex>`),
+/// ignoring temporary `.tmp-*` staging files and zero-byte stubs.
+pub fn shader_cache_has_entries(cache_dir: &Path) -> bool {
+    let shaders_dir = cache_dir.join("shaders");
+    let Ok(buckets) = fs::read_dir(&shaders_dir) else {
+        return false;
+    };
+    for entry in buckets.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_file() {
+            if !name_str.starts_with(".tmp-") && entry.metadata().is_ok_and(|m| m.len() > 0) {
+                return true;
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            let Ok(inner) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for file in inner.flatten() {
+                let inner_name = file.file_name();
+                if inner_name.to_string_lossy().starts_with(".tmp-") {
+                    continue;
+                }
+                if file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn load_receipt(base: &Path) -> Option<ShaderPrepReceipt> {
+    let bytes = fs::read(receipt_path(base)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_receipt_with_hardware(
+    base: &Path,
+    config: &Config,
+    root: &Path,
+    hw: &GpuDriverInfo,
+    translated: Option<u64>,
+    total: Option<u64>,
+    pipelines: Option<u64>,
+) -> Result<ShaderPrepReceipt> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let receipt = ShaderPrepReceipt {
+        fingerprint: compute_fingerprint_with_hardware(config, root, hw),
+        completed_at_unix: now,
+        translated,
+        total,
+        pipelines,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&receipt).context("Serializing shader prep receipt")?;
+    bytes.push(b'\n');
+    settings::atomic_write(&receipt_path(base), &bytes)?;
+    Ok(receipt)
+}
+
+#[allow(dead_code)]
+pub fn save_receipt(
+    base: &Path,
+    config: &Config,
+    root: &Path,
+    translated: Option<u64>,
+    total: Option<u64>,
+    pipelines: Option<u64>,
+) -> Result<ShaderPrepReceipt> {
+    let hw = crate::hardware::detect_gpu_driver();
+    save_receipt_with_hardware(base, config, root, &hw, translated, total, pipelines)
+}
+
+pub fn clear_receipt(base: &Path) {
+    let path = receipt_path(base);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn paths_ready(config: &Config) -> bool {
+    config.validate().is_ok()
+        && config::validate_path("gameDir", &config.paths.game_dir).is_ok()
+        && config::validate_path("larpExe", &config.paths.larp_exe).is_ok()
+        && config::validate_path("cacheDir", &config.paths.cache_dir).is_ok()
+        && config::validate_path("shaderReplace", &config.paths.shader_replace).is_ok()
+}
+
+pub fn check_with_hardware(
+    base: &Path,
+    config: &Config,
+    root: &Path,
+    hw: &GpuDriverInfo,
+) -> ShaderPrepStatus {
+    let cache_has_entries = shader_cache_has_entries(&config.paths.cache_dir);
+    if !paths_ready(config) {
+        return ShaderPrepStatus {
+            verified: false,
+            reason: "missing_paths",
+            cache_has_entries,
+            completed_at_unix: None,
+        };
+    }
+
+    let Some(receipt) = load_receipt(base) else {
+        return ShaderPrepStatus {
+            verified: false,
+            reason: "never_prepared",
+            cache_has_entries,
+            completed_at_unix: None,
+        };
+    };
+
+    if receipt.fingerprint.schema_version != RECEIPT_SCHEMA_VERSION {
+        return ShaderPrepStatus {
+            verified: false,
+            reason: "never_prepared",
+            cache_has_entries,
+            completed_at_unix: None,
+        };
+    }
+
+    let expected = compute_fingerprint_with_hardware(config, root, hw);
+    let reason = if receipt.fingerprint.cache_dir != expected.cache_dir {
+        Some("cache_dir_changed")
+    } else if receipt.fingerprint.game_sig != expected.game_sig {
+        Some("game_changed")
+    } else if receipt.fingerprint.gpu != expected.gpu {
+        Some("gpu_changed")
+    } else if receipt.fingerprint.driver_id != expected.driver_id {
+        Some("driver_changed")
+    } else if receipt.fingerprint.build_id != expected.build_id
+        || receipt.fingerprint.engine_identity != expected.engine_identity
+    {
+        Some("engine_updated")
+    } else if receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
+        Some("shader_replace_changed")
+    } else if !cache_has_entries {
+        Some("cache_empty")
+    } else {
+        None
+    };
+
+    if let Some(reason) = reason {
+        return ShaderPrepStatus {
+            verified: false,
+            reason,
+            cache_has_entries,
+            completed_at_unix: Some(receipt.completed_at_unix),
+        };
+    }
+
+    ShaderPrepStatus {
+        verified: true,
+        reason: "verified",
+        cache_has_entries: true,
+        completed_at_unix: Some(receipt.completed_at_unix),
+    }
+}
+
+pub fn check(base: &Path, config: &Config, root: &Path) -> ShaderPrepStatus {
+    let hw = crate::hardware::detect_gpu_driver();
+    check_with_hardware(base, config, root, &hw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+
+    struct TestFixture {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+        root: PathBuf,
+        config: Config,
+        hw: GpuDriverInfo,
+    }
+
+    impl TestFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("base");
+            let root = temp.path().join("port");
+            let game = temp.path().join("game");
+            let cache = temp.path().join("cache");
+            let data = temp.path().join("data");
+            let shaders_replace = root.join("shader-replace");
+            fs::create_dir_all(&base).unwrap();
+            fs::create_dir_all(&shaders_replace).unwrap();
+            fs::create_dir_all(&game).unwrap();
+            fs::create_dir_all(cache.join("shaders").join("ab")).unwrap();
+            fs::create_dir_all(&data).unwrap();
+
+            let engine = root.join("DukkanGamesEngine.exe");
+            fs::write(&engine, b"engine-v1").unwrap();
+            fs::write(game.join(GAME_EXE), b"game-exe").unwrap();
+            fs::write(shaders_replace.join("00112233.pixel.dxil"), b"dxil").unwrap();
+            fs::write(cache.join("shaders").join("ab").join("0123456789abcdef"), b"cached").unwrap();
+
+            let config = Config {
+                paths: Paths {
+                    game_dir: game,
+                    larp_exe: engine,
+                    data_dir: data,
+                    cache_dir: cache,
+                    bindings: PathBuf::new(),
+                    shader_replace: PathBuf::new(),
+                },
+                ..Default::default()
+            };
+            let hw = GpuDriverInfo {
+                gpu: "NVIDIA GeForce RTX 4080".into(),
+                vendor: 0x10de,
+                vram_bytes: 16 << 30,
+                driver_id: "572.16".into(),
+                nvidia_driver: Some((572, 16)),
+                adapters: 1,
+            };
+            Self { _temp: temp, base, root, config, hw }
+        }
+    }
+
+    #[test]
+    fn shader_cache_has_entries_handles_two_level_fanout_and_tmp_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        assert!(!shader_cache_has_entries(cache));
+
+        let bucket = cache.join("shaders").join("de");
+        fs::create_dir_all(&bucket).unwrap();
+        assert!(!shader_cache_has_entries(cache), "empty bucket must return false");
+
+        fs::write(bucket.join(".tmp-1234-0"), b"partial").unwrap();
+        assert!(!shader_cache_has_entries(cache), ".tmp-* staging file must not count");
+
+        fs::write(bucket.join("deadbeef"), b"").unwrap();
+        assert!(!shader_cache_has_entries(cache), "zero-byte file must not count");
+
+        fs::write(bucket.join("deadbeef01"), b"dxil-blob").unwrap();
+        assert!(shader_cache_has_entries(cache));
+    }
+
+    #[test]
+    fn check_verifies_receipt_and_invalidates_with_exact_reason() {
+        let mut fix = TestFixture::new();
+        let initial = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(!initial.verified);
+        assert_eq!(initial.reason, "never_prepared");
+
+        save_receipt_with_hardware(
+            &fix.base,
+            &fix.config,
+            &fix.root,
+            &fix.hw,
+            Some(120),
+            Some(120),
+            Some(40),
+        )
+        .unwrap();
+        let ok = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(ok.verified);
+        assert_eq!(ok.reason, "verified");
+
+        // GPU change
+        let mut hw2 = fix.hw.clone();
+        hw2.gpu = "NVIDIA GeForce RTX 5080".into();
+        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &hw2).reason, "gpu_changed");
+
+        // Driver change
+        let mut hw3 = fix.hw.clone();
+        hw3.driver_id = "576.02".into();
+        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &hw3).reason, "driver_changed");
+
+        // shader-replace file change
+        fs::write(fix.root.join("shader-replace").join("99887766.compute.dxil"), b"new").unwrap();
+        assert_eq!(
+            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
+            "shader_replace_changed"
+        );
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
+
+        // Game metadata change
+        fs::write(
+            fix.config.paths.game_dir.join(".dukkan-game-meta.json"),
+            br#"{"dataVersion":"2026.12.15","rootsHash":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "game_changed");
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
+
+        // Engine update change
+        fs::write(&fix.config.paths.larp_exe, b"engine-v2-updated").unwrap();
+        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "engine_updated");
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
+
+        // Cache cleared
+        fs::remove_dir_all(fix.config.paths.cache_dir.join("shaders")).unwrap();
+        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "cache_empty");
+
+        // Cache dir switched
+        let new_cache = fix._temp.path().join("cache2");
+        fs::create_dir_all(&new_cache).unwrap();
+        fix.config.paths.cache_dir = new_cache;
+        assert_eq!(
+            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
+            "cache_dir_changed"
+        );
+    }
+
+    #[test]
+    fn clear_receipt_removes_marker_cleanly() {
+        let fix = TestFixture::new();
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
+        assert!(receipt_path(&fix.base).is_file());
+        clear_receipt(&fix.base);
+        assert!(!receipt_path(&fix.base).exists());
+    }
+}

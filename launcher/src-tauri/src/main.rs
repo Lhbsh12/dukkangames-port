@@ -9,6 +9,7 @@ mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
+mod shader_prep;
 mod updater;
 
 use std::{
@@ -198,6 +199,18 @@ fn reset_bindings(
 }
 
 #[tauri::command]
+async fn shader_prep_status(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<shader_prep::ShaderPrepStatus> {
+    let base = state.base.clone();
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || shader_prep::check(&base, &config, &root))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -208,9 +221,23 @@ fn start_process(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| "Runtime installation is in progress".to_owned())?;
+        .map_err(|_| "Another installation or update is in progress".to_owned())?;
     let _settings = lock_unpoisoned(&state.settings_io);
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply((|| {
+        if kind == process::Kind::Play {
+            let root = process::runtime_dir(&config.paths.larp_exe)?;
+            let shader_status = shader_prep::check(&state.base, &config, &root);
+            ensure!(shader_status.verified, "SHADER_PREP_REQUIRED");
+        }
+        state.runner.start(
+            app,
+            &state.base,
+            config,
+            kind,
+            changes,
+            Arc::clone(&state.settings_io),
+        )
+    })())
 }
 
 #[tauri::command]
@@ -236,7 +263,7 @@ fn runtime_operation(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+        .map_err(|_| anyhow::anyhow!("Another installation or update is in progress"))?;
     ensure!(
         !state.runner.busy(),
         "Stop the current DukkanGames Port operation before installing runtimes"
@@ -414,10 +441,19 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
 
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
+    let base = state.base.clone();
+    let settings_io = Arc::clone(&state.settings_io);
     let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
-        .await
-        .map_err(|error| error.to_string())?;
+    let result = async_runtime::spawn_blocking(move || {
+        let out = pcsetup::apply(&id, &config, &root)?;
+        if id == "shaders" && out.starts_with("Removed ") {
+            let _guard = lock_unpoisoned(&settings_io);
+            shader_prep::clear_receipt(&base);
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     reply(result)
 }
 
@@ -571,6 +607,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            shader_prep_status,
             runtime_status,
             install_runtimes,
             import_runtime,

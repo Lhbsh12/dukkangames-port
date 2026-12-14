@@ -131,7 +131,8 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 }
 
 /// Builds optimal DukkanGames Port defaults from GPU generation and dedicated VRAM:
-/// - `< 11 GB` VRAM -> `series-s` (`texture = "2 levels down"` when `< 7 GB`), `>= 11 GB` -> `series-x`
+/// - `< 11 GB` VRAM -> `series-s`, `>= 11 GB` -> `series-x`
+/// - Texture Detail defaults to `"default"` (`full`) across all cards unless overridden in Advanced Settings
 /// - NVIDIA RTX -> `DLSS Balanced`, Preset `M`, NVIDIA Reflex `on`
 /// - RTX 20/30 -> INT8 `m-int8` + Intel XeSS `2x` Frame Generation
 /// - RTX 40 -> Native FP8 + DLSS Frame Generation `2x` (MFG 2x/3x/4x via unlocker)
@@ -139,11 +140,7 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64) -> HardwareProfile {
     let tier = classify_gpu_tier(gpu);
     let console = if vram_gb >= 11.0 { "series-x" } else { "series-s" };
-    let texture = if vram_gb > 0.0 && vram_gb < 7.0 {
-        "2 levels down"
-    } else {
-        "default"
-    };
+    let texture = "default";
     match tier {
         GpuTier::Rtx50 => HardwareProfile {
             tier,
@@ -209,13 +206,11 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64) -> HardwareProfile {
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10.9 GB (textures two levels down under 7 GB),
-/// and Series X from 11 GB upward.
+/// `vram_gb` GB: Series S up to 10.9 GB, Series X from 11 GB upward,
+/// keeping Texture Detail at Full (`default`) unless changed manually.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
-    } else if vram_gb < 7.0 {
-        Some(("series-s", "2 levels down"))
     } else if vram_gb < 11.0 {
         Some(("series-s", "default"))
     } else {
@@ -296,50 +291,21 @@ struct Facts {
 
 #[cfg(windows)]
 fn facts() -> Facts {
-    use windows::Win32::{
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
-        System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let gpu_info = crate::hardware::detect_gpu_driver();
+    let mut facts = Facts {
+        gpu: gpu_info.gpu,
+        vendor: gpu_info.vendor,
+        vram_gb: gpu_info.vram_bytes as f64 / (1u64 << 30) as f64,
+        nvidia_driver: gpu_info.nvidia_driver,
+        adapters: gpu_info.adapters,
+        ram_gb: 0.0,
     };
-    use windows::core::Interface;
-    let mut facts = Facts::default();
-    // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
     unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
-            if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-                let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while let Ok(a) = factory.EnumAdapters1(i) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            }
-            let hardware: Vec<_> = adapters
-                .into_iter()
-                .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
-                .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                // Real GPUs only: virtual display adapters (Parsec, remote
-                // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086))
-                .collect();
-            facts.adapters = hardware.len();
-            if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
-                facts.vendor = desc.VendorId;
-                facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                    }
-                }
-            }
-        }
-        let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if GlobalMemoryStatusEx(&mut memory).is_ok() {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
@@ -354,11 +320,9 @@ fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
+#[cfg(test)]
 fn nvidia_version(umd: u64) -> (u32, u32) {
-    let c = ((umd >> 16) & 0xffff) as u32;
-    let d = (umd & 0xffff) as u32;
-    let joined = (c % 10) * 10000 + d;
-    (joined / 100, joined % 100)
+    crate::hardware::nvidia_version(umd)
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
@@ -1091,7 +1055,7 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "default")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.9), Some(("series-s", "default")));
         assert_eq!(recommended_preset(11.0), Some(("series-x", "default")));
@@ -1104,7 +1068,7 @@ mod tests {
         let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0);
         assert_eq!(p2060.tier, GpuTier::Rtx2030);
         assert_eq!(p2060.console, "series-s");
-        assert_eq!(p2060.texture, "2 levels down");
+        assert_eq!(p2060.texture, "default");
         assert_eq!(p2060.upscaler, "dlss");
         assert_eq!(p2060.upscaler_mode, "balanced");
         assert_eq!(p2060.dlss_preset, "M");

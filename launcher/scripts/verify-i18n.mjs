@@ -81,7 +81,64 @@ let arabicGlyphs = 0;
 for (const [, value] of arFlat) {
   if (/[\u0600-\u06FF]/.test(value)) arabicGlyphs += 1;
 }
-assert.ok(arabicGlyphs >= 140, `Expected comprehensive Arabic translations, got ${arabicGlyphs} Arabic entries`);
-assert.ok(Object.keys(ar.exact || {}).length >= 80, 'Expected Arabic dictionary for dynamic setting labels');
+assert.ok(arabicGlyphs >= 180, `Expected comprehensive Arabic translations, got ${arabicGlyphs} Arabic entries`);
+assert.ok(Object.keys(ar.exact || {}).length >= 300, 'Expected Arabic dictionary for dynamic setting labels');
+
+// Enforce complete parity against controls.ts, crates/larp-game/src/settings.rs, pcsetup.rs, and runtimes.rs
+const exact = ar.exact || {};
+const TECHNICAL_TOKEN = /^(\d+(\.\d+)?×?|DLSS|FSR|XeSS|RCAS|CAS)$/;
+const unescapeRust = (s) => s.replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
+const unescapeJs = (s) => s.replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+
+const controlsSrc = readFileSync(resolve(root, 'src/controls.ts'), 'utf8');
+const controlsMissing = [];
+for (const match of controlsSrc.matchAll(/(?:title|label|description):\s*'((?:[^'\\]|\\.)*)'/g)) {
+  const s = unescapeJs(match[1]);
+  if (TECHNICAL_TOKEN.test(s)) continue;
+  if (!exact[s] || !/[\u0600-\u06FF]/.test(exact[s])) controlsMissing.push(s);
+}
+for (const block of controlsSrc.matchAll(/choices:\s*\[([\s\S]*?)\]/g)) {
+  for (const pair of block[1].matchAll(/\[\s*'[^']+'\s*,\s*'((?:[^'\\]|\\.)*)'\s*\]/g)) {
+    const s = unescapeJs(pair[1]);
+    if (TECHNICAL_TOKEN.test(s)) continue;
+    if (!exact[s] || !/[\u0600-\u06FF]/.test(exact[s])) controlsMissing.push(s);
+  }
+}
+assert.deepEqual(controlsMissing, [], `Untranslated controls.ts strings in ar.exact: ${controlsMissing.join(' | ')}`);
+
+const settingsRsPath = resolve(root, '..', 'crates/larp-game/src/settings.rs');
+const settingsRs = readFileSync(settingsRsPath, 'utf8');
+const rsMissing = [];
+for (const re of [/label:\s*"((?:[^"\\]|\\.)*)"/g, /about:\s*"((?:[^"\\]|\\.)*)"/g, /Target::[A-Za-z]+\("((?:[^"\\]|\\.)*)"\)/g]) {
+  for (const match of settingsRs.matchAll(re)) {
+    const s = unescapeRust(match[1]);
+    if (TECHNICAL_TOKEN.test(s)) continue;
+    if (!exact[s] || !/[\u0600-\u06FF]/.test(exact[s])) rsMissing.push(s);
+  }
+}
+assert.deepEqual(rsMissing, [], `Untranslated crates/larp-game/src/settings.rs strings in ar.exact: ${rsMissing.join(' | ')}`);
+
+const staticBackendRequired = [
+  'Shader replacements',
+  'Controller remappers',
+  'Overlays',
+  'Memory and disk',
+  'Remove foreign shaders',
+  'Set to System Managed',
+  'Open Dukkan Guide',
+  'Get the latest driver',
+  'Apply recommended',
+  'Apply NVIDIA profile',
+  'Use High performance GPU',
+  'Turn on',
+  'Series S',
+  'Series X',
+  'Chosen folder',
+  'Downloading official archive',
+  'Verifying archive files',
+  'Installing verified files',
+];
+const backendMissing = staticBackendRequired.filter((s) => !exact[s] || !/[\u0600-\u06FF]/.test(exact[s]));
+assert.deepEqual(backendMissing, [], `Untranslated pcsetup/runtimes strings in ar.exact: ${backendMissing.join(' | ')}`);
 
 console.log(`verify-i18n PASSED: ${enFlat.size} base keys verified in EN/AR, ${Object.keys(ar.exact).length} dynamic exact terms.`);

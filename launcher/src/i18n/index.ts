@@ -98,5 +98,78 @@ export function trExact(englishText: string): string {
     return `${nonRtxWarn[1]}. دكّان الألعاب بورت يتطلب بطاقة NVIDIA RTX مدعومة.`
   }
 
+  const shadersClean = /^Clean \((\d+) DukkanGames Port shader files, no foreign shader packs\)\.$/.exec(englishText)
+  if (shadersClean) {
+    return `نظيف (${shadersClean[1]} ملف مظللات رسمي، بدون حزم خارجية).`
+  }
+
+  const shadersVictory = /^Found (\d+) foreign file\(s\) in shader-replace \(Victory \/ ReVictory shader pack detected via \.shader-pack-version\)\./.exec(englishText)
+  if (shadersVictory) {
+    return `تم العثور على ${shadersVictory[1]} ملف/ملفات غريبة من حزمة Victory داخل shader-replace، ما قد يسبب اختفاء المشاهد أو شاشة سوداء.`
+  }
+
+  const shadersDxil = /^Found (\d+) unrecognized file\(s\) in shader-replace \((\d+) foreign \.dxil\)\./.exec(englishText)
+  if (shadersDxil) {
+    return `تم العثور على ${shadersDxil[1]} ملفات غير معروفة في shader-replace (منها ${shadersDxil[2]} .dxil غريبة) قد تسبب شاشة سوداء.`
+  }
+
+  const shadersExtra = /^Found (\d+) unrecognized extra file\(s\) in shader-replace\./.exec(englishText)
+  if (shadersExtra) {
+    return `تم العثور على ${shadersExtra[1]} ملفات إضافية غير معروفة في shader-replace. يُنصح بتنظيفها.`
+  }
+
+  const shadersRemoved = /^Removed (\d+) foreign file\(s\) from shader-replace\./.exec(englishText)
+  if (shadersRemoved) {
+    return `تمت إزالة ${shadersRemoved[1]} ملف/ملفات غريبة من shader-replace.`
+  }
+
+  const remappersRun = /^(.+) running: it can swap triggers and bumpers/.exec(englishText)
+  if (remappersRun) {
+    return `البرنامج ${remappersRun[1]} يعمل بالخلفية: قد يبدّل الأزرار أو يرسل الضغطة مرتين. أغلقه أثناء اللعب.`
+  }
+
+  const overlaysRun = /^(.+) running: its overlay can crash Frame Generation/.exec(englishText)
+  if (overlaysRun) {
+    return `الواجهة ${overlaysRun[1]} تعمل بالخلفية: قد تسبب تعطل توليد الإطارات أو هبوط الأداء. أغلقها إذا واجهت مشاكل.`
+  }
+
+  const importedSaves = /^Imported (\d+) save files\.(?: Your previous DukkanGames Port saves were kept in (.+)\.)?$/.exec(englishText)
+  if (importedSaves) {
+    return importedSaves[2]
+      ? `تم استيراد ${importedSaves[1]} ملفات حفظ بنجاح. تم حفظ نسخة احتياطية سابقة في ${importedSaves[2]}.`
+      : `تم استيراد ${importedSaves[1]} ملفات حفظ بنجاح.`
+  }
+
+  if (englishText.includes(' GB RAM') || englishText.includes('on the shader cache drive.')) {
+    const parts: string[] = []
+    const lowRam = /(\d+) GB RAM: 16 GB or more is needed;/.exec(englishText)
+    const okRam = /(\d+) GB RAM\./.exec(englishText)
+    if (lowRam) {
+      parts.push(`ذاكرة ${lowRam[1]} غيغابايت: يُنصح بـ 16 غيغابايت فأكثر؛ أبقِ الذاكرة الافتراضية تلقائية وأغلق البرامج الأخرى.`)
+    } else if (okRam) {
+      parts.push(`ذاكرة الوصول ${okRam[1]} غيغابايت.`)
+    }
+    const lowDisk = /Only (\d+) GB free on the shader cache drive:/.exec(englishText)
+    const okDisk = /(\d+) GB free on the shader cache drive\./.exec(englishText)
+    if (lowDisk) {
+      parts.push(`المساحة الحرة على قرص المظللات ${lowDisk[1]} غيغابايت فقط: يُنصح بإبقاء 20 غيغابايت حرة.`)
+    } else if (okDisk) {
+      parts.push(`المساحة الحرة على قرص المظللات ${okDisk[1]} غيغابايت.`)
+    }
+    if (parts.length > 0) return parts.join(' ')
+  }
+
+  const dl = /^Downloading (.+)$/.exec(englishText)
+  if (dl) return `جارٍ تنزيل ${dl[1]}`
+
+  const inst = /^Installing (.+)$/.exec(englishText)
+  if (inst) return `جارٍ تثبيت ${inst[1]}`
+
+  const ver = /^Verifying (.+)$/.exec(englishText)
+  if (ver) return `جارٍ التحقق من ${ver[1]}`
+
+  const ext = /^Extracting (.+)$/.exec(englishText)
+  if (ext) return `جارٍ فك ضغط ${ext[1]}`
+
   return englishText
 }

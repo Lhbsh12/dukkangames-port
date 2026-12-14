@@ -71,9 +71,40 @@
   background-size: 48px 48px;
 }
 
-.workspace > * {
+.workspace > :not(.canvas-scroll-nav) {
   position: relative;
   z-index: 1;
+}
+
+.canvas:not(.is-home):not(.is-console) .canvas-inner {
+  padding-bottom: 58px;
+}
+
+.workspace > .canvas-scroll-nav {
+  position: absolute;
+  bottom: 46px;
+  inset-inline-end: 22px;
+  inset-inline-start: auto;
+  width: max-content;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(114, 166, 255, 0.36);
+  background: rgba(10, 18, 34, 0.94);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+}
+
+.workspace > .canvas-scroll-nav .btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
 }
 
 /* Titlebar brand pill with dukkangames.com */
@@ -246,8 +277,9 @@
 }
 
 .canvas.is-home {
-  overflow: hidden !important;
-  scrollbar-gutter: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 
 .canvas.is-home .canvas-inner {
@@ -293,11 +325,10 @@
   position: relative;
   overflow: hidden;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 14px;
-  padding: 13px 18px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px 16px;
   border: 1px solid rgba(255, 94, 168, 0.34);
   border-radius: 16px;
   background:
@@ -306,6 +337,132 @@
     linear-gradient(145deg, rgba(14, 25, 48, 0.90) 0%, rgba(8, 15, 30, 0.95) 100%);
   backdrop-filter: blur(12px);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.40), 0 0 24px rgba(31, 101, 242, 0.14);
+}
+
+.dukkan-hero-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 14px;
+}
+
+.hero-shader-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(114, 166, 255, 0.2);
+}
+
+.hero-shader-dock.is-warn {
+  border-top-color: rgba(251, 191, 36, 0.32);
+}
+
+.hero-shader-dock.is-bad {
+  border-top-color: rgba(248, 113, 113, 0.34);
+}
+
+.hero-shader-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hero-shader-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hero-shader-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.hero-shader-status {
+  font-size: 11.2px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-shader-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hero-shader-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 28, 52, 0.92);
+  overflow: hidden;
+}
+
+.hero-shader-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #1f65f2 0%, #36d6ff 65%, #ff5ea8 100%);
+  transition: width 180ms ease;
+}
+
+.hero-shader-progress-fill.is-indeterminate {
+  width: 34% !important;
+  animation: heroShaderPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes heroShaderPulse {
+  0% { transform: translateX(-40%); }
+  50% { transform: translateX(180%); }
+  100% { transform: translateX(-40%); }
+}
+
+.hero-shader-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #9dc2ff;
+}
+
+.hero-shader-explain {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #cfe0ff;
+  background: rgba(11, 22, 44, 0.72);
+  border: 1px solid rgba(110, 148, 222, 0.22);
+  border-radius: 9px;
+  padding: 6px 10px;
+}
+
+.hero-shader-ready-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  background: rgba(16, 185, 129, 0.08);
+  color: #a7f3d0;
+  font-size: 11.2px;
+  line-height: 1.3;
+}
+
+.hero-shader-ready-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #34d399;
+  flex-shrink: 0;
 }
 
 .dukkan-hero-copy {
@@ -705,8 +862,12 @@
 }
 
 .rail-mode-row button.switch[aria-checked='true'] .switch-track::after {
-  transform: translateX(16px);
+  transform: translateX(18px);
   background: var(--accent-fg);
+}
+
+:root[dir="rtl"] .rail-mode-row button.switch[aria-checked='true'] .switch-track::after {
+  transform: translateX(-18px);
 }
 
 .rail-mode-row button.switch:focus-visible .switch-track {

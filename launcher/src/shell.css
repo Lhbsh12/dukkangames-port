@@ -962,10 +962,17 @@ select:disabled {
  * ------------------------------------------------------------------------ */
 
 .tabs-row {
+  position: sticky;
+  top: 0;
+  z-index: 12;
   display: flex;
   align-items: flex-end;
-  gap: 12px;
+  gap: 8px;
+  height: 42px;
   border-bottom: 1px solid var(--line);
+  background: rgba(11, 15, 25, 0.96);
+  backdrop-filter: blur(8px);
+  padding-top: 2px;
   margin-bottom: 4px;
 }
 
@@ -978,10 +985,12 @@ select:disabled {
 }
 
 .underline-tab {
-  padding: 10px 14px;
-  font-size: 14px;
+  height: 40px;
+  padding: 8px 9px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg-subtle);
+  white-space: nowrap;
 }
 
 .underline-tab[aria-selected="true"] {
@@ -989,8 +998,8 @@ select:disabled {
 }
 
 .underline-tab[aria-selected="true"]::after {
-  left: 14px;
-  right: 14px;
+  left: 9px;
+  right: 9px;
 }
 
 .settings-header-right {
@@ -1305,14 +1314,6 @@ select:disabled {
   display: none;
 }
 
-.underline-tab {
-  padding: 10px 12px;
-}
-
-.underline-tab[aria-selected="true"]::after {
-  inset-inline: 12px;
-}
-
 .runtimes-summary {
   min-width: 280px;
 }
@@ -1342,4 +1343,73 @@ select:disabled {
 .runtime-tag.setup-tag-ok {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+/* Scroll-wheel-free navigation bars & floating stepper */
+.section-jump-bar,
+.adv-toolbar,
+.runtimes-header-bar {
+  position: sticky;
+  top: 0;
+  z-index: 11;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border: 1px solid rgba(110, 148, 222, 0.22);
+  border-radius: 12px;
+  background: rgba(11, 17, 30, 0.96);
+  backdrop-filter: blur(8px);
+}
+
+.section-jump-bar {
+  top: 42px;
+  z-index: 10;
+}
+
+.adv-toolbar {
+  top: 42px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.adv-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.adv-toolbar-jumps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.section-jump-pill {
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(110, 148, 222, 0.28);
+  background: rgba(19, 32, 58, 0.72);
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.section-jump-pill:hover {
+  border-color: rgba(54, 214, 255, 0.55);
+  background: rgba(31, 101, 242, 0.24);
+  color: #ffffff;
+}
+
+[data-section],
+.group[id] {
+  scroll-margin-top: 104px;
 }

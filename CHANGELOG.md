@@ -1,5 +1,12 @@
 # DukkanGames Port changelog
 
+## 0.5.0
+
+- Added a **mandatory one-time shader compilation gate** before launching GTA VI, with clear lay-person EN/AR explanations, hardware/driver/game/pack cache fingerprinting, live Pause / Resume / Retry controls directly inside the Home hero card, and a reminder about the brief in-game `"Compiling pipelines"` bar after clicking Play.
+- Changed default **Texture Detail** to **Full** across all GPUs and VRAM capacities (including `< 7 GB` cards and all Smart Auto-Tune presets) unless manually lowered inside **Settings -> Graphics**.
+- Upgraded **scroll-wheel-free navigation** with crisp 12 px Chromium drag scrollbars, sticky Settings tabs sized cleanly for 5-tab EN/AR fit, sticky section jump pills, Arabic-IME-safe Advanced Search across English and Arabic strings, and a floating **Page Up / Page Down / Top** stepper.
+- Completed 100% English & Arabic localization parity (enforced automatically by `verify-i18n.mjs`), fixed the RTL sidebar Advanced Settings switch knob direction, eliminated startup hardware auto-tune race conditions, removed Home card clutter in Advanced Mode, and kept opening hype music active until Play launches.
+
 ## 0.4.0
 
 - Locked fixed non-resizable studio window to **1080 × 700** (100% scale, no zoom/maximize resize) and removed the Home Menu scroll wheel so all controls fit cleanly on screen in English and Arabic.

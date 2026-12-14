@@ -156,11 +156,46 @@ export interface Hardware {
 export interface ProcessStatus {
   kind: ProcessKind
   active: boolean
+  code?: string | null
   message: string
   done: number | null
   total: number | null
   failed: boolean
+  shaderVerified?: boolean | null
 }
+
+export type ShaderPrepReason =
+  | 'verified'
+  | 'missing_paths'
+  | 'never_prepared'
+  | 'cache_empty'
+  | 'gpu_changed'
+  | 'driver_changed'
+  | 'engine_updated'
+  | 'shader_replace_changed'
+  | 'game_changed'
+  | 'cache_dir_changed'
+
+export interface ShaderPrepStatus {
+  verified: boolean
+  reason: ShaderPrepReason
+  cacheHasEntries: boolean
+  completedAtUnix: number | null
+}
+
+export type PlayGateReason =
+  | 'missing_paths'
+  | 'runtimes_installing'
+  | 'runtimes_missing'
+  | 'arabic_installing'
+  | 'playing'
+  | 'profile_running'
+  | 'shaders_compiling'
+  | 'shaders_checking'
+  | 'shaders_canceled'
+  | 'shaders_failed'
+  | 'shaders_needed'
+  | 'ready'
 
 export interface LogLine {
   source: string
