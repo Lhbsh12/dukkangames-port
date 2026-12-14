@@ -286,6 +286,6 @@ export interface ActivationStatus {
   valid: boolean
   reason: string
   codePrefix: string | null
-  activatedAt: number | null
+  activatedAt: string | null
   receiptPath: string
 }

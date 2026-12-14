@@ -19,10 +19,11 @@ pub const RECEIPT_ED25519_PUBLIC_KEY: [u8; 32] = [
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationReceipt {
+    #[serde(default = "default_version")]
     pub version: u32,
     pub code_prefix: String,
     pub machine_hash: String,
-    pub activated_at: u64,
+    pub activated_at: serde_json::Value,
     #[serde(default)]
     pub issued_at: Option<serde_json::Value>,
     #[serde(default)]
@@ -31,13 +32,17 @@ pub struct ActivationReceipt {
     pub ed25519_sig: Option<String>,
 }
 
+fn default_version() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationStatus {
     pub valid: bool,
     pub reason: String,
     pub code_prefix: Option<String>,
-    pub activated_at: Option<u64>,
+    pub activated_at: Option<String>,
     pub receipt_path: String,
 }
 
@@ -96,6 +101,22 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn decode_hex_bytes(input: &str) -> Result<Vec<u8>> {
+    let clean = input.trim();
+    ensure!(clean.len() % 2 == 0 && !clean.is_empty(), "Invalid hex length");
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow!("Invalid hex digit"))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| anyhow!("Invalid hex digit"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
 }
 
 pub fn parse_smbios_type1_uuid(raw: &[u8]) -> Option<String> {
@@ -215,7 +236,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    ensure!(bytes.len() % 4 == 0, "Invalid base64 length");
+    ensure!(bytes.len() % 4 == 0 && !bytes.is_empty(), "Invalid base64 length");
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     for chunk in bytes.chunks_exact(4) {
         if chunk[0] == b'=' || chunk[1] == b'=' {
@@ -238,15 +259,34 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn decode_sig_bytes(sig_text: &str) -> Result<Vec<u8>> {
+    let trimmed = sig_text.trim();
+    if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return decode_hex_bytes(trimmed);
+    }
+    let b64_bytes = decode_base64(trimmed)?;
+    ensure!(b64_bytes.len() == 64, "Invalid Ed25519 signature byte length");
+    Ok(b64_bytes)
+}
+
+fn value_to_scalar_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 pub fn receipt_payload_string(receipt: &ActivationReceipt) -> String {
-    let issued = match &receipt.issued_at {
-        Some(serde_json::Value::Number(n)) => n.to_string(),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        _ => String::new(),
-    };
+    let activated = value_to_scalar_string(&receipt.activated_at).unwrap_or_default();
+    let issued = receipt
+        .issued_at
+        .as_ref()
+        .and_then(value_to_scalar_string)
+        .unwrap_or_default();
     format!(
         "v{}|{}|{}|{}|{}",
-        receipt.version, receipt.code_prefix, receipt.machine_hash, receipt.activated_at, issued
+        receipt.version, receipt.code_prefix, receipt.machine_hash, activated, issued
     )
 }
 
@@ -261,16 +301,21 @@ pub fn verify_receipt_with_key(
     let Ok(receipt) = serde_json::from_slice::<ActivationReceipt>(&bytes) else {
         return ActivationStatus::invalid("invalid_receipt_json", receipt_path);
     };
+    let Some(activated_str) = value_to_scalar_string(&receipt.activated_at)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return ActivationStatus::invalid("invalid_receipt_fields", receipt_path);
+    };
     if receipt.version != 1
         || receipt.code_prefix.trim().is_empty()
         || receipt.machine_hash.trim().is_empty()
     {
         return ActivationStatus::invalid("invalid_receipt_fields", receipt_path);
     }
-    let Some(sig_b64) = receipt.ed25519_sig.as_deref() else {
+    let Some(sig_text) = receipt.ed25519_sig.as_deref() else {
         return ActivationStatus::invalid("missing_signature", receipt_path);
     };
-    let Ok(sig_bytes) = decode_base64(sig_b64) else {
+    let Ok(sig_bytes) = decode_sig_bytes(sig_text) else {
         return ActivationStatus::invalid("invalid_signature", receipt_path);
     };
     let payload = receipt_payload_string(&receipt);
@@ -286,7 +331,7 @@ pub fn verify_receipt_with_key(
             valid: false,
             reason: "pc_mismatch".to_owned(),
             code_prefix: Some(receipt.code_prefix),
-            activated_at: Some(receipt.activated_at),
+            activated_at: Some(activated_str),
             receipt_path: receipt_path.display().to_string(),
         };
     }
@@ -294,7 +339,7 @@ pub fn verify_receipt_with_key(
         valid: true,
         reason: "valid".to_owned(),
         code_prefix: Some(receipt.code_prefix),
-        activated_at: Some(receipt.activated_at),
+        activated_at: Some(activated_str),
         receipt_path: receipt_path.display().to_string(),
     }
 }
@@ -321,33 +366,8 @@ mod tests {
         signature::{Ed25519KeyPair, KeyPair},
     };
 
-    fn b64(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = *chunk.get(1).unwrap_or(&0);
-            let b2 = *chunk.get(2).unwrap_or(&0);
-            let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-            out.push(TABLE[((n >> 18) & 63) as usize] as char);
-            out.push(TABLE[((n >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
     #[test]
-    fn verifies_valid_ed25519_receipt_and_rejects_tamper_or_wrong_pc() {
+    fn verifies_website_iso8601_hex_ed25519_receipt_and_rejects_tamper_or_wrong_pc() {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -357,14 +377,14 @@ mod tests {
             version: 1,
             code_prefix: "DKN-AB12".into(),
             machine_hash: machine_hash.clone(),
-            activated_at: 1_797_250_000_000,
-            issued_at: Some(serde_json::json!(1_797_250_000_123u64)),
+            activated_at: serde_json::json!("2026-12-14T17:20:00.000Z"),
+            issued_at: Some(serde_json::json!("2026-12-14T17:20:01.000Z")),
             signature: Some("hmac-legacy".into()),
             ed25519_sig: None,
         };
         let payload = receipt_payload_string(&receipt);
         let sig = kp.sign(payload.as_bytes());
-        receipt.ed25519_sig = Some(b64(sig.as_ref()));
+        receipt.ed25519_sig = Some(hex_encode(sig.as_ref()));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("activation-receipt.json");
@@ -373,6 +393,7 @@ mod tests {
         let ok = verify_receipt_with_key(&path, Some(&machine_hash), kp.public_key().as_ref());
         assert!(ok.valid, "{ok:?}");
         assert_eq!(ok.reason, "valid");
+        assert_eq!(ok.activated_at.as_deref(), Some("2026-12-14T17:20:00.000Z"));
 
         // Wrong PC hash
         let wrong_pc = compute_machine_hash("guid-2", "uuid-2").unwrap();
@@ -395,5 +416,29 @@ mod tests {
         );
         assert!(!missing.valid);
         assert_eq!(missing.reason, "missing_receipt");
+    }
+
+    #[test]
+    fn verifies_live_website_ed25519_pubkey_against_js_signed_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activation-receipt.json");
+        let fixture = r#"{
+          "version": 1,
+          "codePrefix": "DKN-TEST",
+          "machineHash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "activatedAt": "2026-12-14T17:35:00.000Z",
+          "issuedAt": "2026-12-14T17:35:01.000Z",
+          "signature": "89737504280cb8ef15dc2dff06a3590e83236966a7b1fac6ccafefd18cdfa601",
+          "ed25519Sig": "c83c8ba64aadeb9f5329a493f0d695e8fe93518c7f63640a34aa14df20030b5d8256d181f210c569ff8a72a3b1673d42517a1bb2070d247e6f61cd764e10a707"
+        }"#;
+        fs::write(&path, fixture).unwrap();
+        let res = verify_receipt_with_key(
+            &path,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            &RECEIPT_ED25519_PUBLIC_KEY,
+        );
+        assert!(res.valid, "{res:?}");
+        assert_eq!(res.reason, "valid");
+        assert_eq!(res.code_prefix.as_deref(), Some("DKN-TEST"));
     }
 }
