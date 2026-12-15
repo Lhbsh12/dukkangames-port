@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{dukkan_config, hardware, process::command, updater};
+use crate::{dukkan_config, hardware, updater};
 
 const ACTIVATE_API_URL: &str = "https://dukkangames.com/api/launcher/activate";
 const WHATSAPP_SUPPORT_BASE: &str = "https://wa.me/962776473265";
@@ -215,25 +215,57 @@ pub fn parse_smbios_type1_uuid(raw: &[u8]) -> Option<String> {
 
 #[cfg(windows)]
 fn read_machine_guid() -> Result<String> {
-    let out = command("reg.exe")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-            "/reg:64",
-        ])
-        .output()
-        .context("Querying Windows MachineGuid")?;
-    ensure!(out.status.success(), "MachineGuid query failed");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let parsed = text.lines().find_map(|line| {
-        let trimmed = line.trim();
-        let rest = trimmed.strip_prefix("MachineGuid")?.trim_start();
-        let (_kind, data) = rest.split_once(char::is_whitespace)?;
-        Some(data.trim().to_owned())
-    });
-    parsed.filter(|s| !s.is_empty()).context("MachineGuid missing")
+    use windows::{
+        Win32::Foundation::ERROR_SUCCESS,
+        Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_VALUE_TYPE, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        },
+        core::w,
+    };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        ensure!(
+            status == ERROR_SUCCESS,
+            "Failed opening Cryptography registry key: {status:?}"
+        );
+
+        let mut buf_bytes = vec![0u8; 512];
+        let mut size = buf_bytes.len() as u32;
+        let mut val_type = REG_VALUE_TYPE::default();
+        let qstatus = RegQueryValueExW(
+            hkey,
+            w!("MachineGuid"),
+            None,
+            Some(&mut val_type),
+            Some(buf_bytes.as_mut_ptr()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        ensure!(
+            qstatus == ERROR_SUCCESS,
+            "Failed reading MachineGuid registry value: {qstatus:?}"
+        );
+
+        let units: Vec<u16> = buf_bytes[..size as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .trim()
+            .to_owned();
+        ensure!(!text.is_empty(), "Registry MachineGuid is empty");
+        Ok(text)
+    }
 }
 
 #[cfg(not(windows))]
@@ -342,17 +374,44 @@ pub fn receipt_payload_string(receipt: &ActivationReceipt) -> String {
     )
 }
 
-pub fn verify_receipt_with_key(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupCachedActivationEnvelope {
+    receipt: ActivationReceipt,
+}
+
+fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("Failed reading receipt file")))
+}
+
+fn parse_receipt_from_bytes(bytes: &[u8]) -> Option<ActivationReceipt> {
+    // Try Setup's `{ codePrefix, machineHash, receipt: { ... } }` envelope first, since its
+    // outer fields otherwise deserialize as a signature-less ActivationReceipt.
+    if let Ok(env) = serde_json::from_slice::<SetupCachedActivationEnvelope>(bytes) {
+        return Some(env.receipt);
+    }
+    serde_json::from_slice::<ActivationReceipt>(bytes).ok()
+}
+
+fn verify_parsed_receipt(
+    receipt: ActivationReceipt,
     receipt_path: &Path,
     expected_machine_hash: Option<&str>,
     pubkey_bytes: &[u8],
 ) -> ActivationStatus {
-    let Ok(bytes) = fs::read(receipt_path) else {
-        return ActivationStatus::invalid("missing_receipt", receipt_path);
-    };
-    let Ok(receipt) = serde_json::from_slice::<ActivationReceipt>(&bytes) else {
-        return ActivationStatus::invalid("invalid_receipt_json", receipt_path);
-    };
     let Some(activated_str) = value_to_scalar_string(&receipt.activated_at)
         .filter(|s| !s.trim().is_empty())
     else {
@@ -396,18 +455,144 @@ pub fn verify_receipt_with_key(
     }
 }
 
-pub fn verify_local_receipt(base: Option<&Path>) -> ActivationStatus {
-    let Some(path) = default_receipt_path(base) else {
-        return ActivationStatus {
+pub fn verify_receipt_with_key(
+    receipt_path: &Path,
+    expected_machine_hash: Option<&str>,
+    pubkey_bytes: &[u8],
+) -> ActivationStatus {
+    let Ok(bytes) = read_bytes_with_retry(receipt_path) else {
+        return ActivationStatus::invalid("missing_receipt", receipt_path);
+    };
+    let Some(receipt) = parse_receipt_from_bytes(&bytes) else {
+        return ActivationStatus::invalid("invalid_receipt_json", receipt_path);
+    };
+    verify_parsed_receipt(receipt, receipt_path, expected_machine_hash, pubkey_bytes)
+}
+
+fn setup_activation_cache_path() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| {
+            PathBuf::from(base)
+                .join("DukkanGames")
+                .join("Setup")
+                .join("activation.json")
+        })
+}
+
+fn mirror_receipt_bytes(receipt: &ActivationReceipt, targets: &[PathBuf]) {
+    let Ok(mut encoded) = serde_json::to_vec_pretty(receipt) else {
+        return;
+    };
+    encoded.push(b'\n');
+    for target in targets {
+        let _ = atomic_write_bytes(target, &encoded);
+    }
+}
+
+pub fn verify_receipt_candidates(
+    candidates: &[PathBuf],
+    heal_targets: &[PathBuf],
+    expected_machine_hash: Option<&str>,
+    pubkey_bytes: &[u8],
+) -> ActivationStatus {
+    let mut primary_status: Option<ActivationStatus> = None;
+    let mut mismatch_status: Option<ActivationStatus> = None;
+
+    for (idx, path) in candidates.iter().enumerate() {
+        let Ok(bytes) = read_bytes_with_retry(path) else {
+            if idx == 0 {
+                primary_status = Some(ActivationStatus::invalid("missing_receipt", path));
+            }
+            continue;
+        };
+        let Some(receipt) = parse_receipt_from_bytes(&bytes) else {
+            if idx == 0 {
+                primary_status = Some(ActivationStatus::invalid("invalid_receipt_json", path));
+            }
+            continue;
+        };
+        let status = verify_parsed_receipt(receipt.clone(), path, expected_machine_hash, pubkey_bytes);
+        if status.valid {
+            // Self-heal primary & portable mirror whenever a valid signed receipt was recovered
+            // from another location (or if a mirror copy is missing).
+            let mut missing_or_stale: Vec<PathBuf> = Vec::new();
+            for target in heal_targets {
+                if target == path {
+                    continue;
+                }
+                let target_ok = verify_receipt_with_key(target, expected_machine_hash, pubkey_bytes).valid;
+                if !target_ok {
+                    missing_or_stale.push(target.clone());
+                }
+            }
+            if !missing_or_stale.is_empty() {
+                mirror_receipt_bytes(&receipt, &missing_or_stale);
+            }
+            return status;
+        }
+        if status.reason == "pc_mismatch" && mismatch_status.is_none() {
+            mismatch_status = Some(status.clone());
+        }
+        if idx == 0 {
+            primary_status = Some(status);
+        }
+    }
+
+    mismatch_status
+        .or(primary_status)
+        .unwrap_or_else(|| ActivationStatus {
             valid: false,
             reason: "missing_receipt".to_owned(),
             code_prefix: None,
             activated_at: None,
-            receipt_path: String::new(),
-        };
-    };
+            receipt_path: candidates
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        })
+}
+
+pub fn verify_local_receipt(base: Option<&Path>) -> ActivationStatus {
     let hash = local_machine_hash().ok();
-    verify_receipt_with_key(&path, hash.as_deref(), &RECEIPT_ED25519_PUBLIC_KEY)
+    if let Some(override_path) = env::var_os("DUKKAN_PORT_RECEIPT").filter(|v| !v.is_empty()) {
+        return verify_receipt_with_key(
+            &PathBuf::from(override_path),
+            hash.as_deref(),
+            &RECEIPT_ED25519_PUBLIC_KEY,
+        );
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut heal_targets: Vec<PathBuf> = Vec::new();
+    if let Some(cfg_path) = dukkan_config::default_config_path()
+        && let Some(parent) = cfg_path.parent()
+    {
+        let primary = parent.join("activation-receipt.json");
+        candidates.push(primary.clone());
+        heal_targets.push(primary);
+    }
+    if let Some(b) = base {
+        let beside = b.join("activation-receipt.json");
+        if !candidates.contains(&beside) {
+            candidates.push(beside.clone());
+        }
+        if !heal_targets.contains(&beside) {
+            heal_targets.push(beside);
+        }
+    }
+    if let Some(setup_cache) = setup_activation_cache_path()
+        && !candidates.contains(&setup_cache)
+    {
+        candidates.push(setup_cache);
+    }
+
+    verify_receipt_candidates(
+        &candidates,
+        &heal_targets,
+        hash.as_deref(),
+        &RECEIPT_ED25519_PUBLIC_KEY,
+    )
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -422,10 +607,20 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.as_file()
         .sync_all()
         .context("Flushing activation receipt")?;
-    tmp.persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("Saving {}", path.display()))?;
-    Ok(())
+    match tmp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            persist_err
+                .file
+                .persist(path)
+                .map_err(|err| err.error)
+                .with_context(|| format!("Saving {}", path.display()))?;
+            Ok(())
+        }
+    }
 }
 
 const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -842,7 +1037,7 @@ pub fn activate_local_code(base: Option<&Path>, code: &str) -> Result<PortActiva
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ACTIVATE_API_URL.trim_end_matches("/api/launcher/activate").to_owned());
-    Ok(activate_code_with_api(
+    let result = activate_code_with_api(
         &receipt_path,
         code,
         &machine_hash,
@@ -850,7 +1045,19 @@ pub fn activate_local_code(base: Option<&Path>, code: &str) -> Result<PortActiva
         &RECEIPT_ED25519_PUBLIC_KEY,
         &hw.os,
         &gpu_summary,
-    ))
+    );
+    if result.ok
+        && env::var_os("DUKKAN_PORT_RECEIPT").filter(|v| !v.is_empty()).is_none()
+        && let Some(b) = base
+    {
+        let mirror = b.join("activation-receipt.json");
+        if mirror != receipt_path
+            && let Ok(bytes) = fs::read(&receipt_path)
+        {
+            let _ = atomic_write_bytes(&mirror, &bytes);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1044,5 +1251,74 @@ mod tests {
         assert_eq!(res_ok.status, "activated");
         assert!(res_ok.activation.valid);
         assert!(receipt_path.is_file());
+    }
+
+    #[test]
+    fn recovers_and_self_heals_signed_receipt_from_portable_mirror_or_setup_cache() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey = kp.public_key().as_ref();
+        let machine_hash = compute_machine_hash("guid-heal", "uuid-heal").unwrap();
+
+        let mut receipt = ActivationReceipt {
+            version: 1,
+            code_prefix: "DKN-HEAL".into(),
+            machine_hash: machine_hash.clone(),
+            activated_at: serde_json::json!("2026-12-15T18:00:00.000Z"),
+            issued_at: Some(serde_json::json!("2026-12-15T18:00:01.000Z")),
+            signature: Some("hmac".into()),
+            ed25519_sig: None,
+        };
+        let payload = receipt_payload_string(&receipt);
+        receipt.ed25519_sig = Some(hex_encode(kp.sign(payload.as_bytes()).as_ref()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("LocalAppData").join("Port").join("activation-receipt.json");
+        let mirror = dir.path().join("Portable").join("activation-receipt.json");
+        let setup_cache = dir.path().join("LocalAppData").join("Setup").join("activation.json");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        fs::create_dir_all(setup_cache.parent().unwrap()).unwrap();
+
+        // Simulate legacy unsigned receipt clobbering primary while Setup cache has a signed receipt.
+        let unsigned = serde_json::json!({
+            "version": 1,
+            "codePrefix": "DKN-OLD1",
+            "machineHash": machine_hash,
+            "activatedAt": "2026-12-14T00:00:00.000Z",
+            "signature": "legacy-hmac-only"
+        });
+        fs::write(&primary, serde_json::to_vec_pretty(&unsigned).unwrap()).unwrap();
+        let setup_envelope = serde_json::json!({
+            "codePrefix": "DKN-HEAL",
+            "machineHash": machine_hash,
+            "activatedAt": "2026-12-15T18:00:00.000Z",
+            "receipt": receipt,
+        });
+        fs::write(&setup_cache, serde_json::to_vec_pretty(&setup_envelope).unwrap()).unwrap();
+
+        let res = verify_receipt_candidates(
+            &[primary.clone(), mirror.clone(), setup_cache.clone()],
+            &[primary.clone(), mirror.clone()],
+            Some(&machine_hash),
+            pubkey,
+        );
+        assert!(res.valid, "{res:?}");
+        assert_eq!(res.code_prefix.as_deref(), Some("DKN-HEAL"));
+        // Both primary and portable mirror must now be self-healed and independently valid.
+        assert!(verify_receipt_with_key(&primary, Some(&machine_hash), pubkey).valid);
+        assert!(verify_receipt_with_key(&mirror, Some(&machine_hash), pubkey).valid);
+
+        // Even if primary is later wiped again, portable mirror still recovers it seamlessly.
+        fs::remove_file(&primary).unwrap();
+        let res2 = verify_receipt_candidates(
+            &[primary.clone(), mirror.clone()],
+            &[primary.clone(), mirror.clone()],
+            Some(&machine_hash),
+            pubkey,
+        );
+        assert!(res2.valid, "{res2:?}");
+        assert!(verify_receipt_with_key(&primary, Some(&machine_hash), pubkey).valid);
     }
 }

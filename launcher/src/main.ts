@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import {
@@ -1938,38 +1939,53 @@ function renderHomePcFixAlert(): string {
   if (!actionable.length) return ''
 
   const lead = actionable[0]
-  const restCount = actionable.length - 1
-  const fixableCount = actionable.filter(e => e.friendly.action === 'fix').length
+  const fixable = actionable.filter(e => e.friendly.action === 'fix')
+  const hasBad = actionable.some(e => e.check.status === 'bad')
   const busyAll = setupBusy === 'all'
   const busyLead = setupBusy === lead.check.id
   const busyAny = Boolean(setupBusy) || setupLoading
-  const fixBtn =
-    lead.friendly.action !== 'none' && lead.friendly.fixLabel
-      ? `<button type="button" class="btn sm ${lead.check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(lead.check.id)}"${busyAny ? ' disabled' : ''}>
-          <span>${esc(busyLead ? t('actions.applying') : lead.friendly.fixLabel)}</span>
-        </button>`
-      : ''
-  const moreBtn =
-    restCount > 0
-      ? config.simpleMode
-        ? fixableCount > 1
-          ? `<button type="button" class="btn sm primary" data-action="setup-apply-all" data-scope="home"${busyAny ? ' disabled' : ''}>${busyAll ? icons.refresh : icons.check}<span>${esc(busyAll ? t('actions.applying') : t('actions.applyAll', { count: fixableCount }))}</span></button>`
-          : ''
-        : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
-      : ''
+
+  let title = lead.friendly.title
+  let desc = lead.friendly.desc
+  let actionsHtml = ''
+
+  if (fixable.length > 1) {
+    title = t('play.pcFixMultiTitle', { count: fixable.length })
+    desc = fixable.map(e => e.friendly.title).join(' · ')
+    const detailsLink = config.simpleMode
+      ? ''
+      : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreDetails'))}</span>${icons.arrowRight}</button>`
+    actionsHtml = `
+      ${detailsLink}
+      <button type="button" class="btn sm primary" data-action="setup-apply-all" data-scope="home"${busyAny ? ' disabled' : ''}>
+        ${busyAll ? icons.refresh : icons.check}<span>${esc(busyAll ? t('actions.applying') : t('actions.applyAll', { count: fixable.length }))}</span>
+      </button>`
+  } else {
+    const restCount = actionable.length - 1
+    const moreLink =
+      restCount > 0 && !config.simpleMode
+        ? `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
+        : ''
+    const fixBtn =
+      lead.friendly.action !== 'none' && lead.friendly.fixLabel
+        ? `<button type="button" class="btn sm ${lead.check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(lead.check.id)}"${busyAny ? ' disabled' : ''}>
+            <span>${esc(busyLead ? t('actions.applying') : lead.friendly.fixLabel)}</span>
+          </button>`
+        : ''
+    actionsHtml = `${moreLink}${fixBtn}`
+  }
 
   return `
     <section class="home-fix-strip" id="home-fix-card" aria-label="${esc(t('play.pcFixCardTitle'))}">
       <div class="home-fix-copy">
-        <span class="dot ${lead.check.status === 'bad' ? 'danger' : 'warn'}"></span>
+        <span class="dot ${hasBad ? 'danger' : 'warn'}"></span>
         <div class="home-fix-text">
-          <strong class="home-fix-title">${esc(lead.friendly.title)}</strong>
-          <span class="home-fix-desc">${esc(lead.friendly.desc)}</span>
+          <strong class="home-fix-title">${esc(title)}</strong>
+          <span class="home-fix-desc" title="${esc(desc)}">${esc(desc)}</span>
         </div>
       </div>
       <div class="home-fix-actions">
-        ${moreBtn}
-        ${fixBtn}
+        ${actionsHtml}
       </div>
     </section>`
 }
@@ -6212,7 +6228,50 @@ function mountShell(): void {
     <div id="modal-root" hidden></div>`
 }
 
+const STUDIO_DESIGN_W = 1140
+const STUDIO_DESIGN_H = 790
+let appliedViewportZoom = 1
+let viewportZoomInFlight = false
+let viewportZoomPending = false
+
+async function syncViewportScale(): Promise<void> {
+  if (viewportZoomInFlight) {
+    viewportZoomPending = true
+    return
+  }
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  if (!vw || !vh) return
+  const baseW = vw * appliedViewportZoom
+  const baseH = vh * appliedViewportZoom
+  const rawScale = Math.min(1, baseW / STUDIO_DESIGN_W, baseH / STUDIO_DESIGN_H)
+  const target =
+    baseW >= STUDIO_DESIGN_W - 2 && baseH >= STUDIO_DESIGN_H - 2
+      ? 1
+      : Math.max(0.6, Math.min(1, Math.floor(rawScale * 1000) / 1000))
+  if (Math.abs(target - appliedViewportZoom) < 0.005) return
+
+  const prev = appliedViewportZoom
+  appliedViewportZoom = target
+  viewportZoomInFlight = true
+  try {
+    await getCurrentWebview().setZoom(target)
+  } catch {
+    appliedViewportZoom = prev
+  } finally {
+    viewportZoomInFlight = false
+    if (viewportZoomPending) {
+      viewportZoomPending = false
+      window.requestAnimationFrame(() => void syncViewportScale())
+    }
+  }
+}
+
 async function main(): Promise<void> {
+  void syncViewportScale()
+  window.addEventListener('resize', () => void syncViewportScale())
+  window.setTimeout(() => void syncViewportScale(), 120)
+
   boot = await invoke<Bootstrap>('bootstrap')
   setLang(boot.language ?? navigator.language)
   config = boot.config

@@ -238,6 +238,7 @@
     "gameUpdateBtn": "تحديث ملفات اللعبة",
     "gameUpdateGuideBtn": "فتح دليل التحديث",
     "pcFixCardTitle": "تحسين مقترح لجهازك (بضغطة واحدة)",
+    "pcFixMultiTitle": "{count} تحسينات مقترحة لجهازك",
     "pcFixPagefileTitle": "تفعيل الذاكرة التلقائية في ويندوز",
     "pcFixPagefileDesc": "يمنع خروج اللعبة فجأة في المشاهد المزدحمة (يتطلب إعادة تشغيل سريعة بعد التطبيق).",
     "pcFixDriverTitle": "تحديث تعريف كرت الشاشة NVIDIA",

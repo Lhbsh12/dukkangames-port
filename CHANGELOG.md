@@ -2,6 +2,13 @@
 
 ## 0.7.5
 
+### v0.7.5-dukkangames.3
+
+- Fixed **Hardware-accelerated GPU scheduling (HAGS)** failing to enable: replaced destructive `New-Item -Force` on `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` with non-destructive `reg.exe add ... /v HwSchMode /t REG_DWORD /d 2 /f`, added post-apply registry verification for `hags` and `pagefile`, and stopped attributing partial batch failures to UAC cancellation when another admin fix succeeded.
+- Fixed intermittent **"PC Activation Required"** prompts on already-activated PCs: replaced the `reg.exe` subprocess MachineGuid lookup with direct native Win32 Registry reads (`RegOpenKeyExW` + `KEY_WOW64_64KEY`), added retry tolerance for transient file locks, mirrored verified receipts to both `%LOCALAPPDATA%\DukkanGames\Port\activation-receipt.json` and the portable Port folder, and added automatic multi-source recovery + self-healing across primary, portable mirror, and Setup's signed receipt cache.
+- Collapsed duplicate Home PC Fix buttons (`Apply all recommended (N)` + `Fix Now`) into a single primary batch button summarizing every pending recommendation when 2+ fixes are available.
+- Embedded a Windows **Per-Monitor V2 DPI Awareness** manifest (`PerMonitorV2, PerMonitor`) and added automatic viewport scale protection so the `1140 × 790` studio layout never clips under Windows Display Scaling or Accessibility Text Size settings.
+
 ### v0.7.5-dukkangames.2
 
 - Fixed vertical Home clipping on the **Preparing Shaders ("Why wait now?")** callout and enlarged the notice in an unclipped `1140 × 790` non-resizable studio frame (0 px scroll overflow in both English LTR and Arabic RTL).

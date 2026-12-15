@@ -391,7 +391,12 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
 }
 
 fn dword(data: &str) -> Option<u32> {
-    u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
+    let trimmed = data.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
 }
 
 /// Lower-case image names of the running processes.
@@ -413,7 +418,7 @@ fn ps_single_quote(text: &str) -> String {
 
 pub(crate) fn elevated_wrapper_ps_script(encoded_inner: &str) -> String {
     format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
     )
 }
 
@@ -1092,7 +1097,29 @@ fn pagefile_ps_snippet(drive: &str) -> String {
 }
 
 fn hags_ps_snippet() -> &'static str {
-    "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Force | Out-Null; New-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -PropertyType DWord -Value 2 -Force | Out-Null"
+    // Use reg.exe add (never New-Item -Force on an existing registry key, which deletes and
+    // recreates the entire GraphicsDrivers subtree and fails on protected/open subkeys).
+    "& \"$env:SystemRoot\\System32\\reg.exe\" add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\" /v HwSchMode /t REG_DWORD /d 2 /f | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"Failed to write HwSchMode (exit $LASTEXITCODE)\" }"
+}
+
+fn verify_hags_applied() -> Result<()> {
+    if reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d)) == Some(2) {
+        Ok(())
+    } else {
+        bail!("Hardware-accelerated GPU scheduling did not update.")
+    }
+}
+
+fn verify_pagefile_applied() -> Result<()> {
+    if reg_value(MEMORY_KEY, "PagingFiles")
+        .as_deref()
+        .map(parse_pagefile)
+        == Some(Pagefile::Managed)
+    {
+        Ok(())
+    } else {
+        bail!("Windows pagefile setting did not update.")
+    }
 }
 
 fn nvprofile_ps_snippet(exe: &Path, root: &Path) -> String {
@@ -1205,66 +1232,40 @@ pub fn apply_batch(ids: &[String], config: &Config, root: &Path) -> BatchFixRepo
             let combined_script = format!("$script:hadError = 0; {combined}; exit $script:hadError");
             let exec_err = elevated_powershell(&combined_script).err();
             let exe = &config.paths.larp_exe;
+            let mut admin_outcomes: Vec<(String, Result<(&'static str, bool)>)> = Vec::with_capacity(admin_steps.len());
             for (id, _) in admin_steps {
-                match id.as_str() {
-                    "pagefile" => {
-                        let ok = reg_value(MEMORY_KEY, "PagingFiles")
-                            .as_deref()
-                            .map(parse_pagefile)
-                            == Some(Pagefile::Managed);
-                        if ok {
+                let outcome = match id.as_str() {
+                    "pagefile" => verify_pagefile_applied()
+                        .map(|()| ("Pagefile set to System Managed. Restart Windows to apply it.", true)),
+                    "hags" => verify_hags_applied()
+                        .map(|()| ("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.", true)),
+                    "nvprofile" => verify_nvprofile_applied(exe, root)
+                        .map(|()| ("NVIDIA shader cache profile applied.", false)),
+                    _ => continue,
+                };
+                admin_outcomes.push((id, outcome));
+            }
+            let any_admin_applied = admin_outcomes.iter().any(|(_, res)| res.is_ok());
+            for (id, outcome) in admin_outcomes {
+                match outcome {
+                    Ok((msg, reboot)) => {
+                        if reboot {
                             report.reboot_needed = true;
-                            report.messages.insert(
-                                id.clone(),
-                                "Pagefile set to System Managed. Restart Windows to apply it.".into(),
-                            );
-                            report.applied.push(id);
-                        } else {
-                            report.failed.push(BatchFixFailure {
-                                id,
-                                error: exec_err
-                                    .as_ref()
-                                    .map(|e| format!("{e:#}"))
-                                    .unwrap_or_else(|| "Windows pagefile setting did not update.".into()),
-                            });
                         }
+                        report.messages.insert(id.clone(), msg.into());
+                        report.applied.push(id);
                     }
-                    "hags" => {
-                        let ok = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d)) == Some(2);
-                        if ok {
-                            report.reboot_needed = true;
-                            report.messages.insert(
-                                id.clone(),
-                                "Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into(),
-                            );
-                            report.applied.push(id);
-                        } else {
-                            report.failed.push(BatchFixFailure {
-                                id,
-                                error: exec_err
-                                    .as_ref()
-                                    .map(|e| format!("{e:#}"))
-                                    .unwrap_or_else(|| "Hardware-accelerated GPU scheduling did not update.".into()),
-                            });
-                        }
-                    }
-                    "nvprofile" => match verify_nvprofile_applied(exe, root) {
-                        Ok(()) => {
-                            report.messages.insert(
-                                id.clone(),
-                                "NVIDIA shader cache profile applied.".into(),
-                            );
-                            report.applied.push(id);
-                        }
-                        Err(err) => report.failed.push(BatchFixFailure {
-                            id,
-                            error: exec_err
+                    Err(err) => {
+                        let error_msg = if !any_admin_applied {
+                            exec_err
                                 .as_ref()
                                 .map(|e| format!("{e:#}"))
-                                .unwrap_or_else(|| format!("{err:#}")),
-                        }),
-                    },
-                    _ => {}
+                                .unwrap_or_else(|| format!("{err:#}"))
+                        } else {
+                            format!("{err:#}")
+                        };
+                        report.failed.push(BatchFixFailure { id, error: error_msg });
+                    }
                 }
             }
         }
@@ -1280,10 +1281,12 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         "pagefile" => {
             let drive = validated_system_drive()?;
             elevated_powershell(&pagefile_ps_snippet(&drive))?;
+            verify_pagefile_applied()?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
         "hags" => {
             elevated_powershell(hags_ps_snippet())?;
+            verify_hags_applied()?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
@@ -1984,6 +1987,13 @@ mod tests {
         assert!(wrapper.contains("$ErrorActionPreference = 'Stop'"));
         assert!(wrapper.contains("if ($null -eq $p) { exit 1 }"));
         assert!(wrapper.contains("catch { exit 1 }"));
+
+        let hags = hags_ps_snippet();
+        assert!(!hags.contains("New-Item"), "hags_ps_snippet must never use New-Item -Force on GraphicsDrivers");
+        assert!(hags.contains("reg.exe"));
+        assert!(hags.contains("HwSchMode"));
+        assert!(hags.contains("/t REG_DWORD /d 2 /f"));
+        assert!(hags.contains("$LASTEXITCODE -ne 0"));
 
         let nv = crate::process::nvprofile_elevated_ps_script(
             Path::new(r"G:\GTA 6\Port\DukkanGamesEngine.exe"),

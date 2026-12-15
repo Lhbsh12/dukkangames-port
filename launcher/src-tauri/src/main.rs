@@ -533,8 +533,11 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
 }
 
 #[tauri::command]
-fn activation_status(state: State<'_, Launcher>) -> receipt_gate::ActivationStatus {
-    receipt_gate::verify_local_receipt(Some(&state.base))
+async fn activation_status(state: State<'_, Launcher>) -> Reply<receipt_gate::ActivationStatus> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || receipt_gate::verify_local_receipt(Some(&base)))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -714,12 +717,17 @@ fn main() {
                 .resizable(false)
                 .maximizable(false)
                 .inner_size(target_w, target_h)
+                .center()
+                .zoom_hotkeys_enabled(false)
                 .data_directory(webview_data);
             #[cfg(windows)]
             {
-                builder = builder.additional_browser_args("--autoplay-policy=no-user-gesture-required");
+                builder = builder.additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+                );
             }
-            builder.build()?;
+            let built = builder.build()?;
+            let _ = built.set_zoom(1.0);
             Ok(())
         })
         .on_window_event(|window, event| {

@@ -238,6 +238,7 @@
     "gameUpdateBtn": "Update Game Files",
     "gameUpdateGuideBtn": "Open Update Guide",
     "pcFixCardTitle": "Quick PC Fix Recommended",
+    "pcFixMultiTitle": "{count} Recommended PC Fixes",
     "pcFixPagefileTitle": "Enable Automatic Windows Memory (Pagefile)",
     "pcFixPagefileDesc": "Prevents sudden game crashes during busy city scenes (requires one quick Windows restart).",
     "pcFixDriverTitle": "Update NVIDIA Graphics Driver",
