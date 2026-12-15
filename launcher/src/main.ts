@@ -42,6 +42,7 @@ import type {
   ArabicModStatus,
   ArabicProgress,
   AutoCenterMode,
+  BatchFixReport,
   Bindings,
   BindingsPayload,
   Bootstrap,
@@ -1582,7 +1583,13 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
             </div>`
           : ''
       }
-      <p class="hero-shader-explain" style="margin:0;">${esc(t('play.shaderGateExplainShort'))}</p>
+      <div class="hero-shader-explain" id="hero-shader-explain" role="note">
+        <span class="hero-shader-explain-icon" aria-hidden="true">${icons.info}</span>
+        <div class="hero-shader-explain-copy">
+          <strong class="hero-shader-explain-title">${esc(t('play.shaderGateExplainTitle'))}</strong>
+          <p class="hero-shader-explain-body">${esc(t('play.shaderGateExplainBody'))}</p>
+        </div>
+      </div>
     </div>`
 }
 
@@ -1933,18 +1940,20 @@ function renderHomePcFixAlert(): string {
   const lead = actionable[0]
   const restCount = actionable.length - 1
   const fixableCount = actionable.filter(e => e.friendly.action === 'fix').length
-  const busy = setupBusy === lead.check.id
+  const busyAll = setupBusy === 'all'
+  const busyLead = setupBusy === lead.check.id
+  const busyAny = Boolean(setupBusy) || setupLoading
   const fixBtn =
     lead.friendly.action !== 'none' && lead.friendly.fixLabel
-      ? `<button type="button" class="btn sm ${lead.check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(lead.check.id)}"${busy || setupBusy ? ' disabled' : ''}>
-          <span>${esc(busy ? t('actions.applying') : lead.friendly.fixLabel)}</span>
+      ? `<button type="button" class="btn sm ${lead.check.status === 'bad' ? 'primary' : ''}" data-action="home-setup-fix" data-fix="${esc(lead.check.id)}"${busyAny ? ' disabled' : ''}>
+          <span>${esc(busyLead ? t('actions.applying') : lead.friendly.fixLabel)}</span>
         </button>`
       : ''
   const moreBtn =
     restCount > 0
       ? config.simpleMode
         ? fixableCount > 1
-          ? `<button type="button" class="btn sm primary" data-action="setup-apply-all"${setupBusy ? ' disabled' : ''}><span>${esc(t('actions.applyAll', { count: fixableCount }))}</span></button>`
+          ? `<button type="button" class="btn sm primary" data-action="setup-apply-all" data-scope="home"${busyAny ? ' disabled' : ''}>${busyAll ? icons.refresh : icons.check}<span>${esc(busyAll ? t('actions.applying') : t('actions.applyAll', { count: fixableCount }))}</span></button>`
           : ''
         : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
       : ''
@@ -1963,6 +1972,11 @@ function renderHomePcFixAlert(): string {
         ${fixBtn}
       </div>
     </section>`
+}
+
+function syncHomePcFixSlot(): void {
+  const slot = el('home-fix-slot')
+  if (slot) slot.innerHTML = renderHomePcFixAlert()
 }
 
 function renderHomeQuickStrip(): string {
@@ -2341,7 +2355,7 @@ function renderPlay(): string {
       ${renderAutoPrepBanner()}
       ${renderGameUpdateBanner()}
       ${renderHeroPlayCard()}
-      ${renderHomePcFixAlert()}
+      <div class="home-fix-slot" id="home-fix-slot">${renderHomePcFixAlert()}</div>
       ${renderHomeQuickStrip()}
       ${renderSmartTuneCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
@@ -4916,6 +4930,7 @@ async function refreshSetup(): Promise<void> {
   } finally {
     setupLoading = false
     if (tab === 'Setup') renderPane()
+    else if (tab === 'Play') syncHomePcFixSlot()
     updateSetupBadge()
   }
 }
@@ -4931,6 +4946,7 @@ function updateSetupBadge(): void {
 async function applySetupFix(id: string): Promise<boolean> {
   setupBusy = id
   if (tab === 'Setup') renderPane()
+  else if (tab === 'Play') syncHomePcFixSlot()
   try {
     if (id === 'preset') {
       const preset = recommendedPreset()
@@ -4948,6 +4964,10 @@ async function applySetupFix(id: string): Promise<boolean> {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
+      if (id === 'shaders') {
+        shaderPrepChecked = false
+        void refreshShaderPrepStatus(false)
+      }
     }
     return true
   } catch (error) {
@@ -4955,16 +4975,80 @@ async function applySetupFix(id: string): Promise<boolean> {
     return false
   } finally {
     setupBusy = null
+    if (tab === 'Setup') renderPane()
+    else if (tab === 'Play') syncHomePcFixSlot()
   }
 }
 
-async function applyAllSetupFixes(): Promise<void> {
+async function applyAllSetupFixes(scope: 'home' | 'all' = 'all'): Promise<void> {
+  if (setupBusy) return
   // Links (AMD notice, driver page) are not fixes: leave them to their buttons.
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
-  for (const check of fixable) await applySetupFix(check.id)
+  const fixable =
+    scope === 'home'
+      ? setupChecks.filter(c => friendlyHomeCheck(c)?.action === 'fix')
+      : setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  if (!fixable.length) return
+
+  setupBusy = 'all'
+  if (tab === 'Setup') renderPane()
+  else if (tab === 'Play') syncHomePcFixSlot()
+
+  let appliedCount = 0
+  let rebootNeeded = false
+  const failures: string[] = []
+
+  try {
+    const backendIds = fixable.filter(c => c.id !== 'preset').map(c => c.id)
+    const wantsPreset = fixable.some(c => c.id === 'preset')
+
+    if (backendIds.length > 0) {
+      const report = await invoke<BatchFixReport>('pc_fix_batch', { config, ids: backendIds })
+      for (const [id, msg] of Object.entries(report.messages)) {
+        setupResults[id] = msg
+      }
+      appliedCount += report.applied.length
+      if (report.rebootNeeded) rebootNeeded = true
+      if (report.applied.includes('shaders')) {
+        shaderPrepChecked = false
+        void refreshShaderPrepStatus(false)
+      }
+      for (const fail of report.failed) {
+        setupResults[fail.id] = fail.error
+        failures.push(trExact(fail.error))
+      }
+    }
+
+    if (wantsPreset) {
+      const preset = recommendedPreset()
+      if (preset) {
+        if (config.launch.console !== preset.console) {
+          config.launch.console = preset.console
+          await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-x' ? 'Series X' : 'Series S'}`)
+        }
+        dropNativeOnSeriesS()
+      }
+      setupResults.preset = t('setup.presetApplied')
+      appliedCount += 1
+    }
+  } catch (error) {
+    failures.push(trExact(String(error)))
+  } finally {
+    setupBusy = null
+  }
+
   await refreshSetup()
-  const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? t('setup.fixesAppliedReboot') : t('setup.fixesAppliedDone'))
+
+  if (failures.length > 0) {
+    const firstErr = failures[0]
+    setNotice(
+      appliedCount > 0
+        ? t('setup.fixesPartial', { applied: appliedCount, failed: failures.length, error: firstErr })
+        : t('setup.fixesAllFailed', { error: firstErr }),
+      true,
+    )
+    return
+  }
+  setNotice(rebootNeeded ? t('setup.fixesAppliedReboot') : t('setup.fixesAppliedDone'))
 }
 
 function renderSetupRow(check: SetupCheck): string {
@@ -5062,8 +5146,8 @@ function renderSetup(): string {
         </div>
         <div class="runtimes-top-actions">
           <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
-          <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
-            ${icons.check}<span>${esc(fixable.length ? t('actions.applyAll', { count: fixable.length }) : t('actions.nothingToFix'))}</span>
+          <button type="button" class="btn primary" data-action="setup-apply-all" data-scope="all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
+            ${setupBusy === 'all' ? icons.refresh : icons.check}<span>${esc(setupBusy === 'all' ? t('actions.applying') : fixable.length ? t('actions.applyAll', { count: fixable.length }) : t('actions.nothingToFix'))}</span>
           </button>
         </div>
       </section>
@@ -5187,9 +5271,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'home-setup-fix': {
       const id = triggerBtn?.dataset.fix ?? ''
       if (id) {
-        await applySetupFix(id)
+        const check = setupChecks.find(c => c.id === id)
+        const ok = await applySetupFix(id)
         await refreshSetup()
-        if (tab === 'Play') renderPane()
+        if (!ok) {
+          const err = trExact(setupResults[id] || '')
+          setNotice(t('setup.fixesAllFailed', { error: err }), true)
+        } else if (id !== 'driver' && id !== 'gpu') {
+          setNotice(
+            check?.reboot
+              ? t('setup.fixesAppliedReboot')
+              : trExact(setupResults[id] || t('setup.fixesAppliedDone')),
+          )
+        }
       }
       break
     }
@@ -5304,7 +5398,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'setup-apply-all':
-      await applyAllSetupFixes()
+      await applyAllSetupFixes(triggerBtn?.dataset.scope === 'home' ? 'home' : 'all')
       break
     case 'saves-browse': {
       const chosen = await open({ title: t('setup.pickPreviousSavesTitle'), directory: true, multiple: false })
@@ -5995,7 +6089,7 @@ function wireEvents(): void {
 }
 
 /* ============================================================================
- * Shell Bootstrap (Fixed 1080×700 Standard Size · Non-Resizable)
+ * Shell Bootstrap (Fixed 1140×790 Standard Size · Non-Resizable)
  * ============================================================================ */
 
 function visibleNavTabs() {
@@ -6158,6 +6252,7 @@ async function main(): Promise<void> {
           setNotice(localizedMsg, process.failed)
         }
         if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'profile') void refreshSetup()
       }
       const structuralChange =
         prevActive !== payload.active ||

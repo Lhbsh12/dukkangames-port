@@ -297,6 +297,18 @@ export interface SetupCheck {
   reboot: boolean
 }
 
+export interface BatchFixFailure {
+  id: string
+  error: string
+}
+
+export interface BatchFixReport {
+  applied: string[]
+  messages: Record<string, string>
+  failed: BatchFixFailure[]
+  rebootNeeded: boolean
+}
+
 export interface SaveSource {
   dataDir: string
   label: string

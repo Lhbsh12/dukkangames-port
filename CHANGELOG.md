@@ -2,6 +2,14 @@
 
 ## 0.7.5
 
+### v0.7.5-dukkangames.2
+
+- Fixed vertical Home clipping on the **Preparing Shaders ("Why wait now?")** callout and enlarged the notice in an unclipped `1140 × 790` non-resizable studio frame (0 px scroll overflow in both English LTR and Arabic RTL).
+- Fixed **"Apply all recommended"** and **"Fix Now"** on Home (`pc_fix_batch` single-UAC batching, immediate Home card refresh after applying fixes, honest failure reporting instead of silent success on canceled UAC, `-WindowStyle Hidden` elevation script hardening, case-insensitive registry parsing, and post-apply `nvprofile` verification).
+- Hardened update & save preservation guarantees: strictly blocks release archives and transactional update rollback/cleanup from modifying `data/`, `saves/`, `save-backups/`, `launcher-config.json`, `mods/`, or receipts; blocks updates while GTA VI is running; automatically snapshots saves into both `<dataDir>/7952987A/save-backups/` and `%LOCALAPPDATA%\DukkanGames\Port\save-backups\` (retaining newest 5) before applying any update; prevents startup auto-detection from repointing `dataDir` away from existing saves; and expands save discovery across Roaming/Local profiles and sibling folders.
+
+### v0.7.5-dukkangames.1
+
 - Upgraded DukkanGames Engine and shaders to upstream `skuza-oss/vodka` **v0.7.5** foundation: added AVX2 / FMA / BMI / MOVBE (`x86-64-v3`) startup CPU check, AMD RDNA / NVIDIA Blackwell shader fixes (`nvidia-od/191ecaed66eea3b1.compute.dxil`), promoted `.views`/`.interface`/`.cbvs`/`.srvs`/`.tsrvs`/`.tuavs` shader sidecars, retired-shader exclusion, transactional self-updater staging/rollback, `subrender_workers` Auto default (`0`), `gameLanguage`, `prepareMode`, `hidePipelineBanner`, `autoMinimize`, `rainFix`, `gpuCrashDiagnostics`, `keptMipsMb`, `dsInput` (`auto`/`native`/`sdl`), `modsDir`, `autoPadLayout`, and new Vehicles & Aircraft bindings (`Horn`, `AircraftPitchForward`, `AircraftPitchBack`, `AircraftGear`).
 - Replaced the Home preset selector with **4 equal modes**: **Optimized**, **Smooth**, **Quality**, and **Custom** — where **Custom** opens a fixed zero-scroll **10-control Quick Settings modal** (`Console Profile`, `Resolution`, `Upscaler`, `Upscaler mode`, `Frame Generation + Generator`, `Draw distance`, `Texture detail`, `Motion blur`, `Upscaler sharpening`, and `Rain Fix`) right over Home in full English & Arabic RTL (`1080 × 700`).
 - Enabled Series S **Native / DLAA** up to `2560 × 1440` with NVIDIA DLSS, defaulted `motion_blur = "off"`, `draw_scale = "125%"` (Optimized/Quality) or `"100%"` (Smooth), `upscaler_sharpening = "0.2"` (RCAS), RTX 20/30 Preset `L` + `l-int8`/`l-perf` + XeSS `2×`, RTX 40 Preset `L` + DLSS `2×`/`3×`, RTX 50 Preset `L` + DLSS `2×`/`3×`/`4×`, and added a 1-click conflict alert if `disableNativeMods` is enabled while Arabic Transcription is active.

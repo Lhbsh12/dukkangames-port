@@ -84,8 +84,12 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             config.paths.game_dir = found_game_dir.clone();
             let _ = dukkan_config::sync_game_path_default(&found_game_dir);
             let game_data = found_game_dir.join("data");
-            if (config.paths.data_dir.as_os_str().is_empty()
-                || config.paths.data_dir == state.base.join("data"))
+            let current_has_saves = pcsetup::has_saved_game_data(&config.paths.data_dir);
+            let game_has_saves = pcsetup::has_saved_game_data(&game_data);
+            if !current_has_saves
+                && (config.paths.data_dir.as_os_str().is_empty()
+                    || (config.paths.data_dir == state.base.join("data")
+                        && (game_has_saves || (!config.paths.data_dir.is_dir() && game_data.is_dir()))))
                 && game_data.is_dir()
             {
                 config.paths.data_dir = game_data;
@@ -406,9 +410,18 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop DukkanGames Port before installing an update"
+                "Stop GTA VI before installing an update so your saves finish cleanly."
             );
-            updater::install_and_restart(&app, &larp_exe)
+            let mut extra_data_dirs = vec![state.base.join("data")];
+            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
+                if !saved.paths.data_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.data_dir);
+                }
+                if !saved.paths.game_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
+                }
+            }
+            updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
         })())
     })
     .await
@@ -474,6 +487,31 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
     .await
     .map_err(|error| error.to_string())?;
     reply(result)
+}
+
+#[tauri::command]
+async fn pc_fix_batch(
+    state: State<'_, Launcher>,
+    config: Config,
+    ids: Vec<String>,
+) -> Reply<pcsetup::BatchFixReport> {
+    let base = state.base.clone();
+    let settings_io = Arc::clone(&state.settings_io);
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || {
+        let report = pcsetup::apply_batch(&ids, &config, &root);
+        if report
+            .messages
+            .get("shaders")
+            .is_some_and(|m| m.starts_with("Removed "))
+        {
+            let _guard = lock_unpoisoned(&settings_io);
+            shader_prep::clear_receipt(&base);
+        }
+        report
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -662,12 +700,20 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
             });
+            let (mut target_w, mut target_h) = (1140.0_f64, 790.0_f64);
+            if let Ok(Some(mon)) = app.primary_monitor() {
+                let scale = mon.scale_factor().max(1.0);
+                let logical_w = mon.size().width as f64 / scale;
+                let logical_h = mon.size().height as f64 / scale;
+                target_w = target_w.min((logical_w - 32.0).max(960.0));
+                target_h = target_h.min((logical_h - 48.0).max(660.0));
+            }
             let window = &app.config().app.windows[0];
             #[allow(unused_mut)]
             let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .resizable(false)
                 .maximizable(false)
-                .inner_size(1080.0, 700.0)
+                .inner_size(target_w, target_h)
                 .data_directory(webview_data);
             #[cfg(windows)]
             {
@@ -712,6 +758,7 @@ fn main() {
             open_runtime_folder,
             pc_checks,
             pc_fix,
+            pc_fix_batch,
             find_saves,
             import_saves,
             activation_status,

@@ -373,7 +373,17 @@ fn reg_value(key: &str, name: &str) -> Option<String> {
 fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
-        let rest = line.strip_prefix(name)?;
+        let rest = if line.len() >= name.len()
+            && line.is_char_boundary(name.len())
+            && line[..name.len()].eq_ignore_ascii_case(name)
+        {
+            &line[name.len()..]
+        } else {
+            return None;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
         let rest = rest.trim_start();
         let (_kind, data) = rest.split_once(char::is_whitespace)?;
         Some(data.trim().to_owned())
@@ -393,12 +403,25 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+fn ps_single_quote(text: &str) -> String {
+    format!(
+        "'{}'",
+        text.replace('\'', "''")
+            .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''")
+    )
+}
+
+pub(crate) fn elevated_wrapper_ps_script(encoded_inner: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let encoded_inner = encode_ps_utf16le_base64(script);
-    let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); exit $p.ExitCode"
-    );
+    let inner = format!("$ErrorActionPreference = 'Stop'; {script}");
+    let encoded_inner = encode_ps_utf16le_base64(&inner);
+    let outer = elevated_wrapper_ps_script(&encoded_inner);
     let encoded_outer = encode_ps_utf16le_base64(&outer);
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded_outer])
@@ -1050,39 +1073,228 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks
 }
 
+fn validated_system_drive() -> Result<String> {
+    let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let drive = raw_drive.trim();
+    anyhow::ensure!(
+        drive.len() == 2
+            && drive.as_bytes()[0].is_ascii_alphabetic()
+            && drive.as_bytes()[1] == b':',
+        "Unexpected SystemDrive value"
+    );
+    Ok(drive.to_owned())
+}
+
+fn pagefile_ps_snippet(drive: &str) -> String {
+    format!(
+        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('{drive}\\pagefile.sys 0 0')"
+    )
+}
+
+fn hags_ps_snippet() -> &'static str {
+    "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Force | Out-Null; New-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -PropertyType DWord -Value 2 -Force | Out-Null"
+}
+
+fn nvprofile_ps_snippet(exe: &Path, root: &Path) -> String {
+    format!(
+        "$nv = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nvprofile failed' }}",
+        ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(&root.to_string_lossy()),
+    )
+}
+
+fn verify_nvprofile_applied(exe: &Path, root: &Path) -> Result<()> {
+    let code = command(exe)
+        .current_dir(root)
+        .arg("nvprofile")
+        .status()
+        .ok()
+        .and_then(|s| s.code());
+    match code {
+        Some(0) | Some(3) => Ok(()),
+        Some(2) => bail!("NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
+        _ => bail!("NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFixFailure {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFixReport {
+    pub applied: Vec<String>,
+    pub messages: std::collections::BTreeMap<String, String>,
+    pub failed: Vec<BatchFixFailure>,
+    pub reboot_needed: bool,
+}
+
+/// Applies multiple PC Setup fixes together, collapsing all requested administrator actions
+/// (`pagefile`, `hags`, `nvprofile`) into a single UAC elevation prompt and verifying each result.
+pub fn apply_batch(ids: &[String], config: &Config, root: &Path) -> BatchFixReport {
+    let mut report = BatchFixReport::default();
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    let mut admin_steps: Vec<(String, String)> = Vec::new();
+    for id in unique {
+        match id.as_str() {
+            "gpupref" | "shaders" => match apply(&id, config, root) {
+                Ok(msg) => {
+                    report.messages.insert(id.clone(), msg);
+                    report.applied.push(id);
+                }
+                Err(err) => report.failed.push(BatchFixFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            },
+            "pagefile" => match validated_system_drive() {
+                Ok(drive) => admin_steps.push((id, pagefile_ps_snippet(&drive))),
+                Err(err) => report.failed.push(BatchFixFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            },
+            "hags" => admin_steps.push((id, hags_ps_snippet().to_owned())),
+            "nvprofile" => {
+                let exe = &config.paths.larp_exe;
+                if let Some(reason) = crate::cpu::incompatibility(exe) {
+                    report.failed.push(BatchFixFailure { id, error: reason });
+                } else {
+                    admin_steps.push((id, nvprofile_ps_snippet(exe, root)));
+                }
+            }
+            _ => report.failed.push(BatchFixFailure {
+                id: id.clone(),
+                error: format!("Nothing to apply for {id}"),
+            }),
+        }
+    }
+
+    if !admin_steps.is_empty() {
+        if admin_steps.len() == 1 {
+            let (id, _) = admin_steps.into_iter().next().unwrap();
+            match apply(&id, config, root) {
+                Ok(msg) => {
+                    if id == "pagefile" || id == "hags" {
+                        report.reboot_needed = true;
+                    }
+                    report.messages.insert(id.clone(), msg);
+                    report.applied.push(id);
+                }
+                Err(err) => report.failed.push(BatchFixFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            }
+        } else {
+            let combined = admin_steps
+                .iter()
+                .map(|(_, snippet)| format!("try {{ {snippet} }} catch {{ $script:hadError = 1 }}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let combined_script = format!("$script:hadError = 0; {combined}; exit $script:hadError");
+            let exec_err = elevated_powershell(&combined_script).err();
+            let exe = &config.paths.larp_exe;
+            for (id, _) in admin_steps {
+                match id.as_str() {
+                    "pagefile" => {
+                        let ok = reg_value(MEMORY_KEY, "PagingFiles")
+                            .as_deref()
+                            .map(parse_pagefile)
+                            == Some(Pagefile::Managed);
+                        if ok {
+                            report.reboot_needed = true;
+                            report.messages.insert(
+                                id.clone(),
+                                "Pagefile set to System Managed. Restart Windows to apply it.".into(),
+                            );
+                            report.applied.push(id);
+                        } else {
+                            report.failed.push(BatchFixFailure {
+                                id,
+                                error: exec_err
+                                    .as_ref()
+                                    .map(|e| format!("{e:#}"))
+                                    .unwrap_or_else(|| "Windows pagefile setting did not update.".into()),
+                            });
+                        }
+                    }
+                    "hags" => {
+                        let ok = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d)) == Some(2);
+                        if ok {
+                            report.reboot_needed = true;
+                            report.messages.insert(
+                                id.clone(),
+                                "Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into(),
+                            );
+                            report.applied.push(id);
+                        } else {
+                            report.failed.push(BatchFixFailure {
+                                id,
+                                error: exec_err
+                                    .as_ref()
+                                    .map(|e| format!("{e:#}"))
+                                    .unwrap_or_else(|| "Hardware-accelerated GPU scheduling did not update.".into()),
+                            });
+                        }
+                    }
+                    "nvprofile" => match verify_nvprofile_applied(exe, root) {
+                        Ok(()) => {
+                            report.messages.insert(
+                                id.clone(),
+                                "NVIDIA shader cache profile applied.".into(),
+                            );
+                            report.applied.push(id);
+                        }
+                        Err(err) => report.failed.push(BatchFixFailure {
+                            id,
+                            error: exec_err
+                                .as_ref()
+                                .map(|e| format!("{e:#}"))
+                                .unwrap_or_else(|| format!("{err:#}")),
+                        }),
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    report
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            let drive = raw_drive.trim();
-            anyhow::ensure!(
-                drive.len() == 2
-                    && drive.as_bytes()[0].is_ascii_alphabetic()
-                    && drive.as_bytes()[1] == b':',
-                "Unexpected SystemDrive value"
-            );
-            elevated_powershell(&format!(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
-            ))?;
+            let drive = validated_system_drive()?;
+            elevated_powershell(&pagefile_ps_snippet(&drive))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
         "hags" => {
-            elevated_powershell(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
-            )?;
+            elevated_powershell(hags_ps_snippet())?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
                 bail!(reason);
             }
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
-            } else {
+            if !crate::process::run_nvprofile_elevated(exe, root) {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
+            verify_nvprofile_applied(exe, root)?;
+            Ok("NVIDIA shader cache profile applied.".into())
         }
         "gpupref" => {
             let status = command("reg.exe")
@@ -1133,6 +1345,49 @@ pub struct SaveSource {
     pub newest: u64,
 }
 
+/// Returns true when `<data_dir>/7952987A/saves` contains at least one save file.
+pub fn has_saved_game_data(data_dir: &Path) -> bool {
+    if data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let saves = data_dir.join(TITLE).join("saves");
+    if !saves.is_dir() {
+        return false;
+    }
+    let mut stack = vec![saves];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn unique_backup_dir(title: &Path, stamp: u128) -> PathBuf {
+    let base = title.join(format!("saves-backup-{stamp}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u32..10_000 {
+        let candidate = title.join(format!("saves-backup-{stamp}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    title.join(format!("saves-backup-{stamp}-{}", std::process::id()))
+}
+
 fn story_slots(saves: &Path) -> (usize, u64) {
     let mut slots = 0;
     let mut newest = 0;
@@ -1158,22 +1413,53 @@ fn story_slots(saves: &Path) -> (usize, u64) {
     (slots, newest)
 }
 
-/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
-/// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). DukkanGames Port's own `current` is left out.
+/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, `%APPDATA%\com.dukkangames.port\data`,
+/// `%LOCALAPPDATA%\DukkanGames\Port\data`, sibling folders under `<install_root>`, the folders
+/// previous launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and `extra`.
+/// DukkanGames Port's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        candidates.push((
+            app_data.join("com.dukkangames.port").join("data"),
+            "DukkanGames Port profile (Roaming)".into(),
+        ));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push((
+            local.join("DukkanGames").join("Port").join("data"),
+            "DukkanGames Port profile (Local)".into(),
+        ));
+        candidates.push((
+            local.join("com.dukkangames.port").join("data"),
+            "DukkanGames Port profile".into(),
+        ));
         candidates.push((local.join("larp").join("data"), "Legacy saves (AppData)".into()));
         for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
+            if !(name.contains("larp") || name.contains("americas") || name.contains("gta") || name.contains("dukkan")) {
                 continue;
             }
+            candidates.push((entry.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
             for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
                 candidates.push((sub.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
                 for deeper in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
                     candidates.push((deeper.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    if let Some(install_root) = current.parent() {
+        candidates.push((install_root.join("data"), "Port install folder".into()));
+        if let Some(gta_root) = install_root.parent() {
+            candidates.push((gta_root.join("Game Files").join("data"), "Game Files folder".into()));
+            for sibling in fs::read_dir(gta_root).into_iter().flatten().flatten() {
+                let name = sibling.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("port") || name.contains("dukkan") || name.contains("vodka") || name.contains("larp") || name.contains("game") {
+                    candidates.push((
+                        sibling.path().join("data"),
+                        sibling.file_name().to_string_lossy().into_owned(),
+                    ));
                 }
             }
         }
@@ -1252,7 +1538,7 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let mut note = String::new();
     let mut backup_path: Option<PathBuf> = None;
     if to.exists() {
-        let backup = title.join(format!("saves-backup-{stamp}"));
+        let backup = unique_backup_dir(&title, stamp);
         if let Err(err) = fs::rename(&to, &backup) {
             let _ = fs::remove_dir_all(&staged);
             return Err(err).with_context(|| format!("Backing up {}", to.display()));
@@ -1288,14 +1574,9 @@ fn collect_zip_save_entries(root: &Path, dir: &Path, out: &mut Vec<(String, Path
     Ok(())
 }
 
-/// Packages `<data_dir>/<TITLE>/saves` into a compressed `.zip` backup written atomically.
-pub fn backup_saves_zip(data_dir: &Path, dest_zip: &Path) -> Result<String> {
-    let saves_dir = data_dir.join(TITLE).join("saves");
-    if !saves_dir.is_dir() {
-        bail!("No saved game files were found to back up.");
-    }
+fn write_saves_zip_file(saves_dir: &Path, dest_zip: &Path) -> Result<usize> {
     let mut files = Vec::new();
-    collect_zip_save_entries(&saves_dir, &saves_dir, &mut files)?;
+    collect_zip_save_entries(saves_dir, saves_dir, &mut files)?;
     if files.is_empty() {
         bail!("No saved game files were found to back up.");
     }
@@ -1318,12 +1599,149 @@ pub fn backup_saves_zip(data_dir: &Path, dest_zip: &Path) -> Result<String> {
         }
         writer.finish()?;
     }
+    tmp.as_file().sync_all()?;
     tmp.persist(dest_zip)
         .map_err(|e| e.error)
         .with_context(|| format!("Saving backup archive to {}", dest_zip.display()))?;
+    Ok(files.len())
+}
+
+fn retain_recent_auto_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut autos: Vec<(u128, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("pre-update-") && name.ends_with(".zip")) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some((modified, name, entry.path()))
+        })
+        .collect();
+    if autos.len() <= keep {
+        return;
+    }
+    autos.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in autos.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
+fn default_pre_update_backup_mirror() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("save-backups"))
+}
+
+fn unique_auto_backup_zip_path(dir: &Path, version_tag: &str, stamp: u128) -> PathBuf {
+    let clean_ver: String = version_tag
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    let ver = if clean_ver.is_empty() { "update" } else { clean_ver.as_str() };
+    let first = dir.join(format!("pre-update-v{ver}-{stamp}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1u32..10_000 {
+        let candidate = dir.join(format!("pre-update-v{ver}-{stamp}-{n}.zip"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("pre-update-v{ver}-{stamp}-{}.zip", std::process::id()))
+}
+
+pub fn backup_saves_before_update_with_mirror(
+    version: &str,
+    candidate_dirs: &[PathBuf],
+    mirror_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+
+    for raw in candidate_dirs {
+        if raw.as_os_str().is_empty() || !has_saved_game_data(raw) {
+            continue;
+        }
+        let canon = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+        if seen.iter().any(|existing| existing == &canon) {
+            continue;
+        }
+        seen.push(canon);
+
+        let saves_dir = raw.join(TITLE).join("saves");
+        let local_backup_dir = raw.join(TITLE).join("save-backups");
+        let local_zip = unique_auto_backup_zip_path(&local_backup_dir, version, stamp);
+        let count = write_saves_zip_file(&saves_dir, &local_zip)?;
+        if count == 0 {
+            continue;
+        }
+        retain_recent_auto_backups(&local_backup_dir, 5);
+        created.push(local_zip.clone());
+
+        if let Some(mirror_dir) = mirror_root {
+            let mirror_canon = fs::canonicalize(mirror_dir).ok();
+            let local_canon = fs::canonicalize(&local_backup_dir).ok();
+            if mirror_canon.is_none() || mirror_canon != local_canon {
+                let mirror_zip = unique_auto_backup_zip_path(mirror_dir, version, stamp);
+                fs::create_dir_all(mirror_dir)?;
+                let tmp = tempfile::NamedTempFile::new_in(mirror_dir)?;
+                let mut src = fs::File::open(&local_zip)?;
+                let mut dst = tmp;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.as_file().sync_all()?;
+                dst.persist(&mirror_zip)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Writing mirror save backup {}", mirror_zip.display()))?;
+                retain_recent_auto_backups(mirror_dir, 5);
+                created.push(mirror_zip);
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Snapshot any active saves in `candidate_dirs` before updating DukkanGames Port, writing a
+/// verified archive beside the saves and a mirror copy in `%LOCALAPPDATA%\DukkanGames\Port\save-backups`.
+pub fn backup_saves_before_update(version: &str, candidate_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mirror = default_pre_update_backup_mirror();
+    backup_saves_before_update_with_mirror(version, candidate_dirs, mirror.as_deref())
+}
+
+/// Packages `<data_dir>/<TITLE>/saves` into a compressed `.zip` backup written atomically.
+pub fn backup_saves_zip(data_dir: &Path, dest_zip: &Path) -> Result<String> {
+    let saves_dir = data_dir.join(TITLE).join("saves");
+    if !saves_dir.is_dir() {
+        bail!("No saved game files were found to back up.");
+    }
+    let count = write_saves_zip_file(&saves_dir, dest_zip)?;
     Ok(format!(
         "Backed up {} save files to {}.",
-        files.len(),
+        count,
         dest_zip.display()
     ))
 }
@@ -1406,7 +1824,7 @@ pub fn restore_saves_zip(src_zip: &Path, data_dir: &Path) -> Result<String> {
     let mut note = String::new();
     let mut backup_path: Option<PathBuf> = None;
     if to.exists() {
-        let backup = title.join(format!("saves-backup-{stamp}"));
+        let backup = unique_backup_dir(&title, stamp);
         if let Err(err) = fs::rename(&to, &backup) {
             let _ = fs::remove_dir_all(&staged);
             return Err(err).with_context(|| format!("Backing up {}", to.display()));
@@ -1553,9 +1971,27 @@ mod tests {
     fn reg_query_output_is_parsed() {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
+        assert_eq!(parse_reg_value(text, "hwschmode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\DukkanGamesEngine.exe    REG_SZ    GpuPreference=2;\r\n";
+        let text = "    f:\\Games\\DukkanGamesEngine.exe    REG_SZ    GpuPreference=2;\r\n";
         assert_eq!(parse_reg_value(text, "F:\\Games\\DukkanGamesEngine.exe").as_deref(), Some("GpuPreference=2;"));
+        assert_eq!(parse_reg_value(text, "F:\\Games\\Dukkan").as_deref(), None);
+    }
+
+    #[test]
+    fn elevation_scripts_never_return_zero_when_uac_is_canceled() {
+        let wrapper = elevated_wrapper_ps_script("QQBCAA==");
+        assert!(wrapper.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(wrapper.contains("if ($null -eq $p) { exit 1 }"));
+        assert!(wrapper.contains("catch { exit 1 }"));
+
+        let nv = crate::process::nvprofile_elevated_ps_script(
+            Path::new(r"G:\GTA 6\Port\DukkanGamesEngine.exe"),
+            Path::new(r"G:\GTA 6\Port"),
+        );
+        assert!(nv.contains("-WindowStyle Hidden"));
+        assert!(nv.contains("if ($null -eq $p) { exit 1 }"));
+        assert!(nv.contains("catch { exit 1 }"));
     }
 
     #[test]
@@ -1730,5 +2166,71 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"))
             .count();
         assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn pre_update_save_backup_snapshots_saves_creates_mirror_and_rotates() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("Port").join("data");
+        let empty_dir = temp.path().join("EmptyData");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("SARC0001~slot");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("story.sav"), b"mission-42").unwrap();
+
+        let mirror = temp.path().join("LocalAppData").join("DukkanGames").join("Port").join("save-backups");
+        let manual_keep = data_dir.join(TITLE).join("save-backups").join("manual-backup.zip");
+        fs::create_dir_all(manual_keep.parent().unwrap()).unwrap();
+        fs::write(&manual_keep, b"user-manual-zip").unwrap();
+
+        assert!(has_saved_game_data(&data_dir));
+        assert!(!has_saved_game_data(&empty_dir));
+
+        for rev in 1..=7 {
+            let paths = backup_saves_before_update_with_mirror(
+                &format!("0.7.5-dukkangames.{rev}"),
+                &[empty_dir.clone(), data_dir.clone(), data_dir.clone()],
+                Some(&mirror),
+            )
+            .unwrap();
+            assert_eq!(paths.len(), 2, "Should write local + mirror backup once per unique data dir");
+        }
+
+        // Active saves & user manual backups remain untouched; auto-backups rotate at 5
+        assert_eq!(fs::read(slot.join("story.sav")).unwrap(), b"mission-42");
+        assert!(manual_keep.is_file());
+        let local_autos = fs::read_dir(data_dir.join(TITLE).join("save-backups"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-update-"))
+            .count();
+        let mirror_autos = fs::read_dir(&mirror)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-update-"))
+            .count();
+        assert_eq!(local_autos, 5);
+        assert_eq!(mirror_autos, 5);
+    }
+
+    #[test]
+    fn find_saves_discovers_sibling_port_and_game_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("GTA 6");
+        let old_port_saves = root.join("DukkanGames Port").join("data").join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x");
+        fs::create_dir_all(&old_port_saves).unwrap();
+        fs::write(old_port_saves.join("v1"), b"save-bytes").unwrap();
+
+        let new_data = root.join("DukkanGames Port v2").join("data");
+        fs::create_dir_all(&new_data).unwrap();
+        let found = find_saves(&new_data, None);
+        assert!(
+            found.iter().any(|s| s.data_dir == root.join("DukkanGames Port").join("data") && s.slots == 1),
+            "Expected sibling old Port data folder in find_saves: {found:?}"
+        );
     }
 }

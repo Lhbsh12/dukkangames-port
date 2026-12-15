@@ -155,16 +155,20 @@ fn ps_single_quote(text: &str) -> String {
 
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        ps_single_quote(&exe.to_string_lossy()),
-        ps_single_quote(&root.to_string_lossy()),
-    );
+    let script = nvprofile_elevated_ps_script(exe, root);
     let encoded = encode_ps_utf16le_base64(&script);
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
         .status()
         .is_ok_and(|s| s.success() || s.code() == Some(3))
+}
+
+pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(&root.to_string_lossy()),
+    )
 }
 
 #[cfg(not(windows))]

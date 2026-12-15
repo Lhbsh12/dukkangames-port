@@ -280,11 +280,14 @@ impl Config {
             }
         });
         let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
+            let portable = base.join("data");
             let packaged = game_dir.join("data");
-            if packaged.is_absolute() && packaged.is_dir() {
+            if crate::pcsetup::has_saved_game_data(&portable) {
+                portable
+            } else if packaged.is_absolute() && packaged.is_dir() {
                 packaged
             } else {
-                base.join("data")
+                portable
             }
         });
         Self {
@@ -896,5 +899,20 @@ mod tests {
         assert_eq!(loaded.launch.prepare_mode, "full");
         assert_eq!(loaded.launch.console, "series-x");
         assert!(loaded.launch.lazy_pipelines);
+    }
+
+    #[test]
+    fn initial_config_never_redirects_away_from_existing_portable_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let portable_saves = dir.path().join("data").join("7952987A").join("saves").join("0009000000000001");
+        fs::create_dir_all(&portable_saves).unwrap();
+        fs::write(portable_saves.join("save.dat"), b"player-progress").unwrap();
+
+        let game_data = dir.path().join("GameDataEmpty");
+        fs::create_dir_all(game_data.join("data")).unwrap();
+
+        // When no saves exist in game_dir/data but saves exist in base/data, keep base/data
+        let cfg = Config::initial(dir.path());
+        assert_eq!(cfg.paths.data_dir, dir.path().join("data"));
     }
 }

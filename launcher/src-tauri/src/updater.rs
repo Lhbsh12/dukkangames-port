@@ -666,8 +666,59 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
+/// Returns true for user data, save, config, cache, mod, or runtime paths that an update
+/// archive or file transaction must never overwrite, move, or delete.
+pub fn is_protected_user_path(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    let Some(Component::Normal(first)) = parts.next() else {
+        return true;
+    };
+    let top = first.to_string_lossy().to_ascii_lowercase();
+    let is_single = parts.next().is_none();
+    if matches!(
+        top.as_str(),
+        "data"
+            | "saves"
+            | "save-backups"
+            | "7952987a"
+            | "cache"
+            | "logs"
+            | "mods"
+            | "webview"
+            | "dlss"
+            | "dlss-int8"
+            | "fsr"
+            | "xess"
+            | "mfg"
+            | "streamline"
+            | "d3d12"
+    ) {
+        return true;
+    }
+    is_single
+        && matches!(
+            top.as_str(),
+            "launcher-config.json"
+                | "shader-prep-receipt.json"
+                | "config.json"
+                | "activation-receipt.json"
+                | "settings.ini"
+                | "bindings.ini"
+        )
+}
+
+fn ensure_unprotected_target(root: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(root).unwrap_or(target);
+    ensure!(
+        !is_protected_user_path(rel),
+        "Refusing to modify protected user data or save path: {}",
+        target.display()
+    );
+    Ok(())
+}
+
 /// Relative path allowed to be extracted from a DukkanGames Port release archive.
-/// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
+/// Never touches `data/`, `saves/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
@@ -683,6 +734,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             }
             _ => return None,
         }
+    }
+    if is_protected_user_path(&clean) {
+        return None;
     }
     let mut iter = clean.components();
     let first = iter.next()?.as_os_str().to_str()?;
@@ -858,6 +912,7 @@ fn retain_launcher(original: &Path, backups: &Path) -> Result<PathBuf> {
 }
 
 struct Journal<'a> {
+    root: PathBuf,
     backups: tempfile::TempDir,
     changed: Vec<Change<'a>>,
     created: Vec<PathBuf>,
@@ -865,6 +920,11 @@ struct Journal<'a> {
 
 impl<'a> Journal<'a> {
     fn ensure_parent(&mut self, root: &Path, rel: &Path) -> Result<()> {
+        ensure!(
+            !is_protected_user_path(rel),
+            "Refusing to create directory inside protected user path: {}",
+            rel.display()
+        );
         let mut dir = root.to_owned();
         for part in rel.parent().context("Missing update path")?.components() {
             dir.push(part);
@@ -879,6 +939,7 @@ impl<'a> Journal<'a> {
     }
 
     fn save(&mut self, dest: &Path, running: bool) -> Result<Option<PathBuf>> {
+        ensure_unprotected_target(&self.root, dest)?;
         let Some(meta) = checked_metadata(dest)? else {
             ensure!(!running, "Running launcher has been moved");
             return Ok(None);
@@ -1081,6 +1142,7 @@ fn apply_transactional_update(
     after_replace: impl FnOnce(Option<&Path>) -> Result<()>,
 ) -> Result<()> {
     let mut journal = Journal {
+        root: install_dir.to_owned(),
         backups: tempfile::Builder::new()
             .prefix(".dukkan-restore-")
             .tempdir_in(install_dir)?,
@@ -1139,8 +1201,36 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     Ok(extracted.launcher)
 }
 
-/// Download, Ed25519 + SHA-256 verify, extract, self-replace, and relaunch DukkanGames Port.
-pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
+fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = extra_data_dirs.to_vec();
+    if let Ok(Some(cfg)) = crate::config::Config::read_saved(install_dir) {
+        if !cfg.paths.data_dir.as_os_str().is_empty() {
+            dirs.push(cfg.paths.data_dir);
+        }
+        if !cfg.paths.game_dir.as_os_str().is_empty() {
+            dirs.push(cfg.paths.game_dir.join("data"));
+        }
+    }
+    dirs.push(install_dir.join("data"));
+    if let Some(parent) = install_dir.parent() {
+        dirs.push(parent.join("Game Files").join("data"));
+    }
+    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        dirs.push(app_data.join("com.dukkangames.port").join("data"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        dirs.push(local.join("DukkanGames").join("Port").join("data"));
+        dirs.push(local.join("com.dukkangames.port").join("data"));
+    }
+    dirs
+}
+
+/// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
+pub fn install_and_restart_with_data_dirs(
+    app: &AppHandle,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
         bail!("DukkanGames Port v{} is already up to date", info.current_version);
@@ -1164,6 +1254,17 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
 
     let client = http_client(Duration::from_secs(1800), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
+
+    emit_progress(
+        app,
+        "backing_up_saves",
+        "Backing up your game saves before updating…",
+        0,
+        None,
+    );
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
+        .context("Backing up your game saves before updating DukkanGames Port")?;
 
     emit_progress(
         app,
@@ -1674,5 +1775,105 @@ mod tests {
         assert!(!shader_dir.join(&retired).exists());
         assert_eq!(fs::read(shader_dir.join(keep)).unwrap(), b"new-shader");
         assert!(shader_dir.join(crate::pcsetup::SHADOW_OD).is_file());
+    }
+
+    #[test]
+    fn update_never_overwrites_saves_configs_or_protected_folders_even_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("DukkanGamesPort.exe");
+        let core = root.join("DukkanGamesEngine.exe");
+        fs::write(&current, b"old-launcher").unwrap();
+        fs::write(&core, b"old-core").unwrap();
+
+        let save_file = root
+            .join("data")
+            .join("7952987A")
+            .join("saves")
+            .join("0009000000000001")
+            .join("SARC0001~slot")
+            .join("save.dat");
+        fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+        fs::write(&save_file, b"precious-player-save").unwrap();
+        let cfg_file = root.join("launcher-config.json");
+        fs::write(&cfg_file, br#"{"paths":{"dataDir":"custom"}}"#).unwrap();
+        let mod_file = root.join("mods").join("GTA6_Arabic_Subs.asi");
+        fs::create_dir_all(mod_file.parent().unwrap()).unwrap();
+        fs::write(&mod_file, b"arabic-mod").unwrap();
+        let dlss_file = root.join("dlss").join("nvngx_dlss.dll");
+        fs::create_dir_all(dlss_file.parent().unwrap()).unwrap();
+        fs::write(&dlss_file, b"dlss-dll").unwrap();
+
+        for bad in [
+            "data/7952987A/saves/0009000000000001/SARC0001~slot/save.dat",
+            "DATA/settings.ini",
+            "saves/slot1.sav",
+            "launcher-config.json",
+            "mods/GTA6_Arabic_Subs.asi",
+            "dlss/nvngx_dlss.dll",
+            "activation-receipt.json",
+        ] {
+            assert!(allowed_release_entry(bad).is_none(), "Must block protected path {bad}");
+        }
+
+        let mirror = dir.path().join("MirrorBackups");
+        let created = crate::pcsetup::backup_saves_before_update_with_mirror(
+            "0.7.5-dukkangames.2",
+            &[root.join("data")],
+            Some(&mirror),
+        )
+        .unwrap();
+        assert_eq!(created.len(), 2);
+
+        let zip_path = dir.path().join("update-with-forbidden.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in [
+                ("DukkanGamesPort.exe", b"new-launcher".as_slice()),
+                ("DukkanGamesEngine.exe", b"new-core".as_slice()),
+                ("data/7952987A/saves/0009000000000001/SARC0001~slot/save.dat", b"WIPED".as_slice()),
+                ("launcher-config.json", b"WIPED".as_slice()),
+                ("mods/GTA6_Arabic_Subs.asi", b"WIPED".as_slice()),
+                ("dlss/nvngx_dlss.dll", b"WIPED".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let extracted = read_release_archive(File::open(&zip_path).unwrap()).unwrap();
+        // Simulate failure & rollback first
+        assert!(
+            apply_transactional_update(&extracted, root, Some(&current), |_| bail!("fail")).is_err()
+        );
+        assert_eq!(fs::read(&save_file).unwrap(), b"precious-player-save");
+        assert_eq!(fs::read(&cfg_file).unwrap(), br#"{"paths":{"dataDir":"custom"}}"#);
+        assert_eq!(fs::read(&mod_file).unwrap(), b"arabic-mod");
+        assert_eq!(fs::read(&dlss_file).unwrap(), b"dlss-dll");
+
+        if append_suffix(&current, ".old").exists() {
+            fs::remove_file(append_suffix(&current, ".old")).unwrap();
+        }
+        // Now succeed update
+        apply_transactional_update(&extracted, root, Some(&current), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"new-launcher");
+        assert_eq!(fs::read(&core).unwrap(), b"new-core");
+        assert_eq!(fs::read(&save_file).unwrap(), b"precious-player-save");
+        assert_eq!(fs::read(&cfg_file).unwrap(), br#"{"paths":{"dataDir":"custom"}}"#);
+        assert_eq!(fs::read(&mod_file).unwrap(), b"arabic-mod");
+        assert_eq!(fs::read(&dlss_file).unwrap(), b"dlss-dll");
+
+        // Direct Journal guard also refuses protected user targets
+        let mut journal = Journal {
+            root: root.to_owned(),
+            backups: tempfile::tempdir_in(root).unwrap(),
+            changed: Vec::new(),
+            created: Vec::new(),
+        };
+        assert!(journal.save(&save_file, false).is_err());
+        assert!(journal.retire(&cfg_file).is_err());
     }
 }
