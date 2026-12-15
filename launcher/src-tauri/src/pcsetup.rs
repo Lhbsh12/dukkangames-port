@@ -23,6 +23,70 @@ use crate::{
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
+pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+
+macro_rules! promoted_sidecars {
+    (@file $name:expr) => {
+        ($name, include_bytes!(concat!("../../../shaders/replace/", $name)))
+    };
+    ($($stem:literal),+ $(,)?) => {
+        &[$(
+            promoted_sidecars!(@file concat!($stem, ".cbvs")),
+            promoted_sidecars!(@file concat!($stem, ".srvs")),
+            promoted_sidecars!(@file concat!($stem, ".tsrvs")),
+            promoted_sidecars!(@file concat!($stem, ".tuavs")),
+        )+]
+    };
+}
+
+const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
+    "2dc364df5d3278b8.compute",
+    "34fb51b8a0312e82.compute",
+    "940c2635dc1312f4.compute",
+    "f0c91b4d2578f5bf.compute",
+);
+
+fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+fn restore_promoted_sidecars(dir: &Path) {
+    use std::io::{ErrorKind, Write};
+
+    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
+        return;
+    }
+    for &(name, bytes) in PROMOTED_SIDECARS {
+        let dest = dir.join(name);
+        if RELEASE_SHADERS.binary_search(&name).is_err()
+            || !fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            || !unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
+        {
+            continue;
+        }
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+            && file.write_all(bytes).is_ok()
+        {
+            let _ = file.persist_noclobber(dest);
+        }
+    }
+}
+
+pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
+    let bundled = root.join("shader-replace");
+    if config.paths.shader_replace.as_os_str().is_empty() || config.paths.shader_replace == bundled {
+        restore_promoted_sidecars(&bundled);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
@@ -88,6 +152,15 @@ pub struct HardwareProfile {
     pub frame_generator: &'static str,
     pub use_mfg_unlocker: bool,
     pub reflex: &'static str,
+    pub draw_scale: &'static str,
+    pub motion_blur: &'static str,
+    pub subrender_workers: u8,
+    pub async_compute: bool,
+    pub allow_tearing: bool,
+    pub vsync: bool,
+    pub rain_fix: bool,
+    pub upscaler_sharpening: &'static str,
+    pub upscaler_sharpener: &'static str,
 }
 
 /// Classifies GPU model names across consumer & workstation NVIDIA RTX families.
@@ -130,78 +203,142 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
     GpuTier::Fallback
 }
 
-/// Builds optimal DukkanGames Port defaults from GPU generation and dedicated VRAM:
+/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 tune modes (`auto`, `smooth`, `quality`):
 /// - `< 11 GB` VRAM -> `series-s`, `>= 11 GB` -> `series-x`
-/// - Texture Detail defaults to `"default"` (`full`) across all cards unless overridden in Advanced Settings
-/// - NVIDIA RTX -> `DLSS Balanced`, Preset `M`, NVIDIA Reflex `on`
-/// - RTX 20/30 -> INT8 `m-int8` + Intel XeSS `2x` Frame Generation
-/// - RTX 40 -> Native FP8 + DLSS Frame Generation `2x` (MFG 2x/3x/4x via unlocker)
-/// - RTX 50 -> Native FP8/FP4 + DLSS Multi-Frame Generation `3x` (2x/3x/4x)
-pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64) -> HardwareProfile {
+/// - Shared baseline: `texture = "default"` (Full), `motion_blur = "off"`, `subrender_workers = 0` (Auto),
+///   `async_compute = true`, `allow_tearing = true`, `vsync = false`, `rain_fix = true`,
+///   `upscaler_sharpening = "0.2"`, `upscaler_sharpener = "default"` (RCAS)
+/// - RTX 20/30 -> Preset `L`, `l-int8`/`l-perf`, Intel XeSS `2x`, `use_mfg_unlocker = false`
+/// - RTX 40 -> Preset `L`, native FP8 (`off`), DLSS `2x`/`3x` + `use_mfg_unlocker = true`
+/// - RTX 50 -> Preset `L`, native FP8/FP4 (`off`), DLSS `2x`/`3x`/`4x` + `use_mfg_unlocker = true`
+/// - Fallback (AMD/Intel/other) -> FSR (`balanced`/`performance`/`quality`), `xess`/`fsr` FG (`off`/`2x`)
+pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> HardwareProfile {
     let tier = classify_gpu_tier(gpu);
     let console = if vram_gb >= 11.0 { "series-x" } else { "series-s" };
-    let texture = "default";
-    match tier {
-        GpuTier::Rtx50 => HardwareProfile {
-            tier,
-            is_rtx: true,
-            supports_mfg_selector: true,
-            console,
-            texture,
-            upscaler: "dlss",
-            upscaler_mode: "balanced",
-            dlss_preset: "M",
-            dlss_int8: "off",
-            frame_generation: "3x",
-            frame_generator: "dlss",
-            use_mfg_unlocker: true,
-            reflex: "on",
-        },
-        GpuTier::Rtx40 => HardwareProfile {
-            tier,
-            is_rtx: true,
-            supports_mfg_selector: true,
-            console,
-            texture,
-            upscaler: "dlss",
-            upscaler_mode: "balanced",
-            dlss_preset: "M",
-            dlss_int8: "off",
-            frame_generation: "2x",
-            frame_generator: "dlss",
-            use_mfg_unlocker: true,
-            reflex: "on",
-        },
-        GpuTier::Rtx2030 => HardwareProfile {
-            tier,
-            is_rtx: true,
-            supports_mfg_selector: false,
-            console,
-            texture,
-            upscaler: "dlss",
-            upscaler_mode: "balanced",
-            dlss_preset: "M",
-            dlss_int8: "m-int8",
-            frame_generation: "2x",
-            frame_generator: "xess",
-            use_mfg_unlocker: false,
-            reflex: "on",
-        },
-        GpuTier::Fallback => HardwareProfile {
-            tier,
-            is_rtx: false,
-            supports_mfg_selector: false,
-            console,
-            texture,
-            upscaler: "fsr",
-            upscaler_mode: "balanced",
-            dlss_preset: "default",
-            dlss_int8: "off",
-            frame_generation: "2x",
-            frame_generator: "xess",
-            use_mfg_unlocker: false,
-            reflex: "off",
-        },
+    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "smooth" => "smooth",
+        "quality" => "quality",
+        _ => "auto",
+    };
+    let is_smooth = normalized_mode == "smooth";
+    let is_quality = normalized_mode == "quality";
+    let draw_scale = if is_smooth { "100%" } else { "125%" };
+
+    let (
+        is_rtx,
+        supports_mfg_selector,
+        upscaler,
+        upscaler_mode,
+        dlss_preset,
+        dlss_int8,
+        frame_generation,
+        frame_generator,
+        use_mfg_unlocker,
+        reflex,
+    ) = match tier {
+        GpuTier::Rtx50 => (
+            true,
+            true,
+            "dlss",
+            if is_smooth {
+                "performance"
+            } else if is_quality {
+                "quality"
+            } else {
+                "balanced"
+            },
+            "L",
+            "off",
+            if is_smooth {
+                "4x"
+            } else if is_quality {
+                "2x"
+            } else {
+                "3x"
+            },
+            "dlss",
+            true,
+            "on",
+        ),
+        GpuTier::Rtx40 => (
+            true,
+            true,
+            "dlss",
+            if is_smooth {
+                "performance"
+            } else if is_quality {
+                "quality"
+            } else {
+                "balanced"
+            },
+            "L",
+            "off",
+            if is_smooth { "3x" } else { "2x" },
+            "dlss",
+            true,
+            "on",
+        ),
+        GpuTier::Rtx2030 => (
+            true,
+            false,
+            "dlss",
+            if is_smooth {
+                "performance"
+            } else if is_quality {
+                "quality"
+            } else {
+                "balanced"
+            },
+            "L",
+            if is_smooth { "l-perf" } else { "l-int8" },
+            "2x",
+            "xess",
+            false,
+            "on",
+        ),
+        GpuTier::Fallback => (
+            false,
+            false,
+            "fsr",
+            if is_smooth {
+                "performance"
+            } else if is_quality {
+                "quality"
+            } else {
+                "balanced"
+            },
+            "default",
+            "off",
+            if is_smooth { "2x" } else { "off" },
+            "fsr",
+            false,
+            "off",
+        ),
+    };
+
+    HardwareProfile {
+        tier,
+        is_rtx,
+        supports_mfg_selector,
+        console,
+        texture: "default",
+        upscaler,
+        upscaler_mode,
+        dlss_preset,
+        dlss_int8,
+        frame_generation,
+        frame_generator,
+        use_mfg_unlocker,
+        reflex,
+        draw_scale,
+        motion_blur: "off",
+        subrender_workers: 0,
+        async_compute: true,
+        allow_tearing: true,
+        vsync: false,
+        rain_fix: true,
+        upscaler_sharpening: "0.2",
+        upscaler_sharpener: "default",
     }
 }
 
@@ -473,11 +610,10 @@ fn check_gpu(facts: &Facts) -> Check {
         0x1002 => Check::new(
             "gpu",
             title,
-            Status::Warn,
-            format!("{vram}. DukkanGames Port is tuned and tested on NVIDIA GPUs; AMD cards may crash in the shader compiler. Review the Dukkan Guide or enable FSR."),
-        )
-        .fix("Open Dukkan Guide", false, false),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. DukkanGames Port is tuned and tested on NVIDIA only.")),
+            Status::Info,
+            format!("{vram} · AMD Radeon (Experimental)"),
+        ),
+        _ => Check::new("gpu", title, Status::Warn, vram),
     }
 }
 
@@ -485,16 +621,28 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     let (major, minor) = facts.nvidia_driver?;
     let title = "NVIDIA driver";
     let detail = format!("Version {major}.{minor:02}.");
-    Some(if (major, minor) >= MIN_NVIDIA_DRIVER {
-        Check::new("driver", title, Status::Ok, detail)
-    } else {
+    Some(if (major, minor) < MIN_NVIDIA_DRIVER {
         Check::new(
             "driver",
             title,
             Status::Warn,
-            format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+            format!(
+                "{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.",
+                MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
+            ),
         )
         .fix("Get the latest driver", false, false)
+    } else if classify_gpu_tier(&facts.gpu) == GpuTier::Rtx2030 && major < 580 {
+        Check::new(
+            "driver",
+            title,
+            Status::Info,
+            format!(
+                "{detail} NVIDIA R580+ (580.00 or newer) is recommended for smoother INT8 DLSS on RTX 20/30."
+            ),
+        )
+    } else {
+        Check::new("driver", title, Status::Ok, detail)
     })
 }
 
@@ -590,6 +738,7 @@ fn check_game_files(game_dir: &Path) -> Check {
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub shipped_files: usize,
+    pub missing: std::collections::BTreeSet<&'static str>,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -605,6 +754,26 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     [root.join("shader-replace"), source_shaders]
         .into_iter()
         .find(|p| p.is_dir())
+}
+
+pub(crate) fn shader_extension(name: &str) -> Option<&str> {
+    let mut parts = name.split('.');
+    let hash = parts.next()?;
+    if hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(parts.next()?, "compute" | "pixel" | "vertex" | "mesh")
+    {
+        return None;
+    }
+    let ext = parts.next()?;
+    parts.next().is_none().then_some(ext)
+}
+
+pub(crate) fn release_shader_name(name: &str) -> bool {
+    matches!(
+        shader_extension(name),
+        Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs")
+    )
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
@@ -625,6 +794,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.shipped_files = files.len();
         return audit;
     }
+    audit.missing.extend(RELEASE_SHADERS.iter().copied());
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -632,7 +802,8 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
             audit.shipped_files += 1;
-        } else {
+            audit.missing.remove(name);
+        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
             }
@@ -646,8 +817,12 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     audit
 }
 
-fn check_shader_replace(config: &Config, root: &Path) -> Check {
+pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
+    let custom_unset = config.paths.shader_replace.as_os_str().is_empty();
+    if custom_unset {
+        restore_promoted_sidecars(&root.join("shader-replace"));
+    }
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
         return Check::new(
             "shaders",
@@ -687,6 +862,45 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             Status::Bad,
             "The shader-replace folder has no DukkanGames Port shader files. Reinstall via DukkanGamesLauncher.exe or re-extract shader-replace from dukkangames-port-win64.zip.",
         );
+    }
+    if custom_unset && !audit.is_source_tree && !audit.missing.is_empty() {
+        let missing = audit.missing.len();
+        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        let mut detail = format!(
+            "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching DukkanGames Port release. Missing files: {names}"
+        );
+        if let Some(orphan) = RELEASE_SHADERS.iter().find(|name| {
+            !name.ends_with(".dxil")
+                && dir.join(name).is_file()
+                && !dir.join(name).with_extension("dxil").is_file()
+        }) {
+            detail.push_str(&format!(" Orphaned sidecar {orphan}."));
+        }
+        return Check::new("shaders", title, Status::Warn, detail);
+    }
+    if custom_unset && !audit.is_source_tree {
+        let od_path = dir.join(SHADOW_OD);
+        let od_ok = fs::metadata(&od_path)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0);
+        if !od_ok {
+            return Check::new(
+                "shaders",
+                title,
+                Status::Bad,
+                format!("Missing or empty bundled {SHADOW_OD}. Restore shader-replace from the matching release."),
+            );
+        }
+        if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
+            RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
+        }) {
+            return Check::new(
+                "shaders",
+                title,
+                Status::Warn,
+                format!("Retired shader file {retired} found. Restore shader-replace from the matching release."),
+            );
+        }
     }
     Check::new(
         "shaders",
@@ -821,7 +1035,11 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    checks.extend(check_nvprofile(&facts, exe, root));
+    if let Some(reason) = crate::cpu::incompatibility(exe) {
+        checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
+    } else {
+        checks.extend(check_nvprofile(&facts, exe, root));
+    }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
@@ -857,6 +1075,9 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
+            if let Some(reason) = crate::cpu::incompatibility(exe) {
+                bail!(reason);
+            }
             if crate::process::run_nvprofile_elevated(exe, root) {
                 Ok("NVIDIA shader cache profile applied.".into())
             } else {
@@ -1219,55 +1440,93 @@ mod tests {
 
     #[test]
     fn hardware_profiles_optimize_each_rtx_tier_and_vram() {
-        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0);
+        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, "auto");
         assert_eq!(p2060.tier, GpuTier::Rtx2030);
         assert_eq!(p2060.console, "series-s");
         assert_eq!(p2060.texture, "default");
         assert_eq!(p2060.upscaler, "dlss");
         assert_eq!(p2060.upscaler_mode, "balanced");
-        assert_eq!(p2060.dlss_preset, "M");
-        assert_eq!(p2060.dlss_int8, "m-int8");
+        assert_eq!(p2060.dlss_preset, "L");
+        assert_eq!(p2060.dlss_int8, "l-int8");
         assert_eq!(p2060.frame_generator, "xess");
         assert_eq!(p2060.frame_generation, "2x");
         assert!(!p2060.use_mfg_unlocker);
         assert!(!p2060.supports_mfg_selector);
+        assert_eq!(p2060.draw_scale, "125%");
+        assert_eq!(p2060.motion_blur, "off");
+        assert_eq!(p2060.subrender_workers, 0);
+        assert!(p2060.rain_fix);
 
-        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0);
+        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, "optimized");
         assert_eq!(p3060.tier, GpuTier::Rtx2030);
         assert_eq!(p3060.console, "series-x");
-        assert_eq!(p3060.texture, "default");
-        assert_eq!(p3060.dlss_int8, "m-int8");
+        assert_eq!(p3060.dlss_preset, "L");
+        assert_eq!(p3060.dlss_int8, "l-int8");
         assert_eq!(p3060.frame_generator, "xess");
         assert_eq!(p3060.frame_generation, "2x");
 
-        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0);
+        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0, "auto");
         assert_eq!(p4060.tier, GpuTier::Rtx40);
         assert_eq!(p4060.console, "series-s");
+        assert_eq!(p4060.dlss_preset, "L");
         assert_eq!(p4060.dlss_int8, "off");
         assert_eq!(p4060.frame_generator, "dlss");
         assert_eq!(p4060.frame_generation, "2x");
         assert!(p4060.use_mfg_unlocker);
         assert!(p4060.supports_mfg_selector);
 
-        let p4070ti = recommend_hardware_profile("NVIDIA GeForce RTX 4070 Ti", 12.0);
-        assert_eq!(p4070ti.console, "series-x");
-        assert_eq!(p4070ti.frame_generator, "dlss");
-        assert_eq!(p4070ti.frame_generation, "2x");
-
-        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0);
+        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, "auto");
         assert_eq!(p5080.tier, GpuTier::Rtx50);
         assert_eq!(p5080.console, "series-x");
-        assert_eq!(p5080.dlss_preset, "M");
+        assert_eq!(p5080.dlss_preset, "L");
         assert_eq!(p5080.dlss_int8, "off");
         assert_eq!(p5080.frame_generator, "dlss");
         assert_eq!(p5080.frame_generation, "3x");
         assert!(p5080.use_mfg_unlocker);
 
-        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0);
+        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0, "auto");
         assert_eq!(p_fallback.tier, GpuTier::Fallback);
         assert_eq!(p_fallback.console, "series-x");
         assert_eq!(p_fallback.upscaler, "fsr");
-        assert_eq!(p_fallback.frame_generator, "xess");
+        assert_eq!(p_fallback.frame_generator, "fsr");
+        assert_eq!(p_fallback.frame_generation, "off");
+        assert_eq!(p_fallback.reflex, "off");
+    }
+
+    #[test]
+    fn recommend_hardware_profile_covers_all_four_tiers_and_three_modes() {
+        let cases = [
+            ("NVIDIA GeForce RTX 3070", 8.0, "auto", "dlss", "balanced", "L", "l-int8", "xess", "2x", false, "125%", "on"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "smooth", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "100%", "on"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "quality", "dlss", "quality", "L", "l-int8", "xess", "2x", false, "125%", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "auto", "dlss", "balanced", "L", "off", "dlss", "2x", true, "125%", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "smooth", "dlss", "performance", "L", "off", "dlss", "3x", true, "100%", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "auto", "dlss", "balanced", "L", "off", "dlss", "3x", true, "125%", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "smooth", "dlss", "performance", "L", "off", "dlss", "4x", true, "100%", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "on"),
+            ("AMD Radeon RX 7900 XT", 20.0, "auto", "fsr", "balanced", "default", "off", "fsr", "off", false, "125%", "off"),
+            ("AMD Radeon RX 7900 XT", 20.0, "smooth", "fsr", "performance", "default", "off", "fsr", "2x", false, "100%", "off"),
+            ("AMD Radeon RX 7900 XT", 20.0, "quality", "fsr", "quality", "default", "off", "fsr", "off", false, "125%", "off"),
+        ];
+        for (gpu, vram, mode, upscaler, u_mode, preset, int8, fg_gen, fg, mfg, draw, reflex) in cases {
+            let p = recommend_hardware_profile(gpu, vram, mode);
+            assert_eq!(p.upscaler, upscaler, "{gpu}/{mode}");
+            assert_eq!(p.upscaler_mode, u_mode, "{gpu}/{mode}");
+            assert_eq!(p.dlss_preset, preset, "{gpu}/{mode}");
+            assert_eq!(p.dlss_int8, int8, "{gpu}/{mode}");
+            assert_eq!(p.frame_generator, fg_gen, "{gpu}/{mode}");
+            assert_eq!(p.frame_generation, fg, "{gpu}/{mode}");
+            assert_eq!(p.use_mfg_unlocker, mfg, "{gpu}/{mode}");
+            assert_eq!(p.draw_scale, draw, "{gpu}/{mode}");
+            assert_eq!(p.reflex, reflex, "{gpu}/{mode}");
+            assert_eq!(p.texture, "default");
+            assert_eq!(p.motion_blur, "off");
+            assert_eq!(p.subrender_workers, 0);
+            assert!(p.async_compute && p.allow_tearing && !p.vsync && p.rain_fix);
+            assert_eq!(p.upscaler_sharpening, "0.2");
+            assert_eq!(p.upscaler_sharpener, "default");
+        }
     }
 
     #[test]
@@ -1345,6 +1604,9 @@ mod tests {
         assert_eq!(clean.status, Status::Ok);
         assert!(clean.fix.is_none());
 
+        fs::write(dir.join("custom.dxil"), b"keep").unwrap();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
+
         fs::write(dir.join(".shader-pack-version"), b"1").unwrap();
         fs::write(dir.join("a53a7977fe762268.compute.dxil"), b"foreign").unwrap();
         let dirty = check_shader_replace(&cfg, temp.path());
@@ -1355,11 +1617,74 @@ mod tests {
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(dir.join(shipped).is_file(), "Shipped shader file must remain");
+        assert!(dir.join("custom.dxil").is_file(), "Non-release custom file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn bundled_shaders_repair_sidecars_and_flag_missing_shadow_od() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        for name in RELEASE_SHADERS {
+            fs::write(dir.join(name), b"fixture").unwrap();
+        }
+        fs::write(dir.join(SHADOW_OD), b"guard").unwrap();
+        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
+
+        // Removing a promoted sidecar auto-repairs while keeping status Ok.
+        let promoted = "2dc364df5d3278b8.compute.cbvs";
+        fs::remove_file(dir.join(promoted)).unwrap();
+        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
+        assert!(dir.join(promoted).is_file());
+
+        // Missing SHADOW_OD flags Bad.
+        fs::remove_file(dir.join(SHADOW_OD)).unwrap();
+        let missing_od = check_shader_replace(&config, temp.path());
+        assert_eq!(missing_od.status, Status::Bad);
+        assert!(missing_od.detail.contains(SHADOW_OD));
+
+        // Retired shader lingering warns once SHADOW_OD is present.
+        fs::write(dir.join(SHADOW_OD), b"guard").unwrap();
+        let retired = SHIPPED_SHADERS
+            .iter()
+            .copied()
+            .find(|s| RELEASE_SHADERS.binary_search(s).is_err())
+            .unwrap();
+        fs::write(dir.join(retired), b"old").unwrap();
+        let retired_check = check_shader_replace(&config, temp.path());
+        assert_eq!(retired_check.status, Status::Warn);
+        assert!(retired_check.detail.contains(retired));
+    }
+
+    #[test]
+    fn check_gpu_and_driver_report_amd_info_and_r580_rtx2030_hint() {
+        let amd = Facts {
+            gpu: "AMD Radeon RX 7900 XT".into(),
+            vendor: 0x1002,
+            vram_gb: 20.0,
+            ..Facts::default()
+        };
+        let amd_check = check_gpu(&amd);
+        assert_eq!(amd_check.status, Status::Info);
+        assert!(amd_check.detail.contains("Experimental"));
+
+        let old_rtx30 = Facts {
+            gpu: "NVIDIA GeForce RTX 3070".into(),
+            vendor: 0x10de,
+            vram_gb: 8.0,
+            nvidia_driver: Some((576, 80)),
+            ..Facts::default()
+        };
+        let drv = check_driver(&old_rtx30).unwrap();
+        assert_eq!(drv.status, Status::Info);
+        assert!(drv.detail.contains("R580+"));
     }
 
     #[test]

@@ -212,9 +212,6 @@ fn replacements() {
         else {
             continue;
         };
-        // (The interface sidecars of a replacement go with it: without
-        // its `.cbvs`, `.srvs`, `.tsrvs` or `.tuavs` the layer refuses a
-        // program that binds what they declare.)
         if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }

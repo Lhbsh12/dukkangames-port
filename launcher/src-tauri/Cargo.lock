@@ -751,11 +751,12 @@ dependencies = [
 
 [[package]]
 name = "dukkangames-port"
-version = "0.6.2"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
  "ring",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",

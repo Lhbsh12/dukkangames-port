@@ -385,47 +385,8 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `THREAD_POWER_THROTTLING_STATE` (Windows 11 `SetThreadInformation` class 3).
-#[repr(C)]
-struct ThreadPowerThrottlingState {
-    version: u32,
-    control_mask: u32,
-    state_mask: u32,
-}
-
-fn disable_ecoqos_enabled_from(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn disable_ecoqos_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| disable_ecoqos_enabled_from(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
-}
-
-/// Clears Windows 11 EcoQoS execution-speed throttling on a performance-critical
-/// title or frame thread so hybrid Thread Director never parks it in low-power states.
-fn disable_thread_ecoqos(thread: *mut c_void) {
-    if !disable_ecoqos_enabled() {
-        return;
-    }
-    const THREAD_POWER_THROTTLING: u32 = 3;
-    let state = ThreadPowerThrottlingState { version: 1, control_mask: 1, state_mask: 0 };
-    let set_info = host!(
-        "kernel32.dll",
-        "SetThreadInformation": extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32
-    );
-    let _ = set_info(
-        thread,
-        THREAD_POWER_THROTTLING,
-        (&raw const state).cast(),
-        std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
-    );
-}
-
-/// Binds `thread` to [`bound_to`]'s processors, if any, and disables EcoQoS
-/// throttling (`LARP_DISABLE_ECOQOS`, default on).
+/// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    disable_thread_ecoqos(thread);
     let Some(mask) = bound_to() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -699,6 +660,15 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when `LARP_CORES=fast` binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
 /// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
@@ -715,9 +685,7 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = bound_to()
-            .map(|m| m.count_ones() as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let logical = effective_frame_threads();
         if logical <= 12 {
             tracing::info!(
                 max_priority = 1,
@@ -729,6 +697,66 @@ fn title_priority_max() -> Option<i32> {
             None
         }
     })
+}
+
+fn recording_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
+/// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
+/// so the runner scopes the boost to the title's actual render phases.
+pub fn recording_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| recording_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+}
+
+/// Preserve the title's priority cap and any priority change during a phase.
+/// In particular, a serial phase can run on a thread with other duties.
+pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    if !recording_priority_enabled() {
+        return record();
+    }
+    // SAFETY: the pseudo-handle is used synchronously on the calling thread.
+    let thread = unsafe { GetCurrentThread() };
+    record_at_priority(
+        title_priority_max(),
+        || unsafe { GetThreadPriority(thread) },
+        |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
+        record,
+    )
+}
+
+fn record_at_priority<T>(
+    cap: Option<i32>,
+    get: impl Fn() -> i32,
+    set: impl Fn(i32) -> bool,
+    record: impl FnOnce() -> T,
+) -> T {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    let target = cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST));
+    let before = get();
+    // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
+    if before >= target || !set(target) {
+        return record();
+    }
+    struct Restore<F: Fn()>(F);
+    impl<F: Fn()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(|| {
+        if get() == target && !set(before) {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| tracing::warn!("thread placement: could not restore priority after recording"));
+        }
+    });
+    record()
 }
 
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
@@ -784,6 +812,79 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn recording_priority_requires_explicit_opt_in() {
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
+            assert!(!super::recording_opt_in(value));
+        }
+        for value in [" 1 ", "ON", "true"] {
+            assert!(super::recording_opt_in(Some(value)));
+        }
+    }
+
+    #[test]
+    fn recording_priority_respects_title_cap_and_restores_after_nested_phases() {
+        use std::cell::Cell;
+        for (cap, expected) in [(None, 2), (Some(15), 2), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
+            let priority = Cell::new(-2);
+            let writes = Cell::new(0);
+            let get = || priority.get();
+            let set = |p| {
+                priority.set(p);
+                writes.set(writes.get() + 1);
+                true
+            };
+            let result = super::record_at_priority(cap, get, set, || {
+                assert_eq!(get(), expected);
+                let nested = super::record_at_priority(cap, get, set, get);
+                assert_eq!(get(), expected);
+                nested
+            });
+            assert_eq!(result, expected);
+            assert_eq!(get(), -2);
+            assert_eq!(writes.get(), if expected == -2 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn recording_priority_leaves_higher_priorities_and_failed_calls_alone() {
+        for existing in [2, 15, i32::MAX] {
+            let result = super::record_at_priority(None, || existing, |_| panic!("unexpected write"), || 42);
+            assert_eq!(result, 42);
+        }
+        let result = super::record_at_priority(
+            None,
+            || 0,
+            |p| {
+                assert_eq!(p, 2);
+                false
+            },
+            || 42,
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn recording_priority_preserves_a_change_during_the_phase() {
+        use std::cell::Cell;
+        for changed in [-1, 1, 15, i32::MAX] {
+            let priority = Cell::new(0);
+            super::record_at_priority(
+                None,
+                || priority.get(),
+                |p| {
+                    priority.set(p);
+                    true
+                },
+                || {
+                    assert_eq!(priority.get(), 2);
+                    priority.set(changed);
+                },
+            );
+            assert_eq!(priority.get(), changed);
+        }
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
@@ -869,14 +970,5 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
-    }
-
-    #[test]
-    fn ecoqos_struct_layout_and_switch_parse() {
-        assert_eq!(std::mem::size_of::<super::ThreadPowerThrottlingState>(), 12);
-        assert!(super::disable_ecoqos_enabled_from(None));
-        assert!(super::disable_ecoqos_enabled_from(Some("1")));
-        assert!(!super::disable_ecoqos_enabled_from(Some("0")));
-        assert!(!super::disable_ecoqos_enabled_from(Some("off")));
     }
 }

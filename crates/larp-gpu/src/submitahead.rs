@@ -50,19 +50,16 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-#[cfg(test)]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` (or `LARP_REBAR_FAST_PATH`) is active.
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let wanted = crate::explicit_bool_env("LARP_SUBMIT_AHEAD")
-            .unwrap_or_else(|| crate::rebar_fast_path().submit_ahead);
-        if !wanted {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {

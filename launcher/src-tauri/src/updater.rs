@@ -16,6 +16,11 @@ use zip::ZipArchive;
 
 use crate::process;
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/larp-gpu/src/retired_shaders.rs"
+));
+
 pub const REPO: &str = env!("DUKKAN_PORT_UPDATE_REPO");
 pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
 const LEGACY_ASSET_NAME: &str = "dukkan-port-win64.zip";
@@ -627,6 +632,40 @@ fn download_verified_zip(
     Ok(temp)
 }
 
+fn update_shader_name(name: &str) -> bool {
+    let Some(ext) = crate::pcsetup::shader_extension(name) else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= 12
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !matches!(
+            ext,
+            "bak"
+                | "tmp"
+                | "old"
+                | "new"
+                | "exe"
+                | "dll"
+                | "bat"
+                | "cmd"
+                | "lnk"
+                | "vbs"
+                | "scr"
+                | "com"
+                | "msi"
+                | "pif"
+                | "reg"
+                | "sh"
+                | "py"
+                | "js"
+                | "ps1"
+                | "hlsl"
+        )
+}
+
 /// Relative path allowed to be extracted from a DukkanGames Port release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -639,7 +678,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(part) if !part.to_string_lossy().ends_with([' ', '.']) => clean.push(part),
+            Component::Normal(part) if !part.to_string_lossy().ends_with([' ', '.']) => {
+                clean.push(part)
+            }
             _ => return None,
         }
     }
@@ -652,98 +693,317 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
+        ("scripts" | "licenses", Some(_)) => Some(clean),
+        ("shader-replace", Some(part)) => {
+            let name = part.as_os_str().to_str()?;
+            if name == "nvidia-od" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
+                    return None;
+                }
+            } else if !update_shader_name(name) {
+                return None;
+            }
+            iter.next().is_none().then_some(clean)
+        }
         _ => None,
     }
 }
 
-fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dest
-        .parent()
-        .context("Missing destination parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Creating folder {}", parent.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("Writing {}", dest.display()))?;
-    temp.flush()?;
-    match temp.persist(dest) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            let file = err.file;
-            let backup = append_suffix(dest, ".bak");
-            if backup.exists() {
-                let _ = fs::remove_file(&backup);
-            }
-            let backed_up = if dest.exists() {
-                fs::rename(dest, &backup).with_context(|| {
-                    format!(
-                        "Could not replace {} — close DukkanGames Port / the game before updating",
-                        dest.display()
-                    )
-                })?;
-                true
-            } else {
-                false
-            };
-            match file.persist(dest) {
-                Ok(_) => {
-                    if backed_up {
-                        let _ = fs::remove_file(&backup);
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    if backed_up {
-                        let _ = fs::rename(&backup, dest);
-                    }
-                    Err(anyhow!("Replacing {}: {}", dest.display(), e.error))
-                }
-            }
+fn linked_path(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
         }
+    }
+    meta.is_symlink()
+}
+
+fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(
+                !linked_path(&m),
+                "Refusing to replace a linked path: {}",
+                path.display()
+            );
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
-    let parent = current_exe
-        .parent()
-        .context("Current launcher path has no parent directory")?;
-    let staged = append_suffix(current_exe, ".new");
-    let backup = append_suffix(current_exe, ".old");
-
-    {
-        let mut f = File::create(&staged)
-            .with_context(|| format!("Staging {}", staged.display()))?;
-        f.write_all(new_bytes)
-            .with_context(|| format!("Writing {}", staged.display()))?;
-        f.flush()?;
-    }
-
-    if backup.exists() {
-        let _ = fs::remove_file(&backup);
-    }
-
-    fs::rename(current_exe, &backup).with_context(|| {
-        format!(
-            "Backing up running launcher in {} before replacement",
-            parent.display()
+#[cfg(windows)]
+fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
+    use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+    // SAFETY: both paths are owned nul-terminated UTF-16 buffers for the call duration.
+    unsafe {
+        MoveFileW(
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(to.as_os_str()),
         )
-    })?;
+    }?;
+    Ok(())
+}
 
-    if let Err(err) = fs::rename(&staged, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
-        let _ = fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
+#[cfg(not(windows))]
+fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)?;
+    Ok(())
+}
+
+fn stage_update_file(dest: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    let parent = dest.parent().context("Missing update directory")?;
+    let mut file =
+        NamedTempFile::new_in(parent).with_context(|| format!("Staging {}", dest.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.as_file().sync_all())
+        .with_context(|| format!("Writing {}", dest.display()))?;
+    Ok(file)
+}
+
+struct Change<'a> {
+    dest: PathBuf,
+    original: Option<PathBuf>,
+    published: Option<&'a [u8]>,
+}
+
+impl Change<'_> {
+    fn undo(&self) -> Result<()> {
+        let restore = || -> Result<()> {
+            if let Some(original) = &self.original {
+                move_to_vacant(original, &self.dest)?;
+            }
+            Ok(())
+        };
+        let Some(expected) = self.published else {
+            return restore();
+        };
+        let Some(meta) = checked_metadata(&self.dest)? else {
+            return restore();
+        };
+        ensure!(
+            meta.is_file(),
+            "Installed file was replaced with a directory"
+        );
+        let parent = self.dest.parent().context("Missing update directory")?;
+        let holding = tempfile::Builder::new()
+            .prefix(".dukkan-undo-")
+            .tempdir_in(parent)?;
+        let path = holding.path().join("installed");
+        move_to_vacant(&self.dest, &path)?;
+        let result = (|| -> Result<()> {
+            ensure!(
+                checked_metadata(&path)?
+                    .is_some_and(|m| m.is_file() && m.len() == expected.len() as u64),
+                "Installed file changed during update"
+            );
+            let mut file = File::open(&path)?;
+            let mut buf = [0u8; 16384];
+            for part in expected.chunks(buf.len()) {
+                file.read_exact(&mut buf[..part.len()])?;
+                ensure!(
+                    &buf[..part.len()] == part,
+                    "Installed file changed during update"
+                );
+            }
+            ensure!(
+                file.read(&mut buf)? == 0,
+                "Installed file grew during update"
+            );
+            restore()
+        })();
+        if let Err(error) = result {
+            if let Err(back) = move_to_vacant(&path, &self.dest) {
+                let _ = holding.keep();
+                bail!(
+                    "{error:#}. Could not put back {} ({back:#})",
+                    path.display()
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+fn retain_launcher(original: &Path, backups: &Path) -> Result<PathBuf> {
+    let parent = original.parent().context("Missing launcher directory")?;
+    let separate = if Some(parent) == backups.parent() {
+        None
+    } else {
+        Some(
+            tempfile::Builder::new()
+                .prefix(".dukkan-restore-")
+                .tempdir_in(parent)?,
+        )
+    };
+    let folder = separate.as_ref().map_or(backups, |dir| dir.path());
+    let recovery = folder.join("launcher.old");
+    if move_to_vacant(original, &recovery).is_err() {
+        let mut copy = NamedTempFile::new_in(folder)?;
+        std::io::copy(&mut File::open(original)?, &mut copy)?;
+        copy.as_file().sync_all()?;
+        copy.persist_noclobber(&recovery)?;
+    }
+    if let Some(dir) = separate {
+        let _ = dir.keep();
+    }
+    Ok(recovery)
+}
+
+struct Journal<'a> {
+    backups: tempfile::TempDir,
+    changed: Vec<Change<'a>>,
+    created: Vec<PathBuf>,
+}
+
+impl<'a> Journal<'a> {
+    fn ensure_parent(&mut self, root: &Path, rel: &Path) -> Result<()> {
+        let mut dir = root.to_owned();
+        for part in rel.parent().context("Missing update path")?.components() {
+            dir.push(part);
+            if let Some(meta) = checked_metadata(&dir)? {
+                ensure!(meta.is_dir(), "Not a directory: {}", dir.display());
+            } else {
+                fs::create_dir(&dir)?;
+                self.created.push(dir.clone());
+            }
+        }
+        Ok(())
     }
 
-    Ok(())
+    fn save(&mut self, dest: &Path, running: bool) -> Result<Option<PathBuf>> {
+        let Some(meta) = checked_metadata(dest)? else {
+            ensure!(!running, "Running launcher has been moved");
+            return Ok(None);
+        };
+        ensure!(meta.is_file(), "Not a regular file: {}", dest.display());
+        let backup = if running {
+            let path = append_suffix(dest, ".old");
+            ensure!(
+                checked_metadata(&path)?.is_none(),
+                "A launcher backup already exists at {}. Close all DukkanGames Port windows, wait for the old launcher to exit, then reopen DukkanGames Port and retry.",
+                path.display()
+            );
+            path
+        } else {
+            self.backups.path().join(self.changed.len().to_string())
+        };
+        move_to_vacant(dest, &backup).with_context(|| format!("Backing up {}", dest.display()))?;
+        Ok(Some(backup))
+    }
+
+    fn replace(
+        &mut self,
+        dest: &Path,
+        staging: NamedTempFile,
+        bytes: &'a [u8],
+        running: bool,
+    ) -> Result<()> {
+        let original = self.save(dest, running)?;
+        let installed = staging.persist_noclobber(dest);
+        self.changed.push(Change {
+            dest: dest.to_owned(),
+            original,
+            published: installed.is_ok().then_some(bytes),
+        });
+        installed.map_err(|e| anyhow!("Installing {}: {}", dest.display(), e.error))?;
+        Ok(())
+    }
+
+    fn retire(&mut self, dest: &Path) -> Result<()> {
+        if let Some(original) = self.save(dest, false)? {
+            self.changed.push(Change {
+                dest: dest.to_owned(),
+                original: Some(original),
+                published: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn restore(self, cause: anyhow::Error) -> anyhow::Error {
+        let mut failures = Vec::new();
+        for change in self.changed.into_iter().rev() {
+            if let Err(error) = change.undo() {
+                let dest = &change.dest;
+                let original = match &change.original {
+                    Some(path) if *path == append_suffix(dest, ".old") => {
+                        match retain_launcher(path, self.backups.path()) {
+                            Ok(retained) => retained.display().to_string(),
+                            Err(err) => format!(
+                                "Could not protect {} from startup cleanup ({err:#}). Copy it before reopening {}",
+                                path.display(),
+                                dest.display()
+                            ),
+                        }
+                    }
+                    Some(path) => path.display().to_string(),
+                    None => "new file".to_owned(),
+                };
+                failures.push(format!("{original} -> {}: {error:#}", dest.display()));
+            }
+        }
+        for dir in self.created.into_iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if failures.is_empty() {
+            return cause;
+        }
+        anyhow!(
+            "{cause:#}. Could not restore all files: {}. Backups retained in {}",
+            failures.join(", "),
+            self.backups.keep().display()
+        )
+    }
+
+    fn retire_shaders(
+        &mut self,
+        root: &Path,
+        incoming: &std::collections::HashSet<PathBuf>,
+    ) -> Result<()> {
+        let existing = root.join("shader-replace");
+        if incoming.is_empty() || checked_metadata(&existing)?.is_none() {
+            return Ok(());
+        }
+        let mut obsolete = Vec::new();
+        for file in fs::read_dir(&existing)? {
+            let file = file?;
+            let rel = PathBuf::from(file.file_name());
+            let name = rel.to_string_lossy().to_ascii_lowercase();
+            if !incoming.contains(Path::new(&name))
+                && crate::pcsetup::release_shader_name(&name)
+                && (crate::pcsetup::SHIPPED_SHADERS
+                    .binary_search(&name.as_str())
+                    .is_ok()
+                    || name
+                        .rsplit_once('.')
+                        .is_some_and(|(stem, _)| RETIRED.contains(&stem)))
+            {
+                obsolete.push(file.path());
+            }
+        }
+        let od = PathBuf::from(crate::pcsetup::SHADOW_OD);
+        if !incoming.contains(&od) && existing.join(&od).is_file() {
+            obsolete.push(existing.join(&od));
+        }
+        for path in obsolete {
+            self.retire(&path)?;
+        }
+        Ok(())
+    }
 }
 
 struct ExtractedArchive {
     entries: Vec<(PathBuf, Vec<u8>)>,
     launcher: Vec<u8>,
-    new_shader_files: std::collections::HashSet<String>,
+    new_shader_files: std::collections::HashSet<PathBuf>,
 }
 
 fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
@@ -801,10 +1061,9 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
 
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, _) in &entries {
-        if let Ok(inner) = rel.strip_prefix("shader-replace")
-            && let Some(name) = inner.file_name()
-        {
-            new_shader_files.insert(name.to_string_lossy().to_ascii_lowercase());
+        if let Ok(inner) = rel.strip_prefix("shader-replace") {
+            let norm = PathBuf::from(inner.to_string_lossy().replace('\\', "/").to_ascii_lowercase());
+            new_shader_files.insert(norm);
         }
     }
 
@@ -815,27 +1074,60 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
     })
 }
 
-fn write_release_entries(extracted: &ExtractedArchive, install_dir: &Path) -> Result<()> {
-    for (rel, bytes) in &extracted.entries {
-        let dest = install_dir.join(rel);
-        write_atomic_file(&dest, bytes)?;
-    }
-    if !extracted.new_shader_files.is_empty() {
-        let shader_dir = install_dir.join("shader-replace");
-        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if path.is_file()
-                    && crate::pcsetup::SHIPPED_SHADERS
-                        .binary_search(&filename.as_str())
-                        .is_ok()
-                    && !extracted.new_shader_files.contains(&filename)
-                {
-                    let _ = fs::remove_file(&path);
-                }
-            }
+fn apply_transactional_update(
+    extracted: &ExtractedArchive,
+    install_dir: &Path,
+    current_exe: Option<&Path>,
+    after_replace: impl FnOnce(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let mut journal = Journal {
+        backups: tempfile::Builder::new()
+            .prefix(".dukkan-restore-")
+            .tempdir_in(install_dir)?,
+        changed: Vec::new(),
+        created: Vec::new(),
+    };
+    let result = (|| -> Result<()> {
+        let mut staged = Vec::with_capacity(extracted.entries.len());
+        for (rel, bytes) in &extracted.entries {
+            journal.ensure_parent(install_dir, rel)?;
+            let dest = install_dir.join(rel);
+            staged.push((stage_update_file(&dest, bytes)?, dest, bytes.as_slice()));
         }
+        let canonical = install_dir.join("DukkanGamesPort.exe");
+        let mut launchers = Vec::new();
+        let mut target = current_exe;
+        if let Some(current) = current_exe {
+            if canonical != current
+                && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
+            {
+                launchers.push((
+                    stage_update_file(&canonical, &extracted.launcher)?,
+                    canonical.as_path(),
+                    extracted.launcher.as_slice(),
+                    false,
+                ));
+            }
+            launchers.push((
+                stage_update_file(current, &extracted.launcher)?,
+                current,
+                extracted.launcher.as_slice(),
+                true,
+            ));
+            target = Some(canonical.as_path());
+        }
+        for (file, dest, bytes) in staged {
+            journal.replace(&dest, file, bytes, false)?;
+        }
+        journal.retire_shaders(install_dir, &extracted.new_shader_files)?;
+        for (file, dest, bytes, running) in launchers {
+            journal.replace(dest, file, bytes, running)?;
+        }
+        after_replace(target)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        return Err(journal.restore(error));
     }
     Ok(())
 }
@@ -843,7 +1135,7 @@ fn write_release_entries(extracted: &ExtractedArchive, install_dir: &Path) -> Re
 #[cfg(test)]
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
     let extracted = read_release_archive(archive_file)?;
-    write_release_entries(&extracted, install_dir)?;
+    apply_transactional_update(&extracted, install_dir, None, |_| Ok(()))?;
     Ok(extracted.launcher)
 }
 
@@ -885,28 +1177,21 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
         .context("Reopening downloaded update archive")?;
     let extracted = read_release_archive(archive_file)?;
     drop(temp);
-    self_replace_executable(&current_exe, &extracted.launcher)?;
-    if let Err(err) = write_release_entries(&extracted, install_dir) {
-        let backup = append_suffix(&current_exe, ".old");
-        if backup.is_file() {
-            let _ = fs::remove_file(&current_exe);
-            let _ = fs::rename(&backup, &current_exe);
-        }
-        return Err(err);
-    }
-
-    emit_progress(
-        app,
-        "restarting",
-        format!("Updated to v{} — restarting DukkanGames Port…", info.latest_version),
-        0,
-        None,
-    );
-
-    process::command(&current_exe)
-        .args(["--wait-ms", "350"])
-        .spawn()
-        .with_context(|| format!("Relaunching {}", current_exe.display()))?;
+    apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+        emit_progress(
+            app,
+            "restarting",
+            format!("Updated to v{} — restarting DukkanGames Port…", info.latest_version),
+            0,
+            None,
+        );
+        let launch_target = target.unwrap_or(&current_exe);
+        process::command(launch_target)
+            .args(["--wait-ms", "350"])
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    })?;
     app.exit(0);
     Ok(info)
 }
@@ -1284,6 +1569,17 @@ mod tests {
         assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());
         assert!(allowed_release_entry("scripts/asset:stream").is_none());
         assert_eq!(
+            allowed_release_entry("shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"),
+            Some(PathBuf::from("shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"))
+        );
+        assert!(allowed_release_entry("shader-replace/nvidia-od/other.compute.dxil").is_none());
+        assert!(allowed_release_entry("shader-replace/0123456789abcdef.compute.ps1").is_none());
+        assert!(allowed_release_entry("shader-replace/0123456789abcdef.compute.meta::$DATA").is_none());
+        assert_eq!(
+            allowed_release_entry("shader-replace/0123456789abcdef.compute.cbvs"),
+            Some(PathBuf::from("shader-replace/0123456789abcdef.compute.cbvs"))
+        );
+        assert_eq!(
             extract_tag_from_release_url(
                 "Lhbsh12/dukkangames-port",
                 "https://github.com/Lhbsh12/dukkangames-port/releases/tag/v0.2.0-dukkangames.4"
@@ -1324,5 +1620,59 @@ mod tests {
         assert!(!compare_game_meta(Some("2026.12.14"), Some("abc"), "2026.12.14", "ABC"));
         assert!(compare_game_meta(Some("2026.12.13"), Some("abc"), "2026.12.14", "abc"));
         assert!(compare_game_meta(Some("2026.12.14"), Some("abc"), "2026.12.14", "def"));
+    }
+
+    #[test]
+    fn transactional_update_prunes_retired_shaders_and_rolls_back_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("DukkanGamesPort.exe");
+        let core = root.join("DukkanGamesEngine.exe");
+        let shader_dir = root.join("shader-replace");
+        fs::create_dir_all(&shader_dir).unwrap();
+        let retired = format!("{}.dxil", RETIRED[0]);
+        fs::write(&current, b"old-launcher").unwrap();
+        fs::write(&core, b"old-core").unwrap();
+        fs::write(shader_dir.join(&retired), b"retired-bytes").unwrap();
+        let keep = "0123456789abcdef.pixel.dxil";
+
+        let make_zip = || {
+            let p = dir.path().join("u.zip");
+            let f = File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in [
+                ("DukkanGamesPort.exe", b"new-launcher".as_slice()),
+                ("DukkanGamesEngine.exe", b"new-core".as_slice()),
+                ("shader-replace/0123456789abcdef.pixel.dxil", b"new-shader".as_slice()),
+                ("shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil", b"od-guard".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            File::open(&p).unwrap()
+        };
+
+        let extracted = read_release_archive(make_zip()).unwrap();
+        let err = apply_transactional_update(&extracted, root, Some(&current), |_| {
+            bail!("simulated restart failure")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated restart failure"));
+        assert_eq!(fs::read(&core).unwrap(), b"old-core");
+        assert_eq!(fs::read(&current).unwrap(), b"old-launcher");
+        assert_eq!(fs::read(shader_dir.join(&retired)).unwrap(), b"retired-bytes");
+        assert!(!shader_dir.join(keep).exists());
+
+        if append_suffix(&current, ".old").exists() {
+            fs::remove_file(append_suffix(&current, ".old")).unwrap();
+        }
+        apply_transactional_update(&extracted, root, Some(&current), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"new-core");
+        assert_eq!(fs::read(&current).unwrap(), b"new-launcher");
+        assert!(!shader_dir.join(&retired).exists());
+        assert_eq!(fs::read(shader_dir.join(keep)).unwrap(), b"new-shader");
+        assert!(shader_dir.join(crate::pcsetup::SHADOW_OD).is_file());
     }
 }

@@ -90,30 +90,64 @@ fn file_stamp(path: &Path) -> (u64, u64) {
     (meta.len(), mtime)
 }
 
+fn collect_shader_replace_entries(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64, u64)>,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if sym_meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+        }
+        if sym_meta.is_dir() {
+            if depth < 2 {
+                collect_shader_replace_entries(base, &path, depth + 1, out);
+            }
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        out.push((rel, meta.len(), mtime));
+    }
+}
+
 fn shader_replace_signature(config: &Config, root: &Path) -> String {
     let Some(dir) = pcsetup::resolve_shader_replace_dir(config, root) else {
         return String::from("missing");
     };
     let dir_key = normalize_path_key(&dir);
-    let mut entries: Vec<(String, u64, u64)> = fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let meta = fs::metadata(&path).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            Some((name, meta.len(), mtime))
-        })
-        .collect();
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    collect_shader_replace_entries(&dir, &dir, 0, &mut entries);
     entries.sort();
     let mut hasher = Sha256::new();
     hasher.update(dir_key.as_bytes());
@@ -383,6 +417,7 @@ mod tests {
                     cache_dir: cache,
                     bindings: PathBuf::new(),
                     shader_replace: PathBuf::new(),
+                    mods_dir: PathBuf::new(),
                 },
                 ..Default::default()
             };
@@ -492,5 +527,22 @@ mod tests {
         assert!(receipt_path(&fix.base).is_file());
         clear_receipt(&fix.base);
         assert!(!receipt_path(&fix.base).exists());
+    }
+
+    #[test]
+    fn nvidia_od_subdirectory_change_invalidates_shader_prep_receipt() {
+        let fix = TestFixture::new();
+        let od_dir = fix.root.join("shader-replace").join("nvidia-od");
+        fs::create_dir_all(&od_dir).unwrap();
+        let od_file = od_dir.join("191ecaed66eea3b1.compute.dxil");
+        fs::write(&od_file, b"guard-v1").unwrap();
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
+        assert!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).verified);
+
+        fs::write(&od_file, b"guard-v2-updated").unwrap();
+        assert_eq!(
+            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
+            "shader_replace_changed"
+        );
     }
 }

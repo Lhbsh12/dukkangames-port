@@ -33,6 +33,7 @@ export interface Paths {
   cacheDir: string
   bindings: string
   shaderReplace: string
+  modsDir: string
 }
 
 export interface LaunchOptions {
@@ -62,6 +63,15 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  keptMipsMb: number | null
+  prepareMode: 'full' | 'balanced' | 'fast'
+  hidePipelineBanner: boolean
+  autoMinimize: boolean
+  gameLanguage: string
+  disableNativeMods: boolean
+  rainFix: boolean
+  gpuCrashDiagnostics: boolean
+  dsInput: 'auto' | 'native' | 'sdl'
 }
 
 export interface Theme {
@@ -94,6 +104,15 @@ export interface HardwareProfile {
   frameGenerator: string
   useMfgUnlocker: boolean
   reflex: string
+  drawScale: string
+  motionBlur: string
+  subrenderWorkers: number
+  asyncCompute: boolean
+  allowTearing: boolean
+  vsync: boolean
+  rainFix: boolean
+  upscalerSharpening: string
+  upscalerSharpener: string
 }
 
 export interface Definition {
@@ -214,6 +233,7 @@ export interface Package {
   title: string
   detail: string
   folder: string
+  optional: boolean
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
@@ -245,6 +265,8 @@ export interface LiveTelemetry {
 }
 
 export interface Bindings {
+  enabled?: boolean
+  autoPadLayout?: boolean
   sensitivity: number
   nativeAim: boolean
   aimSensitivity: number

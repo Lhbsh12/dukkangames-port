@@ -802,4 +802,13 @@ mod tests {
         assert_eq!(use_weight(2), LOOP_BOOST * LOOP_BOOST);
         assert_eq!(use_weight(9), use_weight(LOOP_LEVELS));
     }
+
+    #[test]
+    fn promote_bindings_kill_switch_disables_all_promotions_on_thread() {
+        let before = super::super::promote_bindings_enabled();
+        super::super::with_promote_cbvs_disabled(|| {
+            assert!(!super::super::promote_bindings_enabled());
+        });
+        assert_eq!(super::super::promote_bindings_enabled(), before);
+    }
 }

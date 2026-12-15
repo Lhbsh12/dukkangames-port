@@ -450,8 +450,6 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    let pressure = crate::cardmem::under_pressure();
-    let idle_us = if pressure { 250_000 } else { IDLE_US };
     let urgent = URGENT.load(Ordering::Acquire);
     let now = if urgent {
         crate::host::now_us()
@@ -461,14 +459,17 @@ pub(crate) fn send(host: &crate::host::Host) {
             return;
         }
         let now = crate::host::now_us();
-        if now < next.saturating_sub(IDLE_US - idle_us) {
+        #[cfg(all(test, windows))]
+        let now = idle_test::NOW.take().unwrap_or(now);
+        if now < next {
             return;
         }
         now
     };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = BTreeSet::new();
+    let mut geometry = false;
+    let mut idle_geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -481,9 +482,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            if e.class == Class::Geometry {
-                geometry.insert(e.resource.as_raw() as usize);
-            }
+            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -494,17 +493,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        // Long scene transitions can make thousands of idle notices due
-        // together. Bound only optional eviction, including stale notices.
-        // Preserve immediate mapping, dead-buffer disposal and pressure
-        // trimming. NEXT_IDLE_US below keeps the remainder due.
-        static SLICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let sliced = !pressure && *SLICE.get_or_init(|| crate::optimization("LARP_SPARSE_SLICE"));
-        let mut notices = 0usize;
         while let Some(&(at, id, c)) = idle.front() {
-            if sliced && (notices >= 512 || unmaps.len() >= 64) { break; }
-            notices += 1;
-            if at.saturating_add(idle_us) > now {
+            if at + IDLE_US > now {
                 break;
             }
             idle.pop_front();
@@ -513,9 +503,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
-            if e.class == Class::Geometry && host.tiles_after_copies() {
-                geometry.insert(e.resource.as_raw() as usize);
-            }
+            idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -550,8 +538,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if !geometry.is_empty() {
-        host.geometry_tiles_sent(&geometry);
+    if geometry || (idle_geometry && host.tiles_after_copies()) {
+        host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -664,6 +652,69 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod idle_test {
+    use super::*;
+    use crate::host::Host;
+
+    thread_local! {
+        pub(super) static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn two_tiles(host: &Host) -> (Arc<Sparse>, Span, Span) {
+        assert!(registry().buffers.is_empty(), "run the hardware test in isolation");
+        let buffer = Sparse::new(2 * TILE, TILE, D3D12_RESOURCE_STATE_COMMON, Class::Geometry)
+            .expect("reserved geometry needs tiled resources tier 2");
+        // Seed the two pending chunks from a 4 MiB heap instead of opening
+        // the normal 64/128 MiB geometry pool for this tiny fixture.
+        {
+            let mut r = registry();
+            for c in 0..2 {
+                let tiles = crate::heaps::tiles(
+                    &host.device,
+                    crate::heaps::Kind::CardTilesFixed,
+                    Class::Geometry.pool(),
+                    TILE,
+                )
+                .expect("back one geometry tile");
+                r.buffers.get_mut(&buffer.id).unwrap().chunks.insert(
+                    c,
+                    Chunk { users: 0, tiles, mapped: false, idle_at: None },
+                );
+                r.to_map.insert((buffer.id, c));
+                HELD[Class::Geometry as usize].fetch_add(TILE, Ordering::Relaxed);
+            }
+        }
+        let first = buffer.span(0, TILE).unwrap();
+        let second = buffer.span(TILE, TILE).unwrap();
+        send(host);
+        (buffer, first, second)
+    }
+
+    pub(crate) fn unmap_first(host: &Host, buffer: &Sparse, first: Span) {
+        drop(first);
+        let deadline = NEXT_IDLE_US.load(Ordering::Acquire);
+        {
+            let r = registry();
+            assert!(!URGENT.load(Ordering::Acquire));
+            assert!(r.to_map.is_empty() && r.dead.is_empty());
+            assert_eq!(r.idle.len(), 1);
+            let (at, id, chunk) = r.idle[0];
+            assert_eq!((id, chunk), (buffer.id, 0));
+            assert_eq!(deadline, at + IDLE_US);
+        }
+        // Inject only the next non-urgent send's clock sample on this thread.
+        NOW.set(Some(deadline));
+        send(host);
+        assert_eq!(NOW.take(), None, "missed the idle-only path");
+        let r = registry();
+        let entry = &r.buffers[&buffer.id];
+        assert!(!entry.dead && r.idle.is_empty());
+        assert_eq!(entry.chunks.len(), 1);
+        assert!(entry.chunks[&1].mapped && entry.chunks[&1].users == 1);
     }
 }
 

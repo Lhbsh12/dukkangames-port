@@ -52,6 +52,14 @@ export const pathFields: PathFieldMeta[] = [
     advanced: true,
     help: 'Leave blank to use bundled shader-replace/',
   },
+  {
+    key: 'modsDir',
+    label: 'Extra Mods Folder',
+    shortLabel: 'Mods',
+    optional: true,
+    advanced: true,
+    help: 'Optional extra folder for native mods (searched before bundled mods).',
+  },
 ]
 
 export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll'
@@ -176,10 +184,10 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'subrenderWorkers',
-    label: 'Subrender Workers',
-    description: 'Command recording threads (valid range: 5–8; runtime clamps outside this range).',
+    label: 'Rendering Threads',
+    description: 'Choose Auto to match your CPU threads, or pick 5 to 8 rendering threads.',
     control: 'select',
-    choices: pairChoices('5', '6', '7', '8'),
+    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'dlssPreset',
@@ -255,6 +263,89 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Unlocks Vice City bonus pack content.',
     control: 'toggle',
   },
+  {
+    key: 'gameLanguage',
+    label: 'Game Language',
+    description: 'Applies on launch. Leave on System Default unless forcing a specific text language.',
+    control: 'select',
+    choices: [
+      ['auto', 'System Default'],
+      ['en-US', 'English'],
+      ['fr-FR', 'Français'],
+      ['de-DE', 'Deutsch'],
+      ['it-IT', 'Italiano'],
+      ['es-ES', 'Español (España)'],
+      ['es-MX', 'Español (Latinoamérica)'],
+      ['pt-BR', 'Português (Brasil)'],
+      ['pt-PT', 'Português (Portugal)'],
+      ['ru-RU', 'Русский'],
+      ['pl-PL', 'Polski'],
+      ['ko-KR', '한국어'],
+      ['zh-CN', '简体中文'],
+      ['zh-TW', '繁體中文'],
+    ],
+  },
+  {
+    key: 'autoMinimize',
+    label: 'Minimize Launcher While Playing',
+    description: 'Minimizes the launcher window while playing and restores it when you exit.',
+    control: 'toggle',
+  },
+  {
+    key: 'rainFix',
+    label: 'Rain Fix (Experimental)',
+    description: 'Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsInput',
+    label: 'PlayStation Input',
+    description: 'Auto keeps your input overrides. Try SDL if your PlayStation controller does not respond.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['native', 'Native input'],
+      ['sdl', 'SDL'],
+    ],
+  },
+  {
+    key: 'prepareMode',
+    label: 'Shader Preparation',
+    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may stutter in new areas.',
+    control: 'select',
+    choices: [
+      ['full', 'Full'],
+      ['balanced', 'Balanced'],
+      ['fast', 'Fast'],
+    ],
+  },
+  {
+    key: 'hidePipelineBanner',
+    label: 'Hide Compilation Progress',
+    description: 'Hides the progress bar. Pipeline compilation continues in the background.',
+    control: 'toggle',
+  },
+  {
+    key: 'gpuCrashDiagnostics',
+    label: 'GPU Crash Details',
+    description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
+    control: 'toggle',
+  },
+  {
+    key: 'keptMipsMb',
+    label: 'Texture Cache',
+    description: 'Keeps textures in video memory to reduce reloading. Leave blank for Auto.',
+    control: 'integer',
+    min: 1,
+    placeholder: 'Auto',
+    unit: 'MiB',
+  },
+  {
+    key: 'disableNativeMods',
+    label: 'Disable Native Mods',
+    description: 'Skips loading native DLL/ASI mods. Leave off when using Arabic Transcription.',
+    control: 'toggle',
+  },
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
@@ -320,9 +411,13 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Vehicles & Aircraft',
     actions: [
+      { key: 'Horn', label: 'Horn', pad: 'LS', description: 'Sounds the vehicle horn while driving.' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
       { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
       { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
+      { key: 'AircraftPitchForward', label: 'Aircraft Pitch Forward', pad: 'LS Up', description: 'Lower the nose. Bind both pitch directions to use forward/back for throttle.' },
+      { key: 'AircraftPitchBack', label: 'Aircraft Pitch Back', pad: 'LS Down', description: 'Raise the nose. Clear either pitch direction to restore forward/back for pitch.' },
+      { key: 'AircraftGear', label: 'Aircraft Landing Gear', pad: 'LS', description: 'Toggle landing gear while piloting. This key takes priority over Quick Throw.' },
     ],
   },
   {
@@ -391,7 +486,13 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const autoPadLayoutControl = {
+  key: 'autoPadLayout',
+  label: 'Automatic controller layout',
+  description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
+} as const
+
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
@@ -422,23 +523,31 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix', 'first_person', 'first_person_fov']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix', 'first_person', 'first_person_fov', 'disableNativeMods']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'asyncCompute',
+  'prepareMode',
   'lazyPipelines',
+  'gpuCrashDiagnostics',
+  'hidePipelineBanner',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
   'cardBudget',
+  'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
   'motion_blur_scale',
   'sync_interval',
+  'neural_rendering',
+  'neural_rendering_scale',
+  'frame_warp',
+  'frame_warp_reach',
 ]
 
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
@@ -450,9 +559,14 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution (supported on Series X and on Series S up to 2560×1440 with NVIDIA DLSS).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver, and an active upscaler. Install optional runtimes in Runtimes tab.',
+  neural_rendering_scale: 'Sets the neural model internal resolution. Lower settings cut GPU work but look softer.',
+  frame_warp: 'Experimental Reflex 2 camera warp before display. Requires NVIDIA RTX, nvngx_latewarp.dll, and an upscaler (not supported with FSR or XeSS Frame Gen).',
+  frame_warp_reach: 'Limits how far Frame Warp can rotate each frame (1.9° default matches NGX cleanly).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
@@ -478,7 +592,14 @@ export interface SegmentedOption {
   title?: string
 }
 
+export const automaticSwitchOptions: SegmentedOption[] = [
+  { value: 'default', label: 'Auto' },
+  { value: 'off', label: 'Off' },
+  { value: 'on', label: 'On' },
+]
+
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  rain_fix: automaticSwitchOptions,
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
@@ -538,11 +659,26 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '1', label: '1' },
     { value: '2', label: '2' },
   ],
-  motion_blur: [
-    { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Off' },
-    { value: 'on', label: 'On' },
+  motion_blur: automaticSwitchOptions,
+  neural_rendering_scale: [
+    { value: 'default', label: '100%', matches: ['default', '100%'] },
+    { value: '75%', label: '75%' },
+    { value: '50%', label: '50%' },
+    { value: '25%', label: '25%' },
   ],
+}
+
+const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
+
+function outputSize(profile: string, resolution: string): string {
+  if (resolution !== 'default') return resolution
+  return profile === 'series-s' ? '1920x1080' : '3840x2160'
+}
+
+export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
+  if (profile !== 'series-s') return true
+  return nvidia && (upscaler === 'dlss' || upscaler === 'default')
+    && seriesSNative.has(outputSize(profile, resolution))
 }
 
 export function isBinarySwitchDef(def: Definition): boolean {
@@ -581,6 +717,9 @@ export const runtimeHighlights: Record<string, string> = {
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
+  'dlss-latewarp': 'RTX Reflex 2 Frame Warp (Optional)',
+  'dlss-nr': 'RTX 50 Neural Rendering (Optional)',
+  'dlss-nr-compat': 'RTX 20/30/40 Neural Rendering (Optional)',
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */

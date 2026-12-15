@@ -122,8 +122,12 @@ if ($dirty -and -not $AllowDirty) {
 # One version everywhere: the launcher reads its own to offer updates.
 $version = ([regex]::Match((Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.toml')),
     '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+$lockText = Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.lock')
+$lockMatch = [regex]::Match($lockText, '(?ms)^\[\[package\]\]\s*\r?\nname\s*=\s*"dukkangames-port"\s*\r?\nversion\s*=\s*"([^"]+)"')
+$lockVersion = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
+    'launcher/src-tauri/Cargo.lock' = $lockVersion
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
     'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d+\.\d+\.\d+)')).Groups[1].Value
@@ -221,12 +225,29 @@ Assert-BuildId 'DukkanGamesPort.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bu
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
+# Exclude shaders listed in RETIRED (crates/larp-gpu/src/retired_shaders.rs) so clean installs
+# do not ship retired replacements or log "is retired" lines on boot (#227).
+$shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
+$retiredBlocks = [regex]::Matches(($shaderReplaceRs -replace '(?m)//.*$', ''),
+    '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+if ($retiredBlocks.Count -ne 1) { throw 'Expected one RETIRED shader list in retired_shaders.rs.' }
+$retiredBlock = $retiredBlocks[0].Groups[1].Value.Trim() -replace ',$', ''
+$retiredShaders = foreach ($entry in $retiredBlock.Split(',')) {
+    if ($entry.Trim() -cnotmatch '^"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"$') {
+        throw "Invalid or empty RETIRED shader entry in retired_shaders.rs: '$entry'."
+    }
+    $Matches[1]
+}
 $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
     Where-Object Extension -In '.hlsli', '.h' |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
-    Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs')
+    Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs' |
+    Where-Object {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
+        $retiredShaders -notcontains $stem
+    })
 if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
 
 $shaderFiles = foreach ($source in $sources) {

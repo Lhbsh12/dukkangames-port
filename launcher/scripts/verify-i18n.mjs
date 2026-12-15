@@ -86,7 +86,7 @@ assert.ok(Object.keys(ar.exact || {}).length >= 300, 'Expected Arabic dictionary
 
 // Enforce complete parity against controls.ts, crates/larp-game/src/settings.rs, pcsetup.rs, and runtimes.rs
 const exact = ar.exact || {};
-const TECHNICAL_TOKEN = /^(\d+(\.\d+)?×?|DLSS|FSR|XeSS|RCAS|CAS)$/;
+const TECHNICAL_TOKEN = /^(\d+(\.\d+)?[%×]?|DLSS|FSR|XeSS|RCAS|CAS)$/;
 const unescapeRust = (s) => s.replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
 const unescapeJs = (s) => s.replace(/\\'/g, "'").replace(/\\\\/g, '\\');
 

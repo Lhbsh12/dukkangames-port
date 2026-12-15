@@ -48,12 +48,16 @@ jobs:
           pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust launcher tests
-        working-directory: launcher/src-tauri
+      - name: Run Rust workspace & launcher tests
+        shell: pwsh
         env:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
           DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
-        run: cargo test --locked
+        run: |
+          cargo test --workspace --exclude larp --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build x64 release executables & dukkangames-port-win64.zip
         shell: pwsh

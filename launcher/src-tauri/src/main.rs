@@ -3,6 +3,7 @@
 mod arabic_mod;
 mod bindings;
 mod config;
+mod cpu;
 mod dukkan_config;
 mod hardware;
 mod pcsetup;
@@ -133,9 +134,17 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 }
 
 #[tauri::command]
-fn recommend_hardware_profile(gpu: Option<String>, vram_bytes: Option<u64>) -> pcsetup::HardwareProfile {
+fn recommend_hardware_profile(
+    gpu: Option<String>,
+    vram_bytes: Option<u64>,
+    mode: Option<String>,
+) -> pcsetup::HardwareProfile {
     let vram_gb = vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
-    pcsetup::recommend_hardware_profile(gpu.as_deref().unwrap_or(""), vram_gb)
+    pcsetup::recommend_hardware_profile(
+        gpu.as_deref().unwrap_or(""),
+        vram_gb,
+        mode.as_deref().unwrap_or("auto"),
+    )
 }
 
 #[tauri::command]
@@ -196,7 +205,7 @@ fn reset_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings::Bindings::default()))
+    reply(bindings::reset(&target))
 }
 
 #[tauri::command]

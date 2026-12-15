@@ -16,6 +16,8 @@ import {
   graphicsTabFields,
   icons,
   isBinarySwitchDef,
+  allowsNative,
+  autoPadLayoutControl,
   keybindGroups,
   launchFields,
   pathFields,
@@ -198,6 +200,7 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   cacheDir: { state: 'missing', detail: 'Checking…' },
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
+  modsDir: { state: 'optional', detail: 'Optional' },
 }
 const pathStatusCodes: Record<keyof Paths, 'checkingShort' | 'optional' | 'auto' | 'readyShort' | 'active' | 'notSet' | 'raw'> = {
   gameDir: 'checkingShort',
@@ -206,6 +209,7 @@ const pathStatusCodes: Record<keyof Paths, 'checkingShort' | 'optional' | 'auto'
   cacheDir: 'checkingShort',
   bindings: 'optional',
   shaderReplace: 'auto',
+  modsDir: 'optional',
 }
 
 function formatPathDetail(key: keyof Paths): string {
@@ -230,6 +234,7 @@ let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
+let quickModalOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -629,21 +634,49 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
+  let configDirty = false
   if (
-    ['upscaler', 'upscaler_mode', 'frame_generation', 'frame_generator', 'texture_detail', 'reflex'].includes(key) &&
+    [
+      'upscaler',
+      'upscaler_mode',
+      'frame_generation',
+      'frame_generator',
+      'texture_detail',
+      'reflex',
+      'draw_scale',
+      'motion_blur',
+      'upscaler_sharpening',
+      'upscaler_sharpener',
+    ].includes(key) &&
     config.autoTuneMode !== 'custom'
   ) {
     config.autoTuneMode = 'custom'
-    void saveConfig()
+    configDirty = true
   }
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
-    const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
-      values.frame_generation = '2x'
-      pendingSettingWrites.frame_generation = '2x'
+  // Clamp 3x/4x down to 2x and keep MFG-Unlocker synced with the chosen generator.
+  if (key === 'frame_generator') {
+    if (nextValue === 'dlss' && hardwareProfile?.supportsMfgSelector && !config.launch.useMfgUnlocker) {
+      config.launch.useMfgUnlocker = true
+      configDirty = true
+    } else if ((nextValue === 'fsr' || nextValue === 'xess') && config.launch.useMfgUnlocker) {
+      config.launch.useMfgUnlocker = false
+      configDirty = true
     }
+    if (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu())) {
+      const fg = settingValue('frame_generation')
+      if (fg === '3x' || fg === '4x') {
+        values.frame_generation = '2x'
+        pendingSettingWrites.frame_generation = '2x'
+      }
+    }
+  }
+
+  if (configDirty) {
+    void saveConfig()
+  }
+  if (key === 'upscaler') {
+    dropNativeOnSeriesS()
   }
 
   const readable = label ?? trExact(definitions.get(key)?.label ?? key)
@@ -751,9 +784,10 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       return t('titles.subSettings')
     case 'Runtimes': {
-      const verified = packages.filter(p => p.status === 'Verified').length
+      const core = corePackages()
+      const verified = core.filter(p => p.status === 'Verified').length
       return runtimesChecked
-        ? t('titles.subRuntimesVerified', { verified, total: packages.length })
+        ? t('titles.subRuntimesVerified', { verified, total: core.length })
         : t('titles.subRuntimesDefault')
     }
     case 'Console':
@@ -761,8 +795,13 @@ function getTopbarSubtitle(): string {
   }
 }
 
+function corePackages(): Package[] {
+  return packages.filter(p => !p.optional)
+}
+
 function areRuntimesReady(): boolean {
-  return runtimesChecked && packages.length > 0 && packages.every(p => p.status === 'Verified')
+  const core = corePackages()
+  return runtimesChecked && core.length > 0 && core.every(p => p.status === 'Verified')
 }
 
 function isPlayingGameNow(): boolean {
@@ -1144,8 +1183,9 @@ function updateChrome(): void {
 
   const runtimesBadge = el('nav-badge-runtimes')
   if (runtimesBadge) {
-    const missing = packages.filter(p => p.status !== 'Verified').length
-    if (!runtimesChecked || packages.length === 0 || missing === 0) {
+    const core = corePackages()
+    const missing = core.filter(p => p.status !== 'Verified').length
+    if (!runtimesChecked || core.length === 0 || missing === 0) {
       runtimesBadge.hidden = true
     } else {
       runtimesBadge.hidden = false
@@ -1333,19 +1373,25 @@ function renderResolutionSelectHtml(id: string): string {
     </div>`
 }
 
-/** The game asserts at a native render size on Series S, so Native / DLAA is Series X only. */
+/** Native / DLAA runs on Series X and on Series S up to 2560x1440 with NVIDIA DLSS. */
 function isSeriesS(): boolean {
   return config.launch.console === 'series-s'
 }
 
-/** A setting's choices as this console can take them. */
+/** A setting's choices as this console and display profile can take them. */
 function choicesFor(key: string, choices: string[]): string[] {
-  return key === 'upscaler_mode' && isSeriesS() ? choices.filter(c => c !== 'native') : choices
+  if (key !== 'upscaler_mode') return choices
+  return allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
+    ? choices
+    : choices.filter(c => c !== 'native')
 }
 
-/** On Series S a saved Native / DLAA becomes Quality. */
+/** Clamp Native / DLAA to Quality when the current profile or output resolution disallows it. */
 function dropNativeOnSeriesS(): void {
-  if (isSeriesS() && settingValue('upscaler_mode') === 'native') {
+  if (
+    settingValue('upscaler_mode') === 'native' &&
+    !allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
+  ) {
     saveTitleSetting('upscaler_mode', 'quality', trExact('Upscaler mode'))
   }
 }
@@ -1688,8 +1734,9 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const folder = baseName(config.paths.gameDir)
   const gameName = !folder ? t('status.notSet') : /^grand theft auto vi$/i.test(folder) ? trExact('Game Folder') : folder
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
+  const core = corePackages()
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
+  const totalCount = core.length || 9
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? t('status.checkingRuntimes')
@@ -1718,8 +1765,9 @@ function updateFactsBar(): void {
 }
 
 function autoPrepPct(): number {
-  const totalCount = packages.length || 9
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const core = corePackages()
+  const totalCount = core.length || 9
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
   if (verifiedCount >= totalCount) return 100
   const stepShare = 100 / totalCount
   const fileFrac =
@@ -1735,8 +1783,9 @@ function updateAutoPrepBannerLive(): void {
   const fill = el('auto-prep-fill')
   const msg = el('auto-prep-msg')
   const tag = el('auto-prep-tag')
-  const totalCount = packages.length || 9
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const core = corePackages()
+  const totalCount = core.length || 9
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
   const pct = autoPrepPct()
   if (fill) fill.style.width = `${pct}%`
   if (msg) {
@@ -1749,8 +1798,9 @@ function updateAutoPrepBannerLive(): void {
 
 function renderAutoPrepBanner(): string {
   if (!config.paths.larpExe) return ''
-  const totalCount = packages.length || 9
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const core = corePackages()
+  const totalCount = core.length || 9
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
   if (runtimeBusy || (!runtimesChecked && ready)) {
     const pct = autoPrepPct()
     const msg = runtimeProgress?.message
@@ -2000,7 +2050,14 @@ function renderHomeQuickStrip(): string {
                </div>`
             : ''
         }
-        <p class="home-quick-sub" id="home-ar-sub">${esc(arSub)}</p>
+        ${
+          config.launch.disableNativeMods && (arMode === 'subtitles' || arMode === 'full')
+            ? `<div class="arabic-mods-warn" role="alert">
+                <span>${esc(t('play.arabicModsDisabledWarn'))}</span>
+                <button type="button" class="btn sm" data-action="enable-native-mods">${esc(t('play.enableNativeModsBtn'))}</button>
+              </div>`
+            : `<p class="home-quick-sub" id="home-ar-sub">${esc(arSub)}</p>`
+        }
       </article>
     </section>`
 }
@@ -2069,6 +2126,10 @@ function renderSmartTuneCard(): string {
           <strong>${esc(t('play.tuneQuality'))}</strong>
           <span>${esc(t('play.tuneQualityDesc'))}</span>
         </button>
+        <button type="button" class="tune-preset-btn" data-action="open-quick-modal" aria-pressed="${mode === 'custom' || quickModalOpen}">
+          <strong>${esc(t('play.tuneCustom'))}</strong>
+          <span>${esc(t('play.tuneCustomDesc'))}</span>
+        </button>
       </div>
       ${
         supportsMfg
@@ -2086,6 +2147,147 @@ function renderSmartTuneCard(): string {
           : ''
       }
     </section>`
+}
+
+function renderDrawScaleSelectHtml(id: string): string {
+  const def = definitions.get('draw_scale')
+  const choices = def?.choices ?? ['20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%', '100%', '125%', '150%']
+  const current = settingValue('draw_scale')
+  const opts: [string, string][] = [
+    ['default', t('settings.auto')],
+    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
+  ]
+  return `
+    <div class="select-wrap">
+      <select id="${id}" class="select-native" data-setting="draw_scale">
+        ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+      </select>
+      <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+}
+
+function renderQuickSettingsModal(): string {
+  const upscalerModeDim = getFieldDimState('upscaler_mode').disabled
+  const fgDim = getFieldDimState('frame_generation').disabled
+  const fgGenDim = getFieldDimState('frame_generator').disabled
+  const sharpDim = getFieldDimState('upscaler_sharpening').disabled
+  const sharpSl = formatSliderReadout('upscaler_sharpening', settingValue('upscaler_sharpening'))
+
+  return `
+    <div class="quick-modal-backdrop" id="quick-modal-backdrop">
+      <section class="quick-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="quick-modal-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="quick-modal-title">${esc(t('quickModal.title'))}</h2>
+            <p class="quick-modal-sub">${esc(t('quickModal.subtitle'))}</p>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="quick-modal-close" data-action="close-quick-modal" aria-label="${esc(t('quickModal.done'))}">
+            ${icons.close}
+          </button>
+        </header>
+        <div class="quick-modal-grid">
+          <div class="quick-modal-tile">
+            <span class="quick-tile-label">${esc(trExact('Console Profile'))}</span>
+            ${renderSegmentedHtml('option', 'console', config.launch.console, [
+              { value: 'series-s', label: 'Series S' },
+              { value: 'series-x', label: 'Series X' },
+            ])}
+          </div>
+          <div class="quick-modal-tile">
+            <label class="quick-tile-label" for="quick-resolution">${esc(trExact('Resolution'))}</label>
+            ${renderResolutionSelectHtml('quick-resolution')}
+          </div>
+          <div class="quick-modal-tile">
+            <span class="quick-tile-label">${esc(trExact('Upscaler'))}</span>
+            ${renderSegmentedHtml('setting', 'upscaler', settingValue('upscaler'), segmentedTitleControls.upscaler)}
+          </div>
+          <div class="quick-modal-tile${upscalerModeDim ? ' is-dimmed' : ''}">
+            <label class="quick-tile-label" for="quick-upscaler-mode">${esc(trExact('Upscaler mode'))}</label>
+            ${renderUpscalerModeSelectHtml('quick-upscaler-mode', upscalerModeDim)}
+          </div>
+          <div class="quick-modal-tile quick-modal-tile-fg">
+            <span class="quick-tile-label">${esc(trExact('Frame generation'))}</span>
+            <div class="quick-modal-fg-pair">
+              ${renderSegmentedHtml('setting', 'frame_generation', settingValue('frame_generation'), frameGenerationOptions(), fgDim)}
+              ${renderSegmentedHtml('setting', 'frame_generator', settingValue('frame_generator'), segmentedTitleControls.frame_generator, fgGenDim)}
+            </div>
+          </div>
+          <div class="quick-modal-tile">
+            <label class="quick-tile-label" for="quick-draw-scale">${esc(trExact('Draw distance scale'))}</label>
+            ${renderDrawScaleSelectHtml('quick-draw-scale')}
+          </div>
+          <div class="quick-modal-tile">
+            <span class="quick-tile-label">${esc(trExact('Texture detail'))}</span>
+            ${renderSegmentedHtml('setting', 'texture_detail', settingValue('texture_detail'), segmentedTitleControls.texture_detail)}
+          </div>
+          <div class="quick-modal-tile">
+            <span class="quick-tile-label">${esc(trExact('Motion blur'))}</span>
+            ${renderSegmentedHtml('setting', 'motion_blur', settingValue('motion_blur'), segmentedTitleControls.motion_blur)}
+          </div>
+          <div class="quick-modal-tile${sharpDim ? ' is-dimmed' : ''}">
+            <label class="quick-tile-label" for="quick-sharpening">${esc(trExact('Upscaler sharpening'))}</label>
+            <div class="slider-control">
+              <input type="range" id="quick-sharpening" class="slider-input ${sharpSl.isDefault ? 'is-default' : ''}"
+                data-slider="upscaler_sharpening" min="${sharpSl.min}" max="${sharpSl.max}" step="1" value="${sharpSl.index}"
+                style="--fill:${sharpSl.pct}%" aria-label="${esc(trExact('Upscaler sharpening'))}"${sharpDim ? ' disabled' : ''}>
+              <span class="slider-readout ${sharpSl.isDefault ? 'is-default' : ''}" id="slider-readout-upscaler_sharpening">${esc(sharpSl.text)}</span>
+            </div>
+          </div>
+          <div class="quick-modal-tile quick-modal-tile-row">
+            <div class="quick-tile-copy">
+              <label class="quick-tile-label" for="quick-rain-fix">${esc(trExact('Rain Fix (Experimental)'))}</label>
+              <small class="quick-tile-hint">${esc(t('quickModal.rainFixHint'))}</small>
+            </div>
+            <label class="switch">
+              <input id="quick-rain-fix" type="checkbox" data-option="rainFix"${config.launch.rainFix ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+        <footer class="quick-modal-foot">
+          <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
+            ${icons.revert}<span>${esc(t('quickModal.resetOptimized'))}</span>
+          </button>
+          <div class="quick-modal-foot-right">
+            <button type="button" class="btn sm" data-action="quick-open-advanced">
+              ${icons.settings}<span>${esc(t('quickModal.openAdvanced'))}</span>
+            </button>
+            <button type="button" class="btn sm primary" data-action="close-quick-modal">
+              ${icons.check}<span>${esc(t('quickModal.done'))}</span>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>`
+}
+
+function syncQuickModal(preserveFocus = false): void {
+  const root = el('modal-root')
+  if (!root) return
+  if (!quickModalOpen || tab !== 'Play') {
+    root.hidden = true
+    root.innerHTML = ''
+    return
+  }
+  const activeEl = preserveFocus ? document.activeElement : null
+  const activeId = activeEl instanceof HTMLElement ? activeEl.id : ''
+  const activeSegKind = activeEl instanceof HTMLElement ? activeEl.dataset.segKind : undefined
+  const activeSegKey = activeEl instanceof HTMLElement ? activeEl.dataset.segKey : undefined
+  const activeSegValue = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
+
+  root.hidden = false
+  root.innerHTML = renderQuickSettingsModal()
+
+  if (preserveFocus) {
+    const nextFocus = activeSegKey && activeSegValue !== undefined
+      ? root.querySelector<HTMLElement>(
+          `button[data-seg-kind="${CSS.escape(activeSegKind ?? '')}"][data-seg-key="${CSS.escape(activeSegKey)}"][data-seg-value="${CSS.escape(activeSegValue)}"]`,
+        )
+      : activeId
+        ? el(activeId)
+        : null
+    nextFocus?.focus({ preventScroll: true })
+  }
 }
 
 function renderHeroPlayCard(): string {
@@ -2730,6 +2932,14 @@ function renderAppearanceSection(): string {
                 .join('')}
             </div>
           </div>
+          ${
+            config.launch.disableNativeMods && (arMode === 'subtitles' || arMode === 'full')
+              ? `<div class="arabic-mods-warn" role="alert">
+                  <span>${esc(t('play.arabicModsDisabledWarn'))}</span>
+                  <button type="button" class="btn sm" data-action="enable-native-mods">${esc(t('play.enableNativeModsBtn'))}</button>
+                </div>`
+              : ''
+          }
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -2980,6 +3190,19 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
+            <div class="setting-label-row"><label class="setting-label" for="kb-auto-pad-layout">${esc(trExact(autoPadLayoutControl.label))}</label></div>
+            <p class="setting-desc">${esc(trExact(autoPadLayoutControl.description))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input id="kb-auto-pad-layout" type="checkbox" data-kb-bool="autoPadLayout"${b.autoPadLayout !== false ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
             <div class="setting-label-row"><label class="setting-label" for="kb-driving">${esc(t('keybinds.kbDriving'))}</label></div>
             <p class="setting-desc">${esc(t('keybinds.kbDrivingDesc'))}</p>
           </div>
@@ -3057,9 +3280,10 @@ function renderAdvancedResultsHtml(): string {
   const engineHtml = filterKeys(advancedEngineFields, `${t('settings.engineSection')} engine performance tuning`)
   const overridesHtml =
     filterKeys(advancedOverrideFields, `${t('settings.overridesSection')} overrides entitlements mfg unlocker`) +
-    (matches('shader replacements folder override', t('settings.jumpEngine'), 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
+    (matches('shader replacements folder override', t('settings.jumpEngine'), 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '') +
+    (matches('extra mods folder override', t('settings.jumpOverrides'), 'modsDir') ? renderPathSettingRow('modsDir') : '')
 
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
+  const advancedDefs = [...definitions.values()].filter(def => def.advanced && !advancedEngineFields.includes(def.key))
   let untestedCount = 0
   const untestedGroupsHtml = advancedGroups
     .map(group => {
@@ -3319,6 +3543,14 @@ function syncSliderInPlace(key: string): void {
 function refreshSettingsViewPreservingFocus(): void {
   if (tab === 'Play') {
     updateQuickGraphics()
+    for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tune-preset]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.tunePreset === (config.autoTuneMode || 'auto')))
+    }
+    const customBtn = document.querySelector<HTMLButtonElement>('[data-action="open-quick-modal"]')
+    if (customBtn) {
+      customBtn.setAttribute('aria-pressed', String(config.autoTuneMode === 'custom' || quickModalOpen))
+    }
+    if (quickModalOpen) syncQuickModal(true)
     return
   }
   if (tab !== 'Settings') return
@@ -3356,71 +3588,85 @@ function renderRuntimeBadgeHtml(status: string): string {
   return `<span class="dot hollow"></span><span>${esc(t('runtimes.badgeMissing'))}</span>`
 }
 
+function renderRuntimeCard(pkg: Package, root: string): string {
+  const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
+  const status = isDownloading ? 'Downloading' : pkg.status
+  const installLabel = pkg.status === 'Installed' ? t('actions.repair') : t('actions.install')
+  const highlight = runtimeHighlights[pkg.id]
+  const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
+  const dotCls =
+    status === 'Verified'
+      ? 'ok'
+      : status === 'Downloading'
+        ? 'live'
+        : status === 'Installed'
+          ? 'warn'
+          : 'hollow'
+  const missingNote = pkg.missing.length ? t('runtimes.missingPrefix', { files: pkg.missing.join(', ') }) : ''
+  const mismatchNote = pkg.mismatched.length ? t('runtimes.mismatchPrefix', { files: pkg.mismatched.join(', ') }) : ''
+
+  return `
+    <article class="runtime-row">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
+          <h2 class="runtime-title">${esc(trExact(pkg.title))}</h2>
+          ${highlight ? `<span class="runtime-tag">${esc(trExact(highlight))}</span>` : ''}
+          <span class="runtime-folder-tag">${esc(folderDisp)}</span>
+        </div>
+        <p class="runtime-detail">${esc(trExact(pkg.detail))}</p>
+        ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
+        ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
+      </div>
+      <div class="runtime-actions">
+        <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
+        ${
+          pkg.status !== 'Verified'
+            ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${esc(installLabel)}</span></button>`
+            : ''
+        }
+        <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="${esc(t('actions.importRuntimeTip'))}">
+          ${icons.upload}<span>${esc(t('actions.import'))}</span>
+        </button>
+        <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${esc(t('actions.openTargetFolderTip', { target: runtimeFolderFor(pkg) || t('actions.runtimeFolderLabel') }))}">
+          ${icons.folder}<span>${esc(t('actions.folder'))}</span>
+        </button>
+      </div>
+      <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
+        <div class="runtime-progress-meta">
+          <span id="progress-label-${esc(pkg.id)}"></span>
+          <span id="progress-pct-${esc(pkg.id)}"></span>
+        </div>
+        <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
+          <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
+        </div>
+      </div>
+    </article>`
+}
+
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const needCount = packages.filter(p => p.status !== 'Verified').length
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const core = corePackages()
+  const optional = packages.filter(p => p.optional)
+  const needCount = core.filter(p => p.status !== 'Verified').length
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
+  const totalCore = core.length || 9
   const canInstallAll = needCount > 0 && !!config.paths.larpExe
 
-  const listHtml = packages.length
-    ? packages
-        .map(pkg => {
-          const isDownloading = runtimeBusy && runtimeProgress?.id === pkg.id
-          const status = isDownloading ? 'Downloading' : pkg.status
-          const installLabel = pkg.status === 'Installed' ? t('actions.repair') : t('actions.install')
-          const highlight = runtimeHighlights[pkg.id]
-          const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
-          const dotCls =
-            status === 'Verified'
-              ? 'ok'
-              : status === 'Downloading'
-                ? 'live'
-                : status === 'Installed'
-                  ? 'warn'
-                  : 'hollow'
-          const missingNote = pkg.missing.length ? t('runtimes.missingPrefix', { files: pkg.missing.join(', ') }) : ''
-          const mismatchNote = pkg.mismatched.length ? t('runtimes.mismatchPrefix', { files: pkg.mismatched.join(', ') }) : ''
-
-          return `
-            <article class="runtime-row">
-              <div class="runtime-info">
-                <div class="runtime-title-line">
-                  <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
-                  <h2 class="runtime-title">${esc(pkg.title)}</h2>
-                  ${highlight ? `<span class="runtime-tag">${esc(trExact(highlight))}</span>` : ''}
-                  <span class="runtime-folder-tag">${esc(folderDisp)}</span>
-                </div>
-                <p class="runtime-detail">${esc(trExact(pkg.detail))}</p>
-                ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
-                ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
-              </div>
-              <div class="runtime-actions">
-                <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
-                ${
-                  pkg.status !== 'Verified'
-                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${esc(installLabel)}</span></button>`
-                    : ''
-                }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="${esc(t('actions.importRuntimeTip'))}">
-                  ${icons.upload}<span>${esc(t('actions.import'))}</span>
-                </button>
-                <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="${esc(t('actions.openTargetFolderTip', { target: runtimeFolderFor(pkg) || t('actions.runtimeFolderLabel') }))}">
-                  ${icons.folder}<span>${esc(t('actions.folder'))}</span>
-                </button>
-              </div>
-              <div class="runtime-progress-slot" id="progress-${esc(pkg.id)}" hidden>
-                <div class="runtime-progress-meta">
-                  <span id="progress-label-${esc(pkg.id)}"></span>
-                  <span id="progress-pct-${esc(pkg.id)}"></span>
-                </div>
-                <div class="progress-track indeterminate" id="progress-track-${esc(pkg.id)}">
-                  <div class="progress-fill" id="progress-fill-${esc(pkg.id)}"></div>
-                </div>
-              </div>
-            </article>`
-        })
-        .join('')
+  const listHtml = core.length
+    ? core.map(pkg => renderRuntimeCard(pkg, root)).join('')
     : `<div class="empty-state">${esc(runtimeLoading ? t('runtimes.emptyLoading') : t('runtimes.emptyNoExe'))}</div>`
+
+  const optionalHtml = optional.length
+    ? `
+      <section class="card runtime-optional-card" id="runtime-optional-list" aria-label="${esc(t('runtimes.optionalTitle'))}">
+        <div class="runtime-optional-head">
+          <span class="card-title">${esc(t('runtimes.optionalTitle'))}</span>
+          <p class="setting-desc">${esc(t('runtimes.optionalSub'))}</p>
+        </div>
+        ${optional.map(pkg => renderRuntimeCard(pkg, root)).join('')}
+      </section>`
+    : ''
 
   return `
     <div class="runtimes-stack">
@@ -3429,8 +3675,8 @@ function renderRuntimes(): string {
           <div class="runtimes-summary-top">
             <span class="card-title">${esc(t('runtimes.headerTitle'))}</span>
             <span class="readiness-pill">
-              <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${esc(t('runtimes.verifiedSummary', { verified: verifiedCount, total: packages.length || 9 }))}</span>
+              <span class="dot ${verifiedCount === totalCore && core.length > 0 ? 'ok' : 'warn'}"></span>
+              <span>${esc(t('runtimes.verifiedSummary', { verified: verifiedCount, total: totalCore }))}</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -3454,6 +3700,7 @@ function renderRuntimes(): string {
       <section class="card" id="runtime-list" aria-label="${esc(t('status.runtimePackagesLabel'))}">
         ${listHtml}
       </section>
+      ${optionalHtml}
     </div>`
 }
 
@@ -3663,6 +3910,7 @@ function renderPane(): void {
   }
 
   updateChrome()
+  syncQuickModal()
   scheduleScrollStepperUpdate()
 }
 
@@ -3811,7 +4059,7 @@ async function refreshActivationStatus(notify = false): Promise<void> {
 }
 
 async function refreshReady(): Promise<void> {
-  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
+  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace', 'modsDir']
   const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
   const snapshot = allKeys.map(k => config.paths[k])
 
@@ -3945,14 +4193,20 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function resolveHardwareProfile(): Promise<HardwareProfile> {
-  if (hardwareProfile) return hardwareProfile
+const hardwareProfileCache = new Map<'auto' | 'smooth' | 'quality', HardwareProfile>()
+
+async function resolveHardwareProfile(mode: 'auto' | 'smooth' | 'quality' = 'auto'): Promise<HardwareProfile> {
+  const cached = hardwareProfileCache.get(mode)
+  if (cached) return cached
   try {
-    hardwareProfile = await invoke<HardwareProfile>('recommend_hardware_profile', {
+    const profile = await invoke<HardwareProfile>('recommend_hardware_profile', {
       gpu: hardware?.gpu ?? null,
       vramBytes: hardware?.vramBytes ?? null,
+      mode,
     })
-    return hardwareProfile
+    hardwareProfileCache.set(mode, profile)
+    if (mode === 'auto' || !hardwareProfile) hardwareProfile = profile
+    return profile
   } catch {
     const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
     const gpuLower = (hardware?.gpu ?? '').toLowerCase()
@@ -3960,22 +4214,50 @@ async function resolveHardwareProfile(): Promise<HardwareProfile> {
     const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
     const isRtx = is50 || is40 || gpuLower.includes('rtx')
     const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
-    hardwareProfile = {
+    const isSmooth = mode === 'smooth'
+    const isQuality = mode === 'quality'
+    const profile: HardwareProfile = {
       tier,
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: vramGb >= 11 ? 'series-x' : 'series-s',
       texture: 'default',
       upscaler: isRtx ? 'dlss' : 'fsr',
-      upscalerMode: 'balanced',
-      dlssPreset: isRtx ? 'M' : 'default',
-      dlssInt8: tier === 'rtx2030' ? 'm-int8' : 'off',
-      frameGeneration: tier === 'rtx50' ? '3x' : '2x',
-      frameGenerator: tier === 'rtx50' || tier === 'rtx40' ? 'dlss' : 'xess',
-      useMfgUnlocker: tier === 'rtx50' || tier === 'rtx40',
+      upscalerMode: isSmooth ? 'performance' : isQuality ? 'quality' : 'balanced',
+      dlssPreset: isRtx ? 'L' : 'default',
+      dlssInt8: tier === 'rtx2030' ? (isSmooth ? 'l-perf' : 'l-int8') : 'off',
+      frameGeneration:
+        tier === 'rtx50'
+          ? isSmooth
+            ? '4x'
+            : isQuality
+              ? '2x'
+              : '3x'
+          : tier === 'rtx40'
+            ? isSmooth
+              ? '3x'
+              : '2x'
+            : tier === 'rtx2030'
+              ? '2x'
+              : isSmooth
+                ? '2x'
+                : 'off',
+      frameGenerator: is50 || is40 ? 'dlss' : isRtx ? 'xess' : 'fsr',
+      useMfgUnlocker: is50 || is40,
       reflex: isRtx ? 'on' : 'off',
+      drawScale: isSmooth ? '100%' : '125%',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.2',
+      upscalerSharpener: 'default',
     }
-    return hardwareProfile
+    hardwareProfileCache.set(mode, profile)
+    if (mode === 'auto' || !hardwareProfile) hardwareProfile = profile
+    return profile
   }
 }
 
@@ -3983,29 +4265,17 @@ async function applyHardwareTune(
   mode: 'auto' | 'smooth' | 'quality',
   { silent = false, signature }: { silent?: boolean; signature?: string } = {},
 ): Promise<void> {
-  const profile = await resolveHardwareProfile()
-  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  const profile = await resolveHardwareProfile(mode)
 
-  let targetConsole = profile.console
-  const targetTexture = 'default'
-  let targetUpscalerMode = profile.upscalerMode
-  let targetFg = profile.frameGeneration
-  const targetGen = profile.frameGenerator
-
-  if (mode === 'smooth') {
-    targetUpscalerMode = 'performance'
-    if (profile.supportsMfgSelector) targetFg = '4x'
-    if (vramGb > 0 && vramGb < 11) targetConsole = 'series-s'
-  } else if (mode === 'quality') {
-    targetUpscalerMode = 'quality'
-    if (vramGb >= 10) targetConsole = 'series-x'
-    if (profile.tier === 'rtx2030') targetFg = 'off'
-  }
-
-  config.launch.console = targetConsole
+  config.launch.console = profile.console
   config.launch.dlssPreset = profile.dlssPreset
   config.launch.dlssInt8 = profile.dlssInt8
   config.launch.useMfgUnlocker = profile.useMfgUnlocker
+  config.launch.subrenderWorkers = profile.subrenderWorkers
+  config.launch.asyncCompute = profile.asyncCompute
+  config.launch.allowTearing = profile.allowTearing
+  config.launch.vsync = profile.vsync
+  config.launch.rainFix = profile.rainFix
   config.autoTuneMode = mode
   if (signature) config.autoTunedSignature = signature
   dropNativeOnSeriesS()
@@ -4016,17 +4286,26 @@ async function applyHardwareTune(
     pendingSettingWrites[k] = v
   }
   applyVal('upscaler', profile.upscaler)
-  applyVal('upscaler_mode', targetUpscalerMode)
-  applyVal('frame_generator', targetGen)
-  applyVal('frame_generation', targetFg)
-  applyVal('texture_detail', targetTexture)
+  applyVal('upscaler_mode', profile.upscalerMode)
+  applyVal('frame_generator', profile.frameGenerator)
+  applyVal('frame_generation', profile.frameGeneration)
+  applyVal('texture_detail', profile.texture)
   applyVal('reflex', profile.reflex)
+  applyVal('draw_scale', profile.drawScale)
+  applyVal('motion_blur', profile.motionBlur)
+  applyVal('upscaler_sharpening', profile.upscalerSharpening)
+  applyVal('upscaler_sharpener', profile.upscalerSharpener)
+  applyVal('rain_fix', 'default')
 
   await saveConfig()
   const summary = tuneSummaryLabel()
   await flushSettingWrites(silent ? undefined : t('play.tuneApplied', { summary }))
-  if (tab === 'Play') renderPane()
-  else if (tab === 'Settings') drawSettingsTabContent()
+  if (tab === 'Play') {
+    renderPane()
+    if (quickModalOpen) syncQuickModal(true)
+  } else if (tab === 'Settings') {
+    drawSettingsTabContent()
+  }
   void refreshSetup()
 }
 
@@ -4049,7 +4328,7 @@ async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean
   if (!runtimesChecked) {
     await refreshRuntimes(false)
   }
-  const missing = packages.filter(p => p.status !== 'Verified')
+  const missing = corePackages().filter(p => p.status !== 'Verified')
   if (!missing.length) {
     autoRuntimeError = ''
     return true
@@ -4066,7 +4345,7 @@ async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean
     packages = await invoke<Package[]>('install_runtimes', { larpExe: config.paths.larpExe, id: null })
     runtimesChecked = true
     autoRuntimeError = ''
-    const allOk = packages.every(p => p.status === 'Verified')
+    const allOk = corePackages().every(p => p.status === 'Verified')
     if (allOk && ready) {
       void refreshShaderPrepStatus(true)
     }
@@ -4145,7 +4424,8 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   if (kind === 'play') {
-    const missingAny = !runtimesChecked || packages.some(p => p.status !== 'Verified')
+    const core = corePackages()
+    const missingAny = !runtimesChecked || core.length === 0 || core.some(p => p.status !== 'Verified')
     if (missingAny) {
       setNotice(t('play.prepStartingNow'))
       const ok = await ensureAllRuntimesInstalled({ silent: true })
@@ -4482,7 +4762,10 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
-  if (key === 'console') dropNativeOnSeriesS()
+  if (['console', 'dlssPreset', 'dlssInt8', 'useMfgUnlocker', 'rainFix'].includes(key) && config.autoTuneMode !== 'custom') {
+    config.autoTuneMode = 'custom'
+  }
+  if (key === 'console' || key === 'resolution') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? trExact('Resolution') : trExact(field?.label ?? key)
   const valStr = typeof value === 'boolean' ? (value ? t('settings.on') : t('settings.off')) : value == null ? trExact('Default') : formatChoiceLabel(String(value))
@@ -4806,6 +5089,7 @@ function renderSetup(): string {
 function selectTab(next: Tab, focus = false): void {
   if (tab !== next) {
     tab = next
+    if (next !== 'Play') quickModalOpen = false
     if (notice && !notice.error) setNotice()
     renderPane()
     const canvas = el('canvas')
@@ -5127,6 +5411,32 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateDismissed = true
       drawUpdateUi()
       break
+    case 'open-quick-modal':
+      quickModalOpen = true
+      syncQuickModal()
+      break
+    case 'close-quick-modal':
+      quickModalOpen = false
+      syncQuickModal()
+      if (tab === 'Play') renderPane()
+      break
+    case 'quick-open-advanced':
+      quickModalOpen = false
+      syncQuickModal()
+      if (config.simpleMode) {
+        config.simpleMode = false
+        void saveConfig()
+        mountShell()
+      }
+      settingsTab = 'graphics'
+      selectTab('Settings')
+      break
+    case 'enable-native-mods':
+      config.launch.disableNativeMods = false
+      await saveConfig(`${trExact('Disable Native Mods')}: ${t('settings.off')}`)
+      if (tab === 'Play') renderPane()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      break
   }
 }
 
@@ -5276,6 +5586,13 @@ async function installUpdate(): Promise<void> {
 function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
+
+    if (target.id === 'quick-modal-backdrop') {
+      quickModalOpen = false
+      syncQuickModal()
+      if (tab === 'Play') renderPane()
+      return
+    }
 
     const button = target.closest<HTMLButtonElement>('button')
     if (!button) return
@@ -5444,6 +5761,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'autoPadLayout'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('status.autoSaved'))
@@ -5532,6 +5850,15 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+
+      if (event.key === 'Escape' && quickModalOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        quickModalOpen = false
+        syncQuickModal()
+        if (tab === 'Play') renderPane()
         return
       }
 
@@ -5787,7 +6114,8 @@ function mountShell(): void {
           </footer>
         </div>
       </div>
-    </div>`
+    </div>
+    <div id="modal-root" hidden></div>`
 }
 
 async function main(): Promise<void> {
@@ -5903,7 +6231,7 @@ async function main(): Promise<void> {
     void refreshArabicMod()
     void refreshRuntimes(false).then(async () => {
       await readyPromise
-      if (!autoRuntimeAttempted && packages.some(p => p.status !== 'Verified')) {
+      if (!autoRuntimeAttempted && corePackages().some(p => p.status !== 'Verified')) {
         autoRuntimeAttempted = true
         await ensureAllRuntimesInstalled({ silent: true })
       }
@@ -5937,7 +6265,7 @@ async function main(): Promise<void> {
       hardware = result
       await settingsReady
       await resolveHardwareProfile()
-      const sig = `v2|${result.gpu ?? ''}|${result.vramBytes ?? 0}`
+      const sig = `v3|${result.gpu ?? ''}|${result.vramBytes ?? 0}`
       if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
         await applyHardwareTune('auto', { silent: true, signature: sig })
       } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {

@@ -217,13 +217,13 @@
     "tuneAutoSave": "Pick a feel — everything else is configured for your graphics card automatically.",
     "tuneSummary": "{gpu} · {profile} · {upscaler} · {fg}",
     "tuneSummaryPending": "Detecting your graphics card…",
-    "tuneAuto": "Auto (Recommended)",
-    "tuneAutoDesc": "Best balance of sharp visuals and smooth FPS for your exact RTX card.",
-    "tuneSmooth": "Max Smoothness",
-    "tuneSmoothDesc": "Boosts FPS as high as possible — ideal for high-refresh screens.",
-    "tuneQuality": "Best Graphics",
-    "tuneQualityDesc": "Clearer world detail and sharper edges at smooth playable speeds.",
-    "tuneReset": "Reset to Auto",
+    "tuneAuto": "Optimized",
+    "tuneAutoDesc": "Best hardware-tuned DLSS L, INT8, draw distance & frame pacing.",
+    "tuneSmooth": "Smooth",
+    "tuneSmoothDesc": "Boosts FPS & frame gen, sets 100% draw distance for max fluidity.",
+    "tuneQuality": "Quality",
+    "tuneQualityDesc": "Sharp 125% draw distance & rich detail at smooth playable speed.",
+    "tuneReset": "Reset to Optimized",
     "tuneApplied": "Optimized for your PC · {summary}",
     "frameBoostLabel": "Frame Boost (RTX 40/50):",
     "prepTitle": "Preparing Your Game Files…",
@@ -318,7 +318,11 @@
     "shaderBlockedBtn": "Preparing Shaders…",
     "shaderBlockedResumeBtn": "Finish Shaders to Play",
     "pcFixShaderPackTitle": "Clean Shader Packs",
-    "pcFixShaderPackDesc": "Foreign or missing shader-replace files were found beside DukkanGamesEngine.exe."
+    "pcFixShaderPackDesc": "Foreign or missing shader-replace files were found beside DukkanGamesEngine.exe.",
+    "tuneCustom": "Custom",
+    "tuneCustomDesc": "Fine-tune 10 quick visuals & smoothness controls anytime.",
+    "arabicModsDisabledWarn": "Native mods are turned off — re-enable them so Arabic subtitles and menus load.",
+    "enableNativeModsBtn": "Enable Mods"
   },
   "settings": {
     "graphics": "Graphics",
@@ -487,7 +491,9 @@
     "installedOk": "Runtime installation complete.",
     "importDialogTitle": "Import runtime files",
     "runtimeFilesFilter": "Runtime files",
-    "runtimeDirTitle": "Runtime Directory — {dir}"
+    "runtimeDirTitle": "Runtime Directory — {dir}",
+    "optionalTitle": "Optional & Experimental Add-ons",
+    "optionalSub": "Only needed if you turn on Reflex 2 Frame Warp or DLSS 5 Neural Rendering in Advanced Settings."
   },
   "console": {
     "all": "All",
@@ -556,5 +562,13 @@
     "kindPlay": "GTA VI",
     "kindShaders": "Prepare Shaders",
     "kindProfile": "NVIDIA Shader Profile"
+  },
+  "quickModal": {
+    "title": "Custom Quick Settings",
+    "subtitle": "Adjust the 10 key visuals & fluidity controls — changes save automatically.",
+    "rainFixHint": "Restore missing rain in free roam (1.0.2.1)",
+    "resetOptimized": "Reset to Optimized",
+    "openAdvanced": "Open Full Advanced Settings",
+    "done": "Done"
   }
 }

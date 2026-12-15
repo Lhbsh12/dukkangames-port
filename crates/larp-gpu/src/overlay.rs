@@ -233,8 +233,8 @@ impl Look {
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
 /// menu, and pipeline compilation banner). Mirrors the DukkanGames Port launcher's CSS
-/// design tokens (`launcher/src/theme.css`), defaulting to **Bourbon** (dark
-/// oak, cream and amber) and overridable via `LARP_OVERLAY_THEME`.
+/// design tokens (`launcher/src/theme.css`), defaulting to **Dukkan** (midnight navy &
+/// royal blue) when `LARP_OVERLAY_THEME=dukkan`, or **Ember** and other built-in presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayPalette {
     bg: [u8; 3],
@@ -269,19 +269,19 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 
 impl OverlayPalette {
     const EMBER: Self = Self {
-        bg: [0x16, 0x0f, 0x0b],
-        bg_elevated: [0x21, 0x17, 0x11],
-        surface: [0x30, 0x22, 0x19],
-        surface_hover: [0x40, 0x2d, 0x20],
-        border: [0x49, 0x33, 0x23],
-        border_strong: [0x76, 0x52, 0x37],
-        fg: [0xff, 0xf1, 0xd9],
-        fg_muted: [0xd0, 0xb8, 0x9c],
-        fg_subtle: [0xab, 0x90, 0x75],
-        accent: [0xf2, 0xae, 0x50],
-        ok: [0x8e, 0xd5, 0xa2],
-        warn: [0xff, 0xd3, 0x7a],
-        danger: [0xff, 0x89, 0x78],
+        bg: [0x0c, 0x0b, 0x0a],
+        bg_elevated: [0x14, 0x12, 0x10],
+        surface: [0x1c, 0x19, 0x17],
+        surface_hover: [0x26, 0x22, 0x1f],
+        border: [0x2a, 0x25, 0x22],
+        border_strong: [0x43, 0x3b, 0x35],
+        fg: [0xf5, 0xf2, 0xee],
+        fg_muted: [0xa8, 0x9f, 0x96],
+        fg_subtle: [0x73, 0x6a, 0x62],
+        accent: [0xf9, 0x73, 0x16],
+        ok: [0x4a, 0xde, 0x80],
+        warn: [0xfb, 0xbf, 0x24],
+        danger: [0xf8, 0x71, 0x71],
     };
 
     const OBSIDIAN: Self = Self {
@@ -348,6 +348,22 @@ impl OverlayPalette {
         danger: [0x8c, 0x38, 0x38],
     };
 
+    const DUKKAN: Self = Self {
+        bg: [0x07, 0x0b, 0x14],
+        bg_elevated: [0x0b, 0x14, 0x28],
+        surface: [0x10, 0x1a, 0x2a],
+        surface_hover: [0x16, 0x22, 0x37],
+        border: [0x28, 0x38, 0x4f],
+        border_strong: [0x3b, 0x52, 0x73],
+        fg: [0xf3, 0xf6, 0xfc],
+        fg_muted: [0xa8, 0xb7, 0xcc],
+        fg_subtle: [0x7e, 0x93, 0xae],
+        accent: [0x1f, 0x65, 0xf2],
+        ok: [0x7a, 0xdd, 0xbb],
+        warn: [0xf3, 0xc1, 0x8a],
+        danger: [0xff, 0x64, 0x7c],
+    };
+
     const INK: Self = Self {
         bg: [0x00, 0x00, 0x00],
         bg_elevated: [0x08, 0x08, 0x08],
@@ -366,6 +382,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "dukkan" => Some(Self::DUKKAN),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
@@ -1148,6 +1165,7 @@ mod theme_tests {
 
     #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {
+        assert_eq!(OverlayPalette::parse("dukkan"), OverlayPalette::DUKKAN);
         assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
         assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);

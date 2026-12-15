@@ -13,6 +13,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rain;
 mod run;
 mod shader;
 mod subrender;
@@ -88,6 +89,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a private descriptor table trace on the CPU with the title closed.
+    #[cfg(feature = "replay")]
+    ReplayTables {
+        /// Complete .vkt captured with LARP_TABLE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for the verification report and timing samples.
+        #[arg(long)]
+        out: PathBuf,
+        /// Even number of four-slot control blocks, from 2 through 64.
+        #[arg(long, default_value_t = 12)]
+        iterations: u32,
+        /// Number of worker threads across independent recorded lanes.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Replay one private HDR sharpening capture without starting the title.
+    #[cfg(feature = "replay")]
+    Replay {
+        /// A complete .vkr captured with LARP_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for raw samples, metadata and HLSL.
+        #[arg(long)]
+        out: PathBuf,
+        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
+        #[arg(long, default_value_t = 24)]
+        blocks: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -202,43 +233,6 @@ enum Command {
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
-    /// Replay or inspect a deterministic `.wrp1` GPU compute capture bundle
-    /// (`LARP_REPLAY_CAPTURE=<dir>`), optionally comparing an `--override-dxil`
-    /// shader with GPU timestamp statistics and exact/ULP validation.
-    Replay {
-        /// Path to the `.wrp1` capture bundle.
-        bundle: PathBuf,
-        /// Optional candidate DXIL container to benchmark and validate against the bundle's baseline.
-        #[arg(long)]
-        override_dxil: Option<PathBuf>,
-        /// Timed GPU dispatch iterations.
-        #[arg(long, default_value_t = 100)]
-        iters: u32,
-        /// Warmup dispatches before timing.
-        #[arg(long, default_value_t = 10)]
-        warmup: u32,
-        /// Allowed IEEE-754 float32 ULP tolerance when validating candidate outputs (0 = exact).
-        #[arg(long, default_value_t = 0)]
-        ulp_tol: u32,
-        /// Host D3D12 command queue type (`direct` or `compute`).
-        #[arg(long, value_enum, default_value_t = ReplayQueueArg::Direct)]
-        queue: ReplayQueueArg,
-        /// Alternate baseline and candidate passes to minimize thermal/clock drift.
-        #[arg(long)]
-        paired: bool,
-        /// CPU-only metadata inspection (does not initialize D3D12 or touch the GPU).
-        #[arg(long)]
-        inspect: bool,
-        /// Optional path to write the JSON timing and validation report.
-        #[arg(long)]
-        json_out: Option<PathBuf>,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ReplayQueueArg {
-    Direct,
-    Compute,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -279,6 +273,16 @@ fn main() -> Result<()> {
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(feature = "replay")]
+        Command::ReplayTables { capture, out, iterations, workers } => {
+            larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+                .map_err(anyhow::Error::msg)
+        }
+        #[cfg(feature = "replay")]
+        Command::Replay { capture, out, candidate, blocks } => {
+            larp_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
+                .map_err(anyhow::Error::msg)
+        }
         Command::Inspect {
             file,
             imports,
@@ -343,30 +347,6 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
-        Command::Replay {
-            bundle,
-            override_dxil,
-            iters,
-            warmup,
-            ulp_tol,
-            queue,
-            paired,
-            inspect,
-            json_out,
-        } => larp_gpu::replay::cli_run(&larp_gpu::replay::ReplayOptions {
-            bundle_path: bundle,
-            override_dxil,
-            iters,
-            warmup,
-            ulp_tol,
-            queue: match queue {
-                ReplayQueueArg::Direct => larp_gpu::replay::ReplayQueue::Direct,
-                ReplayQueueArg::Compute => larp_gpu::replay::ReplayQueue::Compute,
-            },
-            paired,
-            inspect_only: inspect,
-            json_out,
-        }),
     }
 }
 
