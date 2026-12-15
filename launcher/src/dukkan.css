@@ -1057,6 +1057,55 @@
   box-shadow: 0 0 0 1px rgba(52, 120, 246, 0.35);
 }
 
+.tune-subrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.tune-stutter-tip {
+  font-size: 11px;
+  font-weight: 700;
+  color: #f6c453;
+  background: rgba(246, 196, 83, 0.1);
+  border: 1px solid rgba(246, 196, 83, 0.32);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.tune-preset-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.tune-preset-badge {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(246, 196, 83, 0.16);
+  border: 1px solid rgba(246, 196, 83, 0.42);
+  color: #ffd573 !important;
+  white-space: nowrap;
+}
+
+.tune-preset-btn.is-dukkan-special {
+  border-color: rgba(246, 196, 83, 0.42);
+  background: linear-gradient(155deg, rgba(36, 30, 18, 0.72), rgba(15, 27, 50, 0.82));
+}
+
+.tune-preset-btn.is-dukkan-special[aria-pressed='true'] {
+  border-color: #f6c453;
+  background: linear-gradient(155deg, rgba(66, 51, 20, 0.85), rgba(23, 99, 255, 0.24));
+  box-shadow: 0 0 0 1px rgba(246, 196, 83, 0.45);
+}
+
 .tune-boost-row {
   display: flex;
   flex-wrap: wrap;
@@ -1565,4 +1614,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Zero-overhead idle mode while GTA VI is running: halt infinite CSS animations
+   and glass backdrop-filter passes so WebView2's GPU process drops to 0% CPU/GPU. */
+body.game-playing *,
+body.game-playing *::before,
+body.game-playing *::after {
+  animation: none !important;
+  transition: none !important;
+  backdrop-filter: none !important;
 }

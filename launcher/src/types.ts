@@ -2,7 +2,7 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
-export type TuneMode = 'auto' | 'smooth' | 'quality' | 'custom'
+export type TuneMode = 'auto' | 'dukkan-special' | 'quality' | 'custom'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
@@ -105,6 +105,9 @@ export interface HardwareProfile {
   useMfgUnlocker: boolean
   reflex: string
   drawScale: string
+  crowdDensity: string
+  trafficDensity: string
+  frameRate: string
   motionBlur: string
   subrenderWorkers: number
   asyncCompute: boolean

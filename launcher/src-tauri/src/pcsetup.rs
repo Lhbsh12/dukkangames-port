@@ -153,6 +153,9 @@ pub struct HardwareProfile {
     pub use_mfg_unlocker: bool,
     pub reflex: &'static str,
     pub draw_scale: &'static str,
+    pub crowd_density: &'static str,
+    pub traffic_density: &'static str,
+    pub frame_rate: &'static str,
     pub motion_blur: &'static str,
     pub subrender_workers: u8,
     pub async_compute: bool,
@@ -203,11 +206,13 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
     GpuTier::Fallback
 }
 
-/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 tune modes (`auto`, `smooth`, `quality`):
+/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 tune modes (`auto`, `dukkan-special`, `quality`):
 /// - `< 11 GB` VRAM -> `series-s`, `>= 11 GB` -> `series-x`
 /// - Shared baseline: `texture = "default"` (Full), `motion_blur = "off"`, `subrender_workers = 0` (Auto),
 ///   `async_compute = true`, `allow_tearing = true`, `vsync = false`, `rain_fix = true`,
 ///   `upscaler_sharpening = "0.2"`, `upscaler_sharpener = "default"` (RCAS)
+/// - `dukkan-special` (and legacy `smooth` alias): pure-CPU anti-stutter tuning (`draw_scale = "90%"`,
+///   `crowd_density = "75%"`, `traffic_density = "75%"`, `frame_rate = "30"`, `upscaler_mode = "performance"`)
 /// - RTX 20/30 -> Preset `L`, `l-int8`/`l-perf`, Intel XeSS `2x`, `use_mfg_unlocker = false`
 /// - RTX 40 -> Preset `L`, native FP8 (`off`), DLSS `2x`/`3x` + `use_mfg_unlocker = true`
 /// - RTX 50 -> Preset `L`, native FP8/FP4 (`off`), DLSS `2x`/`3x`/`4x` + `use_mfg_unlocker = true`
@@ -216,13 +221,16 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
     let tier = classify_gpu_tier(gpu);
     let console = if vram_gb >= 11.0 { "series-x" } else { "series-s" };
     let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
-        "smooth" => "smooth",
+        "dukkan-special" | "dukkan_special" | "smooth" => "dukkan-special",
         "quality" => "quality",
         _ => "auto",
     };
-    let is_smooth = normalized_mode == "smooth";
+    let is_dukkan_special = normalized_mode == "dukkan-special";
     let is_quality = normalized_mode == "quality";
-    let draw_scale = if is_smooth { "100%" } else { "125%" };
+    let draw_scale = if is_dukkan_special { "90%" } else { "125%" };
+    let crowd_density = if is_dukkan_special { "75%" } else { "default" };
+    let traffic_density = if is_dukkan_special { "75%" } else { "default" };
+    let frame_rate = if is_dukkan_special { "30" } else { "default" };
 
     let (
         is_rtx,
@@ -240,7 +248,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             true,
             true,
             "dlss",
-            if is_smooth {
+            if is_dukkan_special {
                 "performance"
             } else if is_quality {
                 "quality"
@@ -249,7 +257,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             },
             "L",
             "off",
-            if is_smooth {
+            if is_dukkan_special {
                 "4x"
             } else if is_quality {
                 "2x"
@@ -264,7 +272,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             true,
             true,
             "dlss",
-            if is_smooth {
+            if is_dukkan_special {
                 "performance"
             } else if is_quality {
                 "quality"
@@ -273,7 +281,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             },
             "L",
             "off",
-            if is_smooth { "3x" } else { "2x" },
+            if is_dukkan_special { "3x" } else { "2x" },
             "dlss",
             true,
             "on",
@@ -282,7 +290,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             true,
             false,
             "dlss",
-            if is_smooth {
+            if is_dukkan_special {
                 "performance"
             } else if is_quality {
                 "quality"
@@ -290,7 +298,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
                 "balanced"
             },
             "L",
-            if is_smooth { "l-perf" } else { "l-int8" },
+            if is_dukkan_special { "l-perf" } else { "l-int8" },
             "2x",
             "xess",
             false,
@@ -300,7 +308,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             false,
             false,
             "fsr",
-            if is_smooth {
+            if is_dukkan_special {
                 "performance"
             } else if is_quality {
                 "quality"
@@ -309,7 +317,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             },
             "default",
             "off",
-            if is_smooth { "2x" } else { "off" },
+            if is_dukkan_special { "2x" } else { "off" },
             "fsr",
             false,
             "off",
@@ -331,6 +339,9 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
         use_mfg_unlocker,
         reflex,
         draw_scale,
+        crowd_density,
+        traffic_density,
+        frame_rate,
         motion_blur: "off",
         subrender_workers: 0,
         async_compute: true,
@@ -1917,20 +1928,21 @@ mod tests {
     #[test]
     fn recommend_hardware_profile_covers_all_four_tiers_and_three_modes() {
         let cases = [
-            ("NVIDIA GeForce RTX 3070", 8.0, "auto", "dlss", "balanced", "L", "l-int8", "xess", "2x", false, "125%", "on"),
-            ("NVIDIA GeForce RTX 3070", 8.0, "smooth", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "100%", "on"),
-            ("NVIDIA GeForce RTX 3070", 8.0, "quality", "dlss", "quality", "L", "l-int8", "xess", "2x", false, "125%", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "auto", "dlss", "balanced", "L", "off", "dlss", "2x", true, "125%", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "smooth", "dlss", "performance", "L", "off", "dlss", "3x", true, "100%", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "auto", "dlss", "balanced", "L", "off", "dlss", "3x", true, "125%", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "smooth", "dlss", "performance", "L", "off", "dlss", "4x", true, "100%", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "on"),
-            ("AMD Radeon RX 7900 XT", 20.0, "auto", "fsr", "balanced", "default", "off", "fsr", "off", false, "125%", "off"),
-            ("AMD Radeon RX 7900 XT", 20.0, "smooth", "fsr", "performance", "default", "off", "fsr", "2x", false, "100%", "off"),
-            ("AMD Radeon RX 7900 XT", 20.0, "quality", "fsr", "quality", "default", "off", "fsr", "off", false, "125%", "off"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "auto", "dlss", "balanced", "L", "l-int8", "xess", "2x", false, "125%", "default", "default", "default", "on"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "dukkan-special", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "90%", "75%", "75%", "30", "on"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "smooth", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "90%", "75%", "75%", "30", "on"),
+            ("NVIDIA GeForce RTX 3070", 8.0, "quality", "dlss", "quality", "L", "l-int8", "xess", "2x", false, "125%", "default", "default", "default", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "auto", "dlss", "balanced", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "dukkan-special", "dlss", "performance", "L", "off", "dlss", "3x", true, "90%", "75%", "75%", "30", "on"),
+            ("NVIDIA GeForce RTX 4070", 12.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "auto", "dlss", "balanced", "L", "off", "dlss", "3x", true, "125%", "default", "default", "default", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "dukkan-special", "dlss", "performance", "L", "off", "dlss", "4x", true, "90%", "75%", "75%", "30", "on"),
+            ("NVIDIA GeForce RTX 5080", 16.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
+            ("AMD Radeon RX 7900 XT", 20.0, "auto", "fsr", "balanced", "default", "off", "fsr", "off", false, "125%", "default", "default", "default", "off"),
+            ("AMD Radeon RX 7900 XT", 20.0, "dukkan-special", "fsr", "performance", "default", "off", "fsr", "2x", false, "90%", "75%", "75%", "30", "off"),
+            ("AMD Radeon RX 7900 XT", 20.0, "quality", "fsr", "quality", "default", "off", "fsr", "off", false, "125%", "default", "default", "default", "off"),
         ];
-        for (gpu, vram, mode, upscaler, u_mode, preset, int8, fg_gen, fg, mfg, draw, reflex) in cases {
+        for (gpu, vram, mode, upscaler, u_mode, preset, int8, fg_gen, fg, mfg, draw, crowd, traffic, fps, reflex) in cases {
             let p = recommend_hardware_profile(gpu, vram, mode);
             assert_eq!(p.upscaler, upscaler, "{gpu}/{mode}");
             assert_eq!(p.upscaler_mode, u_mode, "{gpu}/{mode}");
@@ -1940,6 +1952,9 @@ mod tests {
             assert_eq!(p.frame_generation, fg, "{gpu}/{mode}");
             assert_eq!(p.use_mfg_unlocker, mfg, "{gpu}/{mode}");
             assert_eq!(p.draw_scale, draw, "{gpu}/{mode}");
+            assert_eq!(p.crowd_density, crowd, "{gpu}/{mode}");
+            assert_eq!(p.traffic_density, traffic, "{gpu}/{mode}");
+            assert_eq!(p.frame_rate, fps, "{gpu}/{mode}");
             assert_eq!(p.reflex, reflex, "{gpu}/{mode}");
             assert_eq!(p.texture, "default");
             assert_eq!(p.motion_blur, "off");

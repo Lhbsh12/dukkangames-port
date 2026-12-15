@@ -66,12 +66,22 @@ pub struct Runner {
     active: Arc<Mutex<Active>>,
 }
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+
+fn creation_flags_for(kind: Kind) -> u32 {
+    match kind {
+        Kind::Play => CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+        Kind::Shaders | Kind::Profile => CREATE_NO_WINDOW,
+    }
+}
+
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     command
 }
@@ -315,6 +325,8 @@ const UNMANAGED_DRED: &str = "LARP_D3D12_DRED";
 const UNMANAGED_DUALSENSE: &str = "LARP_DUALSENSE";
 const UNMANAGED_DS_SDL: &str = "LARP_DS_SDL";
 const UNMANAGED_RAW_MOUSE: &str = "LARP_MOUSE_RAW_THREAD";
+const UNMANAGED_SUBMIT_AHEAD: &str = "LARP_SUBMIT_AHEAD";
+const UNMANAGED_IN_WORLD_PIPELINE_WORKERS: &str = "LARP_IN_WORLD_PIPELINE_WORKERS";
 const USER_WARP_ENV: &str = "LARP_WARP";
 
 fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
@@ -376,6 +388,13 @@ fn apply_unmanaged_user_launch_env(child: &mut Command, config: &Config) {
         PlayStationInput::Sdl => {
             child.env(UNMANAGED_DUALSENSE, "auto").env(UNMANAGED_DS_SDL, "1");
         }
+    }
+    // Proven CPU frame-pacing defaults for Play unless explicitly overridden by the user's env.
+    if std::env::var_os(UNMANAGED_SUBMIT_AHEAD).is_none() {
+        child.env(UNMANAGED_SUBMIT_AHEAD, "1");
+    }
+    if std::env::var_os(UNMANAGED_IN_WORLD_PIPELINE_WORKERS).is_none() {
+        child.env(UNMANAGED_IN_WORLD_PIPELINE_WORKERS, "1");
     }
 }
 
@@ -605,6 +624,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         anyhow::bail!(reason);
     }
     let mut child = command(&paths.larp_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(creation_flags_for(kind));
+    }
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -969,7 +993,14 @@ impl Output {
         for line in lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
-        let _ = self.app.emit("process-log", lines);
+        let minimized_play = self.status.kind == Kind::Play
+            && self
+                .app
+                .get_webview_window("main")
+                .is_some_and(|w| w.is_minimized().unwrap_or(false));
+        if !minimized_play {
+            let _ = self.app.emit("process-log", lines);
+        }
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -2060,5 +2091,39 @@ mod tests {
         assert!(!verified.failed);
         assert_eq!(verified.shader_verified, Some(true));
         assert!(crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
+    }
+
+    #[test]
+    fn play_kind_sets_above_normal_priority_flag() {
+        assert_eq!(
+            creation_flags_for(Kind::Play),
+            CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
+        );
+        assert_eq!(creation_flags_for(Kind::Shaders), CREATE_NO_WINDOW);
+        assert_eq!(creation_flags_for(Kind::Profile), CREATE_NO_WINDOW);
+    }
+
+    #[test]
+    fn play_sets_proven_cpu_defaults_without_clobbering_user_overrides() {
+        let mut child = Command::new("DukkanGamesEngine.exe");
+        let cfg = Config::default();
+        apply_unmanaged_user_launch_env(&mut child, &cfg);
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        if std::env::var_os(UNMANAGED_SUBMIT_AHEAD).is_none() {
+            assert_eq!(envs.get(UNMANAGED_SUBMIT_AHEAD).map(String::as_str), Some("1"));
+        } else {
+            assert!(!envs.contains_key(UNMANAGED_SUBMIT_AHEAD));
+        }
+        if std::env::var_os(UNMANAGED_IN_WORLD_PIPELINE_WORKERS).is_none() {
+            assert_eq!(
+                envs.get(UNMANAGED_IN_WORLD_PIPELINE_WORKERS).map(String::as_str),
+                Some("1")
+            );
+        } else {
+            assert!(!envs.contains_key(UNMANAGED_IN_WORLD_PIPELINE_WORKERS));
+        }
     }
 }

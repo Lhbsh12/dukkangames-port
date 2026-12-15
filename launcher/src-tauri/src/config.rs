@@ -138,7 +138,7 @@ impl Default for LaunchOptions {
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
-            auto_minimize: false,
+            auto_minimize: true,
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
@@ -348,10 +348,13 @@ impl Config {
                 if config.auto_tune_mode == "optimized" {
                     config.auto_tune_mode = "auto".into();
                     dirty = true;
+                } else if config.auto_tune_mode == "smooth" {
+                    config.auto_tune_mode = "dukkan-special".into();
+                    dirty = true;
                 }
                 if !matches!(
                     config.auto_tune_mode.as_str(),
-                    "auto" | "smooth" | "quality" | "custom"
+                    "auto" | "dukkan-special" | "quality" | "custom"
                 ) {
                     config.auto_tune_mode = default_tune_mode();
                     dirty = true;
@@ -872,7 +875,7 @@ mod tests {
             assert_eq!(config.launch.ds_input, expected);
         }
         let config = Config::default();
-        assert!(!config.launch.auto_minimize);
+        assert!(config.launch.auto_minimize);
         assert!(config.launch.rain_fix);
         assert_eq!(config.launch.subrender_workers, 0);
         let mut config = Config::default();
@@ -899,6 +902,15 @@ mod tests {
         assert_eq!(loaded.launch.prepare_mode, "full");
         assert_eq!(loaded.launch.console, "series-x");
         assert!(loaded.launch.lazy_pipelines);
+
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            "{\"autoTuneMode\":\"smooth\"}",
+        )
+        .unwrap();
+        let migrated = Config::load(dir.path()).unwrap();
+        assert_eq!(migrated.auto_tune_mode, "dukkan-special");
+        assert!(migrated.launch.auto_minimize);
     }
 
     #[test]

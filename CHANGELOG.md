@@ -2,6 +2,12 @@
 
 ## 0.7.5
 
+### v0.7.5-dukkangames.4
+
+- Added the **"Dukkan Special" (`إعدادات دكان الخاصة`)** anti-stutter preset on Home with a clear EN/AR note recommending it whenever stuttering occurs: applies pure-CPU frame-pacing tuning (`90%` draw distance, `75%` crowd & traffic density, `30 FPS` lock, `DLSS Performance / l-perf` on RTX 20/30, `3×/4×` FG on RTX 40/50, and auto-minimize enabled) with zero `[untested]` graphics downgrades and zero shader cache bloat.
+- Enabled proven CPU & frame-pacing optimizations across **all** preset modes (`Optimized`, `Dukkan Special`, `Quality`, `Custom`): launches `DukkanGamesEngine.exe` at `ABOVE_NORMAL_PRIORITY_CLASS`, enables `LARP_SUBMIT_AHEAD=1` and `LARP_IN_WORLD_PIPELINE_WORKERS=1` by default (respecting user overrides), pauses minimized WebView2 animations/blur/timers/log IPC so the launcher drops from `~1.35` CPU cores to `~0%` during play, and defaults `autoMinimize` to enabled.
+- Preserved customer saves and verified shader caches across updates with zero forced re-compile wait: upgraded `shader_prep.rs` to validate `shader-replace/` by file content SHA-256 and compile-time shader/pipeline ABI instead of file timestamps, while automatically migrating verified `v0.7.5-dukkangames.1/.2/.3` receipts in place.
+
 ### v0.7.5-dukkangames.3
 
 - Fixed **Hardware-accelerated GPU scheduling (HAGS)** failing to enable: replaced destructive `New-Item -Force` on `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` with non-destructive `reg.exe add ... /v HwSchMode /t REG_DWORD /d 2 /f`, added post-apply registry verification for `hags` and `pagefile`, and stopped attributing partial batch failures to UAC cancellation when another admin fix succeeded.
