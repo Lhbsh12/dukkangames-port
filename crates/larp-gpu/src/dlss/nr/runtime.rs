@@ -993,9 +993,20 @@ mod tests {
         }
     }
 
+    fn canonical_temp_dir() -> PathBuf {
+        let temp = std::env::temp_dir();
+        if let Ok(resolved) = std::fs::canonicalize(&temp)
+            && let Some(raw) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+            && Path::new(raw).is_dir()
+        {
+            return PathBuf::from(raw);
+        }
+        temp
+    }
+
     #[test]
     fn missing_or_tampered_compatibility_gives_f10_guidance() {
-        let root = std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
         let compat = root.join("dlss-nr-compat");
         std::fs::create_dir_all(&compat).unwrap();
         assert!(matches!(compatibility(&root), Err(MISSING)));
@@ -1048,7 +1059,7 @@ mod tests {
 
     #[test]
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
-        let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();
