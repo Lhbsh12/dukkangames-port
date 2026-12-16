@@ -157,6 +157,6 @@ export function renderHomeFitPill(fit: ConfigFit): string {
   const tip = fit.reasons.length ? formatFitReason(fit.reasons[0]) : t('vramFit.title')
   return `<button type="button" class="fact-item clickable fit-fact-pill is-${fit.verdict}" data-action="open-vram-fit" title="${esc(tip)}">
     <span class="dot ${dotCls}"></span>
-    <span><bdi dir="ltr">${esc(label)}</bdi></span>
+    <span>${esc(label)}</span>
   </button>`
 }

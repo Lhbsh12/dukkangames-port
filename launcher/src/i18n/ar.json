@@ -1100,6 +1100,6 @@
     "trimmedDone": "تم تخفيف إعدادات الرسومات.",
     "trimToFit": "تقليل الاستهلاك",
     "undo": "تراجع",
-    "homePill": "ذاكرة الفيديو {used}/{budget} GB"
+    "homePill": "ذاكرة الفيديو \u2066{used}/{budget} GB\u2069"
   }
 }
