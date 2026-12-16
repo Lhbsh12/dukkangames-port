@@ -359,9 +359,17 @@ pub fn run(
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

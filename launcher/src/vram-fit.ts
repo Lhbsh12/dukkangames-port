@@ -140,7 +140,6 @@ const COMPACT_SEGMENT_KEYS: Record<string, string> = {
   frame_generation: 'vramFit.segFrameGen',
   upscaler_mode: 'vramFit.segUpscalerMode',
   ray_reconstruction: 'vramFit.segRayRec',
-  neural_rendering: 'vramFit.segNeural',
   frame_warp: 'vramFit.segWarp',
 }
 

@@ -2450,7 +2450,7 @@ mod tests {
         r.advance(1.0);
         assert_eq!(r.shell.view().notice_kind, ToastKind::BundleCapturing);
 
-        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
+        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -2476,7 +2476,7 @@ mod tests {
         r.advance(FAILED_SECONDS + 2.0);
         assert_eq!(r.shell.view().notice, 0.0);
         assert!(!r.shell.is_idle(), "the bundle is still waited on");
-        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
+        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -2608,7 +2608,7 @@ mod tests {
             let mut r = Rig::with_spec(Rig::quiet_boot(), spec);
             r.open_settled();
             let rows = r.shell.rows().as_slice().to_vec();
-            assert_eq!(rows.len(), 10);
+            assert_eq!(rows.len(), 7);
             for &focus in &rows {
                 r.focus(focus);
                 r.advance(1.0);
@@ -2628,6 +2628,11 @@ mod tests {
             .with(SettingId::Upscaler, 1);
         let mut r = Rig::new(boot);
         r.open_settled();
+        r.shell.set_tab(Tab::Upscaling, r.t);
+        r.key(Key::M);
+        r.focus(SettingId::StreamlineFg);
+        r.key(Key::Right);
+        assert!(r.shell.restart_banner_visible());
         assert!(!r.shell.conflicts().is_empty());
         let rows = r.shell.rows().as_slice().to_vec();
         let (first, last) = (rows[0], rows[rows.len() - 1]);
@@ -2637,7 +2642,7 @@ mod tests {
         assert!(row_label(&r, last).is_some_and(|h| shows_whole(&h)));
         assert!(
             row_label(&r, first).is_none_or(|h| !shows_whole(&h)),
-            "ten rows, the blurb and the conflict card overflow at 1080p"
+            "advanced upscaling rows, the blurb, the conflict card and the restart banner overflow at 1080p"
         );
         let (cut, h) = rows
             .iter()

@@ -91,7 +91,7 @@
     "name": "RX 9070 XT Series X ultrawide ignores NVIDIA features",
     "gpu": "AMD Radeon RX 9070 XT", "arch": "rdna4", "gb": 16,
     "launch": {"console": "series-x", "resolution": "3440x1440", "dlssPreset": "M"},
-    "settings": {"frame_generation": "2x", "upscaler_mode": "native", "ray_reconstruction": "on", "neural_rendering": "on", "frame_warp": "on"},
+    "settings": {"frame_generation": "2x", "upscaler_mode": "native", "ray_reconstruction": "on", "frame_warp": "on"},
     "estimate": 6.82, "budget": 14.08, "verdict": "fits",
     "flagged": [], "trim": []
   },

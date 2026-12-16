@@ -120,8 +120,8 @@ fn generation_uses_reported_frames_and_never_invents_an_active_single_frame() {
     assert_eq!(status(Xe { shown: 3, on: true }), (FgHealth::Active, 3, "XeSS"));
     assert_eq!(status(Xe { shown: 0, on: true }), (FgHealth::Paused, 2, "XeSS"));
     assert_eq!(status(Xe { shown: 0, on: false }), off);
-    assert_eq!(status(Skodar { shown: 2, asked: 3 }), (FgHealth::Active, 2, "Skodar"));
-    assert_eq!(status(Skodar { shown: 1, asked: 2 }), (FgHealth::Paused, 3, "Skodar"));
+    assert_eq!(status(Skodar { shown: 2, asked: 3 }), (FgHealth::Active, 2, "MVFG"));
+    assert_eq!(status(Skodar { shown: 1, asked: 2 }), (FgHealth::Paused, 3, "MVFG"));
     assert_eq!(status(Skodar { shown: 1, asked: 0 }), off);
     for g in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
         assert_eq!(status(Host(g, 0)), off);
@@ -549,7 +549,7 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
         assert!(usable());
         let name = match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => "DLSS",
-            DXGI_FORMAT_R16G16B16A16_FLOAT => "Skodar",
+            DXGI_FORMAT_R16G16B16A16_FLOAT => "MVFG",
             _ => "XeSS",
         };
         let mut target = Offscreen::new(&reader, WIDTH, HEIGHT, offscreen).unwrap();

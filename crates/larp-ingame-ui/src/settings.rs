@@ -130,6 +130,10 @@ pub mod value {
     pub const OFF: u8 = 0;
     pub const ON: u8 = 1;
     pub const UPSCALER_DLSS: u8 = 0;
+    pub const UPSCALER_FSR: u8 = 1;
+    pub const UPSCALER_XESS: u8 = 2;
+    pub const UPSCALER_DITTO: u8 = 3;
+    pub const UPSCALER_OFF: u8 = 4;
     pub const FG_OFF: u8 = 0;
     pub const FG_2X: u8 = 1;
     pub const FG_3X: u8 = 2;
@@ -166,7 +170,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Reset,
         control: Control::Choice,
-        options: &["DLSS", "FSR", "XeSS", "Off"],
+        options: &["DLSS", "FSR", "XeSS", "DittoSR", "Off"],
         default: 0,
         blurb: [
             "Draws fewer pixels, then rebuilds a sharp full-size image.",
@@ -327,7 +331,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         id: SettingId::HdrPeak,
         label: "HDR Peak Brightness",
         home: Tab::Display,
-        quick: true,
+        quick: false,
         advanced: false,
         when: When::Now,
         control: Control::Slider,
@@ -357,7 +361,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         id: SettingId::TextureDetail,
         label: "Texture Detail",
         home: Tab::Display,
-        quick: true,
+        quick: false,
         advanced: false,
         when: When::Now,
         control: Control::Choice,
@@ -372,7 +376,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         id: SettingId::MotionBlur,
         label: "Motion Blur",
         home: Tab::Display,
-        quick: true,
+        quick: false,
         advanced: false,
         when: When::Reset,
         control: Control::Toggle,
@@ -594,14 +598,14 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_has_rows_and_quick_holds_ten() {
+    fn every_tab_has_rows_and_quick_holds_seven() {
         for tab in Tab::ALL {
             for advanced in [false, true] {
                 let rows = Rows::for_tab(tab, advanced);
                 assert!(!rows.is_empty() && rows.len() <= 10, "{tab:?} {advanced}");
             }
         }
-        assert_eq!(Rows::for_tab(Tab::Quick, false).len(), 10);
+        assert_eq!(Rows::for_tab(Tab::Quick, false).len(), 7);
     }
 
     #[test]
@@ -620,10 +624,7 @@ mod tests {
                 SettingId::FrameGen,
                 SettingId::Reflex,
                 SettingId::Refresh,
-                SettingId::HdrPeak,
                 SettingId::Sharpening,
-                SettingId::TextureDetail,
-                SettingId::MotionBlur,
                 SettingId::PerfHud,
             ]
         );
@@ -697,7 +698,8 @@ mod tests {
         assert_eq!(s.label(SettingId::FrameGen), "Off");
         assert_eq!(s.label(SettingId::UpscaleQuality), "Performance");
         assert_eq!(s.label(SettingId::MenuStyle), "Quick side panel");
-        assert_eq!(SettingId::Upscaler.spec().options[3], "Off");
+        assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_DITTO as usize], "DittoSR");
+        assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_OFF as usize], "Off");
     }
 
     #[test]

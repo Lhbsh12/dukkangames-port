@@ -25,13 +25,10 @@ use crate::{
     pcsetup, settings,
 };
 
-pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
+pub const RECEIPT_SCHEMA_VERSION: u32 = 2;
 const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
-const SHADER_ABI_SIG: &str = env!("DUKKAN_SHADER_ABI_SIG");
-const LEGACY_V075_SHADER_ABI_SIG: &str = "7158750e93e83e27249aa48e3e2db7c7921ba3e305e5167ec816b6c3ca26cbc7";
-// v0.7.6 preserves 100% of v0.7.5 VSH5 + PSO shader caches (zero full rebuild; AMD/Intel compile 2 sun-tile shaders on boot).
-const COMPATIBLE_SHADER_ABI_SIGS: &[&str] = &[LEGACY_V075_SHADER_ABI_SIG];
-const LEGACY_V075_BUILD_PREFIXES: &[&str] = &["2764303", "a29e3ad", "4cfcbbe", "a5db771"];
+const SHADER_ABI_SIG: &str = concat!("lmb-v061-packfile-v1:", env!("DUKKAN_SHADER_ABI_SIG"));
+const PACKFILE_HEADER_BYTES: u64 = 52;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,13 +142,21 @@ fn collect_shader_replace_entries(
 }
 
 fn shader_replace_signature(config: &Config, root: &Path) -> String {
+    if config.launch.shader_replace_mode == "native" {
+        return String::from("native:LARP_SHADER_REPLACE=0");
+    }
     let Some(dir) = pcsetup::resolve_shader_replace_dir(config, root) else {
-        return String::from("missing");
+        return String::from("native:LARP_SHADER_REPLACE=0");
     };
     let dir_key = normalize_path_key(&dir);
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_shader_replace_entries(&dir, &dir, 0, &mut entries);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if config.launch.shader_replace_mode != "pack"
+        && !entries.iter().any(|(name, _)| name.ends_with(".dxil"))
+    {
+        return String::from("native:LARP_SHADER_REPLACE=0");
+    }
     let mut hasher = Sha256::new();
     hasher.update(dir_key.as_bytes());
     let mut buf = [0u8; 64 * 1024];
@@ -195,8 +200,8 @@ pub fn compute_fingerprint_with_hardware(
 ) -> ShaderPrepFingerprint {
     let exe_key = normalize_path_key(&config.paths.larp_exe);
     let (exe_len, exe_mtime) = file_stamp(&config.paths.larp_exe);
-    let cache_abs = config::absolute(&config.paths.cache_dir)
-        .unwrap_or_else(|_| config.paths.cache_dir.clone());
+    let resolved_cache = config::resolve_v06_cache_dir(&config.paths.cache_dir);
+    let cache_abs = config::absolute(&resolved_cache).unwrap_or(resolved_cache);
     ShaderPrepFingerprint {
         schema_version: RECEIPT_SCHEMA_VERSION,
         gpu: hw.gpu.trim().to_owned(),
@@ -216,11 +221,21 @@ pub fn compute_fingerprint(config: &Config, root: &Path) -> ShaderPrepFingerprin
     compute_fingerprint_with_hardware(config, root, &hw)
 }
 
-/// Checks whether `<cacheDir>/shaders` contains at least one non-empty committed
-/// shader cache entry in the 2-level fanout (`<cache>/shaders/<2-hex>/<62-hex>`),
-/// ignoring temporary `.tmp-*` staging files and zero-byte stubs.
+/// Checks whether `<cache-v06>/shaders` contains either a non-empty LMB v0.6.1
+/// packfile (`shaders.data` + `shaders.index` strictly larger than the 52-byte header)
+/// or committed 2-level fanout entries (`<cache-v06>/shaders/<2-hex>/<62-hex>` when
+/// `LARP_PACKFILE_CACHE=0`), ignoring temporary `.tmp-*` files, lock files, and stubs.
 pub fn shader_cache_has_entries(cache_dir: &Path) -> bool {
-    let shaders_dir = cache_dir.join("shaders");
+    let resolved = config::resolve_v06_cache_dir(cache_dir);
+    let shaders_dir = resolved.join("shaders");
+    let data = shaders_dir.join("shaders.data");
+    let index = shaders_dir.join("shaders.index");
+    let packfile_populated = fs::metadata(&data).is_ok_and(|m| m.is_file() && m.len() > PACKFILE_HEADER_BYTES)
+        && fs::metadata(&index).is_ok_and(|m| m.is_file() && m.len() > PACKFILE_HEADER_BYTES);
+    if packfile_populated {
+        return true;
+    }
+
     let Ok(buckets) = fs::read_dir(&shaders_dir) else {
         return false;
     };
@@ -230,24 +245,22 @@ pub fn shader_cache_has_entries(cache_dir: &Path) -> bool {
         };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if ft.is_file() {
-            if !name_str.starts_with(".tmp-") && entry.metadata().is_ok_and(|m| m.len() > 0) {
-                return true;
-            }
+        if !ft.is_dir()
+            || name_str.len() != 2
+            || !name_str.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             continue;
         }
-        if ft.is_dir() {
-            let Ok(inner) = fs::read_dir(entry.path()) else {
+        let Ok(inner) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in inner.flatten() {
+            let inner_name = file.file_name();
+            if inner_name.to_string_lossy().starts_with(".tmp-") {
                 continue;
-            };
-            for file in inner.flatten() {
-                let inner_name = file.file_name();
-                if inner_name.to_string_lossy().starts_with(".tmp-") {
-                    continue;
-                }
-                if file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-                    return true;
-                }
+            }
+            if file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return true;
             }
         }
     }
@@ -312,36 +325,6 @@ fn paths_ready(config: &Config) -> bool {
         && config::validate_path("shaderReplace", &config.paths.shader_replace).is_ok()
 }
 
-fn split_prefix(sig: &str) -> &str {
-    sig.split_once('|').map_or(sig, |(prefix, _)| prefix)
-}
-
-fn same_path_prefix(a: &str, b: &str) -> bool {
-    let pa = split_prefix(a);
-    !pa.is_empty() && pa == split_prefix(b)
-}
-
-fn is_legacy_v075_compatible(
-    receipt_fp: &ShaderPrepFingerprint,
-    expected: &ShaderPrepFingerprint,
-    config: &Config,
-    root: &Path,
-) -> bool {
-    if !receipt_fp.shader_abi_sig.is_empty() {
-        return false;
-    }
-    let build_ok = LEGACY_V075_BUILD_PREFIXES
-        .iter()
-        .any(|prefix| receipt_fp.build_id.starts_with(prefix))
-        || (receipt_fp.build_id == "dev"
-            && pcsetup::resolve_shader_replace_dir(config, root)
-                .is_some_and(|dir| dir.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil").is_file()));
-    build_ok
-        && same_path_prefix(&receipt_fp.engine_identity, &expected.engine_identity)
-        && expected.shader_replace_sig != "missing"
-        && same_path_prefix(&receipt_fp.shader_replace_sig, &expected.shader_replace_sig)
-}
-
 pub fn check_with_hardware(
     base: &Path,
     config: &Config,
@@ -377,14 +360,6 @@ pub fn check_with_hardware(
     }
 
     let expected = compute_fingerprint_with_hardware(config, root, hw);
-    let legacy_v075_ok = is_legacy_v075_compatible(&receipt.fingerprint, &expected, config, root);
-    let compatible_abi_upgrade_ok = !receipt.fingerprint.shader_abi_sig.is_empty()
-        && (receipt.fingerprint.shader_abi_sig == expected.shader_abi_sig
-            || COMPATIBLE_SHADER_ABI_SIGS.contains(&receipt.fingerprint.shader_abi_sig.as_str()))
-        && (receipt.fingerprint.build_id != expected.build_id
-            || receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig)
-        && same_path_prefix(&receipt.fingerprint.engine_identity, &expected.engine_identity)
-        && receipt.fingerprint.shader_replace_sig == expected.shader_replace_sig;
 
     let reason = if receipt.fingerprint.cache_dir != expected.cache_dir {
         Some("cache_dir_changed")
@@ -394,13 +369,11 @@ pub fn check_with_hardware(
         Some("gpu_changed")
     } else if receipt.fingerprint.driver_id != expected.driver_id {
         Some("driver_changed")
-    } else if !legacy_v075_ok && receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
+    } else if receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
         Some("shader_replace_changed")
-    } else if !legacy_v075_ok
-        && !compatible_abi_upgrade_ok
-        && (receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig
-            || receipt.fingerprint.build_id != expected.build_id
-            || receipt.fingerprint.engine_identity != expected.engine_identity)
+    } else if receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig
+        || receipt.fingerprint.build_id != expected.build_id
+        || receipt.fingerprint.engine_identity != expected.engine_identity
     {
         Some("engine_updated")
     } else if !cache_has_entries {
@@ -416,15 +389,6 @@ pub fn check_with_hardware(
             cache_has_entries,
             completed_at_unix: Some(receipt.completed_at_unix),
         };
-    }
-
-    if legacy_v075_ok || compatible_abi_upgrade_ok {
-        let mut upgraded = receipt.clone();
-        upgraded.fingerprint = expected;
-        if let Ok(mut bytes) = serde_json::to_vec_pretty(&upgraded) {
-            bytes.push(b'\n');
-            let _ = settings::atomic_write(&receipt_path(base), &bytes);
-        }
     }
 
     ShaderPrepStatus {
@@ -459,20 +423,21 @@ mod tests {
             let base = temp.path().join("base");
             let root = temp.path().join("port");
             let game = temp.path().join("game");
-            let cache = temp.path().join("cache");
+            let cache = temp.path().join("cache-v06");
             let data = temp.path().join("data");
             let shaders_replace = root.join("shader-replace");
             fs::create_dir_all(&base).unwrap();
             fs::create_dir_all(&shaders_replace).unwrap();
             fs::create_dir_all(&game).unwrap();
-            fs::create_dir_all(cache.join("shaders").join("ab")).unwrap();
+            fs::create_dir_all(cache.join("shaders")).unwrap();
             fs::create_dir_all(&data).unwrap();
 
             let engine = root.join("DukkanGamesEngine.exe");
             fs::write(&engine, b"engine-v1").unwrap();
             fs::write(game.join(GAME_EXE), b"game-exe").unwrap();
             fs::write(shaders_replace.join("00112233.pixel.dxil"), b"dxil").unwrap();
-            fs::write(cache.join("shaders").join("ab").join("0123456789abcdef"), b"cached").unwrap();
+            fs::write(cache.join("shaders").join("shaders.data"), vec![0xA5; 128]).unwrap();
+            fs::write(cache.join("shaders").join("shaders.index"), vec![0x5A; 104]).unwrap();
 
             let config = Config {
                 paths: Paths {
@@ -499,23 +464,43 @@ mod tests {
     }
 
     #[test]
-    fn shader_cache_has_entries_handles_two_level_fanout_and_tmp_files() {
+    fn shader_cache_has_entries_handles_packfiles_two_level_fanout_and_stubs() {
         let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path();
-        assert!(!shader_cache_has_entries(cache));
+        let cache = temp.path().join("cache-v06");
+        let shaders = cache.join("shaders");
+        fs::create_dir_all(&shaders).unwrap();
+        assert!(!shader_cache_has_entries(&cache));
 
-        let bucket = cache.join("shaders").join("de");
+        // LMB creates 52-byte empty packfile headers, shaders.lock, and marker txt files before
+        // any shader is compiled — none of these should count as a warmed cache.
+        fs::write(shaders.join("shaders.data"), [0u8; 52]).unwrap();
+        fs::write(shaders.join("shaders.index"), [0u8; 52]).unwrap();
+        fs::write(shaders.join("shaders.lock"), b"").unwrap();
+        fs::write(shaders.join("no-live-quads-learned.txt"), b"0\n").unwrap();
+        assert!(!shader_cache_has_entries(&cache), "52-byte header-only packfiles must return false");
+
+        // Writing >52 bytes to both shaders.data and shaders.index counts as populated,
+        // and legacy `<root>/cache` paths resolve idempotently to `cache-v06`.
+        fs::write(shaders.join("shaders.data"), [1u8; 64]).unwrap();
+        fs::write(shaders.join("shaders.index"), [2u8; 104]).unwrap();
+        assert!(shader_cache_has_entries(&cache));
+        assert!(shader_cache_has_entries(&temp.path().join("cache")));
+
+        // Clean packfiles so we also verify the LARP_PACKFILE_CACHE=0 two-hex fanout fallback.
+        fs::remove_file(shaders.join("shaders.data")).unwrap();
+        fs::remove_file(shaders.join("shaders.index")).unwrap();
+        let bucket = shaders.join("de");
         fs::create_dir_all(&bucket).unwrap();
-        assert!(!shader_cache_has_entries(cache), "empty bucket must return false");
+        assert!(!shader_cache_has_entries(&cache), "empty bucket must return false");
 
         fs::write(bucket.join(".tmp-1234-0"), b"partial").unwrap();
-        assert!(!shader_cache_has_entries(cache), ".tmp-* staging file must not count");
+        assert!(!shader_cache_has_entries(&cache), ".tmp-* staging file must not count");
 
         fs::write(bucket.join("deadbeef"), b"").unwrap();
-        assert!(!shader_cache_has_entries(cache), "zero-byte file must not count");
+        assert!(!shader_cache_has_entries(&cache), "zero-byte file must not count");
 
         fs::write(bucket.join("deadbeef01"), b"dxil-blob").unwrap();
-        assert!(shader_cache_has_entries(cache));
+        assert!(shader_cache_has_entries(&cache));
     }
 
     #[test]
@@ -627,57 +612,17 @@ mod tests {
     }
 
     #[test]
-    fn launcher_only_update_preserves_and_migrates_v075_receipt() {
+    fn v07x_schema_v1_receipt_requires_fresh_v080_prepare() {
         let fix = TestFixture::new();
-        assert_ne!(SHADER_ABI_SIG, LEGACY_V075_SHADER_ABI_SIG);
+        assert_eq!(RECEIPT_SCHEMA_VERSION, 2);
+        assert!(SHADER_ABI_SIG.starts_with("lmb-v061-packfile-v1:"));
         let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
-        let legacy = ShaderPrepReceipt {
+        let v076 = ShaderPrepReceipt {
             fingerprint: ShaderPrepFingerprint {
-                build_id: "a5db77112233-20261215120000".into(),
-                engine_identity: format!(
-                    "{}|99999:1700000000",
-                    split_prefix(&expected.engine_identity)
-                ),
-                shader_replace_sig: format!(
-                    "{}|oldmtimehash",
-                    split_prefix(&expected.shader_replace_sig)
-                ),
-                shader_abi_sig: String::new(),
-                ..expected.clone()
-            },
-            completed_at_unix: 1_797_300_000,
-            translated: Some(25_985),
-            total: Some(25_985),
-            pipelines: Some(25_985),
-        };
-        let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
-        fs::write(receipt_path(&fix.base), bytes).unwrap();
-
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(status.verified);
-        assert_eq!(status.reason, "verified");
-        assert_eq!(status.completed_at_unix, Some(1_797_300_000));
-
-        // Receipt should now be upgraded in-place to include v0.7.6 shader_abi_sig & content hash.
-        let migrated = load_receipt(&fix.base).unwrap();
-        assert_eq!(migrated.fingerprint.shader_abi_sig, SHADER_ABI_SIG);
-        assert_eq!(migrated.fingerprint.shader_replace_sig, expected.shader_replace_sig);
-        assert_eq!(migrated.pipelines, Some(25_985));
-    }
-
-    #[test]
-    fn v075_dukkangames4_receipt_auto_upgrades_to_v076_without_reprepare() {
-        let fix = TestFixture::new();
-        let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
-        let v075_4 = ShaderPrepReceipt {
-            fingerprint: ShaderPrepFingerprint {
-                build_id: "7ad29128b712-20261215201426".into(),
-                engine_identity: format!(
-                    "{}|30525440:1797366475",
-                    split_prefix(&expected.engine_identity)
-                ),
-                shader_abi_sig: LEGACY_V075_SHADER_ABI_SIG.into(),
-                ..expected.clone()
+                schema_version: 1,
+                build_id: "71466a300000-20261215201426".into(),
+                shader_abi_sig: "7158750e93e83e27249aa48e3e2db7c7921ba3e305e5167ec816b6c3ca26cbc7".into(),
+                ..expected
             },
             completed_at_unix: 1_797_366_464,
             translated: Some(25_985),
@@ -686,42 +631,13 @@ mod tests {
         };
         fs::write(
             receipt_path(&fix.base),
-            serde_json::to_vec_pretty(&v075_4).unwrap(),
+            serde_json::to_vec_pretty(&v076).unwrap(),
         )
         .unwrap();
 
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(status.verified);
-        assert_eq!(status.reason, "verified");
-
-        let upgraded = load_receipt(&fix.base).unwrap();
-        assert_eq!(upgraded.fingerprint.shader_abi_sig, SHADER_ABI_SIG);
-        assert_eq!(upgraded.fingerprint.engine_identity, expected.engine_identity);
-    }
-
-    #[test]
-    fn older_pre_v075_receipt_still_requires_reprepare() {
-        let fix = TestFixture::new();
-        let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
-        let old_v062 = ShaderPrepReceipt {
-            fingerprint: ShaderPrepFingerprint {
-                build_id: "1a5273500000-20261214000000".into(),
-                shader_abi_sig: String::new(),
-                ..expected
-            },
-            completed_at_unix: 1_797_200_000,
-            translated: Some(20_000),
-            total: Some(20_000),
-            pipelines: Some(20_000),
-        };
-        fs::write(
-            receipt_path(&fix.base),
-            serde_json::to_vec_pretty(&old_v062).unwrap(),
-        )
-        .unwrap();
         let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
         assert!(!status.verified);
-        assert_eq!(status.reason, "engine_updated");
+        assert_eq!(status.reason, "never_prepared");
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
-            Generator::Skodar => "Skodar",
+            Generator::Skodar => "MVFG",
         }
     }
 
@@ -321,7 +321,7 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
-            Generator::Skodar => format!("Skodar {}x (Streamline swap chain)", count + 1),
+            Generator::Skodar => format!("MVFG {}x (Streamline swap chain)", count + 1),
         }
     };
     if asked > most {

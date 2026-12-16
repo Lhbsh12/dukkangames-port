@@ -8,6 +8,7 @@ mod cpu;
 mod diagnostics;
 mod dukkan_config;
 mod hardware;
+mod mods;
 mod pcsetup;
 mod process;
 mod receipt_gate;
@@ -804,6 +805,14 @@ fn main() {
             open_whatsapp_reset,
             backup_saves,
             restore_saves,
+            mods::mods_list,
+            mods::mods_set_all_off,
+            mods::mods_enable,
+            mods::mods_disable,
+            mods::mods_remove,
+            mods::mods_add,
+            mods::mods_set_order,
+            mods::mods_open_folder,
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");

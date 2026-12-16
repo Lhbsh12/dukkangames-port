@@ -497,6 +497,22 @@ fn status(root: &Path, package: &Package) -> Status {
     }
 }
 
+pub const DITTOSR_DLL: &str = "amd_fidelityfx_dx12.dll";
+
+/// Detects a locally placed DittoSR runtime (`LARP_DITTOSR_PATH` or `<root>/dittosr`)
+/// containing `amd_fidelityfx_dx12.dll` without inventing remote download metadata.
+pub fn detect_local_dittosr(root: &Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("LARP_DITTOSR_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && env_dir.join(DITTOSR_DLL).is_file()
+    {
+        return Some(env_dir);
+    }
+    let bundled = root.join("dittosr");
+    bundled.join(DITTOSR_DLL).is_file().then_some(bundled)
+}
+
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
@@ -1028,5 +1044,17 @@ mod tests {
         assert!(stage("modified".as_bytes(), temp.path(), &member).is_err());
         assert_eq!(fs::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn local_dittosr_detector_requires_amd_fidelityfx_dx12_dll() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(detect_local_dittosr(root), None);
+        let dir = root.join("dittosr");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(detect_local_dittosr(root), None);
+        fs::write(dir.join(DITTOSR_DLL), b"dll").unwrap();
+        assert_eq!(detect_local_dittosr(root), Some(dir));
     }
 }

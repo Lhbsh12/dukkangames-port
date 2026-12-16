@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.8.0 - LMB v0.6.1 Engine Upgrade, Mods Tab & Reskin
+
+- Upgraded `DukkanGamesEngine.exe` to LMB **v0.6.1** with native shader translation (`LARP_SHADER_REPLACE=0` default, optional external `.dxil` pack mode), packfile shader cache (`cache-v06\shaders\shaders.{data,index}`), DittoSR / MVFG / Skodar generator support, updated NV Profile (`nv-profile --mb 2048 --exe DukkanGamesEngine.exe`), 24-key settings bridging, and `0x887A0001`/`0x887A0005`/`0xC0000409` diagnostics.
+- Added the dedicated **Mods** tab backed by `larp-modman`: manage `.dll`/`.asi` mods and load order, move removed mods safely to `mods\removed\`, enforce two-tier disable (`mods\all-off.txt` vs `LARP_NO_MODS=1`), and protect Arabic Localization (`arabic_data\`, `gta6_arabic_*`) with read-only badges.
+- Completed the Dukkan Midnight Navy + Electric Blue in-game overlay & `F10` Quick Sheet reskin, retired legacy VODKA sidecars/`neural_rendering`/`upscaler_sharpener`, updated `scripts/build-release.ps1` (`-NativeShadersOnly`, `-ShaderPackDir`, `-IncludeZnver5`), and added atomic `.update-journal.json` rollback protection in the self-updater.
+
 ## 0.7.6 - VODKA v0.7.6 Engine Upgrade & VRAM Fit Guardrails
 
 - Upgraded `DukkanGamesEngine.exe` and runtime subsystems to `skuza-oss/vodka` **v0.7.6**: added automated GPU Perf Alerts advisor (`Auto` with `F11` dismiss / `Always` / `Off`), batched GPU detiling (`VODKA_BATCH_DETILE`), deferred command-list close, NVIDIA DXCache warm-mapping & memory trim, async runtime logging, P-core audio placement (`LARP_AUDIO_CORES=fast`), and Series S Quality default upscaler scaling.

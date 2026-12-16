@@ -295,22 +295,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [0x07, 0x0B, 0x14];
+const BORDER: [u8; 3] = [0x28, 0x38, 0x4F];
+const TITLE_BAND: [u8; 3] = [0x0B, 0x14, 0x28];
+const SELECTED_BAND: [u8; 3] = [0x16, 0x2D, 0x5C];
+const RULE: [u8; 3] = [0x28, 0x38, 0x4F];
+const MARK: [u8; 3] = [0xF3, 0xF6, 0xFC];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [0xF3, 0xF6, 0xFC],
+        Tone::Text => [0xD4, 0xDF, 0xEE],
+        Tone::Dim => [0x7E, 0x93, 0xAE],
+        Tone::Value => [0x83, 0xB6, 0xFF],
+        Tone::Fixed => [0xF3, 0xC1, 0x8A],
+        Tone::Now => [0x7A, 0xDD, 0xBB],
+        Tone::Later => [0xF3, 0xC1, 0x8A],
         Tone::Rgb(colour) => colour,
     }
 }

@@ -103,22 +103,29 @@ import './style.css'
 import './shell.css'
 import './dukkan.css'
 import { getLang, setLang, t, trExact } from './i18n'
+import { isEnvModsOff, mountModsView, type ModsViewController } from './mods'
 
 const TABS: { id: Tab; icon: string }[] = [
   { id: 'Play', icon: icons.home },
   { id: 'Setup', icon: icons.setup },
   { id: 'Settings', icon: icons.settings },
   { id: 'Runtimes', icon: icons.runtimes },
+  { id: 'Mods', icon: icons.mods },
   { id: 'Console', icon: icons.console },
 ]
 
 const TITLE_CASE: Values = {
   default: 'Auto',
+  auto: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
+  dittosr: 'DittoSR',
+  ditto: 'DittoSR',
+  mvfg: 'MVFG',
+  skodar: 'Skodar',
   rcas: 'RCAS',
   cas: 'CAS',
   off: 'Off',
@@ -208,6 +215,8 @@ let arabicStatus: ArabicModStatus | undefined
 let arabicBusy = false
 let arabicProgress: ArabicProgress | undefined
 let arabicRequest = 0
+let modsController: ModsViewController | null = null
+let modsEnvOff = false
 let settingsRequest = 0
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<void> = Promise.resolve()
@@ -407,18 +416,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('settings.upscalerEnabledHint') }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
+  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'rr_mode' || key === 'rr_preset' || key === 'dlssInt8') {
+    if (up === 'off' || up === 'fsr' || up === 'xess' || up === 'dittosr') {
       return { disabled: true, offHint: t('settings.dlssOnlyHint') }
-    }
-  }
-  if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: t('settings.dlssSharpenerHint') }
-    }
-    const sharp = settingValue('upscaler_sharpening')
-    if (sharp === 'off') {
-      return { disabled: true, offHint: t('settings.sharpeningFirstHint') }
     }
   }
   if (key === 'frame_generator') {
@@ -426,7 +426,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('settings.mfgFgFirstHint') }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('settings.mfgDlssOnlyHint') }
+    if (gen !== 'default' && gen !== 'dlss') return { disabled: true, offHint: t('settings.mfgDlssOnlyHint') }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('settings.hdrEnabledHint') }
@@ -668,11 +668,16 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (
     ([
       'hdr',
+      'hdr_tonemap',
       'upscaler',
       'upscaler_mode',
+      'ray_reconstruction',
+      'rr_mode',
+      'rr_preset',
       'frame_generation',
       'frame_generator',
       'texture_detail',
+      'vram_limit',
       'reflex',
       'draw_scale',
       'crowd_density',
@@ -680,7 +685,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
       'frame_rate',
       'motion_blur',
       'upscaler_sharpening',
-      'upscaler_sharpener',
+      'texture_bias',
+      'nvapi_cvv',
     ].includes(key) ||
       Boolean(definitions.get(key)?.advanced)) &&
     config.autoTuneMode !== 'custom'
@@ -694,11 +700,11 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     if (nextValue === 'dlss' && hardwareProfile?.supportsMfgSelector && !config.launch.useMfgUnlocker) {
       config.launch.useMfgUnlocker = true
       configDirty = true
-    } else if ((nextValue === 'fsr' || nextValue === 'xess') && config.launch.useMfgUnlocker) {
+    } else if (nextValue !== 'default' && nextValue !== 'dlss' && config.launch.useMfgUnlocker) {
       config.launch.useMfgUnlocker = false
       configDirty = true
     }
-    if (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu())) {
+    if (nextValue === 'fsr' || nextValue === 'ditto' || (nextValue === 'xess' && !isIntelGpu())) {
       const fg = settingValue('frame_generation')
       if (fg === '3x' || fg === '4x') {
         values.frame_generation = '2x'
@@ -825,6 +831,8 @@ function getTopbarSubtitle(): string {
         ? t('titles.subRuntimesVerified', { verified, total: core.length })
         : t('titles.subRuntimesDefault')
     }
+    case 'Mods':
+      return t('titles.subMods')
     case 'Console':
       return t('titles.subConsole', { count: logLines.length.toLocaleString() })
   }
@@ -2163,10 +2171,10 @@ function renderHomeQuickStrip(): string {
             : ''
         }
         ${
-          config.launch.disableNativeMods && (arMode === 'subtitles' || arMode === 'full')
+          modsEnvOff && (arMode === 'subtitles' || arMode === 'full')
             ? `<div class="arabic-mods-warn" role="alert">
-                <span>${esc(t('play.arabicModsDisabledWarn'))}</span>
-                <button type="button" class="btn sm" data-action="enable-native-mods">${esc(t('play.enableNativeModsBtn'))}</button>
+                <span>${esc(t('mods.envOffTitle'))} ${esc(t('mods.envOffBody'))}</span>
+                <button type="button" class="btn sm" data-action="open-mods-tab">${esc(t('play.openModsBtn'))}</button>
               </div>`
             : `<p class="home-quick-sub" id="home-ar-sub">${esc(arSub)}</p>`
         }
@@ -3073,10 +3081,10 @@ function renderAppearanceSection(): string {
             </div>
           </div>
           ${
-            config.launch.disableNativeMods && (arMode === 'subtitles' || arMode === 'full')
+            modsEnvOff && (arMode === 'subtitles' || arMode === 'full')
               ? `<div class="arabic-mods-warn" role="alert">
-                  <span>${esc(t('play.arabicModsDisabledWarn'))}</span>
-                  <button type="button" class="btn sm" data-action="enable-native-mods">${esc(t('play.enableNativeModsBtn'))}</button>
+                  <span>${esc(t('mods.envOffTitle'))} ${esc(t('mods.envOffBody'))}</span>
+                  <button type="button" class="btn sm" data-action="open-mods-tab">${esc(t('play.openModsBtn'))}</button>
                 </div>`
               : ''
           }
@@ -4034,6 +4042,11 @@ function renderPane(): void {
   canvas.closest<HTMLElement>('.workspace')?.classList.toggle('is-home-ready', isHomeView)
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
 
+  if (tab !== 'Mods' && modsController) {
+    modsController.unmount()
+    modsController = null
+  }
+
   switch (tab) {
     case 'Play':
       pane.innerHTML = renderPlay()
@@ -4048,6 +4061,18 @@ function renderPane(): void {
     case 'Runtimes':
       pane.innerHTML = renderRuntimes()
       drawRuntimeProgress()
+      break
+    case 'Mods':
+      modsController?.unmount()
+      modsController = mountModsView({
+        container: pane,
+        getConfig: () => config,
+        onNotice: (msg, isErr) => setNotice(msg, isErr),
+        onOpenArabicSelector: () => {
+          selectTab('Play')
+          window.setTimeout(() => document.getElementById('home-arabic-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 40)
+        },
+      })
       break
     case 'Console':
       pane.innerHTML = renderConsole()
@@ -4372,6 +4397,7 @@ async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 
     const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
     const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
     const isRtx = is50 || is40 || gpuLower.includes('rtx')
+    const isIntelArc = /intel\s*\(r\)\s*arc|arc\s*[ab]\d|battlemage|alchemist/i.test(gpuLower)
     const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
     const isSmooth = normalizedMode === 'smooth'
     const isQuality = normalizedMode === 'quality'
@@ -4398,14 +4424,9 @@ async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 
       upscalerMode: presetUpscalerMode,
       dlssPreset: isRtx ? rtxPreset : 'default',
       dlssInt8: tier === 'rtx2030' ? rtx2030Int8 : 'off',
-      frameGeneration:
-        tier === 'rtx50'
-          ? (isQuality || (isSmooth && is6Gb) ? '2x' : '3x')
-          : tier === 'rtx40'
-            ? (!isQuality && has12Gb ? '3x' : '2x')
-            : '2x',
-      frameGenerator: is50 || is40 ? 'dlss' : isRtx ? 'xess' : 'fsr',
-      useMfgUnlocker: is50 || is40,
+      frameGeneration: tier === 'rtx50' ? (isQuality || (isSmooth && is6Gb) ? '2x' : '3x') : '2x',
+      frameGenerator: is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr',
+      useMfgUnlocker: false,
       reflex: isRtx ? 'on' : 'off',
       drawScale: isSmooth ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' ? '90%' : '80%') : isQuality ? '125%' : '100%',
       crowdDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
@@ -4418,7 +4439,6 @@ async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 
       vsync: false,
       rainFix: true,
       upscalerSharpening: isQuality ? '0.3' : '0.2',
-      upscalerSharpener: 'default',
       hdr: 'off',
     }
     hardwareProfileCache.set(normalizedMode, profile)
@@ -4474,13 +4494,17 @@ async function applyHardwareTune(
   }
   // Reset any stale non-preset [picture], [hdr], and [fx] overrides cleanly.
   for (const resetKey of [
+    'hdr_tonemap',
     'hdr_peak_brightness',
     'hdr_black_level',
     'hdr_brightness',
     'hdr_paper_white',
     'ray_reconstruction',
-    'neural_rendering',
-    'neural_rendering_scale',
+    'rr_mode',
+    'rr_preset',
+    'vram_limit',
+    'texture_bias',
+    'nvapi_cvv',
     'frame_warp',
     'frame_warp_reach',
     'depth_of_field',
@@ -4499,6 +4523,7 @@ async function applyHardwareTune(
     applyVal(resetKey, 'default')
   }
 
+  config.launch.frameGenerator = 'auto'
   applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
@@ -4512,7 +4537,6 @@ async function applyHardwareTune(
   applyVal('frame_rate', profile.frameRate)
   applyVal('motion_blur', profile.motionBlur)
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
-  applyVal('upscaler_sharpener', profile.upscalerSharpener)
 
   await saveConfig()
   const summary = tuneSummaryLabel()
@@ -4754,6 +4778,7 @@ async function refreshArabicMod(): Promise<void> {
     arabicStatus = next
     config.arabicMode = next.activeMode
     config.arabicFont = next.activeFont
+    modsEnvOff = await isEnvModsOff(config)
     if (tab === 'Play') renderPane()
     else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   } catch {
@@ -4979,7 +5004,24 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
-  if (['console', 'resolution', 'ultrawide', 'dlssPreset', 'dlssInt8', 'useMfgUnlocker', 'rainFix'].includes(key) && config.autoTuneMode !== 'custom') {
+  if (
+    [
+      'console',
+      'resolution',
+      'ultrawide',
+      'dlssPreset',
+      'dlssInt8',
+      'useMfgUnlocker',
+      'rainFix',
+      'shaderReplaceMode',
+      'cpuCoresPolicy',
+      'nvapiCvv',
+      'memoryMode',
+      'frameGenerator',
+      'overlayLegacy',
+    ].includes(key) &&
+    config.autoTuneMode !== 'custom'
+  ) {
     config.autoTuneMode = 'custom'
   }
   if (key === 'console' || key === 'resolution') dropNativeOnSeriesS()
@@ -5789,11 +5831,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       settingsTab = 'graphics'
       selectTab('Settings')
       break
-    case 'enable-native-mods':
-      config.launch.disableNativeMods = false
-      await saveConfig(`${trExact('Disable Native Mods')}: ${t('settings.off')}`)
-      if (tab === 'Play') renderPane()
-      else if (tab === 'Settings') drawSettingsTabContent()
+    case 'open-mods-tab':
+      if (config.simpleMode) {
+        config.simpleMode = false
+        void saveConfig()
+        mountShell()
+      }
+      selectTab('Mods')
       break
   }
 }

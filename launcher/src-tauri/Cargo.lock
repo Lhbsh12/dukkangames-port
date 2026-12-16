@@ -751,9 +751,10 @@ dependencies = [
 
 [[package]]
 name = "dukkangames-port"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "anyhow",
+ "larp-modman",
  "reqwest 0.12.28",
  "ring",
  "same-file",
@@ -1841,6 +1842,10 @@ dependencies = [
  "bitflags",
  "serde",
 ]
+
+[[package]]
+name = "larp-modman"
+version = "0.1.0"
 
 [[package]]
 name = "libappindicator"

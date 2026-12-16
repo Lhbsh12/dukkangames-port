@@ -301,6 +301,7 @@ impl Pending {
         static INITIAL: std::sync::Once = std::sync::Once::new();
         INITIAL.call_once(refresh_drawn_commit_guard);
         !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && !DRAWN_PHYS_LOW.load(Ordering::Relaxed)
             && ((keep_lasting_pipelines_enabled() && self.blocks_draw())
                 || (keep_drawn_pipelines_enabled() && drawn_before(&self.key)))
     }
@@ -401,6 +402,9 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// disabling retention permanently for the rest of the session).
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
+const DEFAULT_KEEP_MIN_FREE_MB: u64 = 4096;
+const MIN_KEEP_MIN_FREE_MB: u64 = 2048;
+const KEEP_MIN_FREE_HYSTERESIS_MB: u64 = 512;
 /// Quad-mask variants are only a few hundred PSOs; only pause their retention
 /// if Windows commit headroom falls critically below 2 GiB (resuming at 3 GiB).
 const QUAD_LOW_COMMIT_HEADROOM_BYTES: u64 = 2 << 30;
@@ -409,6 +413,7 @@ const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_PHYS_LOW: AtomicBool = AtomicBool::new(false);
 static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 
 fn keep_lasting_pipelines_enabled() -> bool {
@@ -461,9 +466,52 @@ fn next_commit_low(currently_low: bool, headroom_bytes: u64, pause_below: u64, r
     }
 }
 
+fn parse_keep_min_free_mb(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEP_MIN_FREE_MB)
+        .max(MIN_KEEP_MIN_FREE_MB)
+}
+
+fn keep_min_free_mb() -> u64 {
+    static FLOOR_MB: OnceLock<u64> = OnceLock::new();
+    *FLOOR_MB.get_or_init(|| {
+        parse_keep_min_free_mb(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref())
+    })
+}
+
 fn refresh_drawn_commit_guard() {
     if let Some(commit) = SystemCommit::sample() {
         apply_drawn_commit_guard(&commit);
+    }
+    apply_drawn_phys_guard(avail_phys_bytes(), keep_min_free_mb());
+}
+
+fn apply_drawn_phys_guard(avail_bytes: Option<u64>, min_free_mb: u64) {
+    let Some(avail) = avail_bytes else { return };
+    let floor_bytes = min_free_mb << 20;
+    let resume_bytes = (min_free_mb + KEEP_MIN_FREE_HYSTERESIS_MB) << 20;
+    let prev = DRAWN_PHYS_LOW.load(Ordering::Relaxed);
+    let next = next_commit_low(prev, avail, floor_bytes, resume_bytes);
+    if next != prev
+        && DRAWN_PHYS_LOW
+            .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if next {
+            tracing::warn!(
+                avail_mib = avail >> 20,
+                floor_mib = min_free_mb,
+                resume_mib = min_free_mb + KEEP_MIN_FREE_HYSTERESIS_MB,
+                "pipelines: free physical RAM fell below LARP_KEEP_MIN_FREE_MB; pausing drawn and blocking pipeline retention"
+            );
+        } else {
+            tracing::info!(
+                avail_mib = avail >> 20,
+                resume_mib = min_free_mb + KEEP_MIN_FREE_HYSTERESIS_MB,
+                "pipelines: free physical RAM recovered; resuming drawn and blocking pipeline retention"
+            );
+        }
     }
 }
 
@@ -4746,8 +4794,13 @@ mod tests {
                     .env_remove("LARP_CULL_FIRST");
                 if mode == "off" {
                     cmd.env("LARP_KEEP_LASTING_PIPELINES", "0");
-                } else if mode == "no-shadow-or-cull" {
-                    cmd.env("LARP_SHADOW_WAIT", "0").env("LARP_CULL_FIRST", "0");
+                } else {
+                    if total_ram_mib().is_none_or(|ram| ram <= 32_768) {
+                        cmd.env("LARP_KEEP_LASTING_PIPELINES", "1");
+                    }
+                    if mode == "no-shadow-or-cull" {
+                        cmd.env("LARP_SHADOW_WAIT", "0").env("LARP_CULL_FIRST", "0");
+                    }
                 }
                 let out = cmd.output().unwrap();
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -4766,8 +4819,9 @@ mod tests {
         let cull = marked("cull", false, true);
         let plain = marked("plain", false, false);
         assert!(!essential(&shadow, &std::collections::HashSet::new()));
-        // Initialize the production guard before feeding known samples.
+        // Initialize the production guard before feeding known samples, then pin physical free-RAM guard off.
         assert!(!plain.keep_for_draws());
+        DRAWN_PHYS_LOW.store(false, Ordering::Relaxed);
         for (gib, low) in [(7, false), (3, true), (5, true), (6, false)] {
             apply_drawn_commit_guard(&SystemCommit { used: 0, limit: gib << 30 });
             for (p, expected) in [
@@ -4782,6 +4836,26 @@ mod tests {
                 assert_eq!(p.release_if_unasked(keep), !keep);
             }
         }
+    }
+
+    #[test]
+    fn keep_min_free_mb_enforces_2048_floor_and_512_mib_hysteresis() {
+        assert_eq!(parse_keep_min_free_mb(None), 4096);
+        assert_eq!(parse_keep_min_free_mb(Some("")), 4096);
+        assert_eq!(parse_keep_min_free_mb(Some("512")), 2048);
+        assert_eq!(parse_keep_min_free_mb(Some("0")), 2048);
+        assert_eq!(parse_keep_min_free_mb(Some("3072")), 3072);
+        assert_eq!(parse_keep_min_free_mb(Some("6144")), 6144);
+        assert!(keep_lasting_pipelines(None, || Some(65_536)));
+        assert!(!keep_lasting_pipelines(None, || Some(32_768)));
+
+        DRAWN_PHYS_LOW.store(false, Ordering::Relaxed);
+        apply_drawn_phys_guard(Some(4095 << 20), 4096);
+        assert!(DRAWN_PHYS_LOW.load(Ordering::Relaxed));
+        apply_drawn_phys_guard(Some(4607 << 20), 4096);
+        assert!(DRAWN_PHYS_LOW.load(Ordering::Relaxed));
+        apply_drawn_phys_guard(Some(4608 << 20), 4096);
+        assert!(!DRAWN_PHYS_LOW.load(Ordering::Relaxed));
     }
 
     #[test]

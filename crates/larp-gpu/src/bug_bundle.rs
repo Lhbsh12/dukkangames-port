@@ -1,6 +1,6 @@
 //! The bug bundle (Ctrl+F12, or the Quick panel's button; never in a bench run): the next frame as shown,
 //! the logs' tails, the configs, the newest save and the spawn spot's files, scrubbed of the player's names
-//! and zipped to `bug-reports/bug-repro-<UTC date>-<time>.zip` on a thread of its own.
+//! and zipped to `bug-reports/dukkan-bug-<UTC date>-<time>.zip` on a thread of its own.
 //!
 //! The present only reads the frame back and hands the buffer over; the picture is mapped, tone mapped
 //! and encoded here. A frame that never comes (60 presents, or [`WATCHDOG`] of wall time) leaves a
@@ -1309,10 +1309,10 @@ fn dos_time(secs: u64) -> (u16, u16) {
     (((h << 11) | (mi << 5) | (s / 2)) as u16, (year << 9) | ((mo << 5) | d) as u16)
 }
 
-/// `bug-repro-YYYYMMDD-HHMMSS` for `secs` (UTC).
+/// `dukkan-bug-YYYYMMDD-HHMMSS` for `secs` (UTC).
 fn base_name(secs: u64) -> String {
     let (y, mo, d, h, mi, s) = utc(secs);
-    format!("bug-repro-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+    format!("dukkan-bug-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
 /// Writes `bytes` as a new bundle in `dir`, a plain folder outside the source tree: to a `.tmp` beside
@@ -1527,7 +1527,7 @@ mod tests {
         assert_eq!(utc(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(utc(1_765_826_700), (2025, 12, 15, 19, 25, 0));
         assert_eq!(utc(951_825_599), (2000, 2, 29, 11, 59, 59));
-        assert_eq!(base_name(1_765_826_700), "bug-repro-20251215-192500");
+        assert_eq!(base_name(1_765_826_700), "dukkan-bug-20251215-192500");
         let (time, date) = dos_time(1_765_826_700);
         assert_eq!((time >> 11, (time >> 5) & 63, (time & 31) * 2), (19, 25, 0));
         assert_eq!((date >> 9, (date >> 5) & 15, date & 31), (45, 12, 15));
@@ -1537,7 +1537,7 @@ mod tests {
         let b = write_atomic(&dir, 1_765_826_700, b"two", &on_disk).unwrap();
         let c = write_atomic(&dir, 1_765_826_700, b"three", &on_disk).unwrap();
         let names: Vec<String> = [&a, &b, &c].iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["bug-repro-20251215-192500.zip", "bug-repro-20251215-192500-2.zip", "bug-repro-20251215-192500-3.zip"]);
+        assert_eq!(names, ["dukkan-bug-20251215-192500.zip", "dukkan-bug-20251215-192500-2.zip", "dukkan-bug-20251215-192500-3.zip"]);
         assert_eq!(std::fs::read(&a).unwrap(), b"one");
         assert_eq!(std::fs::read(&c).unwrap(), b"three");
         let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

@@ -99,7 +99,6 @@ pub struct LaunchOptions {
     pub auto_minimize: bool,
     pub game_language: String,
     pub ultrawide: bool,
-    pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
@@ -116,6 +115,13 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub shader_replace_mode: String,
+    pub cpu_cores_policy: String,
+    pub nvapi_cvv: bool,
+    pub memory_mode: String,
+    pub frame_generator: String,
+    pub dualsense_speaker: bool,
+    pub overlay_legacy: bool,
 }
 
 impl Default for LaunchOptions {
@@ -141,7 +147,6 @@ impl Default for LaunchOptions {
             auto_minimize: true,
             game_language: "auto".into(),
             ultrawide: false,
-            disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,
@@ -154,8 +159,15 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            shader_replace_mode: "auto".into(),
+            cpu_cores_policy: "fast".into(),
+            nvapi_cvv: false,
+            memory_mode: "auto".into(),
+            frame_generator: "auto".into(),
+            dualsense_speaker: false,
+            overlay_legacy: false,
         }
     }
 }
@@ -296,7 +308,9 @@ impl Config {
                 larp_exe,
                 data_dir,
                 bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                cache_dir: from_env("LARP_CACHE_DIR")
+                    .map(|p| resolve_v06_cache_dir(&p))
+                    .unwrap_or_else(|| base.join("cache-v06")),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
                 mods_dir: from_env("LARP_MODS_DIR").unwrap_or_default(),
             },
@@ -328,6 +342,11 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let resolved_cache = resolve_v06_cache_dir(&config.paths.cache_dir);
+                if resolved_cache != config.paths.cache_dir {
+                    config.paths.cache_dir = resolved_cache;
+                    dirty = true;
+                }
                 let workers = config.launch.subrender_workers;
                 if workers != 0 && !(5..=8).contains(&workers) {
                     config.launch.subrender_workers = workers.clamp(5, 8);
@@ -457,6 +476,31 @@ impl Config {
             "Choose a supported shader preparation mode"
         );
         ensure!(
+            matches!(
+                options.shader_replace_mode.as_str(),
+                "auto" | "native" | "pack"
+            ),
+            "Choose a supported shader replacement mode"
+        );
+        ensure!(
+            matches!(
+                options.cpu_cores_policy.as_str(),
+                "fast" | "tiers" | "title" | "spread" | "free"
+            ),
+            "Choose a supported CPU thread placement policy"
+        );
+        ensure!(
+            matches!(options.memory_mode.as_str(), "auto" | "low_ram"),
+            "Choose a supported pipeline memory mode"
+        );
+        ensure!(
+            matches!(
+                options.frame_generator.as_str(),
+                "auto" | "dlss" | "fsr" | "mvfg" | "ditto" | "xess" | "skodar"
+            ),
+            "Choose a supported frame generator"
+        );
+        ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto to match your CPU or select 5 to 8 rendering threads."
         );
@@ -491,6 +535,31 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Resolves the v0.6.1+ shader & pipeline cache folder idempotently:
+/// - empty stays empty
+/// - `<dir>\cache` maps to `<dir>\cache-v06`
+/// - `<dir>\cache-v06` stays `<dir>\cache-v06` verbatim (zero double-nesting)
+/// - any other non-empty path `<dir>` maps to `<dir>\cache-v06`
+pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if let Some(name) = raw.file_name().and_then(|n| n.to_str()) {
+        if name.eq_ignore_ascii_case("cache-v06") {
+            return raw.to_path_buf();
+        }
+        if name.eq_ignore_ascii_case("cache") {
+            if let Some(parent) = raw.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                return parent.join("cache-v06");
+            }
+            return PathBuf::from("cache-v06");
+        }
+    }
+    raw.join("cache-v06")
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -721,6 +790,31 @@ fn sanitize_launch_options(options: &mut LaunchOptions) -> bool {
         options.prepare_mode = defaults.prepare_mode;
         changed = true;
     }
+    if !matches!(
+        options.shader_replace_mode.as_str(),
+        "auto" | "native" | "pack"
+    ) {
+        options.shader_replace_mode = defaults.shader_replace_mode;
+        changed = true;
+    }
+    if !matches!(
+        options.cpu_cores_policy.as_str(),
+        "fast" | "tiers" | "title" | "spread" | "free"
+    ) {
+        options.cpu_cores_policy = defaults.cpu_cores_policy;
+        changed = true;
+    }
+    if !matches!(options.memory_mode.as_str(), "auto" | "low_ram") {
+        options.memory_mode = defaults.memory_mode;
+        changed = true;
+    }
+    if !matches!(
+        options.frame_generator.as_str(),
+        "auto" | "dlss" | "fsr" | "mvfg" | "ditto" | "xess" | "skodar"
+    ) {
+        options.frame_generator = defaults.frame_generator;
+        changed = true;
+    }
     if options
         .dstorage_cache_gb
         .is_some_and(|amount| amount > (u64::MAX >> 30))
@@ -926,5 +1020,48 @@ mod tests {
         // When no saves exist in game_dir/data but saves exist in base/data, keep base/data
         let cfg = Config::initial(dir.path());
         assert_eq!(cfg.paths.data_dir, dir.path().join("data"));
+    }
+
+    #[test]
+    fn resolve_v06_cache_dir_maps_legacy_custom_and_preserves_idempotency() {
+        assert_eq!(resolve_v06_cache_dir(Path::new("")), PathBuf::new());
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new("cache")),
+            PathBuf::from("cache-v06")
+        );
+        let legacy = Path::new(r"C:\DukkanGames\cache");
+        let resolved_legacy = resolve_v06_cache_dir(legacy);
+        assert_eq!(resolved_legacy, PathBuf::from(r"C:\DukkanGames\cache-v06"));
+        assert_eq!(resolve_v06_cache_dir(&resolved_legacy), resolved_legacy);
+
+        let already = Path::new(r"C:\DukkanGames\cache-v06");
+        assert_eq!(resolve_v06_cache_dir(already), already.to_path_buf());
+
+        let custom = Path::new(r"D:\MyCache");
+        let resolved_custom = resolve_v06_cache_dir(custom);
+        assert_eq!(resolved_custom, PathBuf::from(r"D:\MyCache\cache-v06"));
+        assert_eq!(resolve_v06_cache_dir(&resolved_custom), resolved_custom);
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_dir = dir.path().join("cache");
+        let raw_json = serde_json::json!({
+            "paths": { "cacheDir": legacy_dir },
+            "launch": { "disableNativeMods": true }
+        });
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            serde_json::to_vec(&raw_json).unwrap(),
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.paths.cache_dir, dir.path().join("cache-v06"));
+        assert_eq!(loaded.launch.shader_replace_mode, "auto");
+        assert_eq!(loaded.launch.cpu_cores_policy, "fast");
+        assert!(!loaded.launch.nvapi_cvv);
+        assert_eq!(loaded.launch.memory_mode, "auto");
+        assert_eq!(loaded.launch.frame_generator, "auto");
+        assert!(!loaded.launch.dualsense_speaker);
+        assert!(!loaded.launch.overlay_legacy);
+        assert!(!loaded.launch.use_mfg_unlocker);
     }
 }

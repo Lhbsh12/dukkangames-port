@@ -18423,12 +18423,14 @@ fn driving_snapshot() -> String {
     let [gap_33ms, pre_20ms, max_gap_us, max_pre_us, flight_dumps] = larp_core::flight::driving_counts();
     let [slfg_on, slfg_off, slfg_tag_drops, slfg_grace_held, slfg_set_max_us] = crate::slfg::driving_counts();
     let [sk_on, sk_off, sk_tag_drops, sk_grace_held, sk_set_max_us] = crate::skodar::driving_counts();
+    let [present_incomplete, present_unmet_waits, pq_unmet_behind, pq_unmet_before_copy, pq_skipped_copies, pq_signal_failures] =
+        incomplete_frame_counts();
     let sl_on = slfg_on + sk_on;
     let sl_off = slfg_off + sk_off;
     let sl_tag_drops = slfg_tag_drops + sk_tag_drops;
     let sl_grace_held = slfg_grace_held + sk_grace_held;
     let sl_set_max_us = slfg_set_max_us.max(sk_set_max_us);
-    let fields: [(&str, String); 48] = [
+    let fields: [(&str, String); 54] = [
         ("heap_buffers_placed", placed.to_string()),
         ("heap_buffers_given_back", given_back.to_string()),
         ("heap_pieces_lost", lost.to_string()),
@@ -18477,6 +18479,12 @@ fn driving_snapshot() -> String {
         ("sl_tag_drops", sl_tag_drops.to_string()),
         ("sl_grace_held", sl_grace_held.to_string()),
         ("sl_set_options_max_us", sl_set_max_us.to_string()),
+        ("present_incomplete", present_incomplete.to_string()),
+        ("present_unmet_waits", present_unmet_waits.to_string()),
+        ("pq_unmet_behind_waits", pq_unmet_behind.to_string()),
+        ("pq_unmet_before_copy_waits", pq_unmet_before_copy.to_string()),
+        ("pq_skipped_copies", pq_skipped_copies.to_string()),
+        ("pq_signal_failures", pq_signal_failures.to_string()),
     ];
     telemetry_json(&fields)
 }
@@ -18900,6 +18908,9 @@ impl Meter {
         static PREV_PSO_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static PREV_RT_COMPACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let frame_draws = total_drawn.saturating_sub(PREV_DRAWN.swap(total_drawn, Ordering::Relaxed));
+        if frame_times_enabled() {
+            record_frame_time(crate::frame::current(), interval_us, frame_draws);
+        }
         if frame_draws >= 500 && !WORLD_ENTERED.load(Ordering::Relaxed) {
             WORLD_ENTERED.store(true, Ordering::Release);
         }
@@ -20735,6 +20746,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
+                PRESENT_UNMET_WAITS.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             crate::slfg::resizing();
@@ -20802,6 +20814,7 @@ impl Host {
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             // On a dedicated-queue swap chain, GRAPHICS must NEVER write the DXGI
@@ -20809,10 +20822,13 @@ impl Host {
             // live staging surface before recording any work.
             let staged = if let Some(own) = p.present_queue.as_deref() {
                 if !self.with_queue(crate::queues::GRAPHICS, |g| own.before_copy(g)) {
+                    PRESENT_UNMET_WAITS.fetch_add(1, Ordering::Relaxed);
+                    INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     crate::pacing::unpaced!(warn, "presents: skipping plain present (PresentQueue before_copy wait failed or quarantined)");
                     return None;
                 }
                 let Some(staging) = own.staging(&self.device, &buffer) else {
+                    INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     crate::pacing::unpaced!(warn, "presents: skipping plain present (staging texture allocation failed on PresentQueue swap chain)");
                     return None;
                 };
@@ -20986,6 +21002,7 @@ impl Host {
                         presented(hr);
                         turn.presented();
                     } else {
+                        INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                         crate::pacing::unpaced!(warn, "presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                         return held;
                     }
@@ -21339,6 +21356,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     if result.0 == 0 {
         return;
     }
+    INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
@@ -23557,6 +23575,18 @@ impl MeterReport {
         if let Some(report) = ON_EVERY_REPORT.get() {
             report();
         }
+        let [present_inc, present_unmet, pq_behind, pq_before, pq_skip, pq_sig] = incomplete_frame_counts();
+        if present_inc + present_unmet + pq_behind + pq_before + pq_skip + pq_sig > 0 {
+            tracing::debug!(
+                present_incomplete = present_inc,
+                present_unmet_waits = present_unmet,
+                pq_unmet_behind_waits = pq_behind,
+                pq_unmet_before_copy_waits = pq_before,
+                pq_skipped_copies = pq_skip,
+                pq_signal_failures = pq_sig,
+                "incomplete-frame counters"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::log(line_frames);
@@ -23619,6 +23649,136 @@ mod async_meter_tests {
         assert!(!summary_ran.load(Ordering::SeqCst), "wedged reporter must skip summary");
         assert!(r.aborted.load(Ordering::SeqCst));
         let _ = tx.send(());
+    }
+}
+
+static INCOMPLETE_PRESENTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_UNMET_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative incomplete-frame counters across `host` and `present_queue`:
+/// `[present_incomplete, present_unmet_waits, pq_unmet_behind_waits, pq_unmet_before_copy_waits, pq_skipped_copies, pq_signal_failures]`.
+pub(crate) fn incomplete_frame_counts() -> [u64; 6] {
+    let pq = crate::present_queue::incomplete_counts();
+    [
+        INCOMPLETE_PRESENTS_SKIPPED.load(Ordering::Relaxed),
+        PRESENT_UNMET_WAITS.load(Ordering::Relaxed),
+        pq[0],
+        pq[1],
+        pq[2],
+        pq[3],
+    ]
+}
+
+fn parse_frame_times_path(value: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let value = value?;
+    let trimmed = value.to_string_lossy();
+    let trimmed = trimmed.trim();
+    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+}
+
+fn frame_times_line(frame: u64, interval_us: u32, draws: u64) -> String {
+    format!("{frame},{interval_us},{:.3},{draws}\n", f64::from(interval_us) / 1000.0)
+}
+
+struct FrameTimesWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+    rows: u64,
+}
+
+impl FrameTimesWriter {
+    fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::Write;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer.write_all(b"frame,interval_us,interval_ms,draws\n")?;
+        writer.flush()?;
+        Ok(Self { writer, rows: 0 })
+    }
+
+    fn write_row(&mut self, frame: u64, interval_us: u32, draws: u64) -> std::io::Result<()> {
+        use std::io::Write;
+        self.writer.write_all(frame_times_line(frame, interval_us, draws).as_bytes())?;
+        self.rows += 1;
+        if self.rows.is_multiple_of(64) {
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn frame_times_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_frame_times_path(std::env::var_os("LARP_FRAME_TIMES").as_deref()).is_some()
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn record_frame_time(frame: u64, interval_us: u32, draws: u64) {
+    static WRITER: OnceLock<Option<Mutex<FrameTimesWriter>>> = OnceLock::new();
+    let Some(lock) = WRITER.get_or_init(|| {
+        let path = parse_frame_times_path(std::env::var_os("LARP_FRAME_TIMES").as_deref())?;
+        match FrameTimesWriter::open(&path) {
+            Ok(w) => Some(Mutex::new(w)),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "LARP_FRAME_TIMES: could not open output file");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = guard.write_row(frame, interval_us, draws);
+}
+
+#[cfg(test)]
+mod frame_times_and_incomplete_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::io::Write;
+
+    #[test]
+    fn frame_times_writer_outputs_csv_header_and_rows() {
+        assert_eq!(parse_frame_times_path(None), None);
+        assert_eq!(parse_frame_times_path(Some(OsStr::new("  "))), None);
+        assert_eq!(
+            parse_frame_times_path(Some(OsStr::new("  frame-times.csv "))),
+            Some(std::path::PathBuf::from("frame-times.csv"))
+        );
+
+        let path = std::env::temp_dir().join(format!("larp-frame-times-{}.csv", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut w = FrameTimesWriter::open(&path).unwrap();
+            w.write_row(1, 0, 42).unwrap();
+            w.write_row(2, 16_667, 1200).unwrap();
+            w.writer.flush().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            text,
+            "frame,interval_us,interval_ms,draws\n1,0,0.000,42\n2,16667,16.667,1200\n"
+        );
+    }
+
+    #[test]
+    fn incomplete_frame_counters_track_failed_presents_and_appear_in_telemetry() {
+        let before = incomplete_frame_counts();
+        presented(windows::Win32::Foundation::E_FAIL.into());
+        let after = incomplete_frame_counts();
+        assert_eq!(after[0], before[0] + 1);
+        let snap = driving_snapshot();
+        assert!(snap.contains("\"present_incomplete\":"));
+        assert!(snap.contains("\"present_unmet_waits\":"));
+        assert!(snap.contains("\"pq_unmet_before_copy_waits\":"));
     }
 }
 

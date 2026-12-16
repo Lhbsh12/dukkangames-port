@@ -812,6 +812,7 @@ impl Ingame {
             crate::dlss::DLSS => "DLSS",
             crate::dlss::DLSS_RR => "DLSS RR",
             crate::dlss::FSR => "FSR",
+            crate::dlss::DITTO => "DittoSR",
             crate::dlss::XESS => "XeSS",
             _ => "",
         };

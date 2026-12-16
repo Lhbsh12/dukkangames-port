@@ -171,7 +171,13 @@ const _: () = assert!(
     LAYOUT_DIRECT_GENERIC_READ == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
 );
 const _: () = assert!(
+    LAYOUT_DIRECT_UNORDERED_ACCESS == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
+);
+const _: () = assert!(
     LAYOUT_DIRECT_SHADER_RESOURCE == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+);
+const _: () = assert!(
+    LAYOUT_DIRECT_COPY_SOURCE == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32
 );
 const _: () = assert!(
     LAYOUT_COMPUTE_GENERIC_READ == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32
@@ -6278,6 +6284,32 @@ mod tests {
         copied_batch(&textures, &[0], &mut scratch);
         assert_eq!(scratch.widened_sync, [(1, SYNC_ALL)]);
         assert_eq!(scratch.from_copy[0].sync[1], SYNC_ALL);
+    }
+
+    #[test]
+    fn async_compute_and_direct_queue_layouts_match_agility_sdk() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(LAYOUT_DIRECT_GENERIC_READ, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32);
+        assert_eq!(LAYOUT_DIRECT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32);
+        assert_eq!(LAYOUT_DIRECT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32);
+        assert_eq!(LAYOUT_DIRECT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32);
+        assert_eq!(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32, 18);
+        assert_eq!(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32, 23);
+
+        assert_eq!(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32, 24);
+        assert_eq!(LAYOUT_COMPUTE_GENERIC_READ, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32);
+        assert_eq!(LAYOUT_COMPUTE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32);
+        assert_eq!(LAYOUT_COMPUTE_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32);
+        assert_eq!(LAYOUT_COMPUTE_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32);
+        assert_eq!(LAYOUT_COMPUTE_COPY_DEST, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32);
+
+        for layout in [24, LAYOUT_COMPUTE_GENERIC_READ, LAYOUT_COMPUTE_SHADER_RESOURCE] {
+            assert!(holds(layout, ACCESS_SHADER_RESOURCE), "compute SRV {layout}");
+            assert_eq!(s3_prior_layout_sync_access(layout), None, "compute layout {layout}");
+        }
+        assert!(holds(LAYOUT_COMPUTE_COPY_SOURCE, ACCESS_COPY_SOURCE));
+        assert!(holds(LAYOUT_COMPUTE_COPY_DEST, ACCESS_COPY_DEST));
+        assert!(!holds(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE));
     }
 }
 

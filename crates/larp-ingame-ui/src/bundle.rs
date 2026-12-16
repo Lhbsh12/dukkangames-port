@@ -170,10 +170,10 @@ mod tests {
 
     #[test]
     fn a_notice_keeps_the_file_name_and_never_a_folder() {
-        let n = BundleNotice::saved("C:\\Games\\larp\\bug-reports\\bug-repro-20261215-192500.zip");
+        let n = BundleNotice::saved("C:\\Games\\DukkanGamesPort\\bug-reports\\dukkan-bug-20261215-192500.zip");
         assert!(n.is_saved());
-        assert_eq!(n.name(), "bug-repro-20261215-192500.zip");
-        assert_eq!(BundleNotice::saved("bug-reports/bug-repro-20261215-192500-2.zip").name(), "bug-repro-20261215-192500-2.zip");
+        assert_eq!(n.name(), "dukkan-bug-20261215-192500.zip");
+        assert_eq!(BundleNotice::saved("bug-reports/dukkan-bug-20261215-192500-2.zip").name(), "dukkan-bug-20261215-192500-2.zip");
         assert!(!BundleNotice::failed().is_saved());
         assert_eq!(BundleNotice::failed().name(), "");
         assert_eq!(BundleNotice::saved(&"é".repeat(40)).name().len(), 48);

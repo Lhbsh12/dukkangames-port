@@ -69,6 +69,18 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Horizontal first-person field of view in degrees at 16:9 (`70..=120`, `apps/larp::first_person_fov`).
+    FirstPersonFov,
+    /// One of the title's screen effects left out (`ScreenEffect`).
+    ScreenEffect(ScreenEffect),
+    /// Live scalar multiplier for un-overridden `lod_scale` / `grass_lod` / inverse `small_cull_threshold`.
+    DrawScale,
+    /// Live pedestrian crowd density multiplier (`larp_hle::population`).
+    CrowdDensity,
+    /// Live road/parked vehicle traffic density multiplier (`larp_hle::population`).
+    TrafficDensity,
+    /// Live override of the launcher free-roam rain fix (`apps/larp::rain`). Default follows `LARP_RAIN_FIX`.
+    RainFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -76,6 +88,19 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+}
+
+/// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    /// The darker vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`).
+    AimVignette,
+    /// The screen gradient behind the dark screen edges, in the composite and the
+    /// local-exposure grid (`larp_gpu::shader_cache`).
+    DarkEdges,
+    /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
+    /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
+    HeatHaze,
 }
 
 impl Target {
@@ -107,6 +132,10 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("game"),
+            Target::ScreenEffect(_) => Some("on"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::RainFix => Some("launcher"),
         }
     }
 
@@ -114,7 +143,7 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::RrScale
             | Target::RrPreset
@@ -132,6 +161,11 @@ impl Target {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ScreenEffect(_)
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::RainFix
             | Target::Language => false,
         }
     }
@@ -210,9 +244,76 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// Whether `value` selects the default (unset) state in `settings.ini` or the launcher.
+    ///
+    /// Accepts `"default"` case-insensitively across all options, plus `"auto"` for
+    /// `upscaler_mode` (kept for backward compatibility with older launcher templates).
+    pub fn is_default_value(&self, value: &str) -> bool {
+        value.eq_ignore_ascii_case("default")
+            || (self.target == Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
+    }
+
+    /// Whether this setting is restricted to `settings.ini` / F10 and hidden from the
+    /// launcher's editable catalog (`false` for all current options).
+    pub const fn ini_only(&self) -> bool {
+        false
+    }
+
+    /// Whether this setting is supplied strictly at launch via environment variable rather
+    /// than persisted in `settings.ini`.
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.target, Target::OutputSize { .. })
+    }
+}
+
+/// An option given at launch alone has an environment variable to be passed by.
+const _: () = {
+    let mut i = 0;
+    while i < SETTINGS.len() {
+        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
+        i += 1;
+    }
+};
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
+
+// Keep the INI text and numeric slider steps identical.
+macro_rules! numbers {
+    ($($angle:literal),+ $(,)?) => {
+        &[$(c(stringify!($angle), $angle as f64)),+]
+    };
+}
+
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
@@ -761,6 +862,82 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Base horizontal field of view at 16:9. Zoom still works. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: numbers![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim and speed vignette",
+        about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_AIM_VIGNETTE"),
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental. Off: skips heat shimmer distortion while keeping sky and atmosphere intact.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -857,6 +1034,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain Fix override (F10)",
+        about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -939,3 +1126,73 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing setting {key}"))
+    }
+
+    #[test]
+    fn every_key_is_in_the_table_once() {
+        let mut seen = std::collections::HashSet::new();
+        for s in SETTINGS {
+            assert!(seen.insert(s.key), "duplicate setting key {}", s.key);
+            assert!(!s.ini_only());
+        }
+    }
+
+    #[test]
+    fn draw_scale_and_density_keep_stock_defaults() {
+        let draw = setting("draw_scale");
+        assert_eq!(draw.target, Target::DrawScale);
+        assert_eq!(draw.target.layer_default(), Some("100%"));
+        assert!(draw.target.in_block());
+        assert_eq!(draw.env, Some("LARP_DRAW_SCALE"));
+        assert!(draw.is_default_value("default"));
+        assert!(draw.choices.iter().any(|c| c.text == "70%"));
+        assert!(draw.choices.iter().any(|c| c.text == "100%"));
+        assert!(draw.choices.iter().any(|c| c.text == "150%"));
+
+        for key in ["crowd_density", "traffic_density"] {
+            let s = setting(key);
+            assert_eq!(s.target.layer_default(), Some("100%"), "{key}");
+            assert!(!s.target.in_block(), "{key}");
+            assert!(s.choices.iter().any(|c| c.text == "65%"), "{key}");
+            assert!(s.choices.iter().any(|c| c.text == "100%"), "{key}");
+        }
+    }
+
+    #[test]
+    fn screen_effects_fov_and_rain_fix_expose_expected_metadata() {
+        for (key, effect, env) in [
+            ("aim_vignette", ScreenEffect::AimVignette, "LARP_AIM_VIGNETTE"),
+            ("dark_edges", ScreenEffect::DarkEdges, "LARP_DARK_EDGES"),
+            ("heat_haze", ScreenEffect::HeatHaze, "LARP_HEAT_HAZE"),
+        ] {
+            let s = setting(key);
+            assert_eq!(s.target, Target::ScreenEffect(effect), "{key}");
+            assert_eq!(s.target.layer_default(), Some("on"), "{key}");
+            assert!(!s.target.in_block(), "{key}");
+            assert!(matches!(s.when, When::Start(_)), "{key}");
+            assert_eq!(s.env, Some(env), "{key}");
+        }
+
+        let fov = setting("first_person_fov");
+        assert_eq!(fov.target, Target::FirstPersonFov);
+        assert_eq!(fov.target.layer_default(), Some("game"));
+        assert_eq!(fov.choices.len(), 51);
+        assert_eq!(fov.choices.first().unwrap().text, "70");
+        assert_eq!(fov.choices.last().unwrap().text, "120");
+
+        let rain = setting("rain_fix");
+        assert_eq!(rain.target, Target::RainFix);
+        assert_eq!(rain.target.layer_default(), Some("launcher"));
+        assert_eq!(rain.when, When::Now);
+        assert!(!setting("resolution").ini_only());
+        assert!(setting("resolution").at_launch());
+        assert!(setting("upscaler_mode").is_default_value("auto"));
+    }
+}

@@ -21,7 +21,7 @@ pub const HUD_EXPANDED_W: f32 = 420.0;
 pub const HUD_EXPANDED_H: f32 = 340.0;
 pub const SPARK_MS_RANGE: f32 = 25.0;
 pub const VRAM_AMBER: f32 = 0.85;
-pub const VRAM_CORAL: f32 = 0.93;
+pub const VRAM_DANGER: f32 = 0.93;
 pub const HINT_SEGMENTS: [(&str, Tone); 5] = [
     ("Graphics: ", Tone::Muted),
     ("F10 / Start+Select", Tone::Strong),
@@ -29,7 +29,7 @@ pub const HINT_SEGMENTS: [(&str, Tone); 5] = [
     ("Perf HUD: ", Tone::Muted),
     ("F9", Tone::Strong),
 ];
-pub const BADGE_LABEL: &str = "Dusk Settings";
+pub const BADGE_LABEL: &str = "DukkanGames Settings";
 pub const BADGE_KEYS: &str = "F10 / Start+Select";
 const PAD: f32 = 40.0;
 const FOOTER_H: f32 = 64.0;
@@ -64,7 +64,7 @@ pub fn delta_label(delta: f32) -> Option<(Line<16>, Rgba)> {
     if n >= 1.0 {
         Some((Line::format(format_args!("+{n:.0} FPS")), vd::STATUS_SUCCESS))
     } else if n <= -1.0 {
-        Some((Line::format(format_args!("-{:.0} FPS", -n)), vd::ACCENT_CORAL))
+        Some((Line::format(format_args!("-{:.0} FPS", -n)), vd::STATUS_DANGER))
     } else {
         None
     }
@@ -342,7 +342,7 @@ pub fn row_scroll(focus_y: f32, rows: usize, view_h: f32) -> f32 {
 
 fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
     p.text(
-        "DUSK SETTINGS",
+        "DUKKANGAMES PORT",
         x,
         54.0,
         ty::OVERLINE,
@@ -770,7 +770,7 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
         vd::RADIUS_PILL,
         Some((faded(vd::ACCENT_CYAN, 0.45), 10.0)),
     );
-    p.rect(pill, vd::ACCENT_CYAN, vd::RADIUS_PILL);
+    p.rect(pill, vd::ACCENT_CORAL, vd::RADIUS_PILL);
     p.text(
         label,
         pill.x + 16.0,
@@ -905,7 +905,7 @@ fn face(p: &mut Painter, f: Face, x: f32, cy: f32) {
     let (cx, s) = (x + FACE * 0.5, FACE * 0.22);
     let letter = |p: &mut Painter, fill: Rgba, c: &str| {
         p.rect(r, fill, vd::RADIUS_PILL);
-        p.text_center(c, cx, cy + 5.0, ty::OVERLINE, vd::ON_ACCENT);
+        p.text_center(c, cx, cy + 5.0, ty::OVERLINE, vd::SURFACE_VOID);
     };
     match f {
         Face::A => letter(p, vd::STATUS_SUCCESS, "A"),
@@ -983,14 +983,24 @@ fn chip(p: &mut Painter, x: f32, y: f32, label: &str, fill: Option<Rgba>) -> f32
     let r = Rect::new(x, y, w, 24.0);
     match fill {
         Some(c) => p.rect(r, c, vd::RADIUS_PILL),
-        None => p.gradient(r, vd::SUNSET_STOPS, vd::SUNSET_ANGLE_DEG, vd::RADIUS_PILL),
+        None => p.gradient(
+            r,
+            [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
+            vd::SUNSET_ANGLE_DEG,
+            vd::RADIUS_PILL,
+        ),
     }
+    let ink = if fill.is_some() {
+        vd::SURFACE_VOID
+    } else {
+        vd::ON_ACCENT
+    };
     p.text(
         label,
         x + 10.0,
         y + 17.0,
         ty::OVERLINE,
-        vd::ON_ACCENT,
+        ink,
         false,
     );
     w
@@ -1068,7 +1078,7 @@ fn health_color(fps: f32) -> Rgba {
     } else if fps >= 40.0 {
         vd::STATUS_WARNING
     } else {
-        vd::ACCENT_CORAL
+        vd::STATUS_DANGER
     }
 }
 
@@ -1246,8 +1256,8 @@ fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
     let frac = st.vram_fraction();
     let bar = Rect::new(x, vy + 9.0, inner, 6.0);
     p.rect(bar, vd::SURFACE_HOVER, vd::RADIUS_PILL);
-    let fill = if frac > VRAM_CORAL {
-        vd::ACCENT_CORAL
+    let fill = if frac > VRAM_DANGER {
+        vd::STATUS_DANGER
     } else if frac > VRAM_AMBER {
         vd::STATUS_WARNING
     } else {
@@ -1351,7 +1361,7 @@ fn sparkline(p: &mut Painter, v: &View, g: Rect) {
     for i in 0..n - 1 {
         let spike = data[i].max(data[i + 1]) > spike_ms;
         let color = if spike {
-            vd::ACCENT_CORAL
+            vd::STATUS_DANGER
         } else {
             vd::ACCENT_CYAN
         };
@@ -1362,7 +1372,7 @@ fn sparkline(p: &mut Painter, v: &View, g: Rect) {
             let [px, py] = at(i);
             p.rect(
                 Rect::new(px - 4.0, py - 4.0, 8.0, 8.0),
-                vd::ACCENT_CORAL,
+                vd::STATUS_DANGER,
                 vd::RADIUS_PILL,
             );
         }
@@ -1560,7 +1570,7 @@ mod tests {
         let st = PerfStatus {
             fg: FgHealth::Active,
             fg_factor: 2,
-            fg_name: "Skodar",
+            fg_name: "MVFG",
             reflex_cap_fps: 118,
             ..PerfStatus::default()
         };
@@ -1569,12 +1579,12 @@ mod tests {
             ..PerfStats::default()
         };
         let (l, warn) = fg_line(&st, &smooth);
-        assert_eq!(l.as_str(), "Skodar 2× · Reflex 118 fps cap · Smooth");
+        assert_eq!(l.as_str(), "MVFG 2× · Reflex 118 fps cap · Smooth");
         assert!(!warn);
         for fg in [FgHealth::Paused, FgHealth::Fallback] {
             assert!(fg_line(&PerfStatus { fg, ..st }, &smooth).1);
         }
-        for (fg_name, label) in [("DLSS", "DLSS"), ("XeSS", "XeSS"), ("Skodar", "Skodar"), ("", "FG")] {
+        for (fg_name, label) in [("DLSS", "DLSS"), ("XeSS", "XeSS"), ("MVFG", "MVFG"), ("", "FG")] {
             for fg in [FgHealth::Active, FgHealth::Paused, FgHealth::Fallback] {
                 let status = PerfStatus { fg_name, fg, ..st };
                 assert_eq!(chips(&status).fg.as_str(), format!("{label} 2×"));
@@ -1614,7 +1624,7 @@ mod tests {
                 vd::TEXT_SECONDARY,
                 vd::TEXT_TERTIARY,
                 vd::ACCENT_CYAN,
-                vd::ACCENT_CORAL,
+                vd::STATUS_DANGER,
                 vd::STATUS_SUCCESS,
             ] {
                 let (a, b) = (luminance(fg), luminance(bg));
@@ -1666,11 +1676,11 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_rate_delta_reads_plus_or_minus_in_mint_or_coral() {
+    fn the_frame_rate_delta_reads_plus_or_minus_in_mint_or_danger() {
         let (gain, mint) = delta_label(8.2).expect("gain");
         assert_eq!((gain.as_str(), mint), ("+8 FPS", vd::STATUS_SUCCESS));
-        let (loss, coral) = delta_label(-4.6).expect("loss");
-        assert_eq!((loss.as_str(), coral), ("-5 FPS", vd::ACCENT_CORAL));
+        let (loss, danger) = delta_label(-4.6).expect("loss");
+        assert_eq!((loss.as_str(), danger), ("-5 FPS", vd::STATUS_DANGER));
         assert!(delta_label(0.4).is_none());
         assert!(delta_label(-0.4).is_none());
     }

@@ -341,9 +341,55 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MiB',
   },
   {
-    key: 'disableNativeMods',
-    label: 'Disable Native Mods',
-    description: 'Skips loading native DLL/ASI mods. Leave off when using Arabic Transcription.',
+    key: 'dualsenseSpeaker',
+    label: 'DualSense Controller Speaker (USB)',
+    description: 'Routes DualSense speaker audio output over USB instead of muting the controller speaker.',
+    control: 'toggle',
+  },
+  {
+    key: 'shaderReplaceMode',
+    label: 'Shader Replacement Mode',
+    description: 'Auto uses built-in shaders unless external DXIL files exist; Native forces built-in LMB shaders; Pack enforces external DXIL replacements.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['native', 'Native (Built-in)'],
+      ['pack', 'Shader Pack'],
+    ],
+  },
+  {
+    key: 'cpuCoresPolicy',
+    label: 'CPU Core Affinity Policy',
+    description: 'Controls how render and game threads bind across P/E cores or CCDs. Leave on Fast for default layout.',
+    control: 'select',
+    choices: [
+      ['fast', 'Fast (Auto)'],
+      ['tiers', 'Tiers'],
+      ['title', 'Title'],
+      ['spread', 'Spread'],
+      ['free', 'Free (OS)'],
+    ],
+  },
+  {
+    key: 'memoryMode',
+    label: 'System Memory Profile',
+    description: 'Low-RAM trims host memory pools on 16 GB systems when VRAM and system RAM are tight.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['low_ram', 'Low RAM (16 GB)'],
+    ],
+  },
+  {
+    key: 'nvapiCvv',
+    label: 'NVAPI CPU-Visible VRAM (CVV)',
+    description: 'Opt-in NVIDIA NVAPI CPU-visible VRAM for Resizable BAR systems when D3D12 GPU_UPLOAD is unavailable.',
+    control: 'toggle',
+  },
+  {
+    key: 'overlayLegacy',
+    label: 'Legacy Text Overlay',
+    description: 'Uses the classic monospaced text telemetry overlay instead of the compact D3D12 HUD.',
     control: 'toggle',
   },
 ]
@@ -478,12 +524,14 @@ export const graphicsTabFields: string[] = [
   'hdr_black_level',
   'hdr_brightness',
   'hdr_paper_white',
+  'hdr_tonemap',
   'resolution',
   'ultrawide',
   'allowTearing',
   'vsync',
   'frame_rate',
   'texture_detail',
+  'vram_limit',
   'gamma',
   'perfOverlay',
   'panel_scale',
@@ -505,7 +553,7 @@ export const autoPadLayoutControl = {
   description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
 } as const
 
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dualsenseSpeaker']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
@@ -526,9 +574,11 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
+  'rr_mode',
+  'rr_preset',
   'dlssInt8',
   'upscaler_sharpening',
-  'upscaler_sharpener',
+  'texture_bias',
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -536,14 +586,19 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix', 'first_person', 'first_person_fov', 'disableNativeMods']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix', 'first_person', 'first_person_fov']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'asyncCompute',
   'prepareMode',
+  'shaderReplaceMode',
   'lazyPipelines',
+  'cpuCoresPolicy',
+  'memoryMode',
+  'nvapiCvv',
+  'overlayLegacy',
   'gpuCrashDiagnostics',
   'hidePipelineBanner',
   'subrenderWorkers',
@@ -557,8 +612,6 @@ export const advancedEngineFields: string[] = [
   'motion_blur_limit',
   'motion_blur_scale',
   'sync_interval',
-  'neural_rendering',
-  'neural_rendering_scale',
   'frame_warp',
   'frame_warp_reach',
 ]
@@ -575,19 +628,21 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, XeSS, or DittoSR.',
   upscaler_mode: 'Auto selects Quality on Series S (1280×720 at 1080p) and Performance on Series X. Native / DLAA renders at full resolution (supported on Series X and on Series S up to 2560×1440 with NVIDIA DLSS).',
   perf_alerts: 'Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off disables alerts.',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
+  rr_mode: 'Render scale used when DLSS Ray Reconstruction is active (defaults to your Upscaler Mode).',
+  rr_preset: 'DLSS Ray Reconstruction transformer model preset (D, E, F, or NVIDIA Auto).',
+  upscaler_sharpening: 'Post-upscale sharpening strength (NVIDIA Image Scaling for DLSS, built-in RCAS for FSR).',
+  texture_bias: 'Upscaler mip LOD bias offset (Auto adjusts by render scale; 0 uses raw title bias).',
+  vram_limit: 'Holds the layer to a percentage of your GPU VRAM (50% to 90%) so texture pools stay under it.',
+  hdr_tonemap: 'HDR tone mapping and grading before the HUD (RenoDRT reference, ACES, DICE, RenoDX, or Off).',
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
-  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver, and an active upscaler. Install optional runtimes in Runtimes tab.',
-  neural_rendering_scale: 'Sets the neural model internal resolution. Lower settings cut GPU work but look softer.',
   frame_warp: 'Experimental Reflex 2 camera warp before display. Requires NVIDIA RTX, nvngx_latewarp.dll, and an upscaler (not supported with FSR or XeSS Frame Gen).',
   frame_warp_reach: 'Limits how far Frame Warp can rotate each frame (1.9° default matches NGX cleanly).',
-  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc; MVFG supports any GPU).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc; MVFG and DittoSR run on any GPU.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -644,14 +699,17 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'dittosr', label: 'DittoSR' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
-  upscaler_sharpener: [
-    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
-    { value: 'cas', label: 'CAS' },
+  rr_preset: [
+    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'd', label: 'D' },
+    { value: 'e', label: 'E' },
+    { value: 'f', label: 'F' },
   ],
   frame_generation: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
@@ -664,6 +722,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'mvfg', label: 'MVFG' },
+    { value: 'ditto', label: 'DittoSR' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
@@ -683,12 +743,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2', label: '2' },
   ],
   motion_blur: automaticSwitchOptions,
-  neural_rendering_scale: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '75%', label: '75%' },
-    { value: '50%', label: '50%' },
-    { value: '25%', label: '25%' },
-  ],
 }
 
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
@@ -701,7 +755,6 @@ export function outputSize(profile: string, resolution: string): string {
 export function fitBadges(key: string, launch: LaunchOptions): string[] {
   switch (key) {
     case 'ray_reconstruction':
-    case 'neural_rendering':
       return ['Experimental', 'Heavy VRAM']
     case 'frame_warp':
       return ['Experimental']
@@ -749,7 +802,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
         ? 'quality'
         : mode
   const scale = renderScales.get(effective)
-  if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
+  if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess', 'dittosr'].includes(backend)) return ''
   const unit = backend === 'dlss' && scale === 1 ? 1 : 16
   const [w, h] = output.split('x').map(Number)
   const round = (n: number) => Math.max(unit, Math.round((n * scale) / unit) * unit)
@@ -814,9 +867,8 @@ export const runtimeHighlights: Record<string, string> = {
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
+  dittosr: 'DittoSR Upscaling & Frame Gen',
   'dlss-latewarp': 'RTX Reflex 2 Frame Warp (Optional)',
-  'dlss-nr': 'RTX 50 Neural Rendering (Optional)',
-  'dlss-nr-compat': 'RTX 20/30/40 Neural Rendering (Optional)',
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */
@@ -828,6 +880,7 @@ export const icons = {
   shaders: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.5 5.4v5.2L8 13.8 2.5 10.6V5.4L8 2.2Z"/><path d="M2.5 5.4 8 8.6l5.5-3.2M8 8.6v5.2"/></svg>`,
   settings: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/><circle cx="5.5" cy="4.2" r="1.5" fill="var(--bg-elevated)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--bg-elevated)"/><circle cx="6.8" cy="11.8" r="1.5" fill="var(--bg-elevated)"/></svg>`,
   runtimes: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 13.5 5 8 8 2.5 5 8 2Z"/><path d="M2.5 8 8 11l5.5-3"/><path d="M2.5 11 8 14l5.5-3"/></svg>`,
+  mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 2.5h3v1.6a1.4 1.4 0 0 0 2.4 1v3h1.6v3h-1.6v2.4H2.5V5.1h4V2.5Z"/></svg>`,
   console: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M4.8 6.4 7 8.4l-2.2 2M8.4 10.4h2.8"/></svg>`,
   search: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5"/><path d="m10.8 10.8 2.8 2.8"/></svg>`,
   revert: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5H10a3.5 3.5 0 1 1 0 7H6.5"/><path d="M6.2 3.2 3.8 5.5l2.4 2.3"/></svg>`,

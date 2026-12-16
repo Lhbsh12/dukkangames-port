@@ -16,10 +16,28 @@ use zip::ZipArchive;
 
 use crate::process;
 
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../crates/larp-gpu/src/retired_shaders.rs"
-));
+const LEGACY_RETIRED_VODKA_SHADERS: &[&str] = &[
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af170920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "2d0cace65bc05bb2.pixel",
+    "e732a8b4bea4c0dd.vertex",
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "f841ad74ec6e7367.mesh",
+    "5bd95fdec765c0d6.mesh",
+    "6697dff15287e544.compute",
+];
+
+const UPDATE_JOURNAL_NAME: &str = ".update-journal.json";
 
 pub const REPO: &str = env!("DUKKAN_PORT_UPDATE_REPO");
 pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
@@ -379,11 +397,15 @@ fn remove_file_with_retry(path: &Path) {
     }
 }
 
-/// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update.
+/// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update,
+/// and recover from any interrupted `.update-journal.json` transaction first.
 pub fn cleanup_old_launcher() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    if let Some(install_dir) = exe.parent() {
+        let _ = recover_pending_update_journal(install_dir);
+    }
     let old = append_suffix(&exe, ".old");
     if old.is_file() {
         remove_file_with_retry(&old);
@@ -728,8 +750,13 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "save-backups"
             | "7952987a"
             | "cache"
+            | "cache-v06"
+            | "pipelines"
+            | "shaders"
             | "logs"
             | "mods"
+            | "arabic_data"
+            | "bug-reports"
             | "webview"
             | "dlss"
             | "dlss-int8"
@@ -738,6 +765,8 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "mfg"
             | "streamline"
             | "d3d12"
+            | "dstorage"
+            | "dittosr"
     ) {
         return true;
     }
@@ -750,6 +779,9 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
                 | "activation-receipt.json"
                 | "settings.ini"
                 | "bindings.ini"
+                | "options.ini"
+                | "env.ini"
+                | "controls.ini"
         )
 }
 
@@ -789,8 +821,15 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "DukkanGamesEngine.exe" | "DukkanGamesPort.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            "DukkanGamesEngine.exe"
+                | "DukkanGamesEngine-znver5.exe"
+                | "DukkanGamesEngine-alderlake.exe"
+                | "DukkanGamesPort.exe"
+                | "DukkanGamesMods.exe"
+                | "LICENSE"
+                | "README.md"
+                | "CHANGELOG.md"
+                | "THIRD-PARTY.txt",
             None,
         ) => Some(clean),
         ("scripts" | "licenses", Some(_)) => Some(clean),
@@ -798,7 +837,22 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             let name = part.as_os_str().to_str()?;
             if name == "nvidia-od" {
                 let nested = iter.next()?.as_os_str().to_str()?;
-                if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
+                if nested == "heap-2097152" {
+                    let leaf = iter.next()?.as_os_str().to_str()?;
+                    if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != leaf {
+                        return None;
+                    }
+                } else if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
+                    return None;
+                }
+            } else if matches!(name, "6_10" | "heap-2097152") {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if name == "6_10" && nested == "heap-2097152" {
+                    let leaf = iter.next()?.as_os_str().to_str()?;
+                    if !update_shader_name(leaf) {
+                        return None;
+                    }
+                } else if !update_shader_name(nested) {
                     return None;
                 }
             } else if !update_shader_name(name) {
@@ -957,14 +1011,154 @@ fn retain_launcher(original: &Path, backups: &Path) -> Result<PathBuf> {
     Ok(recovery)
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedUpdateJournal {
+    backup_dir: PathBuf,
+    #[serde(default)]
+    entries: Vec<PersistedJournalEntry>,
+    #[serde(default)]
+    created_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedJournalEntry {
+    dest: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+fn update_journal_path(root: &Path) -> PathBuf {
+    root.join(UPDATE_JOURNAL_NAME)
+}
+
+fn remove_update_journal(root: &Path) -> Result<()> {
+    let path = update_journal_path(root);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("Removing {}", path.display())),
+    }
+}
+
+/// Recovers any incomplete update recorded in `.update-journal.json` (for example after a hard
+/// crash mid-update), restoring backed-up binaries and removing newly staged files without
+/// touching protected user directories or configs.
+pub fn recover_pending_update_journal(install_dir: &Path) -> Result<bool> {
+    let journal_path = update_journal_path(install_dir);
+    let Some(meta) = checked_metadata(&journal_path)? else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read(&journal_path)
+        .with_context(|| format!("Reading {}", journal_path.display()))?;
+    let persisted: PersistedUpdateJournal = match serde_json::from_slice(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            remove_update_journal(install_dir)?;
+            return Ok(false);
+        }
+    };
+
+    for entry in persisted.entries.into_iter().rev() {
+        let Ok(rel) = entry.dest.strip_prefix(install_dir) else {
+            continue;
+        };
+        if !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            || is_protected_user_path(rel)
+        {
+            continue;
+        }
+        match entry.backup {
+            Some(backup) => {
+                let backup_in_dir = backup
+                    .strip_prefix(&persisted.backup_dir)
+                    .is_ok_and(|r| r.components().all(|c| matches!(c, Component::Normal(_))))
+                    || backup == append_suffix(&entry.dest, ".old");
+                if !backup_in_dir
+                    || !checked_metadata(&backup)?.is_some_and(|m| m.is_file())
+                {
+                    continue;
+                }
+                if let Some(dest_meta) = checked_metadata(&entry.dest)?
+                    && dest_meta.is_file()
+                {
+                    let parent = entry.dest.parent().unwrap_or(install_dir);
+                    let trash = tempfile::Builder::new()
+                        .prefix(".dukkan-recover-")
+                        .tempdir_in(parent)?;
+                    let displaced = trash.path().join("partial");
+                    move_to_vacant(&entry.dest, &displaced)?;
+                    move_to_vacant(&backup, &entry.dest)?;
+                    if fs::remove_file(&displaced).is_err() {
+                        let _ = trash.keep();
+                    }
+                } else {
+                    move_to_vacant(&backup, &entry.dest)?;
+                }
+            }
+            None => {
+                if checked_metadata(&entry.dest)?.is_some_and(|m| m.is_file()) {
+                    let _ = fs::remove_file(&entry.dest);
+                }
+            }
+        }
+    }
+
+    for dir in persisted.created_dirs.into_iter().rev() {
+        let Ok(rel) = dir.strip_prefix(install_dir) else {
+            continue;
+        };
+        if !is_protected_user_path(rel) {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    if persisted.backup_dir.starts_with(install_dir)
+        && persisted
+            .backup_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".dukkan-restore-"))
+        && checked_metadata(&persisted.backup_dir)?.is_some_and(|m| m.is_dir())
+    {
+        let _ = fs::remove_dir_all(&persisted.backup_dir);
+    }
+
+    remove_update_journal(install_dir)?;
+    Ok(true)
+}
+
 struct Journal<'a> {
     root: PathBuf,
     backups: tempfile::TempDir,
     changed: Vec<Change<'a>>,
     created: Vec<PathBuf>,
+    disk_entries: Vec<PersistedJournalEntry>,
 }
 
 impl<'a> Journal<'a> {
+    fn flush_disk_journal(&self) -> Result<()> {
+        let payload = PersistedUpdateJournal {
+            backup_dir: self.backups.path().to_path_buf(),
+            entries: self.disk_entries.clone(),
+            created_dirs: self.created.clone(),
+        };
+        let bytes = serde_json::to_vec(&payload)?;
+        let path = update_journal_path(&self.root);
+        let mut staged = NamedTempFile::new_in(&self.root)
+            .with_context(|| format!("Staging {}", path.display()))?;
+        staged.write_all(&bytes)?;
+        staged.flush()?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist(&path)
+            .map_err(|e| anyhow!("Writing {}: {}", path.display(), e.error))?;
+        Ok(())
+    }
+
     fn ensure_parent(&mut self, root: &Path, rel: &Path) -> Result<()> {
         ensure!(
             !is_protected_user_path(rel),
@@ -979,6 +1173,7 @@ impl<'a> Journal<'a> {
             } else {
                 fs::create_dir(&dir)?;
                 self.created.push(dir.clone());
+                self.flush_disk_journal()?;
             }
         }
         Ok(())
@@ -988,6 +1183,11 @@ impl<'a> Journal<'a> {
         ensure_unprotected_target(&self.root, dest)?;
         let Some(meta) = checked_metadata(dest)? else {
             ensure!(!running, "Running launcher has been moved");
+            self.disk_entries.push(PersistedJournalEntry {
+                dest: dest.to_owned(),
+                backup: None,
+            });
+            self.flush_disk_journal()?;
             return Ok(None);
         };
         ensure!(meta.is_file(), "Not a regular file: {}", dest.display());
@@ -1002,6 +1202,11 @@ impl<'a> Journal<'a> {
         } else {
             self.backups.path().join(self.changed.len().to_string())
         };
+        self.disk_entries.push(PersistedJournalEntry {
+            dest: dest.to_owned(),
+            backup: Some(backup.clone()),
+        });
+        self.flush_disk_journal()?;
         move_to_vacant(dest, &backup).with_context(|| format!("Backing up {}", dest.display()))?;
         Ok(Some(backup))
     }
@@ -1061,6 +1266,7 @@ impl<'a> Journal<'a> {
             let _ = fs::remove_dir(dir);
         }
         if failures.is_empty() {
+            let _ = remove_update_journal(&self.root);
             return cause;
         }
         anyhow!(
@@ -1091,7 +1297,7 @@ impl<'a> Journal<'a> {
                     .is_ok()
                     || name
                         .rsplit_once('.')
-                        .is_some_and(|(stem, _)| RETIRED.contains(&stem)))
+                        .is_some_and(|(stem, _)| LEGACY_RETIRED_VODKA_SHADERS.contains(&stem)))
             {
                 obsolete.push(file.path());
             }
@@ -1164,7 +1370,22 @@ fn read_release_archive(archive_file: File) -> Result<ExtractedArchive> {
         .context("DukkanGames Port release is missing the launcher")?;
     ensure!(installed_engine_exe, "DukkanGames Port release is missing the core");
 
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("DukkanGamesEngine.exe") { 0 } else { 1 });
+    entries.sort_by_key(|(rel, _)| {
+        if rel == Path::new("DukkanGamesEngine.exe") {
+            0
+        } else if matches!(
+            rel.to_str(),
+            Some(
+                "DukkanGamesEngine-znver5.exe"
+                    | "DukkanGamesEngine-alderlake.exe"
+                    | "DukkanGamesMods.exe"
+            )
+        ) {
+            1
+        } else {
+            2
+        }
+    });
 
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, _) in &entries {
@@ -1194,6 +1415,7 @@ fn apply_transactional_update(
             .tempdir_in(install_dir)?,
         changed: Vec::new(),
         created: Vec::new(),
+        disk_entries: Vec::new(),
     };
     let result = (|| -> Result<()> {
         let mut staged = Vec::with_capacity(extracted.entries.len());
@@ -1237,6 +1459,7 @@ fn apply_transactional_update(
     if let Err(error) = result {
         return Err(journal.restore(error));
     }
+    let _ = remove_update_journal(install_dir);
     Ok(())
 }
 
@@ -1727,6 +1950,30 @@ mod tests {
             Some(PathBuf::from("shader-replace/0123456789abcdef.compute.cbvs"))
         );
         assert_eq!(
+            allowed_release_entry("DukkanGamesEngine-znver5.exe"),
+            Some(PathBuf::from("DukkanGamesEngine-znver5.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("DukkanGamesEngine-alderlake.exe"),
+            Some(PathBuf::from("DukkanGamesEngine-alderlake.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("DukkanGamesMods.exe"),
+            Some(PathBuf::from("DukkanGamesMods.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("THIRD-PARTY.txt"),
+            Some(PathBuf::from("THIRD-PARTY.txt"))
+        );
+        assert_eq!(
+            allowed_release_entry("shader-replace/6_10/0123456789abcdef.pixel.dxil"),
+            Some(PathBuf::from("shader-replace/6_10/0123456789abcdef.pixel.dxil"))
+        );
+        assert_eq!(
+            allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.pixel.dxil"),
+            Some(PathBuf::from("shader-replace/heap-2097152/0123456789abcdef.pixel.dxil"))
+        );
+        assert_eq!(
             extract_tag_from_release_url(
                 "Lhbsh12/dukkangames-port",
                 "https://github.com/Lhbsh12/dukkangames-port/releases/tag/v0.2.0-dukkangames.4"
@@ -1777,7 +2024,7 @@ mod tests {
         let core = root.join("DukkanGamesEngine.exe");
         let shader_dir = root.join("shader-replace");
         fs::create_dir_all(&shader_dir).unwrap();
-        let retired = format!("{}.dxil", RETIRED[0]);
+        let retired = format!("{}.dxil", LEGACY_RETIRED_VODKA_SHADERS[0]);
         fs::write(&current, b"old-launcher").unwrap();
         fs::write(&core, b"old-core").unwrap();
         fs::write(shader_dir.join(&retired), b"retired-bytes").unwrap();
@@ -1858,6 +2105,16 @@ mod tests {
             "mods/GTA6_Arabic_Subs.asi",
             "dlss/nvngx_dlss.dll",
             "activation-receipt.json",
+            "cache-v06/shaders/shaders.data",
+            "pipelines/blobs.index",
+            "shaders/shaders.data",
+            "dstorage/dstorage.dll",
+            "dittosr/amd_fidelityfx_dx12.dll",
+            "arabic_data/ar_strings_packed.bin",
+            "bug-reports/crash.zip",
+            "options.ini",
+            "env.ini",
+            "controls.ini",
         ] {
             assert!(allowed_release_entry(bad).is_none(), "Must block protected path {bad}");
         }
@@ -1918,9 +2175,62 @@ mod tests {
             backups: tempfile::tempdir_in(root).unwrap(),
             changed: Vec::new(),
             created: Vec::new(),
+            disk_entries: Vec::new(),
         };
         assert!(journal.save(&save_file, false).is_err());
         assert!(journal.retire(&cfg_file).is_err());
+    }
+
+    #[test]
+    fn update_journal_recovers_after_simulated_crash_without_touching_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let engine = root.join("DukkanGamesEngine.exe");
+        let new_extra = root.join("DukkanGamesMods.exe");
+        let cache_v06 = root.join("cache-v06").join("shaders");
+        let backup_dir = root.join(".dukkan-restore-crash");
+        fs::create_dir_all(&cache_v06).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let protected = cache_v06.join("shaders.data");
+        fs::write(&protected, b"v06-shaders").unwrap();
+        fs::write(&engine, b"partial-new-engine").unwrap();
+        fs::write(&new_extra, b"partial-new-mods-cli").unwrap();
+        let backup_engine = backup_dir.join("0");
+        fs::write(&backup_engine, b"original-good-engine").unwrap();
+
+        let persisted = PersistedUpdateJournal {
+            backup_dir: backup_dir.clone(),
+            entries: vec![
+                PersistedJournalEntry {
+                    dest: engine.clone(),
+                    backup: Some(backup_engine),
+                },
+                PersistedJournalEntry {
+                    dest: new_extra.clone(),
+                    backup: None,
+                },
+                // Even a tampered journal entry pointing at a protected file must be ignored.
+                PersistedJournalEntry {
+                    dest: protected.clone(),
+                    backup: None,
+                },
+            ],
+            created_dirs: vec![],
+        };
+        fs::write(
+            update_journal_path(root),
+            serde_json::to_vec(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        assert!(recover_pending_update_journal(root).unwrap());
+        assert_eq!(fs::read(&engine).unwrap(), b"original-good-engine");
+        assert!(!new_extra.exists());
+        assert_eq!(fs::read(&protected).unwrap(), b"v06-shaders");
+        assert!(!update_journal_path(root).exists());
+        assert!(!backup_dir.exists());
+        assert!(!recover_pending_update_journal(root).unwrap());
     }
 
     #[test]

@@ -25,27 +25,6 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-macro_rules! promoted_sidecars {
-    (@file $name:expr) => {
-        ($name, include_bytes!(concat!("../../../shaders/replace/", $name)))
-    };
-    ($($stem:literal),+ $(,)?) => {
-        &[$(
-            promoted_sidecars!(@file concat!($stem, ".cbvs")),
-            promoted_sidecars!(@file concat!($stem, ".srvs")),
-            promoted_sidecars!(@file concat!($stem, ".tsrvs")),
-            promoted_sidecars!(@file concat!($stem, ".tuavs")),
-        )+]
-    };
-}
-
-const PROMOTED_SIDECARS: &[(&str, &[u8])] = promoted_sidecars!(
-    "2dc364df5d3278b8.compute",
-    "34fb51b8a0312e82.compute",
-    "940c2635dc1312f4.compute",
-    "f0c91b4d2578f5bf.compute",
-);
-
 fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     #[cfg(windows)]
@@ -56,212 +35,6 @@ fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
         }
     }
     (!meta.is_symlink()).then_some(meta)
-}
-
-fn shader_fingerprint<'a>(
-    dir: &Path,
-    names: &[&str],
-    supplied: impl Fn(&str) -> Option<&'a [u8]>,
-) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{ErrorKind, Read};
-
-    let mut pack = Sha256::new();
-    for &name in names {
-        let path = dir.join(name);
-        let mut digest = Sha256::new();
-        match fs::File::open(&path) {
-            Ok(mut file) => {
-                let len = file.metadata()?.len();
-                anyhow::ensure!((1..=16 * 1024 * 1024).contains(&len), "Invalid size for {name}");
-                let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
-                anyhow::ensure!(read == len, "Incomplete read of {name}");
-            }
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                    && let Some(bytes) = supplied(name) =>
-            {
-                anyhow::ensure!((1..=16 * 1024 * 1024).contains(&bytes.len()), "Invalid size for {name}");
-                digest.update(bytes);
-            }
-            Err(error) => return Err(error).with_context(|| format!("Missing {name}")),
-        }
-        pack.update(name.as_bytes());
-        pack.update([0]);
-        pack.update(digest.finalize());
-    }
-    Ok(format!("{:x}", pack.finalize()))
-}
-
-fn bundled_names() -> Vec<&'static str> {
-    let mut names = RELEASE_SHADERS.to_vec();
-    names.push(SHADOW_OD);
-    names.sort_unstable();
-    names
-}
-
-const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[("88d765f72692-20261211220843", "v0.6.0")];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SelectedRuntime {
-    Paired,
-    Unpaired(Option<String>),
-}
-
-impl SelectedRuntime {
-    fn of(runtime: Option<String>, launcher: &str) -> Self {
-        match runtime {
-            Some(id) if id == launcher => Self::Paired,
-            other => Self::Unpaired(other),
-        }
-    }
-
-    fn selected(config: &Config) -> Self {
-        Self::of(
-            crate::updater::installed_build_id(&config.paths.larp_exe),
-            env!("DUKKAN_PORT_BUILD_ID"),
-        )
-    }
-
-    fn describe(&self) -> String {
-        match self {
-            Self::Paired => format!("build {}", env!("DUKKAN_PORT_BUILD_ID")),
-            Self::Unpaired(None) => "an engine binary without a readable build ID".to_owned(),
-            Self::Unpaired(Some(id)) => match KNOWN_OLD_RUNTIMES.iter().find(|(known, _)| known == id) {
-                Some((_, version)) => format!("VODKA {version} (build {id})"),
-                None => format!("build {id}"),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SidecarRepair {
-    Nothing,
-    Restored(usize),
-    OtherRuntime(SelectedRuntime),
-    OtherPack,
-}
-
-impl SidecarRepair {
-    fn note(&self) -> Option<String> {
-        match self {
-            Self::Nothing | Self::Restored(_) => None,
-            Self::OtherRuntime(runtime) => Some(format!(
-                " Missing declarations were not restored because the selected engine binary is {} and this launcher is build {}. Reinstall DukkanGames Port so engine and shaders match.",
-                runtime.describe(),
-                env!("DUKKAN_PORT_BUILD_ID"),
-            )),
-            Self::OtherPack => Some(
-                " Missing declarations were not restored because shader-replace does not match this release's clean bundled pack."
-                    .to_owned(),
-            ),
-        }
-    }
-}
-
-fn missing_promoted_sidecars(
-    dir: &Path,
-    sidecars: &[(&'static str, &'static [u8])],
-) -> Vec<(&'static str, &'static [u8])> {
-    use std::io::ErrorKind;
-
-    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
-        return Vec::new();
-    }
-    sidecars
-        .iter()
-        .copied()
-        .filter(|&(name, _)| {
-            let dest = dir.join(name);
-            RELEASE_SHADERS.binary_search(&name).is_ok()
-                && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                && unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
-        })
-        .collect()
-}
-
-fn only_bundled_members(dir: &Path) -> bool {
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.all(|entry| {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let path = entry.path();
-        let Some(meta) = unlinked_metadata(&path) else {
-            return false;
-        };
-        if meta.is_dir() && entry.file_name() == "nvidia-od" {
-            let Ok(mut variants) = fs::read_dir(path) else {
-                return false;
-            };
-            return variants.all(|file| {
-                file.is_ok_and(|file| {
-                    file.path() == dir.join(SHADOW_OD)
-                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
-        }
-        meta.is_file()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| RELEASE_SHADERS.binary_search(&name).is_ok())
-    })
-}
-
-fn restore_promoted_sidecars_checked(
-    dir: &Path,
-    sidecars: &[(&'static str, &'static [u8])],
-    expected_sha256: Option<&str>,
-    runtime: impl FnOnce() -> SelectedRuntime,
-) -> SidecarRepair {
-    use std::io::Write;
-
-    let missing = missing_promoted_sidecars(dir, sidecars);
-    if missing.is_empty() {
-        return SidecarRepair::Nothing;
-    }
-    let runtime = runtime();
-    if runtime != SelectedRuntime::Paired {
-        return SidecarRepair::OtherRuntime(runtime);
-    }
-    if !only_bundled_members(dir) {
-        return SidecarRepair::OtherPack;
-    }
-    let supplied = |name: &str| missing.iter().find(|(n, _)| *n == name).map(|&(_, bytes)| bytes);
-    match shader_fingerprint(dir, &bundled_names(), supplied) {
-        Ok(hash) if expected_sha256.is_none_or(|exp| hash == exp) => {}
-        _ => return SidecarRepair::OtherPack,
-    }
-    let mut restored = 0;
-    for (name, bytes) in missing {
-        // Publish complete bytes only, without replacing a concurrently created
-        // file or link. The normal audit below reports any remaining omissions.
-        if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
-            && file.write_all(bytes).is_ok()
-            && file.persist_noclobber(dir.join(name)).is_ok()
-        {
-            restored += 1;
-        }
-    }
-    SidecarRepair::Restored(restored)
-}
-
-fn restore_promoted_sidecars(config: &Config, dir: &Path) -> SidecarRepair {
-    restore_promoted_sidecars_checked(dir, PROMOTED_SIDECARS, None, || {
-        SelectedRuntime::selected(config)
-    })
-}
-
-pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
-    let bundled = root.join("shader-replace");
-    if config.paths.shader_replace.as_os_str().is_empty() || config.paths.shader_replace == bundled {
-        restore_promoted_sidecars(config, &bundled);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -370,7 +143,6 @@ pub struct HardwareProfile {
     pub vsync: bool,
     pub rain_fix: bool,
     pub upscaler_sharpening: &'static str,
-    pub upscaler_sharpener: &'static str,
     pub hdr: &'static str,
 }
 
@@ -415,11 +187,11 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 }
 
 /// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 CPU tiers × 3 VRAM tiers × 3 tune modes
-/// (`smooth`, `balanced`, `quality`) using pure VODKA v0.7.6 official settings (zero `[untested]` overrides):
+/// (`smooth`, `balanced`, `quality`) aligned with LMB v0.6.1 native settings:
 /// - Shared baseline: `hdr = "off"`, `motion_blur = "off"`, `subrender_workers = 0` (Auto),
 ///   `async_compute = true`, `allow_tearing = true`, `vsync = false`, `rain_fix = true`,
-///   `upscaler_sharpener = "default"` (RCAS), Frame Generation ALWAYS ON (`dlss` 2x/3x on RTX 40/50,
-///   `xess` 2x on RTX 20/30, `fsr` 2x on AMD/Intel), and experimental FX untouched (`"default"`).
+///   `use_mfg_unlocker = false` (LMB native Ada/Blackwell MFG), Frame Generation ALWAYS ON (`dlss` 2x/3x
+///   on RTX 40/50, `xess` 2x on RTX 20/30 & Intel Arc, `fsr` 2x on AMD), and experimental FX untouched (`"default"`).
 /// - `smooth` (also accepts `dukkan-special` / `dukkan_special` aliases): `1920x1080` (`ultrawide = Some(false)`),
 ///   DLSS Preset K (`"default"`, `dlss_int8 = "off"`), CPU-scaled draw/population (`70/65/65`, `80/75/75`, `90/85/85`),
 ///   `frame_rate = "30"`, `1 level down` + `performance` on `< 7.5 GiB` (`balanced` / `quality` + Full on 8 GB+),
@@ -512,6 +284,9 @@ pub fn recommend_hardware_profile(
         "m-int8"
     };
 
+    let lower_gpu = gpu.to_ascii_lowercase();
+    let is_intel_arc = lower_gpu.contains("intel") || lower_gpu.contains("arc");
+
     let (
         is_rtx,
         supports_mfg_selector,
@@ -533,7 +308,7 @@ pub fn recommend_hardware_profile(
             "off",
             if is_quality || (is_smooth && is_6gb) { "2x" } else { "3x" },
             "dlss",
-            true,
+            false,
             "on",
         ),
         GpuTier::Rtx40 => (
@@ -543,9 +318,9 @@ pub fn recommend_hardware_profile(
             preset_upscaler_mode,
             rtx_dlss_preset,
             "off",
-            if !is_quality && has_12gb { "3x" } else { "2x" },
+            "2x",
             "dlss",
-            true,
+            false,
             "on",
         ),
         GpuTier::Rtx2030 => (
@@ -560,18 +335,21 @@ pub fn recommend_hardware_profile(
             false,
             "on",
         ),
-        GpuTier::Fallback => (
-            false,
-            false,
-            "fsr",
-            preset_upscaler_mode,
-            "default",
-            "off",
-            "2x",
-            "fsr",
-            false,
-            "off",
-        ),
+        GpuTier::Fallback => {
+            let fg_upscaler = if is_intel_arc { "xess" } else { "fsr" };
+            (
+                false,
+                false,
+                fg_upscaler,
+                preset_upscaler_mode,
+                "default",
+                "off",
+                "2x",
+                fg_upscaler,
+                false,
+                "off",
+            )
+        }
     };
 
     HardwareProfile {
@@ -602,7 +380,6 @@ pub fn recommend_hardware_profile(
         vsync: false,
         rain_fix: true,
         upscaler_sharpening,
-        upscaler_sharpener: "default",
         hdr: "off",
     }
 }
@@ -992,17 +769,66 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
     })
 }
 
+/// Parses `DukkanGamesEngine.exe nv-profile --exe DukkanGamesEngine.exe` output.
+/// Returns `Some(Some(mb))` if configured, `Some(None)` if not set, or `None` if unreadable.
+pub(crate) fn parse_nvprofile_heap_mb(stdout: &str) -> Option<Option<u32>> {
+    let mut min_mb: Option<u32> = None;
+    let mut saw_unset = false;
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("shader heap not set") {
+            saw_unset = true;
+            continue;
+        }
+        if let Some(idx) = lower.find("shader heap ") {
+            let after = &lower[idx + "shader heap ".len()..];
+            if let Some(mb_text) = after.split_whitespace().next()
+                && let Ok(mb) = mb_text.parse::<u32>()
+            {
+                min_mb = Some(min_mb.map_or(mb, |prev| prev.min(mb)));
+            }
+        }
+    }
+    if saw_unset {
+        Some(None)
+    } else {
+        min_mb.map(Some)
+    }
+}
+
+pub(crate) fn query_nvprofile_heap_mb(exe: &Path, root: &Path) -> Option<Option<u32>> {
+    let out = command(exe)
+        .current_dir(root)
+        .args(["nv-profile", "--exe", "DukkanGamesEngine.exe"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_nvprofile_heap_mb(&stdout)
+}
+
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de || !exe.is_file() {
         return None;
     }
     let title = "NVIDIA shader cache profile";
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
-    Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for DukkanGamesEngine.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
-            .fix("Apply NVIDIA profile", true, false),
-        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
+    Some(match query_nvprofile_heap_mb(exe, root) {
+        Some(Some(mb)) if mb >= 2048 => Check::new(
+            "nvprofile",
+            title,
+            Status::Ok,
+            format!("The driver's shader heap is raised ({mb} MB) for DukkanGamesEngine.exe (fewer 0x887A0005 device resets)."),
+        ),
+        Some(Some(_)) | Some(None) => Check::new(
+            "nvprofile",
+            title,
+            Status::Warn,
+            "The driver's shader heap is below 2048 MB (default 512 MB): 8 GB cards can hit 0x887A0005 device resets.",
+        )
+        .fix("Apply NVIDIA profile", true, false),
+        None => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     })
 }
 
@@ -1059,10 +885,11 @@ fn check_game_files(game_dir: &Path) -> Check {
     }
 }
 
-/// Summary of files inside `shader-replace/` compared against DukkanGames Port's shipped list.
+/// Summary of files inside `shader-replace/` compared against DukkanGames Port's layout.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub shipped_files: usize,
+    pub dxil_files: usize,
     pub missing: std::collections::BTreeSet<&'static str>,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
@@ -1101,18 +928,41 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
     )
 }
 
-/// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into DukkanGames Port's `shader-replace/`).
+fn collect_shader_files_for_audit(base: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let folder = entry.file_name();
+            let folder_str = folder.to_string_lossy();
+            let allowed_subdir = matches!(
+                folder_str.as_ref(),
+                "nvidia-od" | "6_10" | "heap-2097152"
+            );
+            if depth < 2 && (allowed_subdir || path == base) {
+                collect_shader_files_for_audit(base, &path, depth + 1, out);
+            }
+            continue;
+        }
+        if meta.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Audits `dir` for `.dxil` shader pack files and foreign pack markers (e.g. `.shader-pack-version`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
-    let Ok(entries) = fs::read_dir(dir) else {
+    let mut files = Vec::new();
+    collect_shader_files_for_audit(dir, dir, 0, &mut files);
+    if files.is_empty() && fs::read_dir(dir).is_err() {
         return audit;
-    };
-    let files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
+    }
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
@@ -1125,17 +975,29 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.shipped_files += 1;
-            audit.missing.remove(name);
-        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
-            if lower == ".shader-pack-version" {
-                audit.has_victory_marker = true;
-            }
-            if lower.ends_with(".dxil") {
-                audit.foreign_dxil += 1;
-            }
+        if lower == ".shader-pack-version" {
+            audit.has_victory_marker = true;
             audit.foreign_files.push(path);
+            continue;
+        }
+        if !SHIPPED_SHADERS.is_empty() {
+            if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+                audit.shipped_files += 1;
+                if lower.ends_with(".dxil") {
+                    audit.dxil_files += 1;
+                }
+                audit.missing.remove(name);
+            } else if release_shader_name(&lower) {
+                if lower.ends_with(".dxil") {
+                    audit.foreign_dxil += 1;
+                }
+                audit.foreign_files.push(path);
+            }
+        } else if release_shader_name(&lower) || lower.ends_with(".dxil") {
+            audit.shipped_files += 1;
+            if lower.ends_with(".dxil") {
+                audit.dxil_files += 1;
+            }
         }
     }
     audit.foreign_files.sort();
@@ -1144,18 +1006,29 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
 
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
-    let custom_unset = config.paths.shader_replace.as_os_str().is_empty();
-    let repair = if custom_unset {
-        restore_promoted_sidecars(config, &root.join("shader-replace"))
-    } else {
-        SidecarRepair::Nothing
-    };
-    let Some(dir) = resolve_shader_replace_dir(config, root) else {
+    if config.launch.shader_replace_mode == "native" {
         return Check::new(
             "shaders",
             title,
-            Status::Bad,
-            "Missing shader-replace folder next to DukkanGamesEngine.exe. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive into one folder.",
+            Status::Ok,
+            "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; no shader replacement pack required).",
+        );
+    }
+    let pack_required = config.launch.shader_replace_mode == "pack";
+    let Some(dir) = resolve_shader_replace_dir(config, root) else {
+        if pack_required {
+            return Check::new(
+                "shaders",
+                title,
+                Status::Bad,
+                "Shader pack mode is selected, but no shader-replace folder was found next to DukkanGamesEngine.exe. Switch Shader Replacement Mode to Auto/Native or add a .dxil pack.",
+            );
+        }
+        return Check::new(
+            "shaders",
+            title,
+            Status::Ok,
+            "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; no shader-replace pack present).",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -1172,7 +1045,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only DukkanGames Port's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only valid DukkanGames Port shader files remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -1182,61 +1055,27 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.shipped_files == 0 && !audit.is_source_tree {
+    if audit.dxil_files > 0 || audit.is_source_tree {
+        return Check::new(
+            "shaders",
+            title,
+            Status::Ok,
+            format!("Clean ({} DukkanGames Port shader file(s), no foreign shader packs).", audit.shipped_files),
+        );
+    }
+    if pack_required {
         return Check::new(
             "shaders",
             title,
             Status::Bad,
-            "The shader-replace folder has no DukkanGames Port shader files. Reinstall via DukkanGamesLauncher.exe or re-extract shader-replace from dukkangames-port-win64.zip.",
+            "Shader pack mode is selected, but shader-replace contains no .dxil files. Add compiled .dxil shaders or switch Shader Replacement Mode to Auto/Native.",
         );
-    }
-    if custom_unset && !audit.is_source_tree && !audit.missing.is_empty() {
-        let missing = audit.missing.len();
-        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
-        let mut detail = format!(
-            "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching DukkanGames Port release. Missing files: {names}"
-        );
-        if let Some(orphan) = RELEASE_SHADERS.iter().find(|name| {
-            !name.ends_with(".dxil")
-                && dir.join(name).is_file()
-                && !dir.join(name).with_extension("dxil").is_file()
-        }) {
-            detail.push_str(&format!(" Orphaned sidecar {orphan}."));
-        }
-        if let Some(note) = repair.note() {
-            detail.push_str(&note);
-        }
-        return Check::new("shaders", title, Status::Warn, detail);
-    }
-    if custom_unset && !audit.is_source_tree {
-        let od_path = dir.join(SHADOW_OD);
-        let od_ok = fs::metadata(&od_path)
-            .ok()
-            .is_some_and(|meta| meta.is_file() && meta.len() > 0);
-        if !od_ok {
-            return Check::new(
-                "shaders",
-                title,
-                Status::Bad,
-                format!("Missing or empty bundled {SHADOW_OD}. Restore shader-replace from the matching release."),
-            );
-        }
-        if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
-            RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
-        }) {
-            return Check::new(
-                "shaders",
-                title,
-                Status::Warn,
-                format!("Retired shader file {retired} found. Restore shader-replace from the matching release."),
-            );
-        }
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} DukkanGames Port shader files, no foreign shader packs).", audit.shipped_files),
+        "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; shader-replace has no .dxil overrides).",
     )
 }
 
@@ -1376,7 +1215,10 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
-    checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.push(check_memory(
+        &facts,
+        &crate::config::resolve_v06_cache_dir(&config.paths.cache_dir),
+    ));
     checks
 }
 
@@ -1426,23 +1268,18 @@ fn verify_pagefile_applied() -> Result<()> {
 
 fn nvprofile_ps_snippet(exe: &Path, root: &Path) -> String {
     format!(
-        "$nv = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nvprofile failed' }}",
+        "$nv = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe','DukkanGamesEngine.exe') -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or $nv.ExitCode -ne 0) {{ throw 'nv-profile failed' }}",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     )
 }
 
 fn verify_nvprofile_applied(exe: &Path, root: &Path) -> Result<()> {
-    let code = command(exe)
-        .current_dir(root)
-        .arg("nvprofile")
-        .status()
-        .ok()
-        .and_then(|s| s.code());
-    match code {
-        Some(0) | Some(3) => Ok(()),
-        Some(2) => bail!("NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
-        _ => bail!("NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),
+    match query_nvprofile_heap_mb(exe, root) {
+        Some(Some(mb)) if mb >= 2048 => Ok(()),
+        Some(Some(mb)) => bail!("NVIDIA shader cache profile reported {mb} MB instead of 2048 MB. Approve the Administrator (UAC) prompt and retry."),
+        Some(None) => bail!("NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
+        None => bail!("NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),
     }
 }
 
@@ -2218,7 +2055,7 @@ mod tests {
         assert_eq!(p4060.dlss_int8, "off");
         assert_eq!(p4060.frame_generator, "dlss");
         assert_eq!(p4060.frame_generation, "2x");
-        assert!(p4060.use_mfg_unlocker);
+        assert!(!p4060.use_mfg_unlocker);
         assert!(p4060.supports_mfg_selector);
 
         let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D", "balanced");
@@ -2230,7 +2067,14 @@ mod tests {
         assert_eq!(p5080.dlss_int8, "off");
         assert_eq!(p5080.frame_generator, "dlss");
         assert_eq!(p5080.frame_generation, "3x");
-        assert!(p5080.use_mfg_unlocker);
+        assert!(!p5080.use_mfg_unlocker);
+
+        let p_arc = recommend_hardware_profile("Intel(R) Arc(TM) B580 Graphics", 12.0, 16, "Intel Core i5-14600K", "balanced");
+        assert_eq!(p_arc.tier, GpuTier::Fallback);
+        assert_eq!(p_arc.upscaler, "xess");
+        assert_eq!(p_arc.frame_generator, "xess");
+        assert_eq!(p_arc.frame_generation, "2x");
+        assert_eq!(p_arc.reflex, "off");
 
         let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0, 16, "AMD Ryzen 7 5800X", "balanced");
         assert_eq!(p_fallback.tier, GpuTier::Fallback);
@@ -2296,15 +2140,15 @@ mod tests {
         assert_eq!(r4070_low.dlss_int8, "off");
         assert_eq!(r4070_low.draw_scale, "70%");
 
-        // Smooth + 12 GB + Mid CPU (12T) -> Series X + DLSS K + DLSS 3x + 80%
+        // Smooth + 12 GB + Mid CPU (12T) -> Series X + DLSS K + DLSS 2x (LMB native RTX 40) + 80%
         let r4070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "smooth");
         assert_eq!(r4070_mid.console, "series-x");
         assert_eq!(r4070_mid.upscaler_mode, "quality");
         assert_eq!(r4070_mid.dlss_preset, "default");
         assert_eq!(r4070_mid.dlss_int8, "off");
         assert_eq!(r4070_mid.frame_generator, "dlss");
-        assert_eq!(r4070_mid.frame_generation, "3x");
-        assert!(r4070_mid.use_mfg_unlocker);
+        assert_eq!(r4070_mid.frame_generation, "2x");
+        assert!(!r4070_mid.use_mfg_unlocker);
         assert_eq!(r4070_mid.draw_scale, "80%");
 
         // Smooth + 16 GB RTX 5080 + High X3D CPU -> Series X + 90%/85%/85% + DLSS 3x
@@ -2487,110 +2331,60 @@ mod tests {
     }
 
     #[test]
-    fn shader_replace_audit_flags_and_removes_foreign_packs() {
-        assert!(!SHIPPED_SHADERS.is_empty(), "build.rs should populate SHIPPED_SHADERS");
+    fn shader_replace_checks_native_auto_pack_modes_and_removes_foreign_markers() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
-        fs::create_dir_all(&dir).unwrap();
-        let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"dukkan").unwrap();
-
         let mut cfg = Config::default();
-        cfg.paths.shader_replace = dir.clone();
-        let clean = check_shader_replace(&cfg, temp.path());
-        assert_eq!(clean.status, Status::Ok);
-        assert!(clean.fix.is_none());
 
-        fs::write(dir.join("custom.dxil"), b"keep").unwrap();
+        // Explicit native mode is always Ok even without any shader-replace folder.
+        cfg.launch.shader_replace_mode = "native".into();
+        let native_ok = check_shader_replace(&cfg, temp.path());
+        assert_eq!(native_ok.status, Status::Ok);
+        assert!(native_ok.detail.contains("LARP_SHADER_REPLACE=0"));
+
+        // Pack mode without any folder fails Bad cleanly.
+        cfg.launch.shader_replace_mode = "pack".into();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Bad);
+
+        // Auto mode with an empty folder reports Ok in native fallback.
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("6_10")).unwrap();
+        cfg.launch.shader_replace_mode = "auto".into();
+        cfg.paths.shader_replace = dir.clone();
         assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
 
+        // Pack mode requires .dxil files; once present in 6_10/, pack mode is Ok.
+        cfg.launch.shader_replace_mode = "pack".into();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Bad);
+        fs::write(dir.join("6_10").join("a53a7977fe762268.compute.dxil"), b"dxil").unwrap();
+        let pack_ok = check_shader_replace(&cfg, temp.path());
+        assert_eq!(pack_ok.status, Status::Ok);
+        assert!(pack_ok.fix.is_none());
+
+        // Foreign Victory marker flags Bad and is removed by apply("shaders").
         fs::write(dir.join(".shader-pack-version"), b"1").unwrap();
-        fs::write(dir.join("a53a7977fe762268.compute.dxil"), b"foreign").unwrap();
         let dirty = check_shader_replace(&cfg, temp.path());
         assert_eq!(dirty.status, Status::Bad);
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
         assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
-        assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "Shipped shader file must remain");
-        assert!(dir.join("custom.dxil").is_file(), "Non-release custom file must remain");
+        assert!(msg.contains("Removed 1"), "{msg}");
+        assert!(dir.join("6_10").join("a53a7977fe762268.compute.dxil").is_file());
         assert!(!dir.join(".shader-pack-version").exists());
-        assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
-
-        let after = check_shader_replace(&cfg, temp.path());
-        assert_eq!(after.status, Status::Ok);
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
     }
 
     #[test]
-    fn bundled_shaders_repair_sidecars_and_flag_missing_shadow_od() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
-        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
-        let mut config = Config::default();
-        config.paths.shader_replace.clear();
-        for name in RELEASE_SHADERS {
-            let embedded = PROMOTED_SIDECARS
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|&(_, b)| b);
-            fs::write(dir.join(name), embedded.unwrap_or(b"fixture")).unwrap();
-        }
-        fs::write(dir.join(SHADOW_OD), b"guard").unwrap();
-        let expected = shader_fingerprint(&dir, &bundled_names(), |_| None).unwrap();
-        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
-
-        // Removing a promoted sidecar auto-repairs cleanly when the paired runtime and clean pack match.
-        let promoted = "2dc364df5d3278b8.compute.cbvs";
-        fs::remove_file(dir.join(promoted)).unwrap();
-        let repaired = restore_promoted_sidecars_checked(
-            &dir,
-            PROMOTED_SIDECARS,
-            Some(&expected),
-            || SelectedRuntime::Paired,
-        );
-        assert_eq!(repaired, SidecarRepair::Restored(1));
-        assert!(dir.join(promoted).is_file());
-
-        // Partial/foreign pack or unpaired runtime refuses to write declarations.
-        fs::remove_file(dir.join(promoted)).unwrap();
-        let unpaired = check_shader_replace(&config, temp.path());
-        assert_eq!(unpaired.status, Status::Warn);
-        assert!(unpaired.detail.contains("were not restored"), "{}", unpaired.detail);
-        assert!(!dir.join(promoted).exists());
+    fn nvprofile_stdout_parser_reads_configured_and_unset_states() {
         assert_eq!(
-            restore_promoted_sidecars_checked(
-                &dir,
-                PROMOTED_SIDECARS,
-                Some("0000000000000000000000000000000000000000000000000000000000000000"),
-                || SelectedRuntime::Paired,
-            ),
-            SidecarRepair::OtherPack
+            parse_nvprofile_heap_mb("DukkanGamesEngine.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)\n"),
+            Some(Some(2048))
         );
         assert_eq!(
-            restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, Some(&expected), || {
-                SelectedRuntime::Paired
-            }),
-            SidecarRepair::Restored(1)
+            parse_nvprofile_heap_mb("DukkanGamesEngine.exe: shader heap not set (the driver's 512 MiB)\n"),
+            Some(None)
         );
-
-        // Missing SHADOW_OD flags Bad.
-        fs::remove_file(dir.join(SHADOW_OD)).unwrap();
-        let missing_od = check_shader_replace(&config, temp.path());
-        assert_eq!(missing_od.status, Status::Bad);
-        assert!(missing_od.detail.contains(SHADOW_OD));
-
-        // Retired shader lingering warns once SHADOW_OD is present.
-        fs::write(dir.join(SHADOW_OD), b"guard").unwrap();
-        let retired = SHIPPED_SHADERS
-            .iter()
-            .copied()
-            .find(|s| RELEASE_SHADERS.binary_search(s).is_err())
-            .unwrap();
-        fs::write(dir.join(retired), b"old").unwrap();
-        let retired_check = check_shader_replace(&config, temp.path());
-        assert_eq!(retired_check.status, Status::Warn);
-        assert!(retired_check.detail.contains(retired));
+        assert_eq!(parse_nvprofile_heap_mb(""), None);
     }
 
     #[test]

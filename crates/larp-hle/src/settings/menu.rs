@@ -1012,7 +1012,7 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![span(1, "DukkanGames Port (Shift+F10)", Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
@@ -1478,5 +1478,17 @@ mod release_tests {
         assert_eq!(persisted_mixed_input_value(false, Pad), None);
         assert_eq!(super::super::parse_dof_value("on"), Some(true));
         assert_eq!(super::super::parse_dof_value("off"), Some(false));
+    }
+
+    #[test]
+    fn classic_title_row_uses_ascii_and_never_overlaps_page_tabs() {
+        for page in 0..PAGE_COUNT {
+            let row = title_row(page);
+            let title = &row.spans[0];
+            assert_eq!(title.text, "DukkanGames Port (Shift+F10)");
+            assert!(title.text.chars().all(|c| (0x20..0x7F).contains(&(c as u32))));
+            let title_end = title.column + larp_core::i18n::display_width(&title.text) as u16;
+            assert!(row.spans[1].column > title_end, "tab 0 collides with title on page {page}");
+        }
     }
 }

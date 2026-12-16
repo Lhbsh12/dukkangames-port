@@ -4,20 +4,31 @@ Builds and packages the portable Windows x64 release (DukkanGamesEngine.exe and 
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
-the script checks that both executables carry that ID, so an executable left over from an
+the script checks that all packaged executables carry that ID, so an executable left over from an
 earlier build or another target folder can never be packaged.
 It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+.PARAMETER PackageName
+Output folder and zip base name under dist/. Defaults to dukkangames-port-win64.
 .PARAMETER SkipBuild
-Packages existing builds. Both must carry a build ID of the current commit, from the same run
-of this script.
+Packages existing builds. Executables must carry a build ID of the current commit.
 .PARAMETER AllowDirty
-Packages a checkout with uncommitted changes to tracked files (test builds only).
+Packages a checkout with uncommitted changes to tracked files (local test builds only).
+.PARAMETER NativeShadersOnly
+Skips DXC lookup and external shader-replace packaging (pure native LMB v0.6.1 build).
+This is also the default when shaders/replace contains no .hlsl files and -ShaderPackDir is omitted.
+.PARAMETER ShaderPackDir
+Packages verified precompiled .dxil replacement shaders from an external directory.
+Requires -CorrespondingSourceArchive (or -AllowDirty for local smoke tests) to satisfy GPL-3.0.
+.PARAMETER CorrespondingSourceArchive
+Path to the corresponding .hlsl shader source archive when distributing -ShaderPackDir builds.
+.PARAMETER IncludeZnver5
+Also builds and packages DukkanGamesEngine-znver5.exe (-C target-cpu=znver5).
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir F:\DevCaches\dukkan-port-fat
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\dukkan-port-fat -NativeShadersOnly
 #>
 [CmdletBinding()]
 param(
@@ -25,6 +36,10 @@ param(
     [string]$PackageName = 'dukkangames-port-win64',
     [switch]$SkipBuild,
     [switch]$AllowDirty,
+    [switch]$NativeShadersOnly,
+    [string]$ShaderPackDir = '',
+    [string]$CorrespondingSourceArchive = '',
+    [switch]$IncludeZnver5,
     [switch]$Help
 )
 
@@ -108,6 +123,7 @@ $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
+$znver5TargetDir = Join-Path $TargetDir 'znver5'
 $targetTriple = 'x86_64-pc-windows-msvc'
 $launcherDir = Join-Path $repo 'launcher'
 
@@ -136,11 +152,49 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
+# Determine shader packaging mode: native LMB (default when shaders/replace is empty), pack, or source HLSL.
+$shaderSource = Join-Path $repo 'shaders\replace'
+$shaderOutput = Join-Path $repo 'target\shader-replace'
+$hlslSources = if (Test-Path -LiteralPath $shaderSource -PathType Container) {
+    @(Get-ChildItem -LiteralPath $shaderSource -File | Where-Object Extension -EQ '.hlsl')
+} else {
+    @()
+}
+$shaderFileRegex = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
+$allowedShaderSubdirs = @('nvidia-od', '6_10', 'heap-2097152', '6_10/heap-2097152', 'nvidia-od/heap-2097152')
+
+if ($NativeShadersOnly -and $ShaderPackDir) {
+    throw 'Pass either -NativeShadersOnly or -ShaderPackDir, not both.'
+}
+if ($NativeShadersOnly) {
+    $shaderMode = 'native'
+} elseif ($ShaderPackDir) {
+    $shaderMode = 'pack'
+    if (-not (Test-Path -LiteralPath $ShaderPackDir -PathType Container)) {
+        throw "ShaderPackDir not found: '$ShaderPackDir'."
+    }
+    if (-not $CorrespondingSourceArchive) {
+        if (-not $AllowDirty) {
+            throw 'GPL-3.0 gate: pass -CorrespondingSourceArchive <path> when distributing precompiled shaders via -ShaderPackDir.'
+        }
+        Write-Warning 'Packaging -ShaderPackDir without -CorrespondingSourceArchive (allowed only for local -AllowDirty test builds).'
+    } elseif (-not (Test-Path -LiteralPath $CorrespondingSourceArchive -PathType Leaf)) {
+        throw "CorrespondingSourceArchive not found: '$CorrespondingSourceArchive'."
+    }
+} elseif ($hlslSources.Count -gt 0) {
+    $shaderMode = 'source'
+} else {
+    $shaderMode = 'native'
+}
+
 $exe = Join-Path $TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
+$znver5Exe = Join-Path $znver5TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\DukkanGamesPort.exe'
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    $requiredExes = @($exe, $launcherExe)
+    if ($IncludeZnver5) { $requiredExes += $znver5Exe }
+    foreach ($path in $requiredExes) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -152,9 +206,14 @@ if ($SkipBuild) {
     $buildId = $ids[0]
 } else {
     $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
-    $dxc = Find-Dxc
-    & $dxc -help | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+    $dxc = $null
+    if ($shaderMode -eq 'source') {
+        $dxc = Find-Dxc
+        & $dxc -help | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+    } elseif ($env:DXC -and (Test-Path -LiteralPath $env:DXC -PathType Leaf)) {
+        $dxc = $env:DXC
+    }
 
     # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
     # build rather than failing after it (#128).
@@ -177,10 +236,10 @@ if ($SkipBuild) {
     }
     if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
-    # Keep developer profile paths out of panic locations in both release programs.
+    # Keep developer profile paths out of panic locations in release programs.
     # Cargo's encoded list preserves paths containing spaces.
     $stripHome = "--remap-path-prefix=$HOME=build"
-    $appFlags = @('-C','target-cpu=x86-64-v3',$stripHome) -join [char]31
+    $appFlags = @('-C', 'target-cpu=x86-64-v3', $stripHome) -join [char]31
 
     # DukkanGamesEngine.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
@@ -194,6 +253,20 @@ if ($SkipBuild) {
         DUKKAN_PORT_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
+    if ($IncludeZnver5) {
+        $znver5Flags = @('-C', 'target-cpu=znver5', $stripHome) -join [char]31
+        Invoke-Build $repo @{
+            DXC = $dxc
+            RUSTFLAGS = $null
+            CARGO_ENCODED_RUSTFLAGS = $znver5Flags
+            CARGO_PROFILE_RELEASE_DEBUG = '0'
+            CARGO_TARGET_DIR = $znver5TargetDir
+            CARGO_PROFILE_RELEASE_LTO = 'fat'
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            DUKKAN_PORT_BUILD_ID = $buildId
+        } { cargo build --release --locked -p larp --target $targetTriple }
+    }
+
     # Only use this fork's origin. A local checkout without a feed stays offline.
     $updateRepo = $env:DUKKAN_PORT_UPDATE_REPO
     if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
@@ -203,7 +276,7 @@ if ($SkipBuild) {
             $updateRepo = $Matches[1]
         }
     }
-    if (-not $updateRepo) { $updateRepo = "Lhbsh12/dukkangames-port" }
+    if (-not $updateRepo) { $updateRepo = 'Lhbsh12/dukkangames-port' }
     Write-Host "DukkanGames Port release feed is $updateRepo"
 
     # DukkanGamesPort.exe: the web UI, then the Tauri program that embeds it.
@@ -221,64 +294,74 @@ if ($SkipBuild) {
 
 Assert-BuildId 'DukkanGamesEngine.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'DukkanGamesPort.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
-
-# build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
-$shaderSource = Join-Path $repo 'shaders\replace'
-$shaderOutput = Join-Path $repo 'target\shader-replace'
-# Exclude shaders listed in RETIRED (crates/larp-gpu/src/retired_shaders.rs) so clean installs
-# do not ship retired replacements or log "is retired" lines on boot (#227).
-$shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
-$retiredBlocks = [regex]::Matches(($shaderReplaceRs -replace '(?m)//.*$', ''),
-    '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
-if ($retiredBlocks.Count -ne 1) { throw 'Expected one RETIRED shader list in retired_shaders.rs.' }
-$retiredBlock = $retiredBlocks[0].Groups[1].Value.Trim() -replace ',$', ''
-$retiredShaders = foreach ($entry in $retiredBlock.Split(',')) {
-    if ($entry.Trim() -cnotmatch '^"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"$') {
-        throw "Invalid or empty RETIRED shader entry in retired_shaders.rs: '$entry'."
-    }
-    $Matches[1]
+if ($IncludeZnver5) {
+    Assert-BuildId 'DukkanGamesEngine-znver5.exe' ([IO.File]::ReadAllBytes($znver5Exe)) $buildId
 }
-$latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
-    Where-Object Extension -In '.hlsli', '.h' |
-    Sort-Object LastWriteTimeUtc -Descending |
-    Select-Object -First 1
-$sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
-    Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs' |
-    Where-Object {
-        $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
-        $retiredShaders -notcontains $stem
-    })
-if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
 
-$shaderFiles = foreach ($source in $sources) {
-    $name = if ($source.Extension -eq '.hlsl') {
-        [IO.Path]::ChangeExtension($source.Name, '.dxil')
-    } else {
-        $source.Name
-    }
-    $path = Join-Path $shaderOutput $name
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
-    $output = Get-Item -LiteralPath $path
-    if ($source.Extension -eq '.hlsl') {
-        if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
-            ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
-            throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+# Collect replacement shaders (relative path under shader-replace/ -> FileInfo) when enabled.
+$shaderEntries = @()
+if ($shaderMode -eq 'pack') {
+    $packRoot = (Resolve-Path -LiteralPath $ShaderPackDir).ProviderPath.TrimEnd('\', '/')
+    foreach ($item in Get-ChildItem -LiteralPath $packRoot -Recurse -File -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing symlinked shader file '$($item.FullName)'."
         }
-    } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
-        throw "Shader metadata '$path' differs from its source. Rebuild before packaging."
+        $rel = $item.FullName.Substring($packRoot.Length + 1).Replace('\', '/')
+        $parentRel = if ($rel.Contains('/')) { $rel.Substring(0, $rel.LastIndexOf('/')) } else { '' }
+        $leaf = [IO.Path]::GetFileName($rel)
+        if ($parentRel -and ($parentRel -notin $allowedShaderSubdirs)) {
+            throw "Unsupported shader pack subdirectory '$parentRel' for '$rel'."
+        }
+        if ($leaf -notmatch $shaderFileRegex) {
+            throw "Invalid file in shader pack '$rel'."
+        }
+        if ($leaf.EndsWith('.dxil') -and $item.Length -lt 32) {
+            throw "Shader file '$rel' is truncated (< 32 bytes)."
+        }
+        $shaderEntries += [pscustomobject]@{ Rel = $rel; File = $item }
     }
-    $output
-}
-
-
-# Ship the compiler workaround for affected Blackwell drivers alongside
-# the normal shader. Never flatten the override onto the standard image.
-$shadowName = '191ecaed66eea3b1.compute.dxil'
-$shadowOd = Get-Item -LiteralPath (Join-Path $shaderOutput "nvidia-od\$shadowName") -ErrorAction Stop
-if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-Path $shaderSource '191ecaed66eea3b1.compute.hlsl')).LastWriteTimeUtc -or
-    ($latestInclude -and $shadowOd.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc) -or
-    (Get-FileHash -LiteralPath $shadowOd.FullName).Hash -eq (Get-FileHash -LiteralPath (Join-Path $shaderOutput $shadowName)).Hash) {
-    throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
+    if (-not ($shaderEntries | Where-Object { $_.Rel.EndsWith('.dxil') })) {
+        throw "ShaderPackDir '$ShaderPackDir' contains no valid .dxil shader files."
+    }
+} elseif ($shaderMode -eq 'source') {
+    $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
+        Where-Object Extension -In '.hlsli', '.h' |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
+        Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs')
+    foreach ($source in $sources) {
+        $name = if ($source.Extension -eq '.hlsl') {
+            [IO.Path]::ChangeExtension($source.Name, '.dxil')
+        } else {
+            $source.Name
+        }
+        $path = Join-Path $shaderOutput $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+        $output = Get-Item -LiteralPath $path
+        if ($source.Extension -eq '.hlsl') {
+            if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+                throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+            }
+        } elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+            throw "Shader metadata '$path' differs from its source. Rebuild before packaging."
+        }
+        $shaderEntries += [pscustomobject]@{ Rel = $output.Name; File = $output }
+    }
+    foreach ($sub in $allowedShaderSubdirs) {
+        $subDir = Join-Path $shaderOutput ($sub.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $subDir -PathType Container)) { continue }
+        foreach ($subFile in Get-ChildItem -LiteralPath $subDir -File) {
+            if ($subFile.Name -notmatch $shaderFileRegex) {
+                throw "Unexpected shader artifact '$($subFile.FullName)'."
+            }
+            if ($subFile.Name.EndsWith('.dxil') -and $subFile.Length -lt 32) {
+                throw "Shader output '$($subFile.FullName)' is incomplete (< 32 bytes)."
+            }
+            $shaderEntries += [pscustomobject]@{ Rel = "$sub/$($subFile.Name)"; File = $subFile }
+        }
+    }
 }
 
 $package = $PackageName
@@ -290,14 +373,19 @@ $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
 $rootFiles = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
-$subfolders = @{
+if ($IncludeZnver5) { $rootFiles += 'DukkanGamesEngine-znver5.exe' }
+
+$subfolders = [ordered]@{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
-    'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY)\.txt$'
 }
+if ($shaderMode -ne 'native') {
+    $subfolders['shader-replace'] = $shaderFileRegex
+}
+
 $copies = [ordered]@{
-    'licenses/opus-COPYING.txt' = 'third-party/opus-1.5.2/COPYING'
-    'licenses/libdeflate-COPYING.txt' = 'third-party/libdeflate-1.27/COPYING'
+    'licenses/libdeflate-COPYING.txt' = 'third-party\libdeflate-1.27\COPYING'
+    'licenses/THIRD-PARTY.txt' = 'packaging\frontier-launcher\THIRD-PARTY.txt'
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
@@ -318,18 +406,29 @@ if (Test-Path -LiteralPath $release) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Move '$($item.FullName)' out of the release folder before rebuilding."
         }
-        if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
-            foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
-                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'nvidia-od' -and
-                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    foreach ($od in Get-ChildItem -LiteralPath $file.FullName -Force) {
-                        if ($od.PSIsContainer -or ($od.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                            $od.Name -ne $shadowName) {
-                            throw "Move '$($od.FullName)' out of the release folder before rebuilding."
+        if ($item.PSIsContainer -and $subfolders.Contains($item.Name)) {
+            if ($item.Name -eq 'shader-replace') {
+                $itemRoot = $item.FullName.TrimEnd('\', '/')
+                foreach ($entry in Get-ChildItem -LiteralPath $itemRoot -Recurse -Force) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                    }
+                    $rel = $entry.FullName.Substring($itemRoot.Length + 1).Replace('\', '/')
+                    if ($entry.PSIsContainer) {
+                        if ($rel -notin $allowedShaderSubdirs) {
+                            throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                        }
+                    } else {
+                        $parentRel = if ($rel.Contains('/')) { $rel.Substring(0, $rel.LastIndexOf('/')) } else { '' }
+                        if (($parentRel -and ($parentRel -notin $allowedShaderSubdirs)) -or
+                            ([IO.Path]::GetFileName($rel) -notmatch $shaderFileRegex)) {
+                            throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
                         }
                     }
-                    continue
                 }
+                continue
+            }
+            foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -344,42 +443,54 @@ if (Test-Path -LiteralPath $release) {
 try {
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     foreach ($folder in $subfolders.Keys) {
-        New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $payload $folder) -Force | Out-Null
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'DukkanGamesEngine.exe')
+    if ($IncludeZnver5) {
+        Copy-Item -LiteralPath $znver5Exe -Destination (Join-Path $payload 'DukkanGamesEngine-znver5.exe')
+    }
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'DukkanGamesPort.exe')
     foreach ($name in $copies.Keys) {
-        Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
+        $dest = Join-Path $payload ($name.Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination $dest
     }
-    $odDir = New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/nvidia-od')
-    Copy-Item -LiteralPath $shadowOd.FullName -Destination $odDir.FullName
-    foreach ($shader in $shaderFiles) {
-        Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
+    foreach ($entry in $shaderEntries) {
+        $dest = Join-Path $payload ("shader-replace/$($entry.Rel)".Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath $entry.File.FullName -Destination $dest
     }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe') + @($copies.Keys) +
-        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
+    $exeChecks = [ordered]@{
+        'DukkanGamesEngine.exe' = 'DukkanGamesEngine.exe'
+        'DukkanGamesPort.exe' = 'DukkanGamesPort.exe'
+    }
+    if ($IncludeZnver5) {
+        $exeChecks['DukkanGamesEngine-znver5.exe'] = 'DukkanGamesEngine-znver5.exe'
+    }
+    $entryNames = @($exeChecks.Keys) + @($copies.Keys) +
+        @($shaderEntries | ForEach-Object { "shader-replace/$($_.Rel)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, (Join-Path $payload $entryName), $entryName, [IO.Compression.CompressionLevel]::Optimal)
+                $archive, (Join-Path $payload ($entryName.Replace('/', '\'))), $entryName, [IO.Compression.CompressionLevel]::Optimal)
         }
     } finally {
         $archive.Dispose()
     }
 
-    # Check what was zipped, not only what was built: every file present, both programs this build.
+    # Check what was zipped, not only what was built: every file present, every program this build.
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entries = @{}
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe')) {
+        foreach ($name in $exeChecks.Keys) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -414,4 +525,4 @@ try {
     }
 }
 
-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count + 1) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId (shaderMode=$shaderMode, $($shaderEntries.Count) shader files)."

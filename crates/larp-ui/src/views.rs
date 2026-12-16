@@ -46,7 +46,7 @@ pub const SHEET_MIN_W: f32 = 560.0;
 pub const SHEET_MAX_W: f32 = 760.0;
 pub const SHEET_FRACTION: f32 = 0.35;
 pub const MENU_KEY: &str = "≡";
-pub const PRODUCT_NAME: &str = "LARP";
+pub const PRODUCT_NAME: &str = "DukkanGames Port";
 
 pub const PRESETS: [(&str, &str); 5] = [
     ("Low-End PC", "1080p · 30+ fps"),
@@ -60,7 +60,7 @@ pub const RECOMMENDED_LABEL: &str = "PS5 Pro · Recommended";
 
 pub const FG_ROW_TEXT: &str = "144 Hz VRR → 69 base / ~138 shown";
 pub const CONFLICT_TEXT: &str = "Conflicts with Streamline · ";
-pub const HUD_LINE_FPS: &str = "69 base · ~138 shown · Skodar 2×";
+pub const HUD_LINE_FPS: &str = "69 base · ~138 shown · MVFG 2×";
 pub const HUD_LINE_LOW: &str = "1% low 61.4";
 pub const HUD_LINE_TIMES: &str = "CPU 11.8 ms · GPU 12.1 ms";
 pub const COMPACT_RATE: &str = "~138 shown · 69 base";
@@ -614,7 +614,12 @@ fn play_button(p: &mut Painter, r: Rect) {
         vd::RADIUS_PILL,
         Some((vd::PLAY_GLOW, 18.0)),
     );
-    p.gradient(r, vd::SUNSET_STOPS, vd::SUNSET_ANGLE_DEG, vd::RADIUS_PILL);
+    p.gradient(
+        r,
+        [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
+        vd::SUNSET_ANGLE_DEG,
+        vd::RADIUS_PILL,
+    );
     p.shape(
         Rect::new(r.x + 34.0, r.y + r.h * 0.5 - 11.0, 18.0, 22.0),
         Shape::TriangleRight,
@@ -678,7 +683,7 @@ fn preset_chip(p: &mut Painter, r: Rect, i: usize, selected: bool) {
         };
         p.gradient(
             badge,
-            vd::SUNSET_STOPS,
+            [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
             vd::SUNSET_ANGLE_DEG,
             vd::RADIUS_PILL,
         );
@@ -796,7 +801,7 @@ fn top_nav(p: &mut Painter, active: usize, state: &SceneState) {
         avatar.x + 22.0,
         avatar.y + 28.0,
         ty::LABEL,
-        vd::ON_ACCENT,
+        vd::SURFACE_VOID,
     );
 }
 
@@ -885,7 +890,7 @@ fn launcher_home(p: &mut Painter, state: &SceneState) {
     );
     let stats = [
         ("Display", "3840 × 2160 · 144 Hz VRR"),
-        ("Frame generation", "Skodar FG 2×"),
+        ("Frame generation", "DLSS FG 2×"),
         ("Upscaler", "DLSS K · Quality"),
     ];
     let col_w = (panel.w - 56.0) / 3.0;
@@ -1239,7 +1244,7 @@ fn launcher_graphics(p: &mut Painter, state: &SceneState) {
                 );
                 let w = p.text(FG_ROW_TEXT, lx, cy + 20.0, ty::CAPTION, sub, true);
                 p.check(lx + w + 8.0, cy + 7.0, 14.0, vd::STATUS_SUCCESS);
-                let pill_label = "Skodar FG 2×";
+                let pill_label = "DLSS FG 2×";
                 let pw = p.measure(pill_label, ty::LABEL, false) + 28.0;
                 let pill = Rect::new(rx - 52.0 - 16.0 - pw, cy - 17.0, pw, 34.0);
                 p.border(pill, vd::ACCENT_CORAL, 1.5, vd::RADIUS_PILL, None);
@@ -1336,7 +1341,7 @@ fn graphics_detail(p: &mut Painter, detail: Rect) {
         false,
     );
     p.text(
-        "Skodar FG 2×",
+        "DLSS FG 2×",
         dx,
         detail.y + 82.0,
         ty::TITLE_M,
@@ -1560,10 +1565,10 @@ fn full_hud(p: &mut Painter) {
 
     let ty_ = vy + 34.0;
     let mut px = x;
-    px += pill_tag(p, px, ty_, "DLSS K", vd::ON_ACCENT, vd::ACCENT_CYAN) + 8.0;
-    px += pill_tag(p, px, ty_, "RT ON", vd::ON_ACCENT, vd::STATUS_EXPERIMENTAL) + 8.0;
-    let w = pill_tag_with_icon(p, px, ty_, "VRR", vd::ON_ACCENT, vd::STATUS_SUCCESS, 20.0);
-    p.check(px + w - 26.0, ty_ + 7.0, 12.0, vd::ON_ACCENT);
+    px += pill_tag(p, px, ty_, "DLSS K", vd::SURFACE_VOID, vd::ACCENT_CYAN) + 8.0;
+    px += pill_tag(p, px, ty_, "RT ON", vd::SURFACE_VOID, vd::STATUS_EXPERIMENTAL) + 8.0;
+    let w = pill_tag_with_icon(p, px, ty_, "VRR", vd::SURFACE_VOID, vd::STATUS_SUCCESS, 20.0);
+    p.check(px + w - 26.0, ty_ + 7.0, 12.0, vd::SURFACE_VOID);
 }
 
 fn compact_hud(p: &mut Painter) {
@@ -1585,7 +1590,7 @@ fn compact_hud(p: &mut Painter) {
         true,
     );
     p.text(
-        "Skodar 2× · 1% low 61.4",
+        "MVFG 2× · 1% low 61.4",
         r.x + 44.0,
         r.y + 50.0,
         ty::CAPTION,
@@ -1720,7 +1725,7 @@ fn quicksheet(p: &mut Painter, state: &SceneState) {
         vd::TEXT_PRIMARY,
         false,
     );
-    let label = "Skodar FG 2×";
+    let label = "DLSS FG 2×";
     let pw = p.measure(label, ty::LABEL, false) + 30.0;
     p.hit_row(
         node::QUICK_FG,
@@ -1730,7 +1735,7 @@ fn quicksheet(p: &mut Painter, state: &SceneState) {
     let pill = Rect::new(right - pw, fg_y - 8.0, pw, 36.0);
     p.gradient(
         pill,
-        vd::SUNSET_STOPS,
+        [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
         vd::SUNSET_ANGLE_DEG,
         vd::RADIUS_PILL,
     );
@@ -1815,7 +1820,7 @@ fn quicksheet(p: &mut Painter, state: &SceneState) {
         btn.x + 18.0,
         btn.y + 27.0,
         ty::LABEL,
-        vd::ON_ACCENT,
+        vd::SURFACE_VOID,
         false,
     );
     p.hit(node::RESTART, Part::Button, btn);
@@ -1873,7 +1878,7 @@ mod tests {
         all.extend([
             "DLSS K · Quality",
             "3840 × 2160 · 144 Hz VRR",
-            "Skodar FG 2×",
+            "DLSS FG 2×",
             "+310 MB VRAM",
             "9.8 / 32 GB",
         ]);

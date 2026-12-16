@@ -35,6 +35,7 @@ mod host;
 pub mod joinwake;
 pub mod mousehook;
 pub mod modules;
+pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod recguard;

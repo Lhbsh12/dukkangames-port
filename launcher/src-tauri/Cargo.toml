@@ -1,6 +1,6 @@
 [package]
 name = "dukkangames-port"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2024"
 
 [[bin]]
@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 ring = "0.17"
 anyhow = "1"
+larp-modman = { path = "../../crates/larp-modman" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }

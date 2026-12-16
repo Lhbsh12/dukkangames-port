@@ -13,7 +13,7 @@ enum Link {
     Unbacked,
 }
 
-const UPSCALERS: [&str; 4] = ["dlss", "fsr", "xess", "off"];
+const UPSCALERS: [&str; 5] = ["dlss", "fsr", "xess", "dittosr", "off"];
 const DLSS: &str = "dlss";
 const DLSS_RR: &str = "dlss-rr";
 const UPSCALER: &str = "upscaler";
@@ -248,6 +248,7 @@ fn upscaler_index(upscaler: u32) -> Option<u8> {
         dlss::DLSS | dlss::DLSS_RR => DLSS,
         dlss::FSR => "fsr",
         dlss::XESS => "xess",
+        dlss::DITTO => "dittosr",
         dlss::OWN => "off",
         _ => return None,
     };

@@ -6,7 +6,6 @@ export type FitReason = { key: string; params: string[] }
 export const presetAdvice = 'DLSS preset {0} is demanding on this GPU. Try preset K.'
 const tightMargin = 55
 const trims = [
-  ['neural_rendering', 'off'],
   ['ray_reconstruction', 'off'],
   ['frame_warp', 'off'],
   ['dlssInt8', 'off'],
@@ -72,9 +71,6 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   add('console', x ? 'Series X' : 'Series S', x ? 570 : 540, 'base')
   add('resolution', 'Resolution', outputCost(output), 'base')
   if (rr) add('ray_reconstruction', 'Ray Reconstruction', 90, 'experimental')
-  if (nvidia && up !== 'off' && values.neural_rendering === 'on') {
-    add('neural_rendering', 'Neural Rendering (DLSS 5)', 80, 'experimental')
-  }
   add('frame_generation', 'Frame generation', fg, 'feature')
   if (nvidia && up !== 'off' && values.frame_warp === 'on' && (!fg || ['default', 'dlss'].includes(values.frame_generator ?? 'default'))) {
     add('frame_warp', 'Reflex 2 Frame Warp', 25, 'experimental')
@@ -150,7 +146,7 @@ export function fitSignature(hw: Hardware | undefined, config: Config, settings:
     dlssPreset: config.launch.dlssPreset,
     dlssInt8: config.launch.dlssInt8,
   }
-  const relevantSettings = ['upscaler', 'upscaler_mode', 'ray_reconstruction', 'neural_rendering', 'frame_generation', 'frame_generator', 'frame_warp']
+  const relevantSettings = ['upscaler', 'upscaler_mode', 'ray_reconstruction', 'frame_generation', 'frame_generator', 'frame_warp']
   const picked = Object.fromEntries(relevantSettings.map(k => [k, settings[k] ?? 'default']))
   return JSON.stringify({ gpu: hw?.gpu ?? '', vram: hw?.vramBytes ?? 0, arch: hw?.arch ?? 'unknown', launch, picked })
 }

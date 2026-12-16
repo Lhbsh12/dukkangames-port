@@ -134,7 +134,7 @@ pub fn perf_status() -> PerfStatus {
     PerfStatus {
         fg: FgHealth::Active,
         fg_factor: 2,
-        fg_name: "Skodar",
+        fg_name: "MVFG",
         upscaler: "DLSS K",
         rt: true,
         hdr: true,

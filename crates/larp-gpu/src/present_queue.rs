@@ -311,6 +311,22 @@ pub(crate) fn create(
     }
 }
 
+static UNMET_BEHIND_WAITS: AtomicU64 = AtomicU64::new(0);
+static UNMET_BEFORE_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_COPIES: AtomicU64 = AtomicU64::new(0);
+static SIGNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative incomplete-frame counters on [`PresentQueue`]:
+/// `[unmet_behind_waits, unmet_before_copy_waits, skipped_copies, signal_failures]`.
+pub(crate) fn incomplete_counts() -> [u64; 4] {
+    [
+        UNMET_BEHIND_WAITS.load(Relaxed),
+        UNMET_BEFORE_COPY_WAITS.load(Relaxed),
+        SKIPPED_COPIES.load(Relaxed),
+        SIGNAL_FAILURES.load(Relaxed),
+    ]
+}
+
 impl PresentQueue {
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
@@ -328,6 +344,7 @@ impl PresentQueue {
             // SAFETY: our queue and fence; signal was sent above.
             .and_then(|value| unsafe { self.queue.Wait(&self.behind, value) });
         if let Err(e) = &waited {
+            UNMET_BEHIND_WAITS.fetch_add(1, Relaxed);
             crate::pacing::unpaced!(warn, error = %e, "presents: PresentQueue wait behind graphics queue failed");
         }
         waited.is_ok()
@@ -345,16 +362,19 @@ impl PresentQueue {
     /// callers MUST NOT overwrite `staging` when this returns `false`.
     pub(crate) fn before_copy(&self, graphics: &ID3D12CommandQueue) -> bool {
         if self.is_quarantined() {
+            UNMET_BEFORE_COPY_WAITS.fetch_add(1, Relaxed);
             return false;
         }
         // SAFETY: our fence.
         if unsafe { self.after.GetCompletedValue() } == u64::MAX {
+            UNMET_BEFORE_COPY_WAITS.fetch_add(1, Relaxed);
             return false;
         }
         let value = self.after_sent.sent();
         if value != 0 {
             // SAFETY: live queue and our fence; signal was sent.
             if let Err(e) = unsafe { graphics.Wait(&self.after, value) } {
+                UNMET_BEFORE_COPY_WAITS.fetch_add(1, Relaxed);
                 crate::pacing::unpaced!(warn, error = %e, "presents: graphics queue wait for prior present failed");
                 return false;
             }
@@ -505,14 +525,17 @@ impl Present<'_> {
         staging: &ID3D12Resource,
     ) -> bool {
         if self.queue.is_quarantined() {
+            SKIPPED_COPIES.fetch_add(1, Relaxed);
             return false;
         }
         // SAFETY: our fence.
         let done = unsafe { self.queue.after.GetCompletedValue() };
         if done == u64::MAX {
+            SKIPPED_COPIES.fetch_add(1, Relaxed);
             return false;
         }
         if !self.queue.behind(graphics) {
+            SKIPPED_COPIES.fetch_add(1, Relaxed);
             return false;
         }
         let value = self.turn.value();
@@ -541,6 +564,7 @@ impl Present<'_> {
                 .ok()
         };
         let Some(index) = free_or_new(&mut plain.lists, done, |l| &mut l.2, new) else {
+            SKIPPED_COPIES.fetch_add(1, Relaxed);
             return false;
         };
         let (allocator, list, _) = &mut plain.lists[index];
@@ -592,7 +616,11 @@ impl Present<'_> {
             }
         };
         settle(&mut plain.lists, index, tried, |l| &mut l.2);
-        tried == Tried::Sent(value)
+        let sent = tried == Tried::Sent(value);
+        if !sent {
+            SKIPPED_COPIES.fetch_add(1, Relaxed);
+        }
+        sent
     }
 
     pub(crate) fn presented(self) {
@@ -600,6 +628,7 @@ impl Present<'_> {
         let attempted = turn.value();
         // SAFETY: our queue and fence.
         if let Err(e) = turn.signal(|value| unsafe { queue.queue.Signal(&queue.after, value) }) {
+            SIGNAL_FAILURES.fetch_add(1, Relaxed);
             crate::pacing::unpaced!(
                 warn,
                 error = %e,
@@ -608,6 +637,20 @@ impl Present<'_> {
             );
             queue.quarantine_untracked_present(attempted);
         }
+    }
+}
+
+#[cfg(test)]
+mod incomplete_counter_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_counts_expose_all_four_counters() {
+        let before = incomplete_counts();
+        assert_eq!(before.len(), 4);
+        UNMET_BEFORE_COPY_WAITS.fetch_add(1, Relaxed);
+        let after = incomplete_counts();
+        assert_eq!(after[1], before[1] + 1);
     }
 }
 

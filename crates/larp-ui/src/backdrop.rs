@@ -63,13 +63,13 @@ pub fn dusk(width: u32, height: u32) -> Image {
     let horizon = 0.66;
     let sun = [0.68, 0.56];
     let sky = [
-        (0.0, 0x120B24),
-        (0.30, 0x2B1446),
-        (0.48, 0x6A1E5C),
-        (0.60, 0xC2456A),
-        (0.66, 0xFF9A7A),
+        (0.0, 0x050914),
+        (0.30, 0x0A1326),
+        (0.48, 0x102246),
+        (0.60, 0x183A7A),
+        (0.66, 0x2B67D9),
     ];
-    let sea = [(0.0, 0x3A1A4A), (0.4, 0x170E26), (1.0, 0x07060B)];
+    let sea = [(0.0, 0x0F2042), (0.4, 0x0A1224), (1.0, 0x070B14)];
     let block = (w / 96.0).max(6.0);
     for y in 0..height {
         let v = y as f32 / h;
@@ -92,16 +92,16 @@ pub fn dusk(width: u32, height: u32) -> Image {
             if v < horizon {
                 c = mix(
                     c,
-                    mix(hex(0xFFD08A), hex(0xFF5FA2), (dy + 0.09) / 0.18),
+                    mix(hex(0x83B6FF), hex(0x1F65F2), (dy + 0.09) / 0.18),
                     disc * stripes,
                 );
                 let glow = (-r * 9.0).exp() * 0.35;
-                c = [c[0] + glow, c[1] + glow * 0.45, c[2] + glow * 0.4];
+                c = [c[0] + glow * 0.2, c[1] + glow * 0.5, c[2] + glow];
             } else {
                 let ripple =
                     ((y as f32 * 0.9).sin() * 0.5 + 0.5) * smooth(0.12, 0.0, (u - sun[0]).abs());
                 let fade = 1.0 - smooth(0.0, 0.25, v - horizon);
-                c = mix(c, hex(0xFF8A7A), ripple * fade * 0.55);
+                c = mix(c, hex(0x4C8DFF), ripple * fade * 0.55);
             }
             let col = (x as f32 / block) as u32;
             let far = skyline_height(col, 17, 0.03, 0.09);
@@ -109,14 +109,14 @@ pub fn dusk(width: u32, height: u32) -> Image {
             let top_far = horizon - far;
             let top_near = horizon - near;
             if v < horizon && v > top_far {
-                c = mix(c, hex(0x2A1238), 0.82);
+                c = mix(c, hex(0x0B1428), 0.82);
                 let lit = unit(col * 977 + (y as f32 / (block * 0.5)) as u32) > 0.86;
                 if lit && v > top_far + 0.008 {
-                    c = mix(c, hex(0xFFC27A), 0.55);
+                    c = mix(c, hex(0x83B6FF), 0.55);
                 }
             }
             if v < horizon && v > top_near {
-                c = hex(0x13091C);
+                c = hex(0x070B14);
             }
             put(&mut img, x, y, c);
         }

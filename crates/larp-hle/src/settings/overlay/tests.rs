@@ -308,10 +308,11 @@ fn the_upscaler_row_shows_what_the_gpu_falls_back_to() {
     use larp_gpu::dlss;
     assert_eq!(upscaler_index(dlss::DLSS), Some(value::UPSCALER_DLSS));
     assert_eq!(upscaler_index(dlss::DLSS_RR), Some(value::UPSCALER_DLSS));
-    assert_eq!(upscaler_index(dlss::FSR), Some(1));
-    assert_eq!(upscaler_index(dlss::XESS), Some(2));
-    assert_eq!(upscaler_index(dlss::OWN), Some(3));
-    assert_eq!(upscaler_index(dlss::DITTO), None, "DittoSR has no row and shows as Custom");
+    assert_eq!(upscaler_index(dlss::FSR), Some(value::UPSCALER_FSR));
+    assert_eq!(upscaler_index(dlss::XESS), Some(value::UPSCALER_XESS));
+    assert_eq!(upscaler_index(dlss::DITTO), Some(value::UPSCALER_DITTO));
+    assert_eq!(upscaler_index(dlss::OWN), Some(value::UPSCALER_OFF));
+    assert_eq!(upscaler_index(99), None, "an unknown upscaler shows as Custom");
 
     let s = fresh(scratch("fallback").join("settings.ini"));
     let effective = upscaler_index(dlss::effective_upscaler());
@@ -393,4 +394,19 @@ fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
     let shown = boot_from(&s);
     assert_eq!(shown.get(SettingId::TextureDetail), 1, "the overlay shows what LARP_TEXTURE_DETAIL set");
     assert_eq!(shown.get(SettingId::RrMode), 4, "the overlay shows what LARP_DLSS_RR_SCALE set");
+}
+
+#[test]
+fn dittosr_round_trips_through_settings_ini() {
+    let path = scratch("ditto").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(change(&mut s, SettingId::Upscaler, value::UPSCALER_DITTO), Ok(Takes::Start));
+    assert_eq!(wanted(&s, "upscaler"), Some("dittosr"));
+    assert_eq!(boot_from(&s).known(SettingId::Upscaler), Some(value::UPSCALER_DITTO));
+    let ini = kept(&path, "settings.ini");
+    assert!(ini.lines().any(|l| l.trim() == "upscaler = dittosr"), "{ini}");
+    let reloaded = fresh(path);
+    assert_eq!(wanted(&reloaded, "upscaler"), Some("dittosr"));
+    assert_eq!(upscaler_index(larp_gpu::dlss::DITTO), Some(value::UPSCALER_DITTO));
+    assert_eq!(apply(&mut s, SettingId::Upscaler, value::UPSCALER_OFF + 1), Err(HostError::Rejected));
 }

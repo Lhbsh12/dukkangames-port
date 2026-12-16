@@ -128,17 +128,6 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
             "experimental",
         );
     }
-    if nvidia
-        && value("upscaler") != "off"
-        && value("neural_rendering") == "on"
-    {
-        add(
-            "neural_rendering",
-            "Neural Rendering (DLSS 5)",
-            80,
-            "experimental",
-        );
-    }
     add("frame_generation", "Frame generation", fg, "feature");
     if nvidia
         && value("upscaler") != "off"
@@ -234,7 +223,6 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
     let mut actions = Vec::new();
     let mut updated = None;
     for (key, value) in [
-        ("neural_rendering", "off"),
         ("ray_reconstruction", "off"),
         ("frame_warp", "off"),
         ("dlssInt8", "off"),
@@ -379,7 +367,6 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let values = Values::from([
             ("ray_reconstruction".into(), "on".into()),
-            ("neural_rendering".into(), "on".into()),
             ("frame_warp".into(), "on".into()),
             ("frame_generation".into(), "4x".into()),
             ("upscaler_mode".into(), "native".into()),
@@ -391,7 +378,6 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "neural_rendering",
                 "ray_reconstruction",
                 "frame_warp",
                 "dlssInt8",

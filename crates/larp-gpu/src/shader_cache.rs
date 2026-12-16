@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -27,6 +27,47 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static POSTFX_ASKED: OnceLock<Strips> = OnceLock::new();
+
+fn postfx_asked() -> Strips {
+    *POSTFX_ASKED.get_or_init(|| Strips {
+        gradient: !KEEP_DARK_EDGES.load(Ordering::Acquire),
+        heat_haze: !KEEP_HEAT_HAZE.load(Ordering::Acquire),
+    })
+}
+
+/// Which requested PostFX strips actually alter `container`.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// Keeps the dark screen edges (`kept`) or strips them at translation (`LARP_DARK_EDGES=0`).
+pub fn ask_dark_edges(kept: bool) {
+    ask_postfx(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps heat-haze shimmer (`kept`) or strips it at translation (`LARP_HEAT_HAZE=0`).
+pub fn ask_heat_haze(kept: bool) {
+    ask_postfx(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask_postfx(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Release);
+    if let Some(asked) = POSTFX_ASKED.get()
+        && left_out(*asked) == kept
+    {
+        tracing::info!(
+            "settings: {row} is {} at the next start (earlier shaders kept the first choice)",
+            if kept { "on" } else { "off" }
+        );
+    }
+}
 
 /// Sidecar file beside the shader cache listing pixel shader hashes learned from prior
 /// AMD device removals (`larp_shader::emit::set_learned_no_live_quads`), one 16-hex hash per line.
@@ -105,8 +146,11 @@ fn export_snapshot_of(cache: Option<&Cache>, dst: &std::path::Path) -> Result<()
 }
 
 fn program_flags(container: &[u8]) -> u8 {
+    let strips = postfx_strips(container);
     u8::from(larp_shader::emit::differs_by_diagnostics(container))
         | (u8::from(larp_shader::emit::learned_no_live_quads_takes(container)) << 1)
+        | (u8::from(strips.gradient) << 2)
+        | (u8::from(strips.heat_haze) << 3)
 }
 
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
@@ -418,7 +462,12 @@ type Translation = (HostShader, Option<CacheEntry>);
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_postfx_strips(strips, || {
+            larp_shader::emit::translate(c).map_err(|e| e.to_string())
+        })
+    };
     translation(container, "shader.dxil", translate)
 }
 
@@ -431,7 +480,12 @@ pub fn warm_container(container: &[u8]) -> Result<(), String> {
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_postfx_strips(strips, || {
+            larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string())
+        })
+    };
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
@@ -1442,6 +1496,8 @@ fn a_program_s_inputs_follow_its_flags_its_rules_by_hash_and_its_bytes() {
     let base = program_inputs_of(0, &[1; 32], b"container");
     assert_eq!(base, program_inputs_of(0, &[1; 32], b"container"));
     assert_ne!(base, program_inputs_of(2, &[1; 32], b"container"));
+    assert_ne!(base, program_inputs_of(4, &[1; 32], b"container"));
+    assert_ne!(base, program_inputs_of(8, &[1; 32], b"container"));
     assert_ne!(base, program_inputs_of(0, &[2; 32], b"container"));
     assert_ne!(base, program_inputs_of(0, &[1; 32], b"container2"));
 }

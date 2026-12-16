@@ -491,7 +491,8 @@ impl Shader {
             || {
                 let _ = cs_canon::cs_bank0();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let active = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
+                let stripped = crate::shader_cache::postfx_strips(&self.container).any();
+                let active = !stripped && crate::shader_replace::has_active_replacement(&self.hash, self.stage);
                 let save = std::env::var_os("LARP_SHADER_SAVE");
                 let mut done = if active && save.is_none() && let Some(t) = self.direct_replacement() {
                     Ok(t)
@@ -540,7 +541,11 @@ impl Shader {
                         if self.stage == "pixel" && crate::tonemap::wanted() {
                             crate::tonemap::note_translation(&self.hash, &t.host.dxil);
                         }
-                        let applied = crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host);
+                        let applied = if crate::shader_cache::postfx_strips(&self.container).any() {
+                            None
+                        } else {
+                            crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host)
+                        };
                         if let Some(applied) = applied {
                             t.replaced = true;
                             t.packed_shifts = !without && applied.packed_shifts;

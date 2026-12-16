@@ -1,12 +1,11 @@
 use std::{env, fs, path::PathBuf};
 
-include!("../../crates/larp-gpu/src/retired_shaders.rs");
-
 fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shaders_dir = manifest_dir.join("../../shaders/replace");
-    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/retired_shaders.rs");
-    println!("cargo:rerun-if-changed={}", shaders_dir.display());
+    if shaders_dir.exists() {
+        println!("cargo:rerun-if-changed={}", shaders_dir.display());
+    }
 
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&shaders_dir) {
@@ -39,11 +38,7 @@ fn emit_shipped_shaders() {
     code.push_str("];\n");
     code.push_str("pub(crate) const RELEASE_SHADERS: &[&str] = &[\n");
     for name in &names {
-        if let Some((stem, _)) = name.rsplit_once('.')
-            && !RETIRED.contains(&stem)
-        {
-            code.push_str(&format!("    {name:?},\n"));
-        }
+        code.push_str(&format!("    {name:?},\n"));
     }
     code.push_str("];\n");
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
@@ -218,7 +213,7 @@ fn emit_shader_abi_sig() {
         "crates/larp-gpu/src/pipeline",
         "crates/larp-gpu/src/pipeline.rs",
         "crates/larp-gpu/src/shader_cache.rs",
-        "crates/larp-gpu/src/retired_shaders.rs",
+        "crates/larp-pipeline/src",
         "shaders/replace",
     ] {
         collect_abi_files(&repo_root, target, &mut files);

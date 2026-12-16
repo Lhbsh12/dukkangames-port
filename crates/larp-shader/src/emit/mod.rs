@@ -120,7 +120,9 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+mod postfx;
 mod rect;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod sampler;
 mod shader;
 mod threading;
@@ -690,6 +692,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     tile_balance::apply(c.raw, &mut native);
+    postfx::apply(&mut native);
     Ok(native)
 }
 

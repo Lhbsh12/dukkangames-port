@@ -180,12 +180,12 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
         .status()
-        .is_ok_and(|s| s.success() || s.code() == Some(3))
+        .is_ok_and(|s| s.success())
 }
 
 pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
     format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe','DukkanGamesEngine.exe') -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     )
@@ -219,18 +219,20 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `DukkanGamesEngine.exe` before launching Play; prompts UAC once only when exit code 2
-/// indicates the profile needs administrator privileges to be created/updated.
+/// `DukkanGamesEngine.exe` before launching Play; prompts UAC once only when
+/// `nv-profile` reports the shader heap is missing or below 2048 MiB.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let hw = crate::hardware::detect_gpu_driver();
     let is_nvidia = hw.vendor == 0x10de || hw.gpu.to_ascii_lowercase().contains("nvidia");
     if !is_nvidia || !exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
-        return;
+    let needs_apply = match crate::pcsetup::query_nvprofile_heap_mb(exe, root) {
+        Some(Some(mb)) => mb < 2048,
+        Some(None) => true,
+        None => return,
     };
-    if status.code() == Some(2) {
+    if needs_apply {
         output.set_status(
             Some("nvprofile_uac"),
             "Applying NVIDIA driver shader profile (UAC prompt)…",
@@ -242,6 +244,36 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
             output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
         }
     }
+}
+
+/// Resolves optional CPU-optimized engine executables (`DukkanGamesEngine-znver5.exe` or
+/// `DukkanGamesEngine-alderlake.exe`) beside `DukkanGamesEngine.exe` via `cpu-variant`.
+pub(crate) fn resolve_cpu_variant_exe(larp_exe: &Path) -> PathBuf {
+    let is_default_engine = larp_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesEngine.exe"));
+    if !is_default_engine || !larp_exe.is_file() {
+        return larp_exe.to_path_buf();
+    }
+    let Some(dir) = larp_exe.parent() else {
+        return larp_exe.to_path_buf();
+    };
+    let Ok(out) = command(larp_exe).current_dir(dir).arg("cpu-variant").output() else {
+        return larp_exe.to_path_buf();
+    };
+    if !out.status.success() {
+        return larp_exe.to_path_buf();
+    }
+    let variant = String::from_utf8_lossy(&out.stdout);
+    let candidate = match variant.trim() {
+        "znver5" => Some(dir.join("DukkanGamesEngine-znver5.exe")),
+        "alderlake" => Some(dir.join("DukkanGamesEngine-alderlake.exe")),
+        _ => None,
+    };
+    candidate
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| larp_exe.to_path_buf())
 }
 
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
@@ -258,25 +290,14 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
         .find(|dir| dir.join(marker).is_file())
 }
 
-fn resolve_mfg_unlocker(
-    root: &Path,
-    game_dir: &Path,
+fn resolve_mfg_unlocker_dll(
     launch: &config::LaunchOptions,
-    streamline_present: bool,
 ) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
-        return Ok(None);
-    }
     if !launch.mfg_unlocker.as_os_str().is_empty() {
         config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
         return Ok(Some(launch.mfg_unlocker.clone()));
     }
-    Ok([
-        root.join("mfg").join("MFGUnlocker.dll"),
-        game_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
-    ]
-    .into_iter()
-    .find(|file| file.is_file()))
+    Ok(None)
 }
 
 /// The MFG Unlocker's overlay settings, beside the working directory.
@@ -380,9 +401,7 @@ fn apply_truekeys_compat(
 
 fn apply_unmanaged_user_launch_env(child: &mut Command, config: &Config) {
     let launch = &config.launch;
-    if launch.disable_native_mods {
-        child.env(UNMANAGED_NO_MODS, "1");
-    } else if !config.paths.mods_dir.as_os_str().is_empty() && config.paths.mods_dir.is_dir() {
+    if !config.paths.mods_dir.as_os_str().is_empty() && config.paths.mods_dir.is_dir() {
         child.env("LARP_MODS_DIR", &config.paths.mods_dir);
     }
     if launch.gpu_crash_diagnostics {
@@ -555,7 +574,10 @@ impl Preparation {
             );
         }
         if pipelines == 0 {
-            return (true, "No pipelines confirmed. Check the log.".into());
+            return (
+                false,
+                format!("{done} shaders prepared. Pipelines will compile on first play."),
+            );
         }
         (
             false,
@@ -576,11 +598,15 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
+    "LARP_DITTOSR_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
+    "LARP_OVERLAY_LEGACY",
     "LARP_XESS_FG",
+    "LARP_FG_BACKEND",
     "LARP_MFG_UNLOCKER",
+    "LARP_MFG_UNLOCKER_DLL",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
@@ -602,9 +628,26 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_DS_SPEAKER",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_CORES",
+    "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_KEEP_DRAWN_PIPELINES",
+    "LARP_KEEP_LASTING_PIPELINES",
+    "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_DISPLAY_MODE",
+    "LARP_HDR",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_FRAME_WARP",
+    "LARP_FRAME_WARP_BACKEND",
+    "LARP_FRAME_WARP_MAX_DEG",
+    "LARP_DOF",
+    "LARP_VIGNETTE",
+    "LARP_PANEL_SCALE",
+    "LARP_NO_ADVISOR",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -624,7 +667,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
-    let mut child = command(&paths.larp_exe);
+    let target_exe = if kind == Kind::Play {
+        resolve_cpu_variant_exe(&paths.larp_exe)
+    } else {
+        paths.larp_exe.clone()
+    };
+    let mut child = command(&target_exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -654,32 +702,31 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     config::validate_path("shaderReplace", &paths.shader_replace)?;
     config::validate_path("modsDir", &paths.mods_dir)?;
 
-    fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    let resolved_cache = config::resolve_v06_cache_dir(&paths.cache_dir);
+    fs::create_dir_all(&resolved_cache).context("Creating the shader cache directory")?;
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
-        if !paths.shader_replace.is_dir() {
-            anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive, or fix Shader Replacements in Settings -> Advanced.",
-                paths.shader_replace.display()
-            );
-        }
-        Some(paths.shader_replace.clone())
-    } else {
-        [root.join("shader-replace"), source_shaders]
-            .into_iter()
-            .find(|path| path.is_dir())
-    };
-    let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to DukkanGamesEngine.exe ({}). Reinstall DukkanGames Port via DukkanGamesLauncher.exe or extract the full dukkangames-port-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
+        .env("LARP_CACHE_DIR", &resolved_cache);
+
     let launch = &config.launch;
+    if launch.shader_replace_mode == "native" {
+        child.env("LARP_SHADER_REPLACE", "0");
+    } else if !paths.shader_replace.as_os_str().is_empty() && !paths.shader_replace.is_dir() {
+        anyhow::bail!(
+            "The configured shader-replace folder does not exist: {}. Fix Shader Replacements in Settings -> Advanced.",
+            paths.shader_replace.display()
+        );
+    } else if let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) {
+        let audit = crate::pcsetup::audit_shader_replace(&dir);
+        if audit.dxil_files > 0 || audit.is_source_tree {
+            child.env("LARP_SHADER_REPLACE", dir);
+        } else {
+            child.env("LARP_SHADER_REPLACE", "0");
+        }
+    } else {
+        child.env("LARP_SHADER_REPLACE", "0");
+    }
+
     if kind == Kind::Shaders {
         if paths.data_dir.is_absolute() {
             child.env("LARP_DATA_DIR", &paths.data_dir);
@@ -746,6 +793,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
         .env("LARP_XESS_PATH", &xess_dir);
+    if let Some(dittosr_dir) = crate::runtimes::detect_local_dittosr(root) {
+        child.env("LARP_DITTOSR_PATH", dittosr_dir);
+    }
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
@@ -754,40 +804,53 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings
+    let chosen_generator = saved_settings
         .get("frame_generator")
         .map(String::as_str)
-        == Some("xess")
+        .filter(|v| *v != "default")
+        .or_else(|| {
+            (launch.frame_generator != "auto" && launch.frame_generator != "default")
+                .then_some(launch.frame_generator.as_str())
+        });
+    if let Some(fg_backend) = chosen_generator
+        && kind == Kind::Play
     {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(mult) = xess_fg_mult {
-        if kind == Kind::Play {
-            child.env("LARP_XESS_FG", mult);
-        }
-    } else {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
-            Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
-                if kind == Kind::Play {
-                    let ini = root.join(MFG_UI_INI);
-                    let text = fs::read_to_string(&ini).unwrap_or_default();
-                    if let Some(seen) = mfg_menu_marked_seen(&text) {
-                        if let Err(error) = fs::write(&ini, seen) {
-                            eprintln!("could not write {}: {error}", ini.display());
-                        }
-                    }
-                }
+        if fg_backend == "xess" {
+            let mult = match saved_settings.get("frame_generation").map(String::as_str) {
+                Some("2x") => Some("2"),
+                Some("3x") => Some("3"),
+                Some("4x") => Some("4"),
+                _ => None,
+            };
+            if let Some(mult) = mult {
+                child.env("LARP_XESS_FG", mult);
             }
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
+        } else {
+            child.env("LARP_FRAME_GENERATOR", fg_backend);
+            if fg_backend == "dlss" && streamline_dir.is_some() {
+                child.env("LARP_FG_BACKEND", "streamline");
+            }
+        }
+    }
+    if kind == Kind::Play {
+        if let Some(dll) = resolve_mfg_unlocker_dll(launch)? {
+            child.env("LARP_MFG_UNLOCKER_DLL", dll);
+            child.env("LARP_MFG_UNLOCKER", "1");
+            if streamline_dir.is_some() && !chosen_generator.is_some_and(|g| g != "dlss") {
+                child.env("LARP_FG_BACKEND", "streamline");
+            }
+        } else if launch.use_mfg_unlocker && streamline_dir.is_some() {
+            child.env("LARP_MFG_UNLOCKER", "1");
+            if !chosen_generator.is_some_and(|g| g != "dlss") {
+                child.env("LARP_FG_BACKEND", "streamline");
+            }
+        }
+        let ini = root.join(MFG_UI_INI);
+        if ini.is_file() {
+            let text = fs::read_to_string(&ini).unwrap_or_default();
+            if let Some(seen) = mfg_menu_marked_seen(&text) {
+                let _ = fs::write(&ini, seen);
+            }
         }
     }
     if launch.resolution != DEFAULT {
@@ -887,6 +950,82 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if kind == Kind::Play {
+        if !launch.cpu_cores_policy.is_empty() && launch.cpu_cores_policy != "fast" {
+            child.env("LARP_CORES", &launch.cpu_cores_policy);
+        }
+        if launch.nvapi_cvv {
+            child.env("LARP_CVV", "1");
+        }
+        if launch.memory_mode == "low_ram" {
+            child
+                .env("LARP_KEEP_GRAPHICS_PIPELINES", "0")
+                .env("LARP_KEEP_DRAWN_PIPELINES", "0")
+                .env("LARP_KEEP_LASTING_PIPELINES", "0")
+                .env("LARP_HOST_RAM_FLOOR_MB", "512");
+        }
+        if launch.dualsense_speaker {
+            child.env("LARP_DS_SPEAKER", "1");
+        }
+        if launch.overlay_legacy {
+            child.env("LARP_OVERLAY_LEGACY", "1");
+        }
+        if let Some(mode) = saved_settings.get("display_mode")
+            && matches!(mode.as_str(), "borderless" | "windowed")
+        {
+            child.env("LARP_DISPLAY_MODE", mode);
+        }
+        if saved_settings.get("hdr").map(String::as_str) == Some("on") {
+            child.env("LARP_HDR", "1");
+        }
+        if let Some(peak) = saved_settings.get("hdr_peak_brightness") {
+            child.env("LARP_HDR_MAX_NITS", peak);
+            if !saved_settings.contains_key("hdr_peak_nits") {
+                child.env("LARP_HDR_PEAK_NITS", peak);
+            }
+        }
+        if let Some(black) = saved_settings.get("hdr_black_level")
+            && !saved_settings.contains_key("hdr_black_floor")
+            && let Ok(level) = black.parse::<f32>()
+            && (level - 50.0).abs() > 0.5
+        {
+            let flare = ((50.0 - level).max(0.0) / 250.0).clamp(0.0, 0.2);
+            child.env("LARP_HDR_FLARE", format!("{flare:.3}"));
+        }
+        if let Some(bright) = saved_settings.get("hdr_brightness")
+            && !saved_settings.contains_key("hdr_exposure")
+            && let Ok(level) = bright.parse::<f32>()
+            && (level - 50.0).abs() > 0.5
+        {
+            let exposure = (0.50 + level / 100.0).clamp(0.50, 1.50);
+            child.env("LARP_HDR_EXPOSURE", format!("{exposure:.2}"));
+        }
+        if let Some(paper) = saved_settings.get("hdr_paper_white") {
+            child.env("LARP_HDR_PAPER_WHITE", paper);
+        }
+        if saved_settings.get("frame_warp").map(String::as_str) == Some("on") {
+            child
+                .env("LARP_FRAME_WARP", "1")
+                .env("LARP_FRAME_WARP_BACKEND", "ngx");
+        }
+        if let Some(deg) = saved_settings.get("frame_warp_reach") {
+            child.env("LARP_FRAME_WARP_MAX_DEG", deg);
+        }
+        if let Some(dof) = saved_settings.get("depth_of_field") {
+            child.env("LARP_DOF", if dof == "off" { "0" } else { "1" });
+        }
+        if let Some(vig) = saved_settings.get("vignette") {
+            child.env("LARP_VIGNETTE", if vig == "off" { "0" } else { "1" });
+        }
+        if let Some(scale) = saved_settings.get("panel_scale")
+            && let Ok(pct) = scale.trim_end_matches('%').parse::<u32>()
+        {
+            child.env("LARP_PANEL_SCALE", pct.clamp(50, 150).to_string());
+        }
+        if saved_settings.get("perf_alerts").map(String::as_str) == Some("off") {
+            child.env("LARP_NO_ADVISOR", "1");
+        }
     }
     if kind == Kind::Shaders {
         return Ok(child);
@@ -1256,16 +1395,19 @@ impl Runner {
                 }
             } else {
                 match result {
+                    Ok(report) if kind == Kind::Profile
+                        && report.exit.success()
+                        && crate::pcsetup::query_nvprofile_heap_mb(&config.paths.larp_exe, &root)
+                            == Some(Some(2048)) =>
+                    {
+                        (Some("finished"), format!("{} finished", kind.label()))
+                    }
                     Ok(report) if report.exit.success() => {
                         (Some("finished"), format!("{} finished", kind.label()))
                     }
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => (
-                        Some("nvprofile_unchanged"),
-                        "NVIDIA shader profile needs no changes".into(),
-                    ),
                     Ok(report) => {
                         output.status.failed = true;
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
+                        if kind == Kind::Profile {
                             (
                                 Some("nvprofile_admin_required"),
                                 "NVIDIA shader profile requires administrator rights".into(),
@@ -1320,14 +1462,12 @@ impl Runner {
                         bindings.display()
                     ));
                 }
-                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
             Kind::Shaders => {
-                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
                 first
                     .arg("prepare-shaders")
@@ -1335,12 +1475,12 @@ impl Runner {
                     .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Profile => {
-                first.arg("nvprofile");
+                first.args(["nv-profile", "--mb", "2048", "--exe", "DukkanGamesEngine.exe"]);
             }
         };
         let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
-            && report.exit.code() == Some(2)
+            && !report.exit.success()
             && !self.lock_active().cancelled
         {
             output.set_status(
@@ -1349,7 +1489,7 @@ impl Runner {
             );
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
-                recheck.arg("nvprofile");
+                recheck.args(["nv-profile", "--exe", "DukkanGamesEngine.exe"]);
                 return self.execute(recheck, output, false);
             }
         }
@@ -1589,6 +1729,7 @@ fn removal_reason(header: &str) -> Option<&'static str> {
         return None;
     }
     match code {
+        "887A0001)" => Some("DXGI_ERROR_INVALID_CALL (0x887A0001)"),
         "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
         "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
         _ => None,
@@ -1684,6 +1825,9 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
+        0x887A_0001 => {
+            "DXGI Invalid Call (0x887A0001): Swap-chain or D3D12 resource mismatch. Disable third-party overlays (RTSS/Afterburner), check Borderless vs Windowed mode, and update your GPU driver.".into()
+        }
         0x887A_0005 | 0x887A_0006 => {
             "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Game & Paths (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
@@ -1742,7 +1886,9 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         message.push_str(&format!(" ({thrown})"));
     }
     message.push_str(". ");
-    let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
+    let hint = if lower.contains("887a0001") {
+        "DXGI_ERROR_INVALID_CALL (0x887A0001): close external overlays (RTSS/Afterburner), check Window Mode, and update your GPU driver."
+    } else if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Game & Paths, use Series S on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set DukkanGamesEngine.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
@@ -1859,29 +2005,55 @@ mod tests {
     }
 
     #[test]
-    fn mfg_unlocker_auto_resolves_and_requires_streamline() {
+    fn mfg_unlocker_sets_native_flag_and_explicit_dll_separately() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("bin");
         let game = temp.path().join("game");
-        let mfg = root.join("mfg").join("MFGUnlocker.dll");
+        let mfg = temp.path().join("custom").join("MFGUnlocker.dll");
+        let sl = root.join("streamline").join("sl.interposer.dll");
         fs::create_dir_all(mfg.parent().unwrap()).unwrap();
+        fs::create_dir_all(sl.parent().unwrap()).unwrap();
+        fs::create_dir_all(&game).unwrap();
         fs::write(&mfg, b"dll").unwrap();
+        fs::write(&sl, b"sl").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
 
-        let mut launch = config::LaunchOptions::default();
-        assert!(launch.use_mfg_unlocker);
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
-            None
-        );
-        assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
-            Some(mfg.clone())
-        );
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache-v06"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!config.launch.use_mfg_unlocker);
+        assert_eq!(resolve_mfg_unlocker_dll(&config.launch).unwrap(), None);
 
-        launch.use_mfg_unlocker = false;
+        // Built-in LMB native Ada/Blackwell MFG uses LARP_MFG_UNLOCKER=1 with no external DLL.
+        config.launch.use_mfg_unlocker = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("1"));
+        assert!(!envs.contains_key("LARP_MFG_UNLOCKER_DLL"));
+        assert_eq!(envs.get("LARP_SHADER_REPLACE").map(String::as_str), Some("0"));
+
+        // Explicit external DLL path goes into LARP_MFG_UNLOCKER_DLL, never LARP_MFG_UNLOCKER.
+        config.launch.mfg_unlocker = mfg.clone();
+        assert_eq!(resolve_mfg_unlocker_dll(&config.launch).unwrap(), Some(mfg.clone()));
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("1"));
         assert_eq!(
-            resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
-            None
+            envs.get("LARP_MFG_UNLOCKER_DLL").map(String::as_str),
+            Some(mfg.to_string_lossy().as_ref())
         );
     }
 
@@ -1931,8 +2103,17 @@ mod tests {
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
+        let dittosr = root.join("dittosr");
+        let mfg = temp.path().join("ext").join("MFGUnlocker.dll");
+        let sl = root.join("streamline").join("sl.interposer.dll");
         fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&dittosr).unwrap();
+        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
+        fs::create_dir_all(sl.parent().unwrap()).unwrap();
         fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(dittosr.join("amd_fidelityfx_dx12.dll"), b"ditto").unwrap();
+        fs::write(&mfg, b"mfg").unwrap();
+        fs::write(&sl, b"sl").unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
         let mut config = Config {
             paths: config::Paths {
@@ -1956,6 +2137,32 @@ mod tests {
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
         launch.dstorage_cache_gb = Some(4);
+        launch.cpu_cores_policy = "free".into();
+        launch.nvapi_cvv = true;
+        launch.memory_mode = "low_ram".into();
+        launch.frame_generator = "dlss".into();
+        launch.use_mfg_unlocker = true;
+        launch.mfg_unlocker = mfg;
+        launch.dualsense_speaker = true;
+        launch.overlay_legacy = true;
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("display_mode".into(), "windowed".into()),
+                ("hdr".into(), "on".into()),
+                ("hdr_peak_brightness".into(), "1200".into()),
+                ("hdr_black_level".into(), "25".into()),
+                ("hdr_brightness".into(), "75".into()),
+                ("hdr_paper_white".into(), "203".into()),
+                ("frame_warp".into(), "on".into()),
+                ("frame_warp_reach".into(), "2.5".into()),
+                ("depth_of_field".into(), "off".into()),
+                ("vignette".into(), "off".into()),
+                ("panel_scale".into(), "125%".into()),
+                ("perf_alerts".into(), "off".into()),
+            ]),
+        )
+        .unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2029,6 +2236,9 @@ mod tests {
             "larp: host GPU failure: Present; device removed: Hung (0x887A0006)",
         );
         assert!(removed.contains("DXGI_ERROR_DEVICE_HUNG"), "{removed}");
+
+        let broken = diagnose_exit_code(Kind::Play, Some(0x887A_0001_u32 as i32), "");
+        assert!(broken.contains("0x887A0001"), "{broken}");
 
         let ud2 = diagnose_exit_code(
             Kind::Play,
@@ -2136,10 +2346,11 @@ mod tests {
         assert!(empty.failed);
         assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
 
-        // Populate 2-level cache -> saves receipt & verifies cleanly
-        let bucket = cache.join("shaders").join("ab");
-        fs::create_dir_all(&bucket).unwrap();
-        fs::write(bucket.join("deadbeef01"), b"dxil").unwrap();
+        // Populate cache-v06 packfile -> saves receipt & verifies cleanly
+        let cache_v06 = temp.path().join("cache-v06").join("shaders");
+        fs::create_dir_all(&cache_v06).unwrap();
+        fs::write(cache_v06.join("shaders.data"), [1u8; 64]).unwrap();
+        fs::write(cache_v06.join("shaders.index"), [2u8; 104]).unwrap();
         let verified = finalize_shader_prep_with_hardware(
             &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
         );

@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
@@ -28,6 +29,7 @@ mod poolfull;
 mod precompile;
 mod prepare_shaders;
 mod prompt_switch;
+mod rain;
 mod run;
 mod settings_schema;
 mod shader;
@@ -466,6 +468,38 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage native mods in `mods\` beside DukkanGamesEngine.exe.
+    Mods {
+        /// Mods folder (defaults to `mods` beside DukkanGamesEngine.exe).
+        #[arg(long, global = true, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: ModsAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ModsAction {
+    /// Show mods and their load order.
+    List,
+    /// Move a user mod back from `mods\disabled\`.
+    Enable { name: String },
+    /// Move a user mod to `mods\disabled\`.
+    Disable { name: String },
+    /// Copy a `.dll` or `.asi` file into the mods folder.
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Move a user mod to `mods\removed\`.
+    Remove { name: String },
+    /// Set when an enabled user mod loads (1 = first).
+    Order { name: String, position: usize },
+    /// Turn all third-party user mods off (`mods\all-off.txt`, keeping Arabic active).
+    Off,
+    /// Turn user mods back on.
+    On,
 }
 
 #[derive(Subcommand)]
@@ -731,6 +765,7 @@ fn main() -> Result<()> {
                 Err(anyhow::anyhow!("settings-schema prints JSON only: pass --json"))
             }
         }
+        Command::Mods { dir, action } => mods::run_cli(dir, action),
     };
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     result
@@ -738,7 +773,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{only_asks_cpu_variant, only_asks_settings_schema, parse_budget_mb, CatalogAction, Cli, Command};
+    use super::{only_asks_cpu_variant, only_asks_settings_schema, parse_budget_mb, CatalogAction, Cli, Command, ModsAction};
     use clap::Parser;
 
     #[test]
@@ -807,6 +842,35 @@ mod tests {
         assert_eq!(inputs, ["a", "b"].map(std::path::PathBuf::from));
         assert!(Cli::try_parse_from(["larp", "catalog", "merge", "--out", "o"]).is_err());
         assert!(Cli::try_parse_from(["larp", "catalog", "merge", "a"]).is_err());
+    }
+
+    #[test]
+    fn mods_subcommand_parses_all_actions_and_global_dir() {
+        assert!(matches!(
+            Cli::try_parse_from(["larp", "mods", "list"]).unwrap().command,
+            Command::Mods { dir: None, action: ModsAction::List }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["larp", "mods", "--dir", "m", "add", "a.dll", "--overwrite"])
+                .unwrap()
+                .command,
+            Command::Mods { dir: Some(ref d), action: ModsAction::Add { overwrite: true, .. } }
+                if d == std::path::Path::new("m")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["larp", "mods", "order", "a.dll", "2", "--dir", "m"])
+                .unwrap()
+                .command,
+            Command::Mods { dir: Some(_), action: ModsAction::Order { position: 2, .. } }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["larp", "mods", "off"]).unwrap().command,
+            Command::Mods { action: ModsAction::Off, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["larp", "mods", "on"]).unwrap().command,
+            Command::Mods { action: ModsAction::On, .. }
+        ));
     }
 
     #[test]

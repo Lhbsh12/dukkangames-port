@@ -68,13 +68,13 @@ jobs:
           cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build x64 release executables & dukkangames-port-win64.zip
+      - name: Build x64 release executables & dukkangames-port-win64.zip (LMB v0.8.0)
         shell: pwsh
         env:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
           DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
         run: |
-          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64"
+          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly
 
       - name: Optional Authenticode signing (when ENABLE_AUTHENTICODE=true)
         if: env.ENABLE_AUTHENTICODE == 'true'
@@ -89,13 +89,15 @@ jobs:
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
               Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found on runner' }
-            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe')) {
+            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe', 'dist/dukkangames-port-win64/DukkanGamesEngine-znver5.exe')) {
+              if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { continue }
               & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
               & $signtool verify /pa $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
             }
             Compress-Archive -Path dist/dukkangames-port-win64/* -DestinationPath dist/dukkangames-port-win64.zip -Force
+            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64/*.exe | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value })); if (\$ids.Count -lt 2 -or (@(\$ids | Select-Object -Unique).Count -ne 1)) { throw 'Signed binaries lost or mismatched DUKKAN-PORT-BUILD-ID' } }"
           } finally {
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }

@@ -1,5 +1,5 @@
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type TuneMode = 'smooth' | 'balanced' | 'quality' | 'custom'
@@ -69,10 +69,16 @@ export interface LaunchOptions {
   hidePipelineBanner: boolean
   autoMinimize: boolean
   gameLanguage: string
-  disableNativeMods: boolean
   rainFix: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
+  shaderReplaceMode: 'auto' | 'native' | 'pack'
+  cpuCoresPolicy: 'fast' | 'tiers' | 'title' | 'spread' | 'free'
+  nvapiCvv: boolean
+  memoryMode: 'auto' | 'low_ram'
+  frameGenerator: 'auto' | 'dlss' | 'fsr' | 'mvfg' | 'ditto' | 'xess' | 'skodar'
+  dualsenseSpeaker: boolean
+  overlayLegacy: boolean
 }
 
 export interface Theme {
@@ -119,7 +125,6 @@ export interface HardwareProfile {
   vsync: boolean
   rainFix: boolean
   upscalerSharpening: string
-  upscalerSharpener: string
   hdr: string
 }
 
