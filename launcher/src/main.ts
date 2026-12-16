@@ -2177,13 +2177,7 @@ function renderHomeQuickStrip(): string {
 function upscalerBadgeLabel(): string {
   const rawUp = settingValue('upscaler')
   const upKey = rawUp === 'default' ? (isNvidiaGpu() ? 'dlss' : 'fsr') : rawUp
-  if (upKey !== 'dlss') return formatChoiceLabel(upKey)
-  const int8 = config.launch.dlssInt8
-  if (int8 === 'm-int8' || int8 === 'm-perf') return 'DLSS M · INT8'
-  if (int8 === 'l-int8' || int8 === 'l-perf') return 'DLSS L · INT8'
-  const preset = config.launch.dlssPreset
-  const letter = !preset || preset === 'default' ? 'K' : preset.toUpperCase()
-  return `DLSS ${letter}`
+  return formatChoiceLabel(upKey)
 }
 
 function tuneSummaryLabel(): string {

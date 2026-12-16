@@ -1,4 +1,4 @@
-import { evaluateConfigFit, fitSignature, trimEdits, type ConfigFit } from './budget'
+import { evaluateConfigFit, fitSignature, presetAdvice, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
 import { getLang, t, trExact } from './i18n'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
@@ -134,16 +134,31 @@ export function renderFitBar(fit: ConfigFit): string {
   </div>`
 }
 
+const COMPACT_SEGMENT_KEYS: Record<string, string> = {
+  console: 'vramFit.segBase',
+  resolution: 'vramFit.segResolution',
+  frame_generation: 'vramFit.segFrameGen',
+  upscaler_mode: 'vramFit.segUpscalerMode',
+  ray_reconstruction: 'vramFit.segRayRec',
+  neural_rendering: 'vramFit.segNeural',
+  frame_warp: 'vramFit.segWarp',
+}
+
+function compactSegmentLabel(part: ConfigFit['segments'][number]): string {
+  const key = COMPACT_SEGMENT_KEYS[part.id]
+  return key ? t(key) : trExact(part.labelKey)
+}
+
 export function renderCompactFitMeter(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
   const scale = Math.max(fit.estimated_gb, fit.total_vram_gb)
   const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
   const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
   const parts = fit.segments
-    .map((part, index) => `<i style="width:${percent(part.gb)}%;${shade(index)}" title="${esc(trExact(part.labelKey))}: ${esc(formatNum(part.gb))} GB"></i>`)
+    .map((part, index) => `<i style="width:${percent(part.gb)}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span style="${shade(index)}">${esc(trExact(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
   const statusKey =
@@ -153,7 +168,13 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
     budget: formatNum(fit.budget_gb),
     total: formatNum(fit.total_vram_gb),
   })
-  const reason = fit.reasons.length ? `<span class="fit-compact-reason">${esc(formatFitReason(fit.reasons[0]))}</span>` : ''
+  const firstReason = fit.reasons[0]
+  const reasonText = firstReason
+    ? firstReason.key === presetAdvice
+      ? t('vramFit.heavyModeTip')
+      : formatFitReason(firstReason)
+    : ''
+  const reason = reasonText ? `<span class="fit-compact-reason">${esc(reasonText)}</span>` : ''
   return `<div class="fit-meter is-compact ${fit.verdict}">
     <div class="fit-compact-head">
       <div class="fit-compact-title">

@@ -220,11 +220,11 @@
     "tuneSummaryPending": "جارٍ قراءة مواصفات كرت الشاشة…",
     "tuneSmooth": "سلس",
     "tuneSmoothBadge": "أقل تقطيع",
-    "tuneSmoothDesc": "DLSS K و 1080p وتوليد إطارات — أقل ضغط على المعالج وأعلى سلاسة.",
+    "tuneSmoothDesc": "أعلى سلاسة بدون تقطيع — مثالي للأداء المستقر.",
     "tuneBalanced": "متوازن",
-    "tuneBalancedDesc": "DLSS M + INT8 ومدى 100% وتوليد إطارات — توازن مثالي.",
+    "tuneBalancedDesc": "التوازن الموصى به بين وضوح الصورة وسلاسة اللعب.",
     "tuneQuality": "جودة عالية",
-    "tuneQualityDesc": "DLSS L + INT8 ومدى 125% وتوليد إطارات — أوضح تفاصيل للصورة.",
+    "tuneQualityDesc": "أعلى وضوح وأبعد مدى رؤية لكروت الشاشة القوية.",
     "tuneReset": "العودة للمتوازن",
     "tuneApplied": "تم الضبط تلقائياً · {summary}",
     "frameBoostLabel": "مضاعفة الإطارات (RTX 40/50):",
@@ -1095,15 +1095,23 @@
     "done": "تم"
   },
   "vramFit": {
-    "title": "تقدير استهلاك ذاكرة الفيديو",
+    "title": "ذاكرة الرسومات",
     "usageSummary": "{used} / {budget} غيغابايت متاحة",
     "compactUsage": "\u2066{used} / {budget} GB\u2069 (\u2066{total} GB\u2069)",
     "statusFits": "مناسب",
-    "statusTight": "مشدود",
-    "statusOver": "فوق الحد",
+    "statusTight": "قريب من الحد",
+    "statusOver": "يتجاوز السعة",
+    "heavyModeTip": "وضع رسوميات أثقل — جرّب (سلس) إذا لاحظت تقطيعاً.",
+    "segBase": "أساس اللعبة",
+    "segResolution": "الدقة",
+    "segFrameGen": "تعزيز الإطارات",
+    "segUpscalerMode": "حدة الصورة",
+    "segRayRec": "تفاصيل الإضاءة",
+    "segNeural": "تحسين الذكاء",
+    "segWarp": "تقليل التأخير",
     "trimmedDone": "تم تخفيف إعدادات الرسومات.",
     "trimToFit": "تقليل الاستهلاك",
     "undo": "تراجع",
-    "homePill": "ذاكرة الفيديو \u2066{used}/{budget} GB\u2069"
+    "homePill": "ذاكرة الرسومات \u2066{used}/{budget} GB\u2069"
   }
 }
