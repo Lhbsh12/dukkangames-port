@@ -29,6 +29,52 @@ pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
+const BUILD_STAMP_PREFIXES: &[&[u8]] = &[b"DUKKAN-PORT-BUILD-ID:", b"VODKA-BUILD-ID:"];
+
+fn find_build_stamp(exe: &[u8]) -> Result<&str> {
+    ensure!(exe.starts_with(b"MZ"), "Not a DukkanGames Port executable");
+    let mut stamp = None;
+    for prefix in BUILD_STAMP_PREFIXES {
+        let first = prefix[0];
+        for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == first) {
+            let Some(tail) = exe[offset..].strip_prefix(*prefix) else {
+                continue;
+            };
+            let Some(id) = tail.get(..28) else {
+                continue;
+            };
+            if id[..12].iter().all(u8::is_ascii_hexdigit)
+                && id[12] == b'-'
+                && id[13..27].iter().all(u8::is_ascii_digit)
+                && id[27] == b';'
+            {
+                let text = std::str::from_utf8(&id[..27])?;
+                ensure!(
+                    stamp.is_none_or(|prev| prev == text),
+                    "Conflicting DukkanGames Engine build IDs"
+                );
+                stamp = Some(text);
+            }
+        }
+    }
+    stamp.context("Missing DukkanGames Engine build ID")
+}
+
+/// Reads the release build ID embedded in `path` without executing the binary.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    Some(find_build_stamp(&bytes).ok()?.to_owned())
+}
+
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
 
@@ -1875,5 +1921,21 @@ mod tests {
         };
         assert!(journal.save(&save_file, false).is_err());
         assert!(journal.retire(&cfg_file).is_err());
+    }
+
+    #[test]
+    fn installed_build_id_reads_dukkan_and_vodka_stamps_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let dukkan = dir.path().join("DukkanGamesEngine.exe");
+        fs::write(&dukkan, b"MZ\0padding\0DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;\0").unwrap();
+        assert_eq!(installed_build_id(&dukkan).as_deref(), Some("7ad29128b712-20261215201426"));
+
+        let upstream = dir.path().join("vodka.exe");
+        fs::write(&upstream, b"MZ\0padding\0VODKA-BUILD-ID:88d765f72692-20261211220843;\0").unwrap();
+        assert_eq!(installed_build_id(&upstream).as_deref(), Some("88d765f72692-20261211220843"));
+
+        let not_pe = dir.path().join("txt.exe");
+        fs::write(&not_pe, b"DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;").unwrap();
+        assert_eq!(installed_build_id(&not_pe), None);
     }
 }

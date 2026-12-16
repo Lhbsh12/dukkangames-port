@@ -168,11 +168,16 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
+
 export interface Hardware {
   gpu: string | null
+  arch: GpuArch
+  vendorId?: number | null
   vramBytes: number | null
   logicalCores: number
   os: string
+  driver?: string | null
 }
 
 export interface ProcessStatus {

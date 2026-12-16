@@ -29,6 +29,8 @@ pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
 const SHADER_ABI_SIG: &str = env!("DUKKAN_SHADER_ABI_SIG");
 const LEGACY_V075_SHADER_ABI_SIG: &str = "7158750e93e83e27249aa48e3e2db7c7921ba3e305e5167ec816b6c3ca26cbc7";
+// v0.7.6 preserves 100% of v0.7.5 VSH5 + PSO shader caches (zero full rebuild; AMD/Intel compile 2 sun-tile shaders on boot).
+const COMPATIBLE_SHADER_ABI_SIGS: &[&str] = &[LEGACY_V075_SHADER_ABI_SIG];
 const LEGACY_V075_BUILD_PREFIXES: &[&str] = &["2764303", "a29e3ad", "4cfcbbe", "a5db771"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,7 +327,7 @@ fn is_legacy_v075_compatible(
     config: &Config,
     root: &Path,
 ) -> bool {
-    if !receipt_fp.shader_abi_sig.is_empty() || expected.shader_abi_sig != LEGACY_V075_SHADER_ABI_SIG {
+    if !receipt_fp.shader_abi_sig.is_empty() {
         return false;
     }
     let build_ok = LEGACY_V075_BUILD_PREFIXES
@@ -376,9 +378,11 @@ pub fn check_with_hardware(
 
     let expected = compute_fingerprint_with_hardware(config, root, hw);
     let legacy_v075_ok = is_legacy_v075_compatible(&receipt.fingerprint, &expected, config, root);
-    let current_abi_launcher_update_ok = !receipt.fingerprint.shader_abi_sig.is_empty()
-        && receipt.fingerprint.shader_abi_sig == expected.shader_abi_sig
-        && receipt.fingerprint.build_id != expected.build_id
+    let compatible_abi_upgrade_ok = !receipt.fingerprint.shader_abi_sig.is_empty()
+        && (receipt.fingerprint.shader_abi_sig == expected.shader_abi_sig
+            || COMPATIBLE_SHADER_ABI_SIGS.contains(&receipt.fingerprint.shader_abi_sig.as_str()))
+        && (receipt.fingerprint.build_id != expected.build_id
+            || receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig)
         && same_path_prefix(&receipt.fingerprint.engine_identity, &expected.engine_identity)
         && receipt.fingerprint.shader_replace_sig == expected.shader_replace_sig;
 
@@ -393,7 +397,7 @@ pub fn check_with_hardware(
     } else if !legacy_v075_ok && receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
         Some("shader_replace_changed")
     } else if !legacy_v075_ok
-        && !current_abi_launcher_update_ok
+        && !compatible_abi_upgrade_ok
         && (receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig
             || receipt.fingerprint.build_id != expected.build_id
             || receipt.fingerprint.engine_identity != expected.engine_identity)
@@ -414,7 +418,7 @@ pub fn check_with_hardware(
         };
     }
 
-    if legacy_v075_ok || current_abi_launcher_update_ok {
+    if legacy_v075_ok || compatible_abi_upgrade_ok {
         let mut upgraded = receipt.clone();
         upgraded.fingerprint = expected;
         if let Ok(mut bytes) = serde_json::to_vec_pretty(&upgraded) {
@@ -625,7 +629,7 @@ mod tests {
     #[test]
     fn launcher_only_update_preserves_and_migrates_v075_receipt() {
         let fix = TestFixture::new();
-        assert_eq!(SHADER_ABI_SIG, LEGACY_V075_SHADER_ABI_SIG);
+        assert_ne!(SHADER_ABI_SIG, LEGACY_V075_SHADER_ABI_SIG);
         let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
         let legacy = ShaderPrepReceipt {
             fingerprint: ShaderPrepFingerprint {
@@ -654,11 +658,45 @@ mod tests {
         assert_eq!(status.reason, "verified");
         assert_eq!(status.completed_at_unix, Some(1_797_300_000));
 
-        // Receipt should now be upgraded in-place to include shader_abi_sig & content hash.
+        // Receipt should now be upgraded in-place to include v0.7.6 shader_abi_sig & content hash.
         let migrated = load_receipt(&fix.base).unwrap();
         assert_eq!(migrated.fingerprint.shader_abi_sig, SHADER_ABI_SIG);
         assert_eq!(migrated.fingerprint.shader_replace_sig, expected.shader_replace_sig);
         assert_eq!(migrated.pipelines, Some(25_985));
+    }
+
+    #[test]
+    fn v075_dukkangames4_receipt_auto_upgrades_to_v076_without_reprepare() {
+        let fix = TestFixture::new();
+        let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
+        let v075_4 = ShaderPrepReceipt {
+            fingerprint: ShaderPrepFingerprint {
+                build_id: "7ad29128b712-20261215201426".into(),
+                engine_identity: format!(
+                    "{}|30525440:1797366475",
+                    split_prefix(&expected.engine_identity)
+                ),
+                shader_abi_sig: LEGACY_V075_SHADER_ABI_SIG.into(),
+                ..expected.clone()
+            },
+            completed_at_unix: 1_797_366_464,
+            translated: Some(25_985),
+            total: Some(25_985),
+            pipelines: Some(25_985),
+        };
+        fs::write(
+            receipt_path(&fix.base),
+            serde_json::to_vec_pretty(&v075_4).unwrap(),
+        )
+        .unwrap();
+
+        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(status.verified);
+        assert_eq!(status.reason, "verified");
+
+        let upgraded = load_receipt(&fix.base).unwrap();
+        assert_eq!(upgraded.fingerprint.shader_abi_sig, SHADER_ABI_SIG);
+        assert_eq!(upgraded.fingerprint.engine_identity, expected.engine_identity);
     }
 
     #[test]

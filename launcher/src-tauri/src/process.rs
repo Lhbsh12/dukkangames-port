@@ -64,6 +64,16 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    recent_logs: Arc<Mutex<Vec<Line>>>,
+}
+
+impl Runner {
+    pub fn recent_logs(&self) -> Vec<Line> {
+        self.recent_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -984,6 +994,7 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    recent_logs: Arc<Mutex<Vec<Line>>>,
 }
 
 impl Output {
@@ -1005,6 +1016,17 @@ impl Output {
     fn lines(&mut self, lines: &[Line]) {
         for line in lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+        }
+        {
+            let mut recent = self
+                .recent_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recent.extend(lines.iter().cloned());
+            if recent.len() > 160 {
+                let drop_count = recent.len() - 160;
+                recent.drain(..drop_count);
+            }
         }
         let minimized_play = self.status.kind == Kind::Play
             && self
@@ -1178,6 +1200,10 @@ impl Runner {
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        self.recent_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let mut output = Output {
             app,
             log,
@@ -1191,6 +1217,7 @@ impl Runner {
                 failed: false,
                 shader_verified: None,
             },
+            recent_logs: self.recent_logs.clone(),
         };
         *active = Active {
             kind: Some(kind),
@@ -1590,7 +1617,9 @@ fn removal_reason(header: &str) -> Option<&'static str> {
     }
 }
 
-fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
+/// The last unhandled exception header: its code and, when it names one,
+/// its site `(module, offset)`. Never a caller or a first-chance exception.
+fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
     let header = lower.lines().rev().find_map(|line| {
         let line = line.trim();
         line.strip_prefix("larp: ")
@@ -1598,15 +1627,31 @@ fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
             .strip_prefix("unhandled exception ")
     })?;
     let (reported, location) = header.split_once(" at ")?;
-    if u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()? != code {
+    let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
+    let site = location.split_whitespace().next().and_then(|token| {
+        let (module, offset) = token.rsplit_once("+0x")?;
+        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((module, u64::from_str_radix(offset, 16).ok()?))
+    });
+    Some((code, site))
+}
+
+fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
+    match last_unhandled(lower)? {
+        (reported, site) if reported == code => site,
+        _ => None,
+    }
+}
+
+/// A child that ends with `0xC0000409` after reporting a different unhandled
+/// exception (#2624): diagnose that primary fault instead of blaming VRAM/pagefile.
+fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
+    if exit != 0xC000_0409 {
         return None;
     }
-    let token = location.split_whitespace().next()?;
-    let (module, offset) = token.rsplit_once("+0x")?;
-    if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some((module, u64::from_str_radix(offset, 16).ok()?))
+    last_unhandled(lower).filter(|&(code, _)| code != exit)
 }
 
 fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
@@ -1665,6 +1710,9 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Game & Paths (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
         }
         0xC000_0409 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_exit_code(kind, Some(primary as i32), crash_tail);
+            }
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set DukkanGamesEngine.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
         }
         0x8000_0003 => {
@@ -2010,6 +2058,21 @@ mod tests {
             "larp: unhandled exception 0xc000001d at DukkanGamesEngine.exe+0x1234",
         );
         assert!(ud2.contains("0xC000001D") && ud2.contains("+0x1234"), "{ud2}");
+
+        let fast_fail_after_av = diagnose_exit_code(
+            Kind::Play,
+            Some(0xC000_0409_u32 as i32),
+            concat!(
+                "larp: first-chance exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)\n",
+                "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)\n",
+                "  #0 nvwgf2umx.dll+0x460be7\n",
+            ),
+        );
+        assert!(
+            fast_fail_after_av.contains("NVIDIA / Frame Gen driver") && !fast_fail_after_av.contains("0xC0000409"),
+            "{fast_fail_after_av}"
+        );
+        assert!(is_managed_larp_env("LARP_HDR_PAPER_WHITE"));
     }
 
     #[cfg(windows)]

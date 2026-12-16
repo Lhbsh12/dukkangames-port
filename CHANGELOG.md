@@ -1,5 +1,12 @@
 # DukkanGames Port changelog
 
+## 0.7.6 - VODKA v0.7.6 Engine Upgrade & VRAM Fit Guardrails
+
+- Upgraded `DukkanGamesEngine.exe` and runtime subsystems to `skuza-oss/vodka` **v0.7.6**: added automated GPU Perf Alerts advisor (`Auto` with `F11` dismiss / `Always` / `Off`), batched GPU detiling (`VODKA_BATCH_DETILE`), deferred command-list close, NVIDIA DXCache warm-mapping & memory trim, async runtime logging, P-core audio placement (`LARP_AUDIO_CORES=fast`), and Series S Quality default upscaler scaling.
+- Added the **Approx. VRAM fit** estimator (`budget.rs` / `budget.ts` / `vram-fit.ts`) across Home (compact clickable `.facts-bar` pill) and **Settings → Graphics** (segmented usage meter, `Experimental` / `Heavy VRAM` row badges, Turing/Ampere `DLSS Preset M/L` advisory, one-click **Trim to fit** & **Undo**, and `Config fit:` triage line in scrubbed **Copy Diagnostics**).
+- Added 4 **HDR10 calibration sliders** (`HDR peak brightness`, `HDR black level`, `HDR brightness`, `HDR HUD brightness`) and **Perf Alerts** control in Graphics + render resolution previews on **Upscaler mode**.
+- Hardened crash triage (`#2624` primary exception before `0xC0000409` fast-fail + 160-line rolling ring buffer), `#2623` promoted shader sidecar restoration guard, `#1301` hidden WebView2 Windows startup fallback, and seamless **zero-rebuild shader cache upgrade** from verified `v0.7.5` installations.
+
 ## 0.7.5
 
 ### v0.7.5-dukkangames.4

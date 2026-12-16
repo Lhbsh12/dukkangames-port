@@ -1,0 +1,190 @@
+//! Local scrubbed diagnostics summary for troubleshooting & Dukkan Support.
+
+use std::{fmt::Write, path::Path};
+
+use tauri::{State, async_runtime};
+
+use crate::{
+    Config, Launcher, Reply, budget,
+    config::{LaunchOptions, Paths},
+    hardware, process, settings, updater,
+};
+
+const UNKNOWN: &str = "unknown";
+
+fn scrub_line(paths: &Paths, launch: &LaunchOptions, base: &Path, line: &str) -> String {
+    let mut out = line.to_owned();
+    let pairs = [
+        (&paths.game_dir, "<game>"),
+        (&paths.larp_exe, "<engine>"),
+        (&paths.data_dir, "<data>"),
+        (&paths.cache_dir, "<cache>"),
+        (&paths.bindings, "<bindings>"),
+        (&paths.shader_replace, "<shader-replace>"),
+        (&paths.mods_dir, "<mods>"),
+        (&launch.mfg_unlocker, "<mfg-unlocker>"),
+    ];
+    for (path, label) in pairs {
+        if !path.as_os_str().is_empty() {
+            let text = path.to_string_lossy();
+            if !text.is_empty() {
+                out = out.replace(text.as_ref(), label);
+            }
+        }
+    }
+    let base_text = base.to_string_lossy();
+    if !base_text.is_empty() {
+        out = out.replace(base_text.as_ref(), "<port>");
+    }
+    for key in ["USERPROFILE", "USERNAME", "LOCALAPPDATA", "APPDATA"] {
+        if let Some(val) = std::env::var_os(key) {
+            let s = val.to_string_lossy();
+            if s.len() >= 3 {
+                out = out.replace(s.as_ref(), &format!("<{key}>"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn build_report(
+    config: &Config,
+    base: &Path,
+    logs: &[process::Line],
+    hw: &hardware::Hardware,
+) -> String {
+    let exe = &config.paths.larp_exe;
+    let engine_build = updater::installed_build_id(exe);
+    let launcher_build = env!("DUKKAN_PORT_BUILD_ID");
+    let version = updater::CURRENT_VERSION;
+    let mut text = format!(
+        "DukkanGames Port diagnostics\n\
+         Launcher {version} (build {launcher_build})\n\
+         Engine build: {}\n\
+         OS: {}\n\
+         GPU: {} (arch: {})\n\
+         VRAM (MiB): {}\n\
+         Driver: {}\n\
+         Logical cores: {}\n",
+        engine_build.as_deref().unwrap_or(UNKNOWN),
+        scrub_line(&config.paths, &config.launch, base, &hw.os),
+        scrub_line(&config.paths, &config.launch, base, hw.gpu.as_deref().unwrap_or(UNKNOWN)),
+        hw.arch,
+        hw.vram_bytes
+            .map(|v| (v >> 20).to_string())
+            .as_deref()
+            .unwrap_or(UNKNOWN),
+        hw.driver.as_deref().unwrap_or(UNKNOWN),
+        hw.logical_cores,
+    );
+
+    let data = &config.paths.data_dir;
+    let saved = data
+        .is_absolute()
+        .then(|| settings::load(data).ok())
+        .flatten();
+    if config.validate().is_ok() {
+        let opt = &config.launch;
+        if let Some(triage) = budget::format_diagnostics_triage(hw, config, saved.as_ref()) {
+            let _ = writeln!(text, "{triage}");
+        }
+        let _ = writeln!(
+            text,
+            "Auto-tune: {} | Console: {} | Resolution: {} | DLSS preset: {} | INT8: {} | RT: {} | AsyncCompute: {} | MFG-Unlocker: {} | RainFix: {}",
+            config.auto_tune_mode,
+            opt.console,
+            opt.resolution,
+            opt.dlss_preset,
+            opt.dlss_int8,
+            opt.rt,
+            opt.async_compute,
+            opt.use_mfg_unlocker,
+            opt.rain_fix,
+        );
+    } else {
+        text.push_str("Current launch settings: incomplete paths\n");
+    }
+
+    let saved_json = saved
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    let _ = writeln!(text, "Saved settings.ini overrides: {saved_json}");
+
+    if !logs.is_empty() {
+        let _ = writeln!(text, "\nRecent session logs ({} lines):", logs.len().min(80));
+        for line in logs.iter().rev().take(80).rev() {
+            let _ = writeln!(
+                text,
+                "[{}] {}",
+                line.source,
+                scrub_line(&config.paths, &config.launch, base, &line.text)
+            );
+        }
+    }
+
+    text
+}
+
+#[tauri::command]
+pub(crate) async fn build_diagnostics(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<String> {
+    let base = state.base.clone();
+    let logs = state.runner.recent_logs();
+    async_runtime::spawn_blocking(move || {
+        let hw = hardware::detect();
+        build_report(&config, &base, &logs, &hw)
+    })
+    .await
+    .map_err(|_| "Could not build diagnostics.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_includes_config_fit_triage_line_when_tight_or_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("Game Files");
+        let root = temp.path().join("Port");
+        let data = root.join("data");
+        let cache = root.join("cache");
+        fs_setup(&game, &root, &data, &cache);
+
+        let mut config = Config::default();
+        config.paths.game_dir = game;
+        config.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        config.paths.data_dir = data;
+        config.paths.cache_dir = cache;
+        config.launch.console = "series-x".into();
+        config.launch.resolution = "2560x1440".into();
+        config.launch.dlss_preset = "M".into();
+
+        let hw = hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 3070".into()),
+            arch: "ampere".into(),
+            vendor_id: Some(0x10de),
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            logical_cores: 12,
+            os: "Windows 11".into(),
+            driver: Some("572.16".into()),
+        };
+
+        let report = build_report(&config, &root, &[], &hw);
+        assert!(report.contains("Config fit: tight (est. 6.2 / 7.04 GB usable on 8 GB ampere;"), "{report}");
+        assert!(report.contains("dlss_preset=M"), "{report}");
+        assert!(report.contains("Driver: 572.16"), "{report}");
+    }
+
+    fn fs_setup(game: &Path, root: &Path, data: &Path, cache: &Path) {
+        std::fs::create_dir_all(game).unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::create_dir_all(data).unwrap();
+        std::fs::create_dir_all(cache).unwrap();
+        std::fs::write(game.join(crate::config::GAME_EXE), b"exe").unwrap();
+        std::fs::write(root.join("DukkanGamesEngine.exe"), b"MZ\0DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;").unwrap();
+    }
+}

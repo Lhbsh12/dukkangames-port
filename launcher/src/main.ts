@@ -10,11 +10,16 @@ import {
   advancedOverrideFields,
   arabicFontOptions,
   autoCenterOptions,
+  defaultUpscalerMode,
+  fitBadges,
+  fovSetting,
+  fovSlider,
   friendlyDescriptions,
   gameTabLaunchFields,
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  hdrSliderFields,
   icons,
   isBinarySwitchDef,
   allowsNative,
@@ -25,6 +30,7 @@ import {
   postfxFields,
   worldFields,
   promptStyleOptions,
+  renderDimensions,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
@@ -33,6 +39,19 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
+import { presetAdvice, type ConfigFit } from './budget'
+import {
+  clearFitTrimUndo,
+  computeTrimPlan,
+  currentFit,
+  dismissFitWarning,
+  formatFitReason,
+  getLastFitTrim,
+  renderFitBar,
+  renderFitHint,
+  renderHomeFitPill,
+  setLastFitTrim,
+} from './vram-fit'
 import { applyThemeToDocument } from './palette'
 import dukkanMarkUrl from './assets/dukkan-mark.png'
 import themeHypeUrl from './assets/theme-hype.mp3'
@@ -146,6 +165,8 @@ let savesZipBusy = false
 let autoRuntimeError = ''
 let autoRuntimeAttempted = false
 let settingsLoaded = false
+let hardwarePending = true
+let activeSettingsFit: ConfigFit | undefined
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -406,6 +427,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: t('settings.mfgFgFirstHint') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('settings.mfgDlssOnlyHint') }
   }
+  if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
+    return { disabled: true, offHint: t('settings.hdrEnabledHint') }
+  }
   return { disabled: false }
 }
 
@@ -481,8 +505,11 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('errors.tipLowerTex'))
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('errors.tipFgOff'))
-    const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    const requested = String(settingValue('upscaler_mode') ?? 'default').toLowerCase()
+    const mode = requested === 'default' || requested === 'auto'
+      ? defaultUpscalerMode(config.launch.console)
+      : requested
+    if (String(settingValue('upscaler') ?? 'default').toLowerCase() !== 'off' && ['native', 'ultra quality', 'quality'].includes(mode)) {
       tips.push(t('errors.tipUpscalerPerf'))
     }
     if (config.launch.console === 'series-x') {
@@ -1330,6 +1357,16 @@ function formatSliderReadout(
   key: string,
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
+  if (key === 'first_person_fov') {
+    return fovSlider(definitions.get(key)?.choices ?? [], val, t('settings.auto'))
+  }
+  if (hdrSliderFields.includes(key)) {
+    const def = definitions.get(key)
+    const nits = key === 'hdr_peak_brightness' || key === 'hdr_paper_white'
+    const format = (choice: string) => (nits ? t('settings.nitsValue', { value: choice }) : choice)
+    const defaultLabel = def?.defaultDetail ? `${t('settings.auto')} (${format(def.defaultDetail)})` : t('settings.auto')
+    return fovSlider(def?.choices ?? [], val, defaultLabel, format)
+  }
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
     if (val === 'default') return { text: `${t('settings.auto')} (0.2)`, isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
@@ -1405,10 +1442,18 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
-  const opts: [string, string][] = [
-    ['default', t('settings.auto')],
-    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
-  ]
+  const { console: profile, resolution } = config.launch
+  const backend = settingValue('upscaler')
+  const opts: [string, string][] = ['default', ...choices].map(mode => {
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const label =
+      mode === 'default'
+        ? size
+          ? `${t('settings.auto')} (${formatChoiceLabel(defaultUpscalerMode(profile))})`
+          : t('settings.auto')
+        : formatChoiceLabel(mode)
+    return [mode, size ? `${label} · \u2066${size}\u2069` : label]
+  })
   return `
     <div class="select-wrap">
       <select id="${id}" class="select-native" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
@@ -1739,6 +1784,30 @@ function updateQuickGraphics(): void {
   scheduleScrollStepperUpdate()
 }
 
+function getCombinedValues(): Values {
+  return { ...values, ...pendingSettingWrites }
+}
+
+function getCurrentFit(): ConfigFit {
+  return currentFit(hardware, hardwarePending, settingsLoaded, config, getCombinedValues())
+}
+
+function renderRowFitBadges(key: string): string {
+  const fit = activeSettingsFit ?? getCurrentFit()
+  const flagged = fit.flagged_controls.includes(key)
+  return fitBadges(key, config.launch)
+    .map(badge => `<span class="fit-badge${flagged ? ' flagged' : ''}">${esc(trExact(badge))}</span>`)
+    .join('')
+}
+
+function renderRowFitAdvice(key: string): string {
+  if (key !== 'dlssPreset' && key !== 'dlssInt8') return ''
+  const fit = activeSettingsFit ?? getCurrentFit()
+  if (!fit.flagged_controls.includes(key)) return ''
+  const advice = fit.reasons.find(reason => reason.key === presetAdvice)
+  return advice ? `<p class="setting-desc fit-advice">${esc(formatFitReason(advice))}</p>` : ''
+}
+
 function renderFactsBarInner(): string {
   const gpuShort = compactGpuName(hardware?.gpu)
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
@@ -1767,7 +1836,8 @@ function renderFactsBarInner(): string {
     <button type="button" class="fact-item clickable" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
-    </button>`
+    </button>
+    ${renderHomeFitPill(getCurrentFit())}`
 }
 
 function updateFactsBar(): void {
@@ -2422,7 +2492,7 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma')) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key))) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -2446,6 +2516,9 @@ function renderTitleSettingRow(def: Definition): string {
       ],
       dim.disabled,
     )
+  } else if (!isRes && def.key === 'upscaler_mode') {
+    cellClass += ' wide'
+    controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
   } else {
     cellClass += ' wide'
     const defaultLabel = isRes
@@ -2474,9 +2547,11 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(defLabel)}</label>
+          ${renderRowFitBadges(def.key)}
           <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
+        ${renderRowFitAdvice(def.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -2518,9 +2593,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <div class="setting-info">
             <div class="setting-label-row">
               <label class="setting-label" for="${id}">${esc(fieldLabel)}</label>
+              ${renderRowFitBadges(field.key)}
               <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
             </div>
             <p class="setting-desc">${esc(trExact(desc))}</p>
+            ${renderRowFitAdvice(field.key)}
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
@@ -2584,9 +2661,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(fieldLabel)}</label>
+          ${renderRowFitBadges(field.key)}
           <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
+        ${renderRowFitAdvice(field.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -3391,6 +3470,8 @@ function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
 
+  activeSettingsFit = getCurrentFit()
+
   // Update underline tabs active state
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
@@ -3405,7 +3486,10 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'graphics') {
+    const fit = activeSettingsFit ?? getCurrentFit()
     host.innerHTML = `
+      ${renderFitBar(fit)}
+      ${renderFitHint(fit)}
       ${renderSectionJumpBar([
         { target: 'gfx-display', label: t('settings.jumpDisplay') },
         { target: 'gfx-postfx', label: t('settings.jumpPostfx') },
@@ -3873,6 +3957,7 @@ function renderConsole(): string {
             <span>${esc(t('actions.autoScroll'))}</span>
           </button>
           <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>${esc(t('actions.copy'))}</span></button>
+          <button type="button" class="btn sm" id="copy-diagnostics-btn" data-action="copy-diagnostics">${icons.shieldCheck}<span>${esc(t('actions.copyDiagnostics'))}</span></button>
           <button type="button" class="btn sm" data-action="clear-logs">${esc(t('actions.clear'))}</button>
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${esc(t('actions.openLogs'))}</span></button>
         </div>
@@ -4161,7 +4246,8 @@ async function refreshSettings(report = false): Promise<void> {
   try {
     const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
     if (request !== settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
+    const changed = !settingsLoaded || JSON.stringify(snapshot) !== JSON.stringify(values)
+    settingsLoaded = true
     values = snapshot
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
@@ -4187,6 +4273,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     await saveConfig(key === 'mfgUnlocker' ? t('settings.customMfgLabel') : trExact(pathFields.find(f => f.key === key)?.label ?? ''))
 
     if (key === 'dataDir') {
+      clearFitTrimUndo()
       settingsRequest++
       values = {}
       await refreshSettings()
@@ -5244,6 +5331,51 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       settingsTab = 'graphics'
       selectTab('Settings')
       break
+    case 'open-vram-fit':
+      if (config.simpleMode) {
+        config.simpleMode = false
+        void saveConfig()
+      }
+      settingsTab = 'graphics'
+      selectTab('Settings')
+      if (tab === 'Settings') drawSettingsTabContent()
+      updateChrome()
+      break
+    case 'trim-fit': {
+      if (!settingsLoaded || hardwarePending || !hardware) break
+      const plan = computeTrimPlan(hardware, config, getCombinedValues())
+      if (!plan) break
+      Object.assign(config.launch, plan.applyLaunch)
+      Object.assign(pendingSettingWrites, plan.applySettings)
+      config.autoTuneMode = 'custom'
+      setLastFitTrim(plan.undo)
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      await saveConfig()
+      await flushSettingWrites(t('vramFit.trimmedDone'))
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      break
+    }
+    case 'undo-fit': {
+      const undo = getLastFitTrim()
+      if (!undo) break
+      Object.assign(config.launch, undo.undoLaunch)
+      Object.assign(pendingSettingWrites, undo.undoSettings)
+      clearFitTrimUndo()
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      await saveConfig()
+      await flushSettingWrites()
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      break
+    }
+    case 'dismiss-fit':
+      dismissFitWarning(hardware, config, getCombinedValues())
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings') drawSettingsTabContent()
+      break
     case 'hero-play':
     case 'topbar-launch':
       if (process?.active && process.kind === 'play') await stopProcess()
@@ -5416,6 +5548,22 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         window.setTimeout(() => {
           triggerBtn.innerHTML = prev
         }, 1400)
+      }
+      break
+    }
+    case 'copy-diagnostics': {
+      try {
+        const report = await invoke<string>('build_diagnostics', { config })
+        await navigator.clipboard.writeText(report)
+        if (triggerBtn) {
+          const prev = triggerBtn.innerHTML
+          triggerBtn.innerHTML = `${icons.check}<span>${esc(t('actions.copied'))}</span>`
+          window.setTimeout(() => {
+            triggerBtn.innerHTML = prev
+          }, 1400)
+        }
+      } catch (error) {
+        setNotice(error, true)
       }
       break
     }
@@ -5941,6 +6089,9 @@ function wireEvents(): void {
         const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)
+      } else if (key === 'first_person_fov' || hdrSliderFields.includes(key)) {
+        saveTitleSetting(key, fovSetting(definitions.get(key)?.choices ?? [], idx), undefined, 180)
+        syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
@@ -6462,6 +6613,7 @@ async function main(): Promise<void> {
   void invoke<Hardware>('hardware_info')
     .then(async result => {
       hardware = result
+      hardwarePending = false
       await settingsReady
       await resolveHardwareProfile()
       const sig = `v3|${result.gpu ?? ''}|${result.vramBytes ?? 0}`
@@ -6476,13 +6628,16 @@ async function main(): Promise<void> {
       }
       if (tab === 'Play') {
         renderPane()
-      } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+      } else if (tab === 'Settings' && ['graphics', 'upscaling', 'advanced'].includes(settingsTab)) {
         drawSettingsTabContent()
       }
       const meta = el('topbar-meta')
       if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
     })
-    .catch(error => setNotice(error, true))
+    .catch(error => {
+      hardwarePending = false
+      setNotice(error, true)
+    })
 }
 
 void main().catch(error => setNotice(error, true))

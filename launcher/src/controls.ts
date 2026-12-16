@@ -474,6 +474,10 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -483,6 +487,15 @@ export const graphicsTabFields: string[] = [
   'gamma',
   'perfOverlay',
   'panel_scale',
+  'perf_alerts',
+]
+
+/** HDR picture calibration sliders (active while HDR10 is on). */
+export const hdrSliderFields: string[] = [
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -556,10 +569,15 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  hdr_peak_brightness: 'Set this to the peak brightness of your display.',
+  hdr_black_level: 'Lower gives deeper blacks. Raise it if shadows lose detail.',
+  hdr_brightness: 'Overall brightness of the picture in HDR.',
+  hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution (supported on Series X and on Series S up to 2560×1440 with NVIDIA DLSS).',
+  upscaler_mode: 'Auto selects Quality on Series S (1280×720 at 1080p) and Performance on Series X. Native / DLAA renders at full resolution (supported on Series X and on Series S up to 2560×1440 with NVIDIA DLSS).',
+  perf_alerts: 'Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off disables alerts.',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
@@ -614,6 +632,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+  ],
+  perf_alerts: [
+    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -670,15 +693,89 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
 
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-function outputSize(profile: string, resolution: string): string {
+export function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
+}
+
+export function fitBadges(key: string, launch: LaunchOptions): string[] {
+  switch (key) {
+    case 'ray_reconstruction':
+    case 'neural_rendering':
+      return ['Experimental', 'Heavy VRAM']
+    case 'frame_warp':
+      return ['Experimental']
+    case 'dlssPreset':
+      return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
+    case 'frame_generation':
+      return ['Heavy VRAM']
+    case 'console':
+      return launch.console === 'series-x' ? ['Heavy VRAM'] : []
+    case 'resolution': {
+      const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
+      return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
+    }
+    default:
+      return []
+  }
+}
+
+export function defaultUpscalerMode(profile: string): string {
+  return profile === 'series-s' ? 'quality' : 'performance'
 }
 
 export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
   if (profile !== 'series-s') return true
   return nvidia && (upscaler === 'dlss' || upscaler === 'default')
     && seriesSNative.has(outputSize(profile, resolution))
+}
+
+const renderScales = new Map([
+  ['native', 1],
+  ['ultra quality', 0.77],
+  ['quality', 2 / 3],
+  ['balanced', 0.58],
+  ['performance', 0.5],
+  ['ultra performance', 1 / 3],
+])
+
+export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
+  const output = outputSize(profile, resolution)
+  const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
+  const effective =
+    mode === 'default' || mode === 'auto'
+      ? defaultUpscalerMode(profile)
+      : mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia)
+        ? 'quality'
+        : mode
+  const scale = renderScales.get(effective)
+  if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
+  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
+  const [w, h] = output.split('x').map(Number)
+  const round = (n: number) => Math.max(unit, Math.round((n * scale) / unit) * unit)
+  return `${round(w)}×${round(h)}`
+}
+
+export function fovSlider(
+  choices: string[],
+  value: string,
+  defaultLabel: string,
+  format = (choice: string) => `${choice}°`,
+) {
+  const index = choices.indexOf(value) + 1
+  const max = choices.length
+  return {
+    index,
+    min: 0,
+    max,
+    isDefault: index === 0,
+    text: index ? format(choices[index - 1]) : defaultLabel,
+    pct: max ? (100 * index) / max : 0,
+  }
+}
+
+export function fovSetting(choices: string[], index: number): string {
+  return index > 0 ? (choices[index - 1] ?? 'default') : 'default'
 }
 
 export function isBinarySwitchDef(def: Definition): boolean {

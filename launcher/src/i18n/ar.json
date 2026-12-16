@@ -99,7 +99,8 @@
     "scrollTop": "البداية",
     "pcSetupBtn": "فتح فحص الجهاز",
     "applyOneFix": "إصلاح",
-    "recheckPc": "إعادة فحص الجهاز"
+    "recheckPc": "إعادة فحص الجهاز",
+    "copyDiagnostics": "نسخ التشخيص"
   },
   "status": {
     "ready": "جاهز للتشغيل",
@@ -375,6 +376,8 @@
     "fgFirstHint": "فعّل توليد الإطارات بالأعلى لاختيار DLSS أو FSR أو XeSS.",
     "mfgFgFirstHint": "فعّل توليد الإطارات بالأعلى لاستخدام MFG-Unlocker.",
     "mfgDlssOnlyHint": "يعمل فقط مع توليد إطارات DLSS.",
+    "hdrEnabledHint": "فعّل HDR10 أعلاه لتعديل هذا الإعداد.",
+    "nitsValue": "{value} نت",
     "settingsReloaded": "تم تحديث إعدادات settings.ini من القرص.",
     "bindingsReloaded": "تم تحديث اختصارات التحكم (bindings.ini) من القرص.",
     "missingDataDir": "حدّد مجلد البيانات في الإعدادات ← اللعبة والمسارات لحفظ الإعدادات.",
@@ -1034,7 +1037,34 @@
     "Backing up your game saves before updating…": "جارٍ أخذ نسخة احتياطية لملفات الحفظ قبل التحديث…",
     "Stop GTA VI before installing an update so your saves finish cleanly.": "أغلق GTA VI قبل تثبيت التحديث لضمان حفظ تقدمك بأمان.",
     "Sounds the vehicle horn while driving.": "إطلاق بوق المركبة أثناء القيادة.",
-    "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.": "تلقائي يتبع إعداد المشغّل. تشغيل أو إيقاف يتجاوزه فوراً، بينما تحتفظ المهمات والمشاهد السينمائية بطقسها."
+    "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.": "تلقائي يتبع إعداد المشغّل. تشغيل أو إيقاف يتجاوزه فوراً، بينما تحتفظ المهمات والمشاهد السينمائية بطقسها.",
+    "Approx. VRAM fit": "تقدير استهلاك ذاكرة الفيديو",
+    "{0} / {1} GB usable": "{0} / {1} غيغابايت متاحة",
+    "Heavy VRAM": "استهلاك مرتفع لذاكرة الفيديو",
+    "Trim to fit": "تقليل الاستهلاك",
+    "Undo": "تراجع",
+    "Graphics settings trimmed.": "تم تخفيف إعدادات الرسومات.",
+    "Estimated VRAM use meets or exceeds the usable budget of {0} GB.": "يُقدّر أن استهلاك ذاكرة الفيديو يبلغ الحد المتاح البالغ {0} غيغابايت أو يتجاوزه.",
+    "At most {0} GB of VRAM headroom.": "المتبقي من ذاكرة الفيديو لا يتجاوز {0} غيغابايت.",
+    "DLSS preset {0} is demanding on this GPU. Try preset K.": "يتطلب إعداد DLSS المسبق {0} أداءً عاليًا من هذه البطاقة. جرّب الإعداد K.",
+    "Auto selects Quality on Series S and Performance on Series X.": "يختار الوضع التلقائي الجودة على Series S والأداء على Series X.",
+    "Perf Alerts": "تنبيهات الأداء",
+    "Always": "دائمًا",
+    "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "ينبّهك وضع «تلقائي» فقط عند انخفاض معدل الإطارات بسبب ذاكرة الفيديو أو ذاكرة النظام أو تجميع المظللات. اضغط F11 لإخفاء التنبيه. يعرض وضع «دائمًا» أعلى الشاشة ما يحدّ من معدل الإطارات. يوقف وضع «معطّل» التنبيهات.",
+    "HDR peak brightness": "أقصى سطوع في HDR",
+    "HDR black level": "مستوى الأسود في HDR",
+    "HDR brightness": "سطوع HDR",
+    "HDR HUD brightness": "سطوع واجهة اللعب في HDR",
+    "Set this to the peak brightness of your display.": "اضبطه على أقصى سطوع لشاشتك.",
+    "Lower gives deeper blacks. Raise it if shadows lose detail.": "القيمة الأقل تمنح أسود أعمق. ارفعها إذا فقدت الظلال تفاصيلها.",
+    "Overall brightness of the picture in HDR.": "السطوع العام للصورة في HDR.",
+    "Brightness of the HUD, menus and overlays in HDR.": "سطوع واجهة اللعب والقوائم والطبقات المعروضة في HDR.",
+    "Turn on HDR10 above to adjust this.": "فعّل HDR10 أعلاه لتعديل هذا الإعداد.",
+    "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.": "أقوى الإضاءات الساطعة في HDR بوحدة نت. اضبطه على أقصى سطوع لشاشتك (افتراضي اللعبة 1000).",
+    "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.": "مدى قتامة الظلال في HDR؛ القيم الأقل تمنح أسود أعمق (افتراضي اللعبة 50).",
+    "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "السطوع العام للصورة في HDR مع إبقاء الإضاءات ضمن السطوع الأقصى (افتراضي اللعبة 50).",
+    "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.": "سطوع واجهة اللعب وقوائم اللعبة وطبقات F9 وF10 في HDR بوحدة نت (الافتراضي 150).",
+    "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440.": "يُضبط Series S افتراضيًا على الجودة (1280x720 عند 1920x1080) وSeries X على الأداء. وضع DLAA الأصلي على Series S تجريبي حتى دقة 2560x1440."
   },
   "process": {
     "starting": "جارٍ بدء {label}…",
@@ -1063,5 +1093,13 @@
     "resetOptimized": "العودة للمحسّن",
     "openAdvanced": "فتح الإعدادات المتقدمة الكاملة",
     "done": "تم"
+  },
+  "vramFit": {
+    "title": "تقدير استهلاك ذاكرة الفيديو",
+    "usageSummary": "{used} / {budget} غيغابايت متاحة",
+    "trimmedDone": "تم تخفيف إعدادات الرسومات.",
+    "trimToFit": "تقليل الاستهلاك",
+    "undo": "تراجع",
+    "homePill": "ذاكرة الفيديو {used}/{budget} GB"
   }
 }

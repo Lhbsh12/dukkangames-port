@@ -58,32 +58,209 @@ fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
     (!meta.is_symlink()).then_some(meta)
 }
 
-fn restore_promoted_sidecars(dir: &Path) {
-    use std::io::{ErrorKind, Write};
+fn shader_fingerprint<'a>(
+    dir: &Path,
+    names: &[&str],
+    supplied: impl Fn(&str) -> Option<&'a [u8]>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{ErrorKind, Read};
+
+    let mut pack = Sha256::new();
+    for &name in names {
+        let path = dir.join(name);
+        let mut digest = Sha256::new();
+        match fs::File::open(&path) {
+            Ok(mut file) => {
+                let len = file.metadata()?.len();
+                anyhow::ensure!((1..=16 * 1024 * 1024).contains(&len), "Invalid size for {name}");
+                let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
+                anyhow::ensure!(read == len, "Incomplete read of {name}");
+            }
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                    && let Some(bytes) = supplied(name) =>
+            {
+                anyhow::ensure!((1..=16 * 1024 * 1024).contains(&bytes.len()), "Invalid size for {name}");
+                digest.update(bytes);
+            }
+            Err(error) => return Err(error).with_context(|| format!("Missing {name}")),
+        }
+        pack.update(name.as_bytes());
+        pack.update([0]);
+        pack.update(digest.finalize());
+    }
+    Ok(format!("{:x}", pack.finalize()))
+}
+
+fn bundled_names() -> Vec<&'static str> {
+    let mut names = RELEASE_SHADERS.to_vec();
+    names.push(SHADOW_OD);
+    names.sort_unstable();
+    names
+}
+
+const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[("88d765f72692-20261211220843", "v0.6.0")];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedRuntime {
+    Paired,
+    Unpaired(Option<String>),
+}
+
+impl SelectedRuntime {
+    fn of(runtime: Option<String>, launcher: &str) -> Self {
+        match runtime {
+            Some(id) if id == launcher => Self::Paired,
+            other => Self::Unpaired(other),
+        }
+    }
+
+    fn selected(config: &Config) -> Self {
+        Self::of(
+            crate::updater::installed_build_id(&config.paths.larp_exe),
+            env!("DUKKAN_PORT_BUILD_ID"),
+        )
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Paired => format!("build {}", env!("DUKKAN_PORT_BUILD_ID")),
+            Self::Unpaired(None) => "an engine binary without a readable build ID".to_owned(),
+            Self::Unpaired(Some(id)) => match KNOWN_OLD_RUNTIMES.iter().find(|(known, _)| known == id) {
+                Some((_, version)) => format!("VODKA {version} (build {id})"),
+                None => format!("build {id}"),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidecarRepair {
+    Nothing,
+    Restored(usize),
+    OtherRuntime(SelectedRuntime),
+    OtherPack,
+}
+
+impl SidecarRepair {
+    fn note(&self) -> Option<String> {
+        match self {
+            Self::Nothing | Self::Restored(_) => None,
+            Self::OtherRuntime(runtime) => Some(format!(
+                " Missing declarations were not restored because the selected engine binary is {} and this launcher is build {}. Reinstall DukkanGames Port so engine and shaders match.",
+                runtime.describe(),
+                env!("DUKKAN_PORT_BUILD_ID"),
+            )),
+            Self::OtherPack => Some(
+                " Missing declarations were not restored because shader-replace does not match this release's clean bundled pack."
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+fn missing_promoted_sidecars(
+    dir: &Path,
+    sidecars: &[(&'static str, &'static [u8])],
+) -> Vec<(&'static str, &'static [u8])> {
+    use std::io::ErrorKind;
 
     if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
-        return;
+        return Vec::new();
     }
-    for &(name, bytes) in PROMOTED_SIDECARS {
-        let dest = dir.join(name);
-        if RELEASE_SHADERS.binary_search(&name).is_err()
-            || !fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-            || !unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
-        {
-            continue;
+    sidecars
+        .iter()
+        .copied()
+        .filter(|&(name, _)| {
+            let dest = dir.join(name);
+            RELEASE_SHADERS.binary_search(&name).is_ok()
+                && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                && unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
+        })
+        .collect()
+}
+
+fn only_bundled_members(dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            return false;
+        };
+        if meta.is_dir() && entry.file_name() == "nvidia-od" {
+            let Ok(mut variants) = fs::read_dir(path) else {
+                return false;
+            };
+            return variants.all(|file| {
+                file.is_ok_and(|file| {
+                    file.path() == dir.join(SHADOW_OD)
+                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
+                })
+            });
         }
+        meta.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| RELEASE_SHADERS.binary_search(&name).is_ok())
+    })
+}
+
+fn restore_promoted_sidecars_checked(
+    dir: &Path,
+    sidecars: &[(&'static str, &'static [u8])],
+    expected_sha256: Option<&str>,
+    runtime: impl FnOnce() -> SelectedRuntime,
+) -> SidecarRepair {
+    use std::io::Write;
+
+    let missing = missing_promoted_sidecars(dir, sidecars);
+    if missing.is_empty() {
+        return SidecarRepair::Nothing;
+    }
+    let runtime = runtime();
+    if runtime != SelectedRuntime::Paired {
+        return SidecarRepair::OtherRuntime(runtime);
+    }
+    if !only_bundled_members(dir) {
+        return SidecarRepair::OtherPack;
+    }
+    let supplied = |name: &str| missing.iter().find(|(n, _)| *n == name).map(|&(_, bytes)| bytes);
+    match shader_fingerprint(dir, &bundled_names(), supplied) {
+        Ok(hash) if expected_sha256.is_none_or(|exp| hash == exp) => {}
+        _ => return SidecarRepair::OtherPack,
+    }
+    let mut restored = 0;
+    for (name, bytes) in missing {
+        // Publish complete bytes only, without replacing a concurrently created
+        // file or link. The normal audit below reports any remaining omissions.
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
             && file.write_all(bytes).is_ok()
+            && file.persist_noclobber(dir.join(name)).is_ok()
         {
-            let _ = file.persist_noclobber(dest);
+            restored += 1;
         }
     }
+    SidecarRepair::Restored(restored)
+}
+
+fn restore_promoted_sidecars(config: &Config, dir: &Path) -> SidecarRepair {
+    restore_promoted_sidecars_checked(dir, PROMOTED_SIDECARS, None, || {
+        SelectedRuntime::selected(config)
+    })
 }
 
 pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
     let bundled = root.join("shader-replace");
     if config.paths.shader_replace.as_os_str().is_empty() || config.paths.shader_replace == bundled {
-        restore_promoted_sidecars(&bundled);
+        restore_promoted_sidecars(config, &bundled);
     }
 }
 
@@ -859,9 +1036,11 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
     let custom_unset = config.paths.shader_replace.as_os_str().is_empty();
-    if custom_unset {
-        restore_promoted_sidecars(&root.join("shader-replace"));
-    }
+    let repair = if custom_unset {
+        restore_promoted_sidecars(config, &root.join("shader-replace"))
+    } else {
+        SidecarRepair::Nothing
+    };
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
         return Check::new(
             "shaders",
@@ -914,6 +1093,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
                 && !dir.join(name).with_extension("dxil").is_file()
         }) {
             detail.push_str(&format!(" Orphaned sidecar {orphan}."));
+        }
+        if let Some(note) = repair.note() {
+            detail.push_str(&note);
         }
         return Check::new("shaders", title, Status::Warn, detail);
     }
@@ -2094,16 +2276,49 @@ mod tests {
         let mut config = Config::default();
         config.paths.shader_replace.clear();
         for name in RELEASE_SHADERS {
-            fs::write(dir.join(name), b"fixture").unwrap();
+            let embedded = PROMOTED_SIDECARS
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|&(_, b)| b);
+            fs::write(dir.join(name), embedded.unwrap_or(b"fixture")).unwrap();
         }
         fs::write(dir.join(SHADOW_OD), b"guard").unwrap();
+        let expected = shader_fingerprint(&dir, &bundled_names(), |_| None).unwrap();
         assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
 
-        // Removing a promoted sidecar auto-repairs while keeping status Ok.
+        // Removing a promoted sidecar auto-repairs cleanly when the paired runtime and clean pack match.
         let promoted = "2dc364df5d3278b8.compute.cbvs";
         fs::remove_file(dir.join(promoted)).unwrap();
-        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
+        let repaired = restore_promoted_sidecars_checked(
+            &dir,
+            PROMOTED_SIDECARS,
+            Some(&expected),
+            || SelectedRuntime::Paired,
+        );
+        assert_eq!(repaired, SidecarRepair::Restored(1));
         assert!(dir.join(promoted).is_file());
+
+        // Partial/foreign pack or unpaired runtime refuses to write declarations.
+        fs::remove_file(dir.join(promoted)).unwrap();
+        let unpaired = check_shader_replace(&config, temp.path());
+        assert_eq!(unpaired.status, Status::Warn);
+        assert!(unpaired.detail.contains("were not restored"), "{}", unpaired.detail);
+        assert!(!dir.join(promoted).exists());
+        assert_eq!(
+            restore_promoted_sidecars_checked(
+                &dir,
+                PROMOTED_SIDECARS,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                || SelectedRuntime::Paired,
+            ),
+            SidecarRepair::OtherPack
+        );
+        assert_eq!(
+            restore_promoted_sidecars_checked(&dir, PROMOTED_SIDECARS, Some(&expected), || {
+                SelectedRuntime::Paired
+            }),
+            SidecarRepair::Restored(1)
+        );
 
         // Missing SHADOW_OD flags Bad.
         fs::remove_file(dir.join(SHADOW_OD)).unwrap();

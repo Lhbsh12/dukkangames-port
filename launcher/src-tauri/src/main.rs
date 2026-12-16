@@ -2,8 +2,10 @@
 
 mod arabic_mod;
 mod bindings;
+mod budget;
 mod config;
 mod cpu;
+mod diagnostics;
 mod dukkan_config;
 mod hardware;
 mod pcsetup;
@@ -663,6 +665,20 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+#[cfg(any(windows, test))]
+fn build_windows_webview<T, E: std::fmt::Display>(
+    mut build: impl FnMut(bool) -> std::result::Result<T, E>,
+    main_exists: impl FnOnce() -> bool,
+) -> std::result::Result<T, E> {
+    match build(false) {
+        Err(error) if !main_exists() => {
+            eprintln!("Creating the hidden launcher window failed, retrying visible: {error}");
+            build(true)
+        }
+        result => result,
+    }
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `DUKKAN-PORT-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
@@ -712,21 +728,29 @@ fn main() {
                 target_h = target_h.min((logical_h - 48.0).max(660.0));
             }
             let window = &app.config().app.windows[0];
-            #[allow(unused_mut)]
-            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
-                .resizable(false)
-                .maximizable(false)
-                .inner_size(target_w, target_h)
-                .center()
-                .zoom_hotkeys_enabled(false)
-                .data_directory(webview_data);
+            let build_window = |visible: bool| -> tauri::Result<tauri::WebviewWindow> {
+                #[allow(unused_mut)]
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
+                    .resizable(false)
+                    .maximizable(false)
+                    .inner_size(target_w, target_h)
+                    .center()
+                    .zoom_hotkeys_enabled(false)
+                    .visible(visible)
+                    .data_directory(webview_data.clone());
+                #[cfg(windows)]
+                {
+                    builder = builder.additional_browser_args(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+                    );
+                }
+                builder.build()
+            };
             #[cfg(windows)]
-            {
-                builder = builder.additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
-                );
-            }
-            let built = builder.build()?;
+            let built = build_windows_webview(build_window, || app.get_webview_window("main").is_some())?;
+            #[cfg(not(windows))]
+            let built = build_window(false)?;
+            let _ = built.show();
             let _ = built.set_zoom(1.0);
             Ok(())
         })
@@ -762,6 +786,7 @@ fn main() {
             check_game_update,
             launch_setup_updater,
             open_logs,
+            diagnostics::build_diagnostics,
             open_link,
             open_runtime_folder,
             pc_checks,
@@ -777,4 +802,47 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");
+}
+
+#[cfg(test)]
+mod webview_tests {
+    use super::build_windows_webview;
+
+    #[test]
+    fn hidden_success_never_attempts_a_visible_window() {
+        let window = build_windows_webview(
+            |visible| {
+                assert!(!visible);
+                Ok::<_, &str>(42)
+            },
+            || panic!("only check for a partial window after failure"),
+        );
+        assert_eq!(window, Ok(42));
+    }
+
+    #[test]
+    fn failed_hidden_creation_retries_once_only_without_a_main_window() {
+        for (exists, persistent, expected) in [
+            (true, false, Err("hidden")),
+            (false, true, Err("visible")),
+            (false, false, Ok(42)),
+        ] {
+            let mut attempts = Vec::new();
+            let result = build_windows_webview(
+                |visible| {
+                    attempts.push(visible);
+                    if !visible {
+                        Err("hidden")
+                    } else if persistent {
+                        Err("visible")
+                    } else {
+                        Ok(42)
+                    }
+                },
+                || exists,
+            );
+            assert_eq!(result, expected);
+            assert_eq!(attempts, if exists { vec![false] } else { vec![false, true] });
+        }
+    }
 }

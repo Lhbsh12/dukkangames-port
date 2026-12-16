@@ -99,7 +99,8 @@
     "scrollTop": "Top",
     "pcSetupBtn": "Fix in PC Setup",
     "applyOneFix": "Fix",
-    "recheckPc": "Recheck PC"
+    "recheckPc": "Recheck PC",
+    "copyDiagnostics": "Copy Diagnostics"
   },
   "status": {
     "ready": "Ready to play",
@@ -375,6 +376,8 @@
     "fgFirstHint": "Turn on Frame Generation above to choose DLSS, FSR, or XeSS.",
     "mfgFgFirstHint": "Turn on Frame Generation above to use MFG-Unlocker.",
     "mfgDlssOnlyHint": "Only used with DLSS Frame Generation.",
+    "hdrEnabledHint": "Turn on HDR10 above to adjust this.",
+    "nitsValue": "{value} nits",
     "settingsReloaded": "Reloaded settings.ini from disk.",
     "bindingsReloaded": "Reloaded controls (bindings.ini) from disk.",
     "missingDataDir": "Configure Data Directory in Settings → Game & Paths to save game settings.",
@@ -577,5 +580,13 @@
     "resetOptimized": "Reset to Optimized",
     "openAdvanced": "Open Full Advanced Settings",
     "done": "Done"
+  },
+  "vramFit": {
+    "title": "Approx. VRAM fit",
+    "usageSummary": "{used} / {budget} GB usable",
+    "trimmedDone": "Graphics settings trimmed.",
+    "trimToFit": "Trim to fit",
+    "undo": "Undo",
+    "homePill": "VRAM {used}/{budget} GB"
   }
 }

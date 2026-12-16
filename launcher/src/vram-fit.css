@@ -1,0 +1,146 @@
+/* v0.7.6 VRAM Fit Meter, Experimental/VRAM Badges, & Home Status Pill */
+
+.fit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  font-weight: 650;
+  color: var(--fg-muted);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  transition: color 160ms, background-color 160ms;
+}
+
+.fit-badge.flagged {
+  color: var(--warn);
+}
+
+.fit-meter {
+  --fit: var(--ok);
+  display: grid;
+  gap: 7px;
+  padding: 10px 14px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(12, 22, 42, 0.72);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fit-meter.tight {
+  --fit: var(--warn);
+}
+
+.fit-meter.over {
+  --fit: var(--danger);
+}
+
+.fit-summary,
+.fit-legend,
+.fit-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 12px;
+}
+
+.fit-summary {
+  justify-content: space-between;
+}
+
+.fit-summary strong {
+  color: var(--fg);
+  font-size: 13px;
+}
+
+.fit-track {
+  position: relative;
+  display: flex;
+  height: 7px;
+  background: var(--surface-hover);
+  border-radius: 4px;
+}
+
+.fit-track::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--limit);
+  inset-block: -2px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--fg);
+}
+
+.fit-track i,
+.fit-legend span::before {
+  background: color-mix(in srgb, var(--fit) var(--shade), var(--surface));
+}
+
+.fit-track i {
+  border-inline-end: 1px solid var(--bg);
+  border-radius: 2px;
+}
+
+.fit-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 5px;
+  border-radius: 2px;
+}
+
+.fit-legend bdi {
+  color: var(--fg);
+}
+
+.fit-reason {
+  color: var(--fit);
+  font-weight: 500;
+}
+
+.fit-hint {
+  padding: 7px 10px 7px 13px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(16, 28, 52, 0.84);
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+
+.fit-hint.over {
+  border-color: rgba(243, 193, 138, 0.42);
+  background: color-mix(in srgb, var(--warn) 10%, rgba(16, 28, 52, 0.88));
+}
+
+.fit-hint > span {
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.fit-hint .link-btn {
+  font-weight: 700;
+  color: var(--accent-text);
+}
+
+.fit-fact-pill {
+  font-variant-numeric: tabular-nums;
+}
+
+.fit-fact-pill.is-over {
+  color: var(--danger);
+}
+
+.fit-fact-pill.is-tight {
+  color: var(--warn);
+}
+
+.fit-advice {
+  color: var(--warn);
+  margin-top: 3px;
+}

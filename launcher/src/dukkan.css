@@ -1335,6 +1335,14 @@
   border-radius: 12px;
   min-height: 29px;
   font-size: 12px;
+  flex-wrap: nowrap;
+  gap: 8px 14px;
+  overflow: hidden;
+}
+
+.canvas.is-home .facts-bar .fact-item {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .canvas.is-home .auto-prep-banner,
