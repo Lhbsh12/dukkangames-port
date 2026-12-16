@@ -8,8 +8,44 @@ pub struct Hardware {
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     pub logical_cores: usize,
+    pub cpu: Option<String>,
     pub os: String,
     pub driver: Option<String>,
+}
+
+/// Reads the processor brand string via CPUID leaves `0x8000_0002..=0x8000_0004` without spawning processes.
+pub(crate) fn detect_cpu_brand() -> Option<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[allow(unused_unsafe)]
+        let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+        if max_ext < 0x8000_0004 {
+            return None;
+        }
+        let mut raw = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+            .into_iter()
+            .enumerate()
+        {
+            #[allow(unused_unsafe)]
+            let res = unsafe { core::arch::x86_64::__cpuid(leaf) };
+            let offset = i * 16;
+            raw[offset..offset + 4].copy_from_slice(&res.eax.to_le_bytes());
+            raw[offset + 4..offset + 8].copy_from_slice(&res.ebx.to_le_bytes());
+            raw[offset + 8..offset + 12].copy_from_slice(&res.ecx.to_le_bytes());
+            raw[offset + 12..offset + 16].copy_from_slice(&res.edx.to_le_bytes());
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let cleaned = String::from_utf8_lossy(&raw[..end])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
 }
 
 pub(crate) fn architecture(name: Option<&str>) -> String {
@@ -181,6 +217,7 @@ pub fn detect() -> Hardware {
         vendor_id: (gpu_info.vendor != 0).then_some(gpu_info.vendor),
         vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes as usize),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: detect_cpu_brand(),
         os,
         driver: (!gpu_info.driver_id.is_empty()).then_some(gpu_info.driver_id),
     }
@@ -197,6 +234,7 @@ pub fn detect() -> Hardware {
         vendor_id: (gpu_info.vendor != 0).then_some(gpu_info.vendor),
         vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes as usize),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: detect_cpu_brand(),
         os: std::env::consts::OS.to_owned(),
         driver: (!gpu_info.driver_id.is_empty()).then_some(gpu_info.driver_id),
     }
@@ -258,6 +296,7 @@ mod tests {
                 vendor_id: vendor,
                 vram_bytes: None,
                 logical_cores: 8,
+                cpu: Some("AMD Ryzen 7 7800X3D".to_owned()),
                 os: "Windows".to_owned(),
                 driver: None,
             };

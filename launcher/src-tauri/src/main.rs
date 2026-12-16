@@ -143,12 +143,17 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 fn recommend_hardware_profile(
     gpu: Option<String>,
     vram_bytes: Option<u64>,
+    logical_cores: Option<usize>,
+    cpu: Option<String>,
     mode: Option<String>,
 ) -> pcsetup::HardwareProfile {
     let vram_gb = vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    let cores = logical_cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
     pcsetup::recommend_hardware_profile(
         gpu.as_deref().unwrap_or(""),
         vram_gb,
+        cores,
+        cpu.as_deref().unwrap_or(""),
         mode.as_deref().unwrap_or("auto"),
     )
 }

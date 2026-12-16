@@ -312,14 +312,44 @@ pub enum GpuTier {
     Fallback,
 }
 
+/// Minimum DXGI VRAM (GiB) before recommending Series X (~11.7–11.9 GiB reports cleanly for 12 GB cards).
+pub const SERIES_X_MIN_VRAM_GB: f64 = 11.5;
+
+/// VRAM ceiling (GiB) identifying 6 GB-class GPUs that benefit from 1 level down textures in Dukkan Special.
+pub const LOW_VRAM_GB: f64 = 7.5;
+
+/// CPU performance bracket for Dukkan Special CPU draw/simulation scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CpuTier {
+    Low,
+    Mid,
+    High,
+}
+
+/// Classifies the host CPU into Low (`<= 8` threads), Mid (`9..=19` threads), or High (`>= 20` threads / Ryzen X3D).
+pub fn classify_cpu_tier(logical_cores: usize, cpu_brand: &str) -> CpuTier {
+    let lower = cpu_brand.to_ascii_lowercase();
+    if logical_cores >= 20 || lower.contains("x3d") {
+        CpuTier::High
+    } else if logical_cores > 0 && logical_cores <= 8 {
+        CpuTier::Low
+    } else {
+        CpuTier::Mid
+    }
+}
+
 /// Complete recommended launch + graphics profile for detected hardware.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareProfile {
     pub tier: GpuTier,
+    pub cpu_tier: CpuTier,
     pub is_rtx: bool,
     pub supports_mfg_selector: bool,
     pub console: &'static str,
+    pub resolution: &'static str,
+    pub ultrawide: Option<bool>,
     pub texture: &'static str,
     pub upscaler: &'static str,
     pub upscaler_mode: &'static str,
@@ -341,6 +371,10 @@ pub struct HardwareProfile {
     pub rain_fix: bool,
     pub upscaler_sharpening: &'static str,
     pub upscaler_sharpener: &'static str,
+    pub rt_dynamic_shadows: &'static str,
+    pub vehicle_lod_bias: &'static str,
+    pub small_cull_threshold: &'static str,
+    pub bvh_quality: &'static str,
 }
 
 /// Classifies GPU model names across consumer & workstation NVIDIA RTX families.
@@ -383,20 +417,31 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
     GpuTier::Fallback
 }
 
-/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 tune modes (`auto`, `dukkan-special`, `quality`):
-/// - `< 11 GB` VRAM -> `series-s`, `>= 11 GB` -> `series-x`
-/// - Shared baseline: `texture = "default"` (Full), `motion_blur = "off"`, `subrender_workers = 0` (Auto),
-///   `async_compute = true`, `allow_tearing = true`, `vsync = false`, `rain_fix = true`,
-///   `upscaler_sharpening = "0.2"`, `upscaler_sharpener = "default"` (RCAS)
-/// - `dukkan-special` (and legacy `smooth` alias): pure-CPU anti-stutter tuning (`draw_scale = "90%"`,
-///   `crowd_density = "75%"`, `traffic_density = "75%"`, `frame_rate = "30"`, `upscaler_mode = "performance"`)
-/// - RTX 20/30 -> Preset `L`, `l-int8`/`l-perf`, Intel XeSS `2x`, `use_mfg_unlocker = false`
-/// - RTX 40 -> Preset `L`, native FP8 (`off`), DLSS `2x`/`3x` + `use_mfg_unlocker = true`
-/// - RTX 50 -> Preset `L`, native FP8/FP4 (`off`), DLSS `2x`/`3x`/`4x` + `use_mfg_unlocker = true`
-/// - Fallback (AMD/Intel/other) -> FSR (`balanced`/`performance`/`quality`), `xess`/`fsr` FG (`off`/`2x`)
-pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> HardwareProfile {
+/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 CPU tiers × 3 VRAM tiers × 3 tune modes
+/// (`auto`, `dukkan-special`, `quality`):
+/// - Shared baseline: `motion_blur = "off"`, `subrender_workers = 0` (Auto), `async_compute = true`,
+///   `allow_tearing = true`, `vsync = false`, `rain_fix = true`, `upscaler_sharpener = "default"` (RCAS)
+/// - `auto` / `quality`: `texture = "default"` (Full everywhere), `resolution = "default"`, `ultrawide = None`,
+///   `draw_scale = "125%"`, `upscaler_sharpening = "0.2"`, `< 11.5 GiB -> series-s / >= 11.5 GiB -> series-x`,
+///   and resets all managed `[untested]` trims back to `"default"`
+/// - `dukkan-special` (and legacy `smooth` alias): generalized per-PC anti-stutter & sharpness profile locked
+///   to `1920x1080` (`ultrawide = Some(false)`), scaling CPU draw/population by `CpuTier`, stepping 6 GB cards to
+///   `texture = "1 level down"` + `upscaler_mode = "performance"`, keeping `balanced`/`quality` + Full textures
+///   on `8 GB+`, protecting `12 GB+` + `Low` CPU on `series-s`, and applying only surgical `When::Now` trims
+///   (`rt_dynamic_shadows = "off"`, `vehicle_lod_bias = "0.5"`, `small_cull_threshold = 1 / 0.5`,
+///   `bvh_quality = "medium"` on Series X)
+pub fn recommend_hardware_profile(
+    gpu: &str,
+    vram_gb: f64,
+    logical_cores: usize,
+    cpu_brand: &str,
+    mode: &str,
+) -> HardwareProfile {
     let tier = classify_gpu_tier(gpu);
-    let console = if vram_gb >= 11.0 { "series-x" } else { "series-s" };
+    let cpu_tier = classify_cpu_tier(logical_cores, cpu_brand);
+    let has_12gb = vram_gb >= SERIES_X_MIN_VRAM_GB;
+    let is_6gb = vram_gb > 0.0 && vram_gb < LOW_VRAM_GB;
+
     let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
         "dukkan-special" | "dukkan_special" | "smooth" => "dukkan-special",
         "quality" => "quality",
@@ -404,10 +449,53 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
     };
     let is_dukkan_special = normalized_mode == "dukkan-special";
     let is_quality = normalized_mode == "quality";
-    let draw_scale = if is_dukkan_special { "90%" } else { "125%" };
-    let crowd_density = if is_dukkan_special { "75%" } else { "default" };
-    let traffic_density = if is_dukkan_special { "75%" } else { "default" };
+
+    let console = if is_dukkan_special {
+        if has_12gb && cpu_tier != CpuTier::Low {
+            "series-x"
+        } else {
+            "series-s"
+        }
+    } else if has_12gb {
+        "series-x"
+    } else {
+        "series-s"
+    };
+
+    let resolution = if is_dukkan_special { "1920x1080" } else { "default" };
+    let ultrawide = is_dukkan_special.then_some(false);
+    let texture = if is_dukkan_special && is_6gb {
+        "1 level down"
+    } else {
+        "default"
+    };
+
+    let (draw_scale, crowd_density, traffic_density, small_cull_threshold) = if is_dukkan_special {
+        match cpu_tier {
+            CpuTier::Low => ("70%", "65%", "65%", "1"),
+            CpuTier::Mid => ("80%", "75%", "75%", "0.5"),
+            CpuTier::High => ("90%", "85%", "85%", "0.5"),
+        }
+    } else {
+        ("125%", "default", "default", "default")
+    };
     let frame_rate = if is_dukkan_special { "30" } else { "default" };
+    let rt_dynamic_shadows = if is_dukkan_special { "off" } else { "default" };
+    let vehicle_lod_bias = if is_dukkan_special { "0.5" } else { "default" };
+    let bvh_quality = if is_dukkan_special && console == "series-x" {
+        "medium"
+    } else {
+        "default"
+    };
+    let upscaler_sharpening = if is_dukkan_special { "0.3" } else { "0.2" };
+
+    let special_upscaler_mode = if is_6gb {
+        "performance"
+    } else if has_12gb {
+        "quality"
+    } else {
+        "balanced"
+    };
 
     let (
         is_rtx,
@@ -426,7 +514,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             true,
             "dlss",
             if is_dukkan_special {
-                "performance"
+                special_upscaler_mode
             } else if is_quality {
                 "quality"
             } else {
@@ -435,7 +523,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             "L",
             "off",
             if is_dukkan_special {
-                "4x"
+                if is_6gb { "2x" } else { "3x" }
             } else if is_quality {
                 "2x"
             } else {
@@ -450,7 +538,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             true,
             "dlss",
             if is_dukkan_special {
-                "performance"
+                special_upscaler_mode
             } else if is_quality {
                 "quality"
             } else {
@@ -458,7 +546,11 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             },
             "L",
             "off",
-            if is_dukkan_special { "3x" } else { "2x" },
+            if is_dukkan_special && has_12gb {
+                "3x"
+            } else {
+                "2x"
+            },
             "dlss",
             true,
             "on",
@@ -468,14 +560,14 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             false,
             "dlss",
             if is_dukkan_special {
-                "performance"
+                special_upscaler_mode
             } else if is_quality {
                 "quality"
             } else {
                 "balanced"
             },
             "L",
-            if is_dukkan_special { "l-perf" } else { "l-int8" },
+            "l-int8",
             "2x",
             "xess",
             false,
@@ -486,7 +578,7 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
             false,
             "fsr",
             if is_dukkan_special {
-                "performance"
+                special_upscaler_mode
             } else if is_quality {
                 "quality"
             } else {
@@ -503,10 +595,13 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
 
     HardwareProfile {
         tier,
+        cpu_tier,
         is_rtx,
         supports_mfg_selector,
         console,
-        texture: "default",
+        resolution,
+        ultrawide,
+        texture,
         upscaler,
         upscaler_mode,
         dlss_preset,
@@ -525,18 +620,22 @@ pub fn recommend_hardware_profile(gpu: &str, vram_gb: f64, mode: &str) -> Hardwa
         allow_tearing: true,
         vsync: false,
         rain_fix: true,
-        upscaler_sharpening: "0.2",
+        upscaler_sharpening,
         upscaler_sharpener: "default",
+        rt_dynamic_shadows,
+        vehicle_lod_bias,
+        small_cull_threshold,
+        bvh_quality,
     }
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10.9 GB, Series X from 11 GB upward,
-/// keeping Texture Detail at Full (`default`) unless changed manually.
+/// `vram_gb` GiB: Series S below 11.5 GiB, Series X from 11.5 GiB upward,
+/// keeping Texture Detail at Full (`default`) unless in Dukkan Special on 6 GB.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
-    } else if vram_gb < 11.0 {
+    } else if vram_gb < SERIES_X_MIN_VRAM_GB {
         Some(("series-s", "default"))
     } else {
         Some(("series-x", "default"))
@@ -640,12 +739,15 @@ struct Facts {
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
+    cpu_tier: CpuTier,
 }
 
 #[cfg(windows)]
 fn facts() -> Facts {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let gpu_info = crate::hardware::detect_gpu_driver();
+    let logical_cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let cpu_brand = crate::hardware::detect_cpu_brand().unwrap_or_default();
     let mut facts = Facts {
         gpu: gpu_info.gpu,
         vendor: gpu_info.vendor,
@@ -653,6 +755,7 @@ fn facts() -> Facts {
         nvidia_driver: gpu_info.nvidia_driver,
         adapters: gpu_info.adapters,
         ram_gb: 0.0,
+        cpu_tier: classify_cpu_tier(logical_cores, &cpu_brand),
     };
     unsafe {
         let mut memory = MEMORYSTATUSEX {
@@ -668,7 +771,12 @@ fn facts() -> Facts {
 
 #[cfg(not(windows))]
 fn facts() -> Facts {
-    Facts::default()
+    let logical_cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let cpu_brand = crate::hardware::detect_cpu_brand().unwrap_or_default();
+    Facts {
+        cpu_tier: classify_cpu_tier(logical_cores, &cpu_brand),
+        ..Default::default()
+    }
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -862,8 +970,31 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
-fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
-    let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
+impl Default for CpuTier {
+    fn default() -> Self {
+        Self::Mid
+    }
+}
+
+fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &str) -> Option<Check> {
+    let (want_console, want_texture) = if matches!(auto_tune_mode, "dukkan-special" | "smooth") {
+        if facts.vram_gb <= 0.0 {
+            return None;
+        }
+        let want_console = if facts.vram_gb >= SERIES_X_MIN_VRAM_GB && facts.cpu_tier != CpuTier::Low {
+            "series-x"
+        } else {
+            "series-s"
+        };
+        let want_texture = if facts.vram_gb < LOW_VRAM_GB {
+            "1 level down"
+        } else {
+            "default"
+        };
+        (want_console, want_texture)
+    } else {
+        recommended_preset(facts.vram_gb)?
+    };
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
     let wanted = if want_texture == "default" {
@@ -873,7 +1004,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
             "Series S".to_owned()
         }
     } else {
-        "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
+        "Series S and Texture Detail −1 level".to_owned()
     };
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
@@ -1254,7 +1385,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_preset(&facts, console, texture, &config.auto_tune_mode));
     checks.push(check_pagefile(&facts));
     if let Some(reason) = crate::cpu::incompatibility(exe) {
         checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
@@ -2046,17 +2177,31 @@ mod tests {
     fn presets_follow_vram() {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "default")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(10.9), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(11.0), Some(("series-x", "default")));
+        assert_eq!(recommended_preset(11.4), Some(("series-s", "default")));
+        assert_eq!(recommended_preset(11.5), Some(("series-x", "default")));
         assert_eq!(recommended_preset(12.0), Some(("series-x", "default")));
         assert_eq!(recommended_preset(0.0), None);
     }
 
     #[test]
+    fn classify_cpu_tiers_handle_low_mid_high_and_x3d() {
+        assert_eq!(classify_cpu_tier(4, "Intel Core i3-10100F"), CpuTier::Low);
+        assert_eq!(classify_cpu_tier(8, "AMD Ryzen 7 3700X 4-Core"), CpuTier::Low);
+        assert_eq!(classify_cpu_tier(12, "AMD Ryzen 5 5600"), CpuTier::Mid);
+        assert_eq!(classify_cpu_tier(16, "13th Gen Intel(R) Core(TM) i5-13400F"), CpuTier::Mid);
+        assert_eq!(classify_cpu_tier(20, "Intel Core i7-14700K"), CpuTier::High);
+        assert_eq!(classify_cpu_tier(16, "AMD Ryzen 7 7800X3D 8-Core Processor"), CpuTier::High);
+        assert_eq!(classify_cpu_tier(0, ""), CpuTier::Mid);
+    }
+
+    #[test]
     fn hardware_profiles_optimize_each_rtx_tier_and_vram() {
-        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, "auto");
+        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "auto");
         assert_eq!(p2060.tier, GpuTier::Rtx2030);
+        assert_eq!(p2060.cpu_tier, CpuTier::Mid);
         assert_eq!(p2060.console, "series-s");
+        assert_eq!(p2060.resolution, "default");
+        assert_eq!(p2060.ultrawide, None);
         assert_eq!(p2060.texture, "default");
         assert_eq!(p2060.upscaler, "dlss");
         assert_eq!(p2060.upscaler_mode, "balanced");
@@ -2067,11 +2212,16 @@ mod tests {
         assert!(!p2060.use_mfg_unlocker);
         assert!(!p2060.supports_mfg_selector);
         assert_eq!(p2060.draw_scale, "125%");
+        assert_eq!(p2060.upscaler_sharpening, "0.2");
+        assert_eq!(p2060.rt_dynamic_shadows, "default");
+        assert_eq!(p2060.vehicle_lod_bias, "default");
+        assert_eq!(p2060.small_cull_threshold, "default");
+        assert_eq!(p2060.bvh_quality, "default");
         assert_eq!(p2060.motion_blur, "off");
         assert_eq!(p2060.subrender_workers, 0);
         assert!(p2060.rain_fix);
 
-        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, "optimized");
+        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "optimized");
         assert_eq!(p3060.tier, GpuTier::Rtx2030);
         assert_eq!(p3060.console, "series-x");
         assert_eq!(p3060.dlss_preset, "L");
@@ -2079,7 +2229,7 @@ mod tests {
         assert_eq!(p3060.frame_generator, "xess");
         assert_eq!(p3060.frame_generation, "2x");
 
-        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0, "auto");
+        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0, 16, "Intel Core i7-13700H", "auto");
         assert_eq!(p4060.tier, GpuTier::Rtx40);
         assert_eq!(p4060.console, "series-s");
         assert_eq!(p4060.dlss_preset, "L");
@@ -2089,8 +2239,9 @@ mod tests {
         assert!(p4060.use_mfg_unlocker);
         assert!(p4060.supports_mfg_selector);
 
-        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, "auto");
+        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D", "auto");
         assert_eq!(p5080.tier, GpuTier::Rtx50);
+        assert_eq!(p5080.cpu_tier, CpuTier::High);
         assert_eq!(p5080.console, "series-x");
         assert_eq!(p5080.dlss_preset, "L");
         assert_eq!(p5080.dlss_int8, "off");
@@ -2098,7 +2249,7 @@ mod tests {
         assert_eq!(p5080.frame_generation, "3x");
         assert!(p5080.use_mfg_unlocker);
 
-        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0, "auto");
+        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0, 16, "AMD Ryzen 7 5800X", "auto");
         assert_eq!(p_fallback.tier, GpuTier::Fallback);
         assert_eq!(p_fallback.console, "series-x");
         assert_eq!(p_fallback.upscaler, "fsr");
@@ -2108,43 +2259,130 @@ mod tests {
     }
 
     #[test]
-    fn recommend_hardware_profile_covers_all_four_tiers_and_three_modes() {
-        let cases = [
-            ("NVIDIA GeForce RTX 3070", 8.0, "auto", "dlss", "balanced", "L", "l-int8", "xess", "2x", false, "125%", "default", "default", "default", "on"),
-            ("NVIDIA GeForce RTX 3070", 8.0, "dukkan-special", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "90%", "75%", "75%", "30", "on"),
-            ("NVIDIA GeForce RTX 3070", 8.0, "smooth", "dlss", "performance", "L", "l-perf", "xess", "2x", false, "90%", "75%", "75%", "30", "on"),
-            ("NVIDIA GeForce RTX 3070", 8.0, "quality", "dlss", "quality", "L", "l-int8", "xess", "2x", false, "125%", "default", "default", "default", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "auto", "dlss", "balanced", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "dukkan-special", "dlss", "performance", "L", "off", "dlss", "3x", true, "90%", "75%", "75%", "30", "on"),
-            ("NVIDIA GeForce RTX 4070", 12.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "auto", "dlss", "balanced", "L", "off", "dlss", "3x", true, "125%", "default", "default", "default", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "dukkan-special", "dlss", "performance", "L", "off", "dlss", "4x", true, "90%", "75%", "75%", "30", "on"),
-            ("NVIDIA GeForce RTX 5080", 16.0, "quality", "dlss", "quality", "L", "off", "dlss", "2x", true, "125%", "default", "default", "default", "on"),
-            ("AMD Radeon RX 7900 XT", 20.0, "auto", "fsr", "balanced", "default", "off", "fsr", "off", false, "125%", "default", "default", "default", "off"),
-            ("AMD Radeon RX 7900 XT", 20.0, "dukkan-special", "fsr", "performance", "default", "off", "fsr", "2x", false, "90%", "75%", "75%", "30", "off"),
-            ("AMD Radeon RX 7900 XT", 20.0, "quality", "fsr", "quality", "default", "off", "fsr", "off", false, "125%", "default", "default", "default", "off"),
-        ];
-        for (gpu, vram, mode, upscaler, u_mode, preset, int8, fg_gen, fg, mfg, draw, crowd, traffic, fps, reflex) in cases {
-            let p = recommend_hardware_profile(gpu, vram, mode);
-            assert_eq!(p.upscaler, upscaler, "{gpu}/{mode}");
-            assert_eq!(p.upscaler_mode, u_mode, "{gpu}/{mode}");
-            assert_eq!(p.dlss_preset, preset, "{gpu}/{mode}");
-            assert_eq!(p.dlss_int8, int8, "{gpu}/{mode}");
-            assert_eq!(p.frame_generator, fg_gen, "{gpu}/{mode}");
-            assert_eq!(p.frame_generation, fg, "{gpu}/{mode}");
-            assert_eq!(p.use_mfg_unlocker, mfg, "{gpu}/{mode}");
-            assert_eq!(p.draw_scale, draw, "{gpu}/{mode}");
-            assert_eq!(p.crowd_density, crowd, "{gpu}/{mode}");
-            assert_eq!(p.traffic_density, traffic, "{gpu}/{mode}");
-            assert_eq!(p.frame_rate, fps, "{gpu}/{mode}");
-            assert_eq!(p.reflex, reflex, "{gpu}/{mode}");
-            assert_eq!(p.texture, "default");
-            assert_eq!(p.motion_blur, "off");
-            assert_eq!(p.subrender_workers, 0);
-            assert!(p.async_compute && p.allow_tearing && !p.vsync && p.rain_fix);
-            assert_eq!(p.upscaler_sharpening, "0.2");
-            assert_eq!(p.upscaler_sharpener, "default");
-        }
+    fn recommend_hardware_profile_generalizes_dukkan_special_v2_and_restores_defaults() {
+        // 6 GB RTX 2060 + Low CPU (4C/8T)
+        let r2060_low = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "dukkan-special");
+        assert_eq!(r2060_low.console, "series-s");
+        assert_eq!(r2060_low.resolution, "1920x1080");
+        assert_eq!(r2060_low.ultrawide, Some(false));
+        assert_eq!(r2060_low.texture, "1 level down");
+        assert_eq!(r2060_low.upscaler_mode, "performance");
+        assert_eq!(r2060_low.dlss_preset, "L");
+        assert_eq!(r2060_low.dlss_int8, "l-int8");
+        assert_eq!(r2060_low.frame_generator, "xess");
+        assert_eq!(r2060_low.frame_generation, "2x");
+        assert_eq!(r2060_low.draw_scale, "70%");
+        assert_eq!(r2060_low.crowd_density, "65%");
+        assert_eq!(r2060_low.traffic_density, "65%");
+        assert_eq!(r2060_low.frame_rate, "30");
+        assert_eq!(r2060_low.small_cull_threshold, "1");
+        assert_eq!(r2060_low.vehicle_lod_bias, "0.5");
+        assert_eq!(r2060_low.rt_dynamic_shadows, "off");
+        assert_eq!(r2060_low.bvh_quality, "default");
+        assert_eq!(r2060_low.upscaler_sharpening, "0.3");
+
+        // 8 GB RTX 3070 + Mid CPU (16T Intel i5-13400F) -> proven Step 2A settings
+        let r3070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "13th Gen Intel(R) Core(TM) i5-13400F", "dukkan-special");
+        assert_eq!(r3070_mid.console, "series-s");
+        assert_eq!(r3070_mid.resolution, "1920x1080");
+        assert_eq!(r3070_mid.ultrawide, Some(false));
+        assert_eq!(r3070_mid.texture, "default");
+        assert_eq!(r3070_mid.upscaler_mode, "balanced");
+        assert_eq!(r3070_mid.dlss_preset, "L");
+        assert_eq!(r3070_mid.dlss_int8, "l-int8");
+        assert_eq!(r3070_mid.frame_generator, "xess");
+        assert_eq!(r3070_mid.frame_generation, "2x");
+        assert_eq!(r3070_mid.draw_scale, "80%");
+        assert_eq!(r3070_mid.crowd_density, "75%");
+        assert_eq!(r3070_mid.traffic_density, "75%");
+        assert_eq!(r3070_mid.frame_rate, "30");
+        assert_eq!(r3070_mid.small_cull_threshold, "0.5");
+        assert_eq!(r3070_mid.vehicle_lod_bias, "0.5");
+        assert_eq!(r3070_mid.rt_dynamic_shadows, "off");
+        assert_eq!(r3070_mid.bvh_quality, "default");
+        assert_eq!(r3070_mid.upscaler_sharpening, "0.3");
+
+        // Legacy `smooth` alias maps cleanly to `dukkan-special`
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "13th Gen Intel(R) Core(TM) i5-13400F", "smooth"),
+            r3070_mid
+        );
+
+        // 12 GB GPU + Low CPU (8T) -> stays on Series S (CPU protection), Quality upscaler, Full textures
+        let r4070_low = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 8, "AMD Ryzen 3 3300X", "dukkan-special");
+        assert_eq!(r4070_low.console, "series-s");
+        assert_eq!(r4070_low.texture, "default");
+        assert_eq!(r4070_low.upscaler_mode, "quality");
+        assert_eq!(r4070_low.draw_scale, "70%");
+        assert_eq!(r4070_low.small_cull_threshold, "1");
+        assert_eq!(r4070_low.bvh_quality, "default");
+
+        // 12 GB RTX 4070 + Mid CPU (12T) -> Series X + Quality + DLSS 3x + bvh_quality medium
+        let r4070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "dukkan-special");
+        assert_eq!(r4070_mid.console, "series-x");
+        assert_eq!(r4070_mid.texture, "default");
+        assert_eq!(r4070_mid.upscaler_mode, "quality");
+        assert_eq!(r4070_mid.dlss_int8, "off");
+        assert_eq!(r4070_mid.frame_generator, "dlss");
+        assert_eq!(r4070_mid.frame_generation, "3x");
+        assert!(r4070_mid.use_mfg_unlocker);
+        assert_eq!(r4070_mid.draw_scale, "80%");
+        assert_eq!(r4070_mid.bvh_quality, "medium");
+
+        // 16 GB RTX 5080 + High X3D CPU (16T) -> Series X + 90%/85%/85% + DLSS 3x + bvh_quality medium
+        let r5080_x3d = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D 8-Core", "dukkan-special");
+        assert_eq!(r5080_x3d.cpu_tier, CpuTier::High);
+        assert_eq!(r5080_x3d.console, "series-x");
+        assert_eq!(r5080_x3d.upscaler_mode, "quality");
+        assert_eq!(r5080_x3d.frame_generation, "3x");
+        assert_eq!(r5080_x3d.draw_scale, "90%");
+        assert_eq!(r5080_x3d.crowd_density, "85%");
+        assert_eq!(r5080_x3d.traffic_density, "85%");
+        assert_eq!(r5080_x3d.bvh_quality, "medium");
+
+        // AMD RX 7900 XT + High CPU -> Series X + FSR Quality + FSR 2x FG + bvh_quality medium
+        let rx7900_high = recommend_hardware_profile("AMD Radeon RX 7900 XT", 20.0, 24, "AMD Ryzen 9 7900X", "dukkan-special");
+        assert_eq!(rx7900_high.console, "series-x");
+        assert_eq!(rx7900_high.upscaler, "fsr");
+        assert_eq!(rx7900_high.upscaler_mode, "quality");
+        assert_eq!(rx7900_high.frame_generator, "fsr");
+        assert_eq!(rx7900_high.frame_generation, "2x");
+        assert_eq!(rx7900_high.draw_scale, "90%");
+        assert_eq!(rx7900_high.bvh_quality, "medium");
+
+        // Switching back to Quality / Auto restores defaults cleanly
+        let q_back = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "quality");
+        assert_eq!(q_back.resolution, "default");
+        assert_eq!(q_back.ultrawide, None);
+        assert_eq!(q_back.texture, "default");
+        assert_eq!(q_back.upscaler_mode, "quality");
+        assert_eq!(q_back.rt_dynamic_shadows, "default");
+        assert_eq!(q_back.vehicle_lod_bias, "default");
+        assert_eq!(q_back.small_cull_threshold, "default");
+        assert_eq!(q_back.bvh_quality, "default");
+        assert_eq!(q_back.upscaler_sharpening, "0.2");
+    }
+
+    #[test]
+    fn check_preset_respects_dukkan_special_6gb_and_low_cpu_12gb() {
+        let low_cpu_12gb = Facts {
+            vram_gb: 11.8,
+            cpu_tier: CpuTier::Low,
+            ..Default::default()
+        };
+        let chk_low_cpu = check_preset(&low_cpu_12gb, "series-s", "default", "dukkan-special").unwrap();
+        assert_eq!(chk_low_cpu.status, Status::Ok);
+
+        let low_vram_6gb = Facts {
+            vram_gb: 6.0,
+            cpu_tier: CpuTier::Mid,
+            ..Default::default()
+        };
+        let chk_6gb = check_preset(&low_vram_6gb, "series-s", "1 level down", "dukkan-special").unwrap();
+        assert_eq!(chk_6gb.status, Status::Ok);
+
+        let chk_6gb_auto = check_preset(&low_vram_6gb, "series-s", "default", "auto").unwrap();
+        assert_eq!(chk_6gb_auto.status, Status::Ok);
     }
 
     #[test]

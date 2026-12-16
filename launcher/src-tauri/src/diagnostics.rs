@@ -65,6 +65,7 @@ pub(crate) fn build_report(
          GPU: {} (arch: {})\n\
          VRAM (MiB): {}\n\
          Driver: {}\n\
+         CPU: {}\n\
          Logical cores: {}\n",
         engine_build.as_deref().unwrap_or(UNKNOWN),
         scrub_line(&config.paths, &config.launch, base, &hw.os),
@@ -75,6 +76,7 @@ pub(crate) fn build_report(
             .as_deref()
             .unwrap_or(UNKNOWN),
         hw.driver.as_deref().unwrap_or(UNKNOWN),
+        scrub_line(&config.paths, &config.launch, base, hw.cpu.as_deref().unwrap_or(UNKNOWN)),
         hw.logical_cores,
     );
 
@@ -169,6 +171,7 @@ mod tests {
             vendor_id: Some(0x10de),
             vram_bytes: Some(8 * 1024 * 1024 * 1024),
             logical_cores: 12,
+            cpu: Some("13th Gen Intel(R) Core(TM) i5-13400F".into()),
             os: "Windows 11".into(),
             driver: Some("572.16".into()),
         };

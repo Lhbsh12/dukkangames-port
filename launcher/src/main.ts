@@ -679,6 +679,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
       'motion_blur',
       'upscaler_sharpening',
       'upscaler_sharpener',
+      'rt_dynamic_shadows',
+      'vehicle_lod_bias',
+      'small_cull_threshold',
+      'bvh_quality',
     ].includes(key) &&
     config.autoTuneMode !== 'custom'
   ) {
@@ -2223,7 +2227,6 @@ function renderSmartTuneCard(): string {
       </div>
       <div class="tune-subrow">
         <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
-        <span class="tune-stutter-tip">${esc(t('play.tuneStutterTip'))}</span>
       </div>
       <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
         <button type="button" class="tune-preset-btn" data-tune-preset="auto" aria-pressed="${mode === 'auto'}">
@@ -4336,6 +4339,8 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
     const profile = await invoke<HardwareProfile>('recommend_hardware_profile', {
       gpu: hardware?.gpu ?? null,
       vramBytes: hardware?.vramBytes ?? null,
+      logicalCores: hardware?.logicalCores ?? null,
+      cpu: hardware?.cpu ?? null,
       mode: normalizedMode,
     })
     hardwareProfileCache.set(normalizedMode, profile)
@@ -4343,6 +4348,12 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
     return profile
   } catch {
     const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+    const cores = hardware?.logicalCores ?? 12
+    const cpuLower = (hardware?.cpu ?? '').toLowerCase()
+    const cpuTier: HardwareProfile['cpuTier'] =
+      cores >= 20 || cpuLower.includes('x3d') ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
+    const has12Gb = vramGb >= 11.5
+    const is6Gb = vramGb > 0 && vramGb < 7.5
     const gpuLower = (hardware?.gpu ?? '').toLowerCase()
     const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
     const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
@@ -4350,27 +4361,30 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
     const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
     const isSpecial = normalizedMode === 'dukkan-special'
     const isQuality = normalizedMode === 'quality'
+    const consoleProfile = isSpecial ? (has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s') : has12Gb ? 'series-x' : 'series-s'
+    const specialUpscalerMode = is6Gb ? 'performance' : has12Gb ? 'quality' : 'balanced'
     const profile: HardwareProfile = {
       tier,
+      cpuTier,
       isRtx,
       supportsMfgSelector: is50 || is40,
-      console: vramGb >= 11 ? 'series-x' : 'series-s',
-      texture: 'default',
+      console: consoleProfile,
+      resolution: isSpecial ? '1920x1080' : 'default',
+      ultrawide: isSpecial ? false : null,
+      texture: isSpecial && is6Gb ? '1 level down' : 'default',
       upscaler: isRtx ? 'dlss' : 'fsr',
-      upscalerMode: isSpecial ? 'performance' : isQuality ? 'quality' : 'balanced',
+      upscalerMode: isSpecial ? specialUpscalerMode : isQuality ? 'quality' : 'balanced',
       dlssPreset: isRtx ? 'L' : 'default',
-      dlssInt8: tier === 'rtx2030' ? (isSpecial ? 'l-perf' : 'l-int8') : 'off',
+      dlssInt8: tier === 'rtx2030' ? 'l-int8' : 'off',
       frameGeneration:
         tier === 'rtx50'
           ? isSpecial
-            ? '4x'
+            ? (is6Gb ? '2x' : '3x')
             : isQuality
               ? '2x'
               : '3x'
           : tier === 'rtx40'
-            ? isSpecial
-              ? '3x'
-              : '2x'
+            ? (isSpecial && has12Gb ? '3x' : '2x')
             : tier === 'rtx2030'
               ? '2x'
               : isSpecial
@@ -4379,9 +4393,9 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
       frameGenerator: is50 || is40 ? 'dlss' : isRtx ? 'xess' : 'fsr',
       useMfgUnlocker: is50 || is40,
       reflex: isRtx ? 'on' : 'off',
-      drawScale: isSpecial ? '90%' : '125%',
-      crowdDensity: isSpecial ? '75%' : 'default',
-      trafficDensity: isSpecial ? '75%' : 'default',
+      drawScale: isSpecial ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' ? '90%' : '80%') : '125%',
+      crowdDensity: isSpecial ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
+      trafficDensity: isSpecial ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
       frameRate: isSpecial ? '30' : 'default',
       motionBlur: 'off',
       subrenderWorkers: 0,
@@ -4389,8 +4403,12 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
       allowTearing: true,
       vsync: false,
       rainFix: true,
-      upscalerSharpening: '0.2',
+      upscalerSharpening: isSpecial ? '0.3' : '0.2',
       upscalerSharpener: 'default',
+      rtDynamicShadows: isSpecial ? 'off' : 'default',
+      vehicleLodBias: isSpecial ? '0.5' : 'default',
+      smallCullThreshold: isSpecial ? (cpuTier === 'low' ? '1' : '0.5') : 'default',
+      bvhQuality: isSpecial && consoleProfile === 'series-x' ? 'medium' : 'default',
     }
     hardwareProfileCache.set(normalizedMode, profile)
     if (normalizedMode === 'auto' || !hardwareProfile) hardwareProfile = profile
@@ -4406,6 +4424,8 @@ async function applyHardwareTune(
   const profile = await resolveHardwareProfile(normalizedMode)
 
   config.launch.console = profile.console
+  config.launch.resolution = profile.resolution
+  if (profile.ultrawide !== null) config.launch.ultrawide = profile.ultrawide
   config.launch.dlssPreset = profile.dlssPreset
   config.launch.dlssInt8 = profile.dlssInt8
   config.launch.useMfgUnlocker = profile.useMfgUnlocker
@@ -4439,6 +4459,10 @@ async function applyHardwareTune(
   applyVal('motion_blur', profile.motionBlur)
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
   applyVal('upscaler_sharpener', profile.upscalerSharpener)
+  applyVal('rt_dynamic_shadows', profile.rtDynamicShadows)
+  applyVal('vehicle_lod_bias', profile.vehicleLodBias)
+  applyVal('small_cull_threshold', profile.smallCullThreshold)
+  applyVal('bvh_quality', profile.bvhQuality)
   applyVal('rain_fix', 'default')
 
   await saveConfig()
@@ -4906,7 +4930,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
-  if (['console', 'dlssPreset', 'dlssInt8', 'useMfgUnlocker', 'rainFix'].includes(key) && config.autoTuneMode !== 'custom') {
+  if (['console', 'resolution', 'ultrawide', 'dlssPreset', 'dlssInt8', 'useMfgUnlocker', 'rainFix'].includes(key) && config.autoTuneMode !== 'custom') {
     config.autoTuneMode = 'custom'
   }
   if (key === 'console' || key === 'resolution') dropNativeOnSeriesS()
@@ -5034,7 +5058,7 @@ let savesExtra: string | null = null
 function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
+  if (gb < 11.5) return { console: 'series-s', texture: 'default' }
   return { console: 'series-x', texture: 'default' }
 }
 
@@ -6616,7 +6640,7 @@ async function main(): Promise<void> {
       hardwarePending = false
       await settingsReady
       await resolveHardwareProfile()
-      const sig = `v3|${result.gpu ?? ''}|${result.vramBytes ?? 0}`
+      const sig = `v4|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
       if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
         const normalized = normalizeTuneMode(config.autoTuneMode)
         const targetMode: 'auto' | 'dukkan-special' | 'quality' =

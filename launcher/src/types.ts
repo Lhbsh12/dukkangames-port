@@ -4,6 +4,7 @@ export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type TuneMode = 'auto' | 'dukkan-special' | 'quality' | 'custom'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
+export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -92,9 +93,12 @@ export interface Config {
 
 export interface HardwareProfile {
   tier: GpuTier
+  cpuTier: CpuTier
   isRtx: boolean
   supportsMfgSelector: boolean
   console: string
+  resolution: string
+  ultrawide: boolean | null
   texture: string
   upscaler: string
   upscalerMode: string
@@ -116,6 +120,10 @@ export interface HardwareProfile {
   rainFix: boolean
   upscalerSharpening: string
   upscalerSharpener: string
+  rtDynamicShadows: string
+  vehicleLodBias: string
+  smallCullThreshold: string
+  bvhQuality: string
 }
 
 export interface Definition {
@@ -176,6 +184,7 @@ export interface Hardware {
   vendorId?: number | null
   vramBytes: number | null
   logicalCores: number
+  cpu?: string | null
   os: string
   driver?: string | null
 }
