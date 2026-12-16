@@ -237,12 +237,20 @@ fn chosen() -> Generator {
     }
 }
 
+/// What was asked for via [`ask_generator`]: `6` picks Intel XeSS (handled by [`crate::xefg`]).
+pub fn xess_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 6
+}
+
 /// The generator that generates when frames are asked for, and the most
 /// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    if xess_asked() {
+        return Err("Intel XeSS frame generation picks its swap chain before the host device is made".to_owned());
+    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -259,19 +267,21 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     let count = count.min(MOST_GENERATED);
+    crate::xefg::ask_frame_count(count);
     if ASKED.swap(count, Relaxed) != count {
         crate::hudless::update_wanted();
     }
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar, 6 Intel XeSS; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
+    crate::xefg::ask_generator_xess(which == Some(6));
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=5)) => n,
+            Some(n @ (1..=6)) => n,
             _ => 0,
         },
         Relaxed,
@@ -299,6 +309,9 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if xess_asked() {
+        return larp_core::i18n::format("status.not_there", &[&"Intel XeSS: requires restart or Intel XeSS runtime"]);
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -354,6 +367,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if xess_asked() {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -4680,4 +4696,16 @@ fn streamline_clears_earlier_view_on_missed_present_and_resets_across_gap() {
     // Normal consecutive frame preserves the prior view.
     let prev_normal = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, false);
     assert!(prev_normal.is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn xess_generator_selection_blocks_dlssfg_fallback() {
+    ask_generator(Some(6));
+    assert!(xess_asked());
+    assert_eq!(wanted().1, 0);
+    let err = offered().unwrap_err();
+    assert!(err.contains("Intel XeSS"), "unexpected offered err: {err}");
+    ask_generator(None);
+    assert!(!xess_asked());
 }

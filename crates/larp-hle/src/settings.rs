@@ -92,9 +92,14 @@ impl Opt {
             }
             When::Now
                 if self.def.target == Target::FrameGenerator
-                    && (is_skodar_pick(self.def, self.wanted) || is_skodar_pick(self.def, self.running)) =>
+                    && (is_startup_generator_pick(self.def, self.wanted) || is_startup_generator_pick(self.def, self.running)) =>
             {
-                When::Start("Skodar hooks Streamline before the host device is made")
+                let msg = if is_xess_pick(self.def, self.wanted) || is_xess_pick(self.def, self.running) {
+                    "Intel XeSS frame generation picks its swap chain before the host device is made"
+                } else {
+                    "Skodar hooks Streamline before the host device is made"
+                };
+                When::Start(msg)
             }
             When::Now | When::Reset if TESSELLATION.contains(&self.def.key) => {
                 When::Start("tessellation changes require a restart to avoid geometry corruption")
@@ -714,6 +719,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RrPreset => match text.trim().to_ascii_lowercase().as_str() {
@@ -861,6 +867,14 @@ pub fn restarts_title(s: &Setting) -> bool {
 
 fn is_skodar_pick(def: &Setting, pick: Pick) -> bool {
     pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "skodar"))
+}
+
+fn is_xess_pick(def: &Setting, pick: Pick) -> bool {
+    pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "xess"))
+}
+
+fn is_startup_generator_pick(def: &Setting, pick: Pick) -> bool {
+    is_skodar_pick(def, pick) || is_xess_pick(def, pick)
 }
 
 /// Startup application phase for layer options: options that decide how the host
@@ -2382,6 +2396,13 @@ mod tests {
         opt.wanted = skodar;
         assert!(matches!(opt.when(true), When::Start(_)));
         opt.running = skodar;
+        opt.wanted = dlss;
+        assert!(matches!(opt.when(true), When::Start(_)));
+        let xess = parse(fg_def, "xess").unwrap();
+        opt.running = dlss;
+        opt.wanted = xess;
+        assert!(matches!(opt.when(true), When::Start(_)));
+        opt.running = xess;
         opt.wanted = dlss;
         assert!(matches!(opt.when(true), When::Start(_)));
     }

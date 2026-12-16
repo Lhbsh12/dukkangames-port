@@ -816,10 +816,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         && kind == Kind::Play
     {
         if fg_backend == "xess" {
+            child.env("LARP_FRAME_GENERATOR", "xess");
             let mult = match saved_settings.get("frame_generation").map(String::as_str) {
                 Some("2x") => Some("2"),
                 Some("3x") => Some("3"),
-                Some("4x") => Some("4"),
+                Some("4x") | Some("5x") | Some("6x") => Some("4"),
                 _ => None,
             };
             if let Some(mult) = mult {
@@ -2380,5 +2381,60 @@ mod tests {
             .collect();
         assert!(!envs.contains_key("LARP_SUBMIT_AHEAD"));
         assert!(!envs.contains_key("LARP_IN_WORLD_PIPELINE_WORKERS"));
+    }
+
+    #[test]
+    fn play_with_xess_frame_generator_sets_xefg_and_frame_generator_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
+        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let mut config = Config {
+            paths: crate::config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.frame_generator = "auto".into();
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("frame_generator".into(), "xess".into()),
+                ("frame_generation".into(), "5x".into()),
+            ]),
+        )
+        .unwrap();
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
+        assert_eq!(envs.get("LARP_XESS_FG").map(String::as_str), Some("4"));
+
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("frame_generator".into(), "xess".into()),
+                ("frame_generation".into(), "default".into()),
+            ]),
+        )
+        .unwrap();
+        let child_off = prepare_command(&config, &root, Kind::Play).unwrap();
+        let off_envs: std::collections::HashMap<_, _> = child_off
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(off_envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
+        assert!(!off_envs.contains_key("LARP_XESS_FG"));
     }
 }

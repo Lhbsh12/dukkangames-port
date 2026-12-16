@@ -247,6 +247,22 @@ fn emit_shader_abi_sig() {
 
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-env-changed=DUKKAN_ALLOW_NON_MSVC");
+
+    // Guard against shipping a MinGW/gnullvm release binary: webview2-com-sys only links
+    // WebView2LoaderStatic.lib statically under MSVC, falling back to an external
+    // WebView2Loader.dll under GNU/gnullvm which fails on customer PCs.
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let allow_non_msvc = env::var("DUKKAN_ALLOW_NON_MSVC").ok().as_deref() == Some("1");
+    if profile == "release" && target_os == "windows" && target_env != "msvc" && !allow_non_msvc {
+        panic!(
+            "Release builds of DukkanGamesPort.exe must target x86_64-pc-windows-msvc \
+             so WebView2Loader is statically linked (detected target_env={target_env:?}). \
+             Use scripts/build-release.ps1 or --target x86_64-pc-windows-msvc."
+        );
+    }
     // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
     println!("cargo:rerun-if-env-changed=DUKKAN_PORT_BUILD_ID");
     let id = env::var("DUKKAN_PORT_BUILD_ID").ok().filter(|v| !v.is_empty());

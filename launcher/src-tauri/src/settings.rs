@@ -793,4 +793,18 @@ mod tests {
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
     }
+
+    #[test]
+    fn xess_frame_generator_round_trips_in_picture_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let edits = Values::from([
+            ("frame_generator".into(), "xess".into()),
+            ("frame_generation".into(), "2x".into()),
+        ]);
+        let loaded = save(temp.path(), &edits).unwrap();
+        assert_eq!(loaded.get("frame_generator").map(String::as_str), Some("xess"));
+        assert_eq!(loaded.get("frame_generation").map(String::as_str), Some("2x"));
+        let raw = fs::read_to_string(path(temp.path())).unwrap();
+        assert!(raw.contains("frame_generator = xess"), "{raw}");
+    }
 }

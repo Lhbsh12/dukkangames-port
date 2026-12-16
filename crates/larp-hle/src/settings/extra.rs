@@ -540,6 +540,11 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // `DukkanGamesPort` passes `LARP_XESS_FG`, `LARP_FRAME_GENERATOR`, and `LARP_FG_BACKEND`;
+    // remove them on restart so F10 generator changes read cleanly from `settings.ini`.
+    cmd.env_remove("LARP_XESS_FG");
+    cmd.env_remove("LARP_FRAME_GENERATOR");
+    cmd.env_remove("LARP_FG_BACKEND");
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
