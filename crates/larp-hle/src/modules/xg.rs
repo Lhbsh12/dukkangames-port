@@ -230,6 +230,22 @@ fn tail_swizzle(swizzle: Swizzle) -> u32 {
     }
 }
 
+fn packed_offset(l: &Layout, i: usize) -> u64 {
+    let tail = match l.mips.get(l.first_tail_mip as usize) {
+        Some(_) => {
+            let depth = l.desc.depth.max(1).div_ceil(1 << l.first_tail_mip);
+            l.alignment * u64::from(depth.div_ceil(l.block[2]))
+        }
+        None => 0,
+    };
+    let bpe = u64::from(l.desc.element_bytes);
+    let smaller: u64 = l.mips[i + 1..l.first_tail_mip as usize]
+        .iter()
+        .map(|m| u64::from(m.pitch) * u64::from(m.rows) * bpe * u64::from(m.depth_pitch))
+        .sum();
+    tail + smaller
+}
+
 fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
     let m = &l.mips[i];
     let bpe = u64::from(l.desc.element_bytes);
@@ -251,7 +267,11 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
     let depth = u64::from(if three_d { m.depth_pitch } else { 1 });
     match m.tail {
         None => {
-            out.offset = m.offset;
+            out.offset = if l.thick {
+                packed_offset(l, i)
+            } else {
+                m.offset
+            };
             out.slice_size = slice * u64::from(l.desc.samples);
             out.size = out.slice_size * depth;
             out.alignment = l.alignment as u32;
@@ -612,51 +632,87 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
-    #[test]
-    fn volume_copies_keep_both_slabs_and_tail_mips_distinct() {
-        // The GFX10 cloud fixture from #991, through the entry points used
-        // by the title. Write every mip before reading back any of them.
-        let desc = ResourceDesc {
+    fn volume(width: u64, height: u32, depth: u16) -> ResourceDesc {
+        ResourceDesc {
             dimension: TEXTURE_3D,
             alignment: 0,
-            width: 64,
-            height: 64,
-            depth_or_array: 32,
+            width,
+            height,
+            depth_or_array: depth,
             mips: 0,
             format: 28,
             samples: 1,
             quality: 0,
-            layout: SWIZZLED | Swizzle::SW_64KB_S.0,
+            layout: SWIZZLED | 9,
             flags: 0,
-        };
-        let mut this = std::ptr::null_mut();
-        assert_eq!(XGCreateTextureComputer(&desc, &mut this), S_OK);
-        let mut out = std::mem::MaybeUninit::<LayoutOut>::uninit();
-        assert_eq!(layout(this, out.as_mut_ptr()), S_OK);
-        // SAFETY: layout initialized every field on success.
-        let info = unsafe { out.assume_init() };
-        assert_eq!((info.mips, info.planes, info.size), (7, 1, 0xc0000));
-        assert_eq!(info.plane[0].standard_mips, 2);
-        assert_eq!(info.plane[0].slice_size, 0x60000);
-        let mut tiled = vec![0; info.size as usize];
-        let mut inputs = Vec::new();
-        for i in 0..info.mips {
-            let row = 4 * (64 >> i);
-            let pitch = row * (64 >> i);
-            let depth = (32u32 >> i).max(1);
-            assert_eq!(info.plane[0].mips[i as usize].depth_or_array, depth);
-            let data: Vec<u8> = (0..pitch * depth)
-                .map(|n| (n / pitch + i * 32 + n % 251) as u8)
-                .collect();
-            assert_eq!(copy_into(this, tiled.as_mut_ptr(), 0, i, data.as_ptr(), row, pitch), S_OK);
-            inputs.push((i, data, row, pitch));
         }
-        assert_eq!(element_offset(this, 0, 0, 0, 0, 16, 0, std::ptr::null_mut()), 0x80000);
-        for (i, data, row, pitch) in inputs {
-            let mut read = vec![0; data.len()];
-            assert_eq!(copy_from(this, read.as_mut_ptr(), 0, i, 0, tiled.as_ptr(), row, pitch), S_OK);
-            assert!(read == data, "volume mip {i} changed");
+    }
+
+    #[test]
+    fn thick_mips_are_reported_packed_like_addrlib() {
+        let desc = volume(128, 128, 64);
+        let texture = texture(&desc).unwrap();
+        let l = &texture.planes[0].layout;
+        assert!(l.thick);
+        assert_eq!((l.first_tail_mip, l.slices), (3, 4));
+        let mips: Vec<MipOut> = (0..l.mips.len()).map(|i| mip_out(&desc, l, i)).collect();
+        let placed: Vec<(u64, u64)> = mips[..3].iter().map(|m| (m.offset, m.size)).collect();
+        assert_eq!(
+            placed,
+            [(0xa0000, 0x400000), (0x20000, 0x80000), (0x10000, 0x10000)]
+        );
+        assert_eq!(l.mips[0].offset, 0x60000);
+    }
+
+    #[test]
+    fn thick_mips_without_a_tail_pack_from_zero() {
+        let mut desc = volume(256, 256, 32);
+        desc.mips = 2;
+        let texture = texture(&desc).unwrap();
+        let l = &texture.planes[0].layout;
+        assert!(l.thick);
+        assert_eq!(l.first_tail_mip, 2);
+        let placed: Vec<(u64, u64)> = (0..2)
+            .map(|i| mip_out(&desc, l, i))
+            .map(|m| (m.offset, m.size))
+            .collect();
+        assert_eq!(placed, [(0x100000, 0x800000), (0, 0x100000)]);
+    }
+
+    #[test]
+    fn thick_tail_reserves_its_rounded_up_depth() {
+        let desc = volume(64, 64, 65);
+        let texture = texture(&desc).unwrap();
+        let l = &texture.planes[0].layout;
+        assert!(l.thick);
+        assert_eq!(l.first_tail_mip, 2);
+        let placed: Vec<(u64, u64)> = (0..2)
+            .map(|i| mip_out(&desc, l, i))
+            .map(|m| (m.offset, m.size))
+            .collect();
+        assert_eq!(placed, [(0x50000, 0x140000), (0x20000, 0x30000)]);
+    }
+
+    #[test]
+    fn row_major_volume_mips_keep_the_layout_offset() {
+        let mut desc = volume(4, 4, 4);
+        desc.layout = ROW_MAJOR;
+        let texture = texture(&desc).unwrap();
+        let l = &texture.planes[0].layout;
+        assert!(!l.thick);
+        assert_eq!(mip_out(&desc, l, 0).offset, l.mips[0].offset);
+        assert_eq!(l.mips[0].offset, 0x300);
+    }
+
+    #[test]
+    fn thin_mips_keep_the_layout_offset() {
+        let mut desc = volume(256, 256, 1);
+        desc.dimension = 3;
+        let texture = texture(&desc).unwrap();
+        let l = &texture.planes[0].layout;
+        assert!(!l.thick);
+        for i in 0..l.first_tail_mip as usize {
+            assert_eq!(mip_out(&desc, l, i).offset, l.mips[i].offset);
         }
-        assert_eq!(release(this), 0);
     }
 }

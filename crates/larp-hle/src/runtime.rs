@@ -12,20 +12,20 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
-/// The `SizeOfImage` of the image mapped at `base` (from larpcity/larp#1525).
+pub fn main_image() -> Option<usize> {
+    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
+        0 => None,
+        base => Some(base),
+    }
+}
+
+/// The `SizeOfImage` of the image mapped at `base`.
 pub(crate) fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
     // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
     unsafe {
         let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
         ((nt + 0x50) as *const u32).read_unaligned() as usize
-    }
-}
-
-pub fn main_image() -> Option<usize> {
-    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
-        0 => None,
-        base => Some(base),
     }
 }
 
@@ -191,83 +191,61 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
-/// block). Keep millisecond timers even when the window is occluded.
+fn console_power_policy(eco_qos: Option<&str>) -> windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    let mut control = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    if !eco_qos.is_some_and(|v| v.trim() == "0") {
+        control |= PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    }
+    PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control,
+        StateMask: 0,
+    }
+}
+
+/// Gives the process the console's millisecond timers and keeps EcoQoS
+/// execution-speed throttling disabled so audio/XMA/mix threads stay
+/// completely unthrottled even when `LARP_UNFOCUSED_FPS` caps background
+/// frame pacing. Titles pace themselves with short waits (the title's audio
+/// mixer sleeps about 4 ms per 5.3 ms block) and cannot tune the timer on
+/// the console; Windows 11 drops both timer resolution and execution speed
+/// while the window is unfocused unless the process opts out.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-
-    disable_ecoqos();
-    // SAFETY: process-wide timer resolution request.
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation};
+    let eco_qos = std::env::var("LARP_DISABLE_ECOQOS").ok();
+    let keep = console_power_policy(eco_qos.as_deref());
+    // SAFETY: plain process settings; `keep` outlives the call.
     unsafe {
-        timeBeginPeriod(1);
-    }
-}
-
-/// LARP_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
-/// the timer request. Supply the entire control mask in one process update.
-fn disable_ecoqos() {
-    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
-    configure_throttling(setting.as_deref(), set_power_throttling);
-}
-
-fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
-    };
-    if setting.map(str::trim) == Some("0") {
-        apply(TIMER);
-    } else if !apply(SPEED | TIMER) {
-        // If the combined update is rejected, apply each opt-out independently
-        // so the 1 ms mixer timer opt-out is never dropped silently.
-        apply(SPEED);
-        apply(TIMER);
-    }
-}
-
-fn set_power_throttling(mask: u32) -> bool {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: mask,
-        StateMask: 0,
-    };
-    // SAFETY: the current process pseudo-handle and state are valid for this call.
-    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        )
-    };
-    if ok == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::debug!(mask, %error, "could not set process power throttling");
+        );
+        timeBeginPeriod(1);
     }
-    ok != 0
 }
 
 #[cfg(test)]
-#[test]
-fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
-    };
-    let masks = |setting, success| {
-        let mut calls = Vec::new();
-        configure_throttling(setting, |mask| {
-            calls.push(mask);
-            success
-        });
-        calls
-    };
-    assert_eq!(masks(None, true), [SPEED | TIMER]);
-    assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
-    assert_eq!(masks(Some(" 0 "), true), [TIMER]);
-    assert_eq!(masks(Some("0"), false), [TIMER]);
+mod power_policy_tests {
+    use super::*;
+
+    #[test]
+    fn console_timing_and_execution_speed_opt_out() {
+        let default = console_power_policy(None);
+        assert_eq!(default.ControlMask, 0x4 | 0x1);
+        assert_eq!(default.StateMask, 0);
+        let explicit_disable = console_power_policy(Some("1"));
+        assert_eq!(explicit_disable.ControlMask, 0x4 | 0x1);
+        assert_eq!(explicit_disable.StateMask, 0);
+        let allow_eco_qos = console_power_policy(Some("0"));
+        assert_eq!(allow_eco_qos.ControlMask, 0x4);
+        assert_eq!(allow_eco_qos.StateMask, 0);
+    }
 }

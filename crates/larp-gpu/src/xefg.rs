@@ -141,20 +141,10 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
-/// 2 to 4; anything else: off).
+/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .trim_end_matches(['x', 'X'])
-            .parse()
-            .ok()
-            .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0),
-        _ => crate::dlssfg::asked_xess_multiplier(),
-    })
+    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -178,14 +168,19 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn shown_each() -> u32 {
+    SHOWN_EACH.load(Relaxed)
+}
+
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
-    let each = SHOWN_EACH.load(Relaxed);
+    let each = shown_each();
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
+#[allow(dead_code)]
 pub(crate) fn capped() -> Option<(u32, u32)> {
     let cap = CAPPED_TO.load(Relaxed);
     (cap > 0 && asked() > cap).then(|| (asked(), cap))

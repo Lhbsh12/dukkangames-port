@@ -1,8 +1,7 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -162,54 +161,10 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread: a validator of
-/// its own, and the one host device the threads share ([`open_host`]).
-struct Checks<'a> {
+/// The optional checks after emission, one set per thread.
+struct Checks {
     validator: Option<Validator>,
-    host: Option<&'a (Host, emit::HostShader)>,
-    stubs: VertexStubs,
-}
-
-#[derive(Default)]
-struct VertexStubs(VecDeque<(Box<[u8]>, emit::HostShader)>);
-
-impl VertexStubs {
-    const LIMIT: usize = 16;
-
-    // stub_vs reads only the pixel shader's ISG1. Keep the last few signatures
-    // on each worker, without retaining the pixel shaders themselves.
-    fn vertex(&mut self, ps: &emit::HostShader) -> Result<Cow<'_, emit::HostShader>, String> {
-        let container = Container::parse(&ps.dxil).map_err(|e| e.to_string())?;
-        let Some(input) = container.part(FourCC::ISG1) else {
-            return host::stub_vs(ps).map(Cow::Owned);
-        };
-        if let Some(i) = self.0.iter().position(|(key, _)| key.as_ref() == input.data) {
-            return Ok(Cow::Borrowed(&self.0[i].1));
-        }
-        let vs = host::stub_vs(ps)?;
-        if input.data.len() + vs.dxil.capacity() > 16 * 1024 {
-            return Ok(Cow::Owned(vs));
-        }
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
-        }
-        self.0.push_back((input.data.into(), vs));
-        Ok(Cow::Borrowed(&self.0.back().unwrap().1))
-    }
-}
-
-fn check_pipeline(
-    (h, stub_ps): &(Host, emit::HostShader),
-    hash: &str,
-    shader: &emit::HostShader,
-    stubs: &mut VertexStubs,
-) -> Result<(), String> {
-    larp_gpu::pipeline::with_offline_shader(hash, shader.stage, || match shader.stage {
-        HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
-        HwStage::Cs => h.compute_pipeline(shader).map(drop),
-        HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
-        _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
-    })
+    host: Option<(Host, emit::HostShader)>,
 }
 
 pub fn run(
@@ -227,11 +182,6 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
-    larp_shader::emit::set_host_nvidia(nvidia);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -241,11 +191,11 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    let device = open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = worker_threads(
-        jobs, logical, pipelines, emit::host_is_amd(), larp_gpu::pipeline::compile_slots,
-    );
+    if pipelines {
+        Host::new().map_err(anyhow::Error::msg)?;
+    }
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -262,29 +212,32 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
-            pool(threads.min(jobs.len()), device.as_ref(), |device| {
-                if larp_tracy::ON {
-                    let n = named.fetch_add(1, Ordering::Relaxed);
-                    larp_tracy::thread_name(&format!("larp-translate-{n}"));
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|| {
+                        if larp_tracy::ON {
+                            let n = named.fetch_add(1, Ordering::Relaxed);
+                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                        }
+                        let mut t = Tally {
+                            list,
+                            ..Tally::default()
+                        };
+                        let mut checks = Checks {
+                            validator: validate
+                                .then(|| Validator::load(dll.as_deref()).ok())
+                                .flatten(),
+                            host: pipelines
+                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                .flatten(),
+                        };
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                        }
+                        lock(&total).merge(t);
+                    });
                 }
-                let mut t = Tally {
-                    list,
-                    ..Tally::default()
-                };
-                let mut checks = Checks {
-                    validator: validate
-                        .then(|| Validator::load(dll.as_deref()))
-                        .transpose()
-                        .map_err(anyhow::Error::msg)?,
-                    host: device,
-                    stubs: VertexStubs::default(),
-                };
-                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    translate(job, entry.path(), &seen, &mut t, &mut checks);
-                }
-                lock(&total).merge(t);
-                Ok(())
-            })?;
+            });
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -379,6 +332,21 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // `LARP_TRANSLATE_ONLY=<hash,hash...>` (each the start of a program's hash): only those
+    // programs, for reading one program's translation or its ray-query sites without the
+    // minutes the whole set takes.
+    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("LARP_TRANSLATE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if !only.is_empty() && !only.iter().any(|h| hash.starts_with(h.as_str())) {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -461,6 +429,7 @@ fn translate_program(
     let mut emitted = false;
     match larp_shader::spill::build(p) {
         Ok(program) => {
+            emit::sites::report_offline(container, p, &program);
             // Listed structure walks as host ray queries, as the layer translates them.
             let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
             t.translated += 1;
@@ -558,7 +527,7 @@ fn translate_program(
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
                             }
                         }
-                        check(shader, hash, t, checks, label);
+                        check(shader, t, checks, label);
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
                         .fail(format!("emit: {what}"), || {
@@ -588,7 +557,7 @@ fn translate_program(
                 if t.list {
                     t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
                 }
-                check(shader, hash, t, checks, label);
+                check(shader, t, checks, label);
             }
             None => shader_replace::untranslated(hash, stage),
         }
@@ -599,7 +568,6 @@ fn translate_program(
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
-    hash: &str,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -635,10 +603,14 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some(device) = checks.host
-        && !larp_gpu::pipeline::left_out_on_amd(hash)
-    {
-        match check_pipeline(device, hash, &shader, &mut checks.stubs) {
+    if let Some((h, stub_ps)) = &checks.host {
+        let made = match shader.stage {
+            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+        };
+        match made {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
@@ -863,333 +835,4 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The host device pipelines are made on, with `--pipelines`: one for the
-/// whole batch, made by `make`, whose error ends the batch.
-///
-/// Each worker made a device of its own before, up to one per logical
-/// processor at once (issue #129). One is enough: `Host` holds only an
-/// `ID3D12Device`, which the `windows` crate declares `Send` and `Sync`,
-/// and D3D12 devices are free-threaded, pipeline creation included.
-fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Result<Option<H>> {
-    pipelines.then(make).transpose().map_err(anyhow::Error::msg)
-}
-
-/// Runs `work` on `threads` threads at once, each given the one `host`.
-fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) -> Result<()> + Sync) -> Result<()> {
-    let failure = std::sync::OnceLock::new();
-    std::thread::scope(|scope| {
-        spawn_workers(scope, threads, || {
-            if let Err(error) = work(host) {
-                let _ = failure.set(error);
-            }
-        })
-    })?;
-    failure.into_inner().map_or(Ok(()), Err)
-}
-
-/// Fast preparation and translation-only jobs still translate shader cache misses.
-fn spawn_workers<'scope, 'env: 'scope>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    threads: usize,
-    work: impl Fn() + Copy + Send + 'scope,
-) -> std::io::Result<()> {
-    for _ in 0..threads {
-        larp_gpu::pipeline::worker_builder().spawn_scoped(scope, work)?;
-    }
-    Ok(())
-}
-
-/// How many threads translate (`jobs`, else every one of `logical`
-/// processors). With `pipelines` each also has the host driver compile,
-/// which commits memory of its own: at most as many as a run's workers
-/// (three quarters of the processors, 2 to 24, at most 8 on an AMD card
-/// (`amd`), `larp_gpu::pipeline`; an explicit `jobs` 1 to 24, as
-/// `LARP_PIPELINE_WORKERS` is), and of those what the commit headroom
-/// allows (`slots`, `larp_gpu::pipeline::compile_slots`). At least one.
-fn worker_threads(
-    jobs: Option<usize>,
-    logical: usize,
-    pipelines: bool,
-    amd: bool,
-    slots: impl Fn(usize) -> usize,
-) -> usize {
-    if !pipelines {
-        return jobs.unwrap_or(logical).max(1);
-    }
-    let wanted = jobs.map_or_else(
-        || {
-            // AMD's compiler (`amdxc64`) crashed with more at once (larp #208).
-            let n = (logical * 3 / 4).clamp(2, 24);
-            if amd { n.min(8) } else { n }
-        },
-        |j| j.clamp(1, 24),
-    );
-    slots(wanted).clamp(1, wanted)
-}
-
-mod discovery;
-mod prepare;
-pub use prepare::{PrepareMode, prepare_shaders};
-
-// Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
-#[derive(Default)]
-struct Skipped(BTreeMap<String, (usize, Vec<String>)>);
-
-impl Skipped {
-    const EXAMPLES: usize = 8;
-    const REASONS: usize = 40;
-
-    fn add(&mut self, error: &str, hash: blake3::Hash) {
-        let reason = error
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(160)
-            .map(|c| if c.is_ascii_digit() { '#' } else { c })
-            .collect();
-        let (count, examples) = self.0.entry(reason).or_default();
-        *count += 1;
-        // Keep the smallest hashes regardless of worker completion order.
-        let hex = hash.to_hex();
-        let name = &hex[..16];
-        if let Err(at) = examples.binary_search_by(|s| s.as_str().cmp(name))
-            && at < Self::EXAMPLES
-        {
-            examples.insert(at, name.to_owned());
-            examples.truncate(Self::EXAMPLES);
-        }
-    }
-
-    fn lines(&self) -> Vec<String> {
-        let mut reasons: Vec<_> = self.0.iter().collect();
-        // Stable sort preserves the map's alphabetical order for ties.
-        reasons.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
-        let mut lines: Vec<_> = reasons
-            .iter()
-            .take(Self::REASONS)
-            .map(|(why, (count, examples))| {
-                let more = if *count > examples.len() { ", ..." } else { "" };
-                format!("skipped      {count} x {why} ({}{more})", examples.join(", "))
-            })
-            .collect();
-        if reasons.len() > Self::REASONS {
-            lines.push(format!("skipped      and {} more reasons", reasons.len() - Self::REASONS));
-        }
-        lines
-    }
-}
-
-fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
-        entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skipped_groups_offsets_and_sorts_by_count_then_reason() {
-        let mut skipped = Skipped::default();
-        assert!(skipped.lines().is_empty());
-        skipped.add("unknown stage", blake3::hash(b"a"));
-        skipped.add("opcode 12 at 40\nextra detail", blake3::hash(b"b"));
-        skipped.add("opcode 15 at 96", blake3::hash(b"c"));
-        skipped.add("missing entry", blake3::hash(b"d"));
-        let lines = skipped.lines();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("skipped      2 x opcode ## at ## ("));
-        assert!(lines[1].starts_with("skipped      1 x missing entry ("));
-        assert!(lines[2].starts_with("skipped      1 x unknown stage ("));
-    }
-
-    #[test]
-    fn skipped_caps_reasons_and_selects_the_same_sorted_hashes_in_any_order() {
-        let mut skipped = Skipped::default();
-        let mut hashes: Vec<_> = (0u8..12).map(|n| blake3::hash(&[n])).collect();
-        hashes.sort_by_key(|h| *h.as_bytes());
-        for &hash in hashes.iter().rev() {
-            skipped.add("common", hash);
-        }
-        for ch in 'A'..='Z' {
-            for prefix in ["left", "right"] {
-                skipped.add(&format!("{prefix} {ch}"), blake3::hash(&[ch as u8]));
-            }
-        }
-        let lines = skipped.lines();
-        let names: Vec<_> = hashes[..8].iter().map(|h| h.to_hex()[..16].to_owned()).collect();
-        assert_eq!(lines[0], format!("skipped      12 x common ({}, ...)", names.join(", ")));
-        assert_eq!(lines.len(), 41);
-        assert_eq!(lines[40], "skipped      and 13 more reasons");
-    }
-
-    /// Stands in for the host device: counts how many are made.
-    struct Device(u32);
-
-    #[test]
-    fn one_host_is_made_and_every_worker_shares_it() {
-        let made = AtomicUsize::new(0);
-        let host = open_host(true, || {
-            made.fetch_add(1, Ordering::Relaxed);
-            Ok(Device(7))
-        })
-        .unwrap();
-        let seen = Mutex::new(Vec::new());
-        // Two batches of eight workers, as two files or batches are.
-        for _ in 0..2 {
-            pool(8, host.as_ref(), |h| {
-                lock(&seen).push(h.map(|d| (std::ptr::from_ref(d) as usize, d.0)));
-                Ok(())
-            }).unwrap();
-        }
-        assert_eq!(made.load(Ordering::Relaxed), 1, "one device for the whole run");
-        let seen = seen.into_inner().unwrap();
-        assert_eq!(seen.len(), 16);
-        let first = seen[0].expect("workers are given the host");
-        assert!(seen.iter().all(|s| *s == Some(first)), "every worker shares the one host");
-
-        let none = open_host(false, || -> Result<Device, String> { panic!("no device without --pipelines") });
-        assert!(none.unwrap().is_none());
-        assert!(open_host(true, || -> Result<Device, String> { Err("no device".into()) }).is_err());
-    }
-
-    #[test]
-    fn translate_only_pool_runs_every_worker_without_a_device() {
-        let calls = AtomicUsize::new(0);
-        pool::<Device>(3, None, |host| {
-            assert!(host.is_none());
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }).unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
-    fn one_worker_failing_validator_initialization_fails_the_batch() {
-        let calls = AtomicUsize::new(0);
-        let result = pool::<Device>(3, None, |_| {
-            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
-                anyhow::bail!("validator initialization failed");
-            }
-            Ok(())
-        });
-        assert_eq!(result.unwrap_err().to_string(), "validator initialization failed");
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn offline_workers_use_the_requested_stack_without_a_device() {
-        // Use a child so other tests never see a changed environment.
-        const CHILD: &str = "VODKA_TEST_OFFLINE_STACK";
-        if std::env::var_os(CHILD).is_none() {
-            let test = std::thread::current();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test.name().unwrap()])
-                .env(CHILD, "1")
-                .env("LARP_WORKER_STACK_MB", "12")
-                .env("RUST_MIN_STACK", "2097152")
-                .output()
-                .unwrap();
-            let report = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && report.contains("1 passed"), "{report}");
-            return;
-        }
-        let reserved = std::sync::OnceLock::new();
-        pool::<Device>(1, None, |_| {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
-            }
-            let (mut low, mut high) = (0, 0);
-            // SAFETY: both output pointers refer to live, distinct pointer-sized integers.
-            unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-            reserved.set(high - low).unwrap();
-            Ok(())
-        }).unwrap();
-        assert_eq!(reserved.into_inner(), Some(12 << 20), "unexpected worker stack reservation");
-    }
-
-    #[test]
-    fn the_host_device_and_its_stub_are_shared_across_threads() {
-        fn shared<T: Send + Sync>() {}
-        shared::<Host>();
-        shared::<emit::HostShader>();
-    }
-
-    #[test]
-    fn vertex_stubs_reuse_matching_inputs_and_evict_old_entries() {
-        let mut stubs = VertexStubs::default();
-        let mut ps = host::stub_ps();
-        let first = stubs.vertex(&ps).unwrap().dxil.as_ptr();
-        ps.dxil[4] ^= 1; // A different digest with the same input signature.
-        assert_eq!(first, stubs.vertex(&ps).unwrap().dxil.as_ptr());
-
-        // One ISG1 part with a float4 TEXCOORD. Vary only the semantic index.
-        ps.dxil = vec![0; 32];
-        ps.dxil[..4].copy_from_slice(b"DXBC");
-        ps.dxil[28] = 1;
-        ps.dxil.extend(36u32.to_le_bytes());
-        ps.dxil.extend(b"ISG1");
-        for word in [52u32, 1, 8, 0, 40, 0, 0, 3, 0, 15, 0] {
-            ps.dxil.extend(word.to_le_bytes());
-        }
-        ps.dxil.extend(b"TEXCOORD\0\0\0\0");
-        ps.dxil[24] = ps.dxil.len() as u8;
-        for index in 0..VertexStubs::LIMIT {
-            ps.dxil[60] = index as u8;
-            assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
-        }
-        assert_eq!(stubs.0.len(), VertexStubs::LIMIT);
-        assert!(stubs.0.iter().all(|(key, _)| key.len() == 52));
-    }
-
-    #[test]
-    fn invalid_absent_and_oversized_signatures_do_not_populate_the_stub_cache() {
-        let mut ps = host::stub_ps();
-        let input = Container::parse(&ps.dxil).unwrap().part(FourCC::ISG1).unwrap().offset;
-        let mut stubs = VertexStubs::default();
-        ps.dxil[input + 4..input + 8].fill(0);
-        assert_eq!(stubs.vertex(&ps).unwrap_err(), host::stub_vs(&ps).unwrap_err());
-
-        ps.dxil[input..input + 4].copy_from_slice(b"NONE");
-        assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
-
-        // The empty signature still decodes with trailing padding.
-        ps.dxil[input..input + 4].copy_from_slice(b"ISG1");
-        ps.dxil.resize(input + 8 + 16384, 0);
-        let len = ps.dxil.len() as u32;
-        ps.dxil[24..28].copy_from_slice(&len.to_le_bytes());
-        ps.dxil[input + 4..input + 8].copy_from_slice(&16384u32.to_le_bytes());
-        assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
-        assert!(stubs.0.is_empty());
-    }
-
-    #[test]
-    fn workers_making_pipelines_are_bounded_by_commit_headroom() {
-        // Translation alone: every logical processor, or as asked.
-        assert_eq!(worker_threads(None, 32, false, false, |_| 1), 32);
-        assert_eq!(worker_threads(Some(5), 32, false, false, |_| 1), 5);
-        // With pipelines: the runtime's worker count at most, then the
-        // commit headroom's slots.
-        assert_eq!(worker_threads(None, 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(None, 8, true, false, |n| n), 6);
-        assert_eq!(worker_threads(None, 32, true, false, |n| n.min(3)), 3);
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n.min(4)), 4);
-        // An explicit --jobs is held to the runtime's 24 workers at most too.
-        assert_eq!(worker_threads(Some(64), 32, true, false, |n| n), 24);
-        assert_eq!(worker_threads(Some(3), 32, true, false, |n| n), 3);
-        assert_eq!(worker_threads(Some(0), 32, true, false, |_| 0), 1);
-        assert_eq!(worker_threads(None, 1, false, false, |n| n), 1);
-        // On an AMD card, 8 at most unless --jobs asks, as a run's workers.
-        assert_eq!(worker_threads(None, 16, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 32, true, true, |n| n), 8);
-        assert_eq!(worker_threads(None, 8, true, true, |n| n), 6);
-        assert_eq!(worker_threads(Some(12), 32, true, true, |n| n), 12);
-        assert_eq!(worker_threads(None, 32, false, true, |n| n), 32);
-    }
 }

@@ -1,6 +1,5 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LARP_CULL_FIRST`, on; `=0` or `=off` disables it). Ported from DILIH's
-//! `DILIH_CULL_FIRST` (`cullwatch`).
+//! (`LARP_CULL_FIRST`, on; `=0` as before).
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
@@ -11,14 +10,13 @@
 //! `CS_Visibility`, `CS_CullMaskPass`) into the counts its indirect mesh
 //! dispatches read. One of them dropped leaves those draws with another
 //! frame's counts: trees and objects flicker in and out. So a pipeline with
-//! one of these programs is waited for however long it takes to make (as
-//! every pipeline is where the title's watchdog is fed,
-//! `crate::pipeline::make`), and `LARP_SKIP_PIPELINES` does not skip it.
+//! one of these programs is always waited for (treated as lasting) and
+//! `LARP_SKIP_PIPELINES` never skips it.
 
 use std::sync::OnceLock;
 
 /// The program name a shader container carries (`group:Name_hash`, ending
-/// in `_Wrapped` in the container), as DILIH reads it.
+/// in `_Wrapped` in the container).
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
@@ -26,7 +24,9 @@ pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
         .iter()
         .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
         .map_or(0, |i| i + 1);
-    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
+    (at - start >= 4)
+        .then(|| std::str::from_utf8(&container[start..at]).ok())
+        .flatten()
 }
 
 /// A program name without its group (`group:`) and its hash suffix (`_445ed429`).
@@ -39,7 +39,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// Whether the program named `name` builds the depth pyramid, resets the
-/// culling's counts or culls (DILIH's `Role::chain`).
+/// culling's counts or culls.
 pub(crate) fn in_chain(name: &str) -> bool {
     let n = bare(name);
     let has = |s: &str| n.contains(s);
@@ -57,17 +57,52 @@ pub(crate) fn in_chain(name: &str) -> bool {
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
-/// (compute and pixel programs only, as DILIH).
+/// (compute and pixel programs only).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-/// `LARP_CULL_FIRST` (on by default).
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is made
+/// ([`shadow_wait`]).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `LARP_SHADOW_WAIT` (on by default; `0`/`off` disables): a draw of the title's shadows whose
+/// pipeline is still being made waits for it instead of being skipped (`LARP_COMPILE_ASYNC`).
+/// Cached far cascades keep a skipped caster missing until redrawn, causing shadow flicker.
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SHADOW_WAIT").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        });
+        tracing::info!(
+            on,
+            "pipelines: shadow draws wait for their pipeline, never skipped while it is made (LARP_SHADOW_WAIT)"
+        );
+        on
+    })
+}
+
+/// `LARP_CULL_FIRST` (on by default; `0`/`off` disables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::enabled_by_default("LARP_CULL_FIRST");
-        tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)");
+        let on = !std::env::var("LARP_CULL_FIRST").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        });
+        tracing::info!(
+            on,
+            "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)"
+        );
         on
     })
 }
@@ -103,7 +138,12 @@ mod tests {
         ] {
             assert!(in_chain(n), "{n}");
         }
-        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+        for n in [
+            "CS_LodBlend",
+            "CS_RaytracingResolve",
+            "PS_Visibility2",
+            "CS_Tonemap_0123abcd",
+        ] {
             assert!(!in_chain(n), "{n}");
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));

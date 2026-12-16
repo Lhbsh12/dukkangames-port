@@ -25,6 +25,14 @@
 //! The context is not thread-safe (`frame-interpolation-api.md`, "Thread
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.
+//!
+//! DittoSR's frame generation is the same three calls on its runtime
+//! ([`ffx::Library::Ditto`]), which makes a context of its own (no
+//! swap chain) and answers its preparation and generation with its warp.
+//! It takes FSR 3.1's preparation (`ffxDispatchDescFrameGenerationPrepare`),
+//! not FSR 4's second one: the first's fields are the start of the second's,
+//! so the same description is passed with the first's type, and the camera's
+//! axes after them are not read.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -169,29 +177,35 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// High dynamic range picture formats: linear scRGB (`R16G16B16A16_FLOAT`)
+/// and HDR10 PQ (`R10G10B10A2_UNORM` when HDR output is active).
 fn hdr(picture: DXGI_FORMAT) -> bool {
+    hdr_with(picture, crate::hdr::hdr_active())
+}
+
+fn hdr_with(picture: DXGI_FORMAT, hdr_active: bool) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
-        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
+        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
 }
 
 fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
-    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+    transfer_and_luminance_with(picture, crate::hdr::hdr_active())
+}
+
+fn transfer_and_luminance_with(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
         (TRANSFER_PQ, [0.0, 10000.0])
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+        // as they are in the runtime's linear colour.
         (TRANSFER_SCRGB, [0.0, 80.0])
     } else {
         (TRANSFER_SRGB, [0.0, 0.0])
     }
 }
 
-/// Why a context for pictures of `size` in the runtime's surface format
-/// `format`, from inputs of `render` at most, is not asked of the runtime,
-/// if it is not: a size of nothing, inputs larger than the pictures or a
-/// format the runtime has no name for (0). What it would make of such a
-/// description it does not always return as an error.
+/// Rejects zero sizes, inputs larger than pictures, or unknown surface formats
+/// before calling into the FidelityFX runtime (which may not always return an error).
 fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String> {
     let [w, h] = size;
     let [rw, rh] = render;
@@ -207,11 +221,9 @@ fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String
     None
 }
 
-/// Why a frame is not given to a context made for pictures of `size` and
-/// inputs of `max_render` at most, if it is not: its pictures and inputs
-/// are not of the sizes the context was made for, or its depth or motion
-/// vector texture is smaller than the part of it the frame uses (the
-/// runtime would read outside it).
+/// Rejects frames whose dimensions do not match the context or whose depth/MV
+/// textures are smaller than the active render size.
+#[allow(clippy::too_many_arguments)]
 fn unfit_frame(
     size: [u32; 2],
     max_render: [u32; 2],
@@ -234,7 +246,11 @@ fn unfit_frame(
         ));
     }
     if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
-        return Some(format!("inputs of {} given to a context made for {} at most", text(render), text(max_render)));
+        return Some(format!(
+            "inputs of {} given to a context made for {} at most",
+            text(render),
+            text(max_render)
+        ));
     }
     if !fits(render, depth) || !fits(render, vectors) {
         return Some(format!(
@@ -256,6 +272,8 @@ fn dims(texture: &ID3D12Resource) -> [u32; 2] {
 
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
+    /// The runtime that made it.
+    library: ffx::Library,
     handle: ffx::Context,
     /// The pictures' size and the largest inputs it was made for.
     size: [u32; 2],
@@ -275,7 +293,7 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let Some(api) = ffx::api() else { return };
+        let Some(api) = ffx::api(self.library) else { return };
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
@@ -283,7 +301,7 @@ impl Drop for Context {
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
-            tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
+            tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
     }
 }
@@ -317,52 +335,92 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// The colour without the interface (`crate::hudless`), read by the
+    /// configuration; none: the input stays empty.
+    pub hudless: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
+    /// The runtime that made it.
+    pub(crate) fn library(&self) -> ffx::Library {
+        self.library
+    }
+
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+    pub(crate) fn make(
+        library: ffx::Library,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+    ) -> Result<Context, String> {
+        let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
-        if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
+        let surface = ffx::surface_format(format);
+        if let Some(why) = unfit_context(size, render, surface) {
             return Err(format!("the context is not asked for: {why}"));
         }
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        let offered = if library == ffx::Library::Amd {
+            ffx::versions(library, ffx::CREATE_FRAMEGENERATION)
+        } else {
+            Vec::new()
         };
         let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        let mut result = ffx::ERROR;
+        // FSR 3.1 fallback where the runtime's default pick (e.g. FSR 4) is refused.
+        for pick in ffx::attempts(&offered, None) {
+            let mut over = ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: pick.unwrap_or(0),
+            };
+            backend.header.next = if pick.is_some() { &mut over.header } else { std::ptr::null_mut() };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: surface,
+            };
+            handle = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            if result == OK && !handle.is_null() {
+                break;
+            }
+            tracing::warn!(result, version = ?pick, generator = library.name(), "frame generation: the runtime refused this version");
+        }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
-        let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+        // (DittoSR's own context answers no version query.)
+        let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
+            ffx::Library::Amd => "?".to_owned(),
+            ffx::Library::Ditto => "DittoSR".to_owned(),
+        });
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
-        let unfit = unfit_frame(
+        if let Some(why) = unfit_frame(
             self.size,
             self.max_render,
             f.size,
@@ -371,8 +429,7 @@ impl Context {
             dims(f.vectors),
             dims(f.picture),
             dims(f.output),
-        );
-        if let Some(why) = unfit {
+        ) {
             return Err(format!("the frame is not given to the context: {why}"));
         }
         let frame = self.next.fetch_add(1, Relaxed);
@@ -387,7 +444,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: Resource::NONE,
+            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,
@@ -400,7 +457,12 @@ impl Context {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
         let prepare = Prepare {
-            header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
+            header: Header::new(match self.library {
+                ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
+                // The first preparation's fields: the start of this one
+                // (module comment).
+                ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
+            }),
             frame,
             flags: NO_SWAP_CHAIN,
             list: list.as_raw(),
@@ -452,12 +514,29 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::{unfit_context, unfit_frame};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+
+    use super::{
+        TRANSFER_PQ, TRANSFER_SCRGB, TRANSFER_SRGB, hdr_with, transfer_and_luminance_with, unfit_context, unfit_frame,
+    };
 
     #[test]
-    fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {
-        // The run that crashed: 2560x1440 pictures (R8G8B8A8_UNORM, 10 to
-        // the runtime) from FSR Quality's 1712x960.
+    fn hdr_and_transfer_cover_hdr10_pq_scrgb_and_sdr() {
+        assert!(hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(hdr_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
+        assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+
+        assert_eq!(transfer_and_luminance_with(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
+        assert_eq!(transfer_and_luminance_with(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_and_luminance_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(transfer_and_luminance_with(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn unfit_context_rejects_zero_oversized_or_unknown_format() {
         assert_eq!(unfit_context([2560, 1440], [1712, 960], 10), None);
         assert_eq!(unfit_context([2560, 1440], [2560, 1440], 10), None);
         assert!(unfit_context([0, 1440], [1712, 960], 10).is_some());
@@ -467,22 +546,17 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_given_only_as_the_context_was_made() {
-        let (size, render) = ([2560, 1440], [1712, 960]);
-        // Inputs in textures of the render size or larger (the part the
-        // frame uses at their top left), motion vectors at either size.
-        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
-        // Pictures of another size than the context's, or ours not of it.
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
-        // Inputs past the most the context was made for, or of nothing.
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
-        // A depth or motion vector texture smaller than the part used.
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+    fn unfit_frame_checks_context_sizes_and_input_coverage() {
+        let size = [2560, 1440];
+        let max_render = [1712, 960];
+        assert_eq!(unfit_frame(size, max_render, size, max_render, max_render, max_render, size, size), None);
+        assert_eq!(unfit_frame(size, max_render, size, [1280, 720], max_render, size, size, size), None);
+        assert!(unfit_frame(size, max_render, [1920, 1080], max_render, max_render, max_render, size, size).is_some());
+        assert!(unfit_frame(size, max_render, size, max_render, max_render, max_render, [1920, 1080], size).is_some());
+        assert!(unfit_frame(size, max_render, size, max_render, max_render, max_render, size, [1920, 1080]).is_some());
+        assert!(unfit_frame(size, max_render, size, [0, 960], max_render, max_render, size, size).is_some());
+        assert!(unfit_frame(size, max_render, size, [1920, 1080], [1920, 1080], [1920, 1080], size, size).is_some());
+        assert!(unfit_frame(size, max_render, size, max_render, [1280, 720], max_render, size, size).is_some());
+        assert!(unfit_frame(size, max_render, size, max_render, max_render, [1280, 720], size, size).is_some());
     }
 }

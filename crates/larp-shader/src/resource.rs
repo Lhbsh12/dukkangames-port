@@ -144,6 +144,7 @@ pub struct Resources {
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
+    pub(crate) root_indexed_sites: Vec<Site>,
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
@@ -365,8 +366,9 @@ pub fn track(
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
-    // Unproven, an offset read stays the first lane's (one uniform entry),
-    // which is what the hardware reads outside a waterfall loop.
+    // Outside a proven waterfall, an offset stays wave-uniform unless the RT
+    // site checker proved these descriptor picks can be read per lane.
+    let rt_site = (!offset_at.is_empty()).then(|| crate::emit::sites::first_synthetic(p)).flatten();
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
@@ -374,16 +376,27 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        } else if rt_site.is_some_and(|site| reads.iter().all(|&v| {
+            t.defs[v.0 as usize].is_some_and(|at| {
+                let read = t.inst(at);
+                read.name() == "v_readfirstlane_b32"
+                    && crate::emit::sites::own_lane_read(site, read.machine.offset)
+            })
+        })) {
+            out.waterfall.reads.extend(reads);
+            out.waterfall.loads.extend(loads);
         }
     }
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
-        .descriptors
-        .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
-        .collect();
+    for d in &out.descriptors {
+        if let Some(view) = t.root_indexed_view(d, &out.scalar) {
+            out.root_indexed_views.push(view);
+            out.root_indexed_sites.push(d.site);
+        }
+    }
+    out.root_indexed_sites.sort_unstable();
     Ok(out)
 }
 
@@ -2122,8 +2135,14 @@ impl<'a> Tracer<'a> {
         let block = &self.p.blocks[b];
         if !matches!(
             block.insts[access].name(),
-            "image_sample_lz" | "image_sample_lz_o" | "image_sample_l" | "image_sample_l_o"
-                | "image_sample_c_lz" | "image_sample_c_lz_o" | "image_sample_c_l" | "image_sample_c_l_o"
+            "image_sample_lz"
+                | "image_sample_lz_o"
+                | "image_sample_l"
+                | "image_sample_l_o"
+                | "image_sample_c_lz"
+                | "image_sample_c_lz_o"
+                | "image_sample_c_l"
+                | "image_sample_c_l_o"
         ) {
             return false;
         }
@@ -2148,9 +2167,13 @@ impl<'a> Tracer<'a> {
             }
             if inst.name().starts_with("s_load_")
                 && scalar.iter().any(|(s, a)| {
-                    *s == site && a.dynamic.is_none()
+                    *s == site
+                        && a.dynamic.is_none()
                         && self.layout.get(a.param).is_some_and(|p| {
-                            matches!(p.root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)
+                            matches!(
+                                p.root,
+                                RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap
+                            )
                         })
                 })
                 && !inst.reads.iter().any(|r| scratch.contains(&r.1))
@@ -2159,9 +2182,17 @@ impl<'a> Tracer<'a> {
             }
             let read = inst.name() == "v_readfirstlane_b32"
                 && inst.writes.iter().all(|w| proof.reads.contains(&w.1));
-            if !read && !compare
-                && !matches!(inst.name(), "s_and_b64" | "s_and_saveexec_b64" | "s_xor_b64"
-                    | "s_and_b32" | "s_and_saveexec_b32" | "s_xor_b32")
+            if !read
+                && !compare
+                && !matches!(
+                    inst.name(),
+                    "s_and_b64"
+                        | "s_and_saveexec_b64"
+                        | "s_xor_b64"
+                        | "s_and_b32"
+                        | "s_and_saveexec_b32"
+                        | "s_xor_b32"
+                )
             {
                 return false;
             }
@@ -2180,7 +2211,11 @@ impl<'a> Tracer<'a> {
         }
         !self.p.blocks.iter().enumerate().any(|(q, block)| {
             block.phis.iter().any(|phi| phi.args.iter().any(|v| scratch.contains(v)))
-                || q != b && block.insts.iter().any(|inst| inst.reads.iter().any(|r| scratch.contains(&r.1)))
+                || q != b
+                    && block
+                        .insts
+                        .iter()
+                        .any(|inst| inst.reads.iter().any(|r| scratch.contains(&r.1)))
         })
     }
 
@@ -2363,55 +2398,6 @@ impl<'a> Tracer<'a> {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn resolved_sampler_waterfall_collapses_only_when_its_words_are_local() {
-    fn track_sampler(escape: bool) -> Resources {
-        let mut words = vec![
-            0xBE99_0380u32, // s_mov_b32 s25, 0
-            0xBEB9_0380, // s_mov_b32 s57, 0
-            0xF408_020C, 0xFA00_0410, // s_load_dwordx4 s[8:11], s[24:25], 0x410
-            0x7EA0_0208, 0x7EA2_0209, 0x7EA4_020A, 0x7EA6_020B, // v80:v83 = s8:s11
-            0xBEA8_047E, // s_mov_b64 s[40:41], exec
-            // Waterfall header: read both dword pairs of the sampler.
-            0x7E40_0550, 0x7E42_0551, 0x7E44_0552, 0x7E46_0553,
-            0x7DC4_A020, // v_cmp_eq_u64 vcc, s[32:33], v[80:81]
-            0xD4E2_0006, 0x0002_A422, // v_cmp_eq_u64 s[6:7], s[34:35], v[82:83]
-            0x8786_066A, // s_and_b64 s[6:7], vcc, s[6:7]
-            0xBE86_2406, // s_and_saveexec_b64 s[6:7], s[6:7]
-            0xF40C_021C, 0xFA00_0160, // s_load_dwordx8 s[8:15], s[56:57], 0x160
-            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-            0xF09C_0100, 0x0102_7B7A, // image_sample_lz v123, v122, s[8:15], s[32:35]
-            0x89FE_067E, // s_xor_b64 exec, exec, s[6:7]
-            0xBF89_FFF0, // s_cbranch_execnz to the header
-            0xBEFE_0428, // s_mov_b64 exec, s[40:41]
-        ];
-        if escape {
-            words.push(0xBE80_0320); // s_mov_b32 s0, s32 (sampler dword used as data)
-        }
-        words.push(0xBF81_0000); // s_endpgm
-        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        let program = crate::ir::build(&bytes, true, 124).unwrap();
-        let structured = crate::structure::structure(&program).unwrap();
-        let layout = [(RootType::SamplerHeap, 24), (RootType::ResourceHeap, 56)].map(|(root, user_data)| RootParam {
-            root,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data,
-            slot: 0,
-        });
-        track(&program, &layout, HwStage::Cs, Some(&structured)).unwrap()
-    }
-
-    let resolved = track_sampler(false);
-    assert_eq!(resolved.waterfall.reads.len(), 4);
-    assert_eq!(resolved.waterfall.compares.len(), 2);
-    let live_words = track_sampler(true);
-    assert!(live_words.waterfall.reads.is_empty());
-    assert!(live_words.waterfall.compares.is_empty());
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Moved {
     Const(u32),
@@ -2540,4 +2526,65 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         248 => Some(0x3E22_F983),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn resolved_sampler_waterfall_collapses_only_when_its_words_are_local() {
+    fn track_sampler(escape: bool) -> Resources {
+        let mut words = vec![
+            0xBE99_0380u32, // s_mov_b32 s25, 0
+            0xBEB9_0380,    // s_mov_b32 s57, 0
+            0xF408_020C,
+            0xFA00_0410, // s_load_dwordx4 s[8:11], s[24:25], 0x410
+            0x7EA0_0208,
+            0x7EA2_0209,
+            0x7EA4_020A,
+            0x7EA6_020B, // v80:v83 = s8:s11
+            0xBEA8_047E, // s_mov_b64 s[40:41], exec
+            // Waterfall header: read both dword pairs of the sampler.
+            0x7E40_0550,
+            0x7E42_0551,
+            0x7E44_0552,
+            0x7E46_0553,
+            0x7DC4_A020, // v_cmp_eq_u64 vcc, s[32:33], v[80:81]
+            0xD4E2_0006,
+            0x0002_A422, // v_cmp_eq_u64 s[6:7], s[34:35], v[82:83]
+            0x8786_066A, // s_and_b64 s[6:7], vcc, s[6:7]
+            0xBE86_2406, // s_and_saveexec_b64 s[6:7], s[6:7]
+            0xF40C_021C,
+            0xFA00_0160, // s_load_dwordx8 s[8:15], s[56:57], 0x160
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0100,
+            0x0102_7B7A, // image_sample_lz v123, v122, s[8:15], s[32:35]
+            0x89FE_067E, // s_xor_b64 exec, exec, s[6:7]
+            0xBF89_FFF0, // s_cbranch_execnz to the header
+            0xBEFE_0428, // s_mov_b64 exec, s[40:41]
+        ];
+        if escape {
+            words.push(0xBE80_0320); // s_mov_b32 s0, s32 (sampler dword used as data)
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, true, 124).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        let layout = [(RootType::SamplerHeap, 24), (RootType::ResourceHeap, 56)].map(
+            |(root, user_data)| RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data,
+                slot: 0,
+            },
+        );
+        track(&program, &layout, HwStage::Cs, Some(&structured)).unwrap()
+    }
+
+    let resolved = track_sampler(false);
+    assert_eq!(resolved.waterfall.reads.len(), 4);
+    assert_eq!(resolved.waterfall.compares.len(), 2);
+    let live_words = track_sampler(true);
+    assert!(live_words.waterfall.reads.is_empty());
+    assert!(live_words.waterfall.compares.is_empty());
 }

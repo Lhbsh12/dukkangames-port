@@ -1,13 +1,13 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons but
-//! those named in `LARP_OWNED` (durables the user bought on their console
-//! account, whose licences are then valid); what
+//! local and active (a full, owned game); the user owns no add-ons; what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void};
+use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -143,44 +143,45 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The store ids of add-ons the user owns on their console account
-/// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
-/// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
-/// Only durables named here get a valid licence; nothing is granted by
-/// pattern or to every id asked.
-fn owned_ids() -> &'static [String] {
-    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    OWNED.get_or_init(|| {
-        let ids: Vec<String> = std::env::var("LARP_OWNED")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
-        ids
-    })
+fn owned_ids_from(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|id| id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .collect()
 }
 
-/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
-/// id asked is said once, with the answer, so the ids a title asks for can
-/// be read from the log.
+fn owned_ids() -> Vec<String> {
+    owned_ids_from(std::env::var("LARP_OWNED").ok().as_deref())
+}
+
+fn durable_owned(store_id: &str, owned: &[String]) -> bool {
+    owned.iter().any(|id| id.eq_ignore_ascii_case(store_id))
+}
+
+fn first_ask(store_id: &str) -> bool {
+    static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    ASKED
+        .lock()
+        .is_ok_and(|mut asked| asked.insert(store_id.to_owned()))
+}
+
+fn license_for_durable(store_id: &str, owned: &[String], block: *mut AsyncBlock) -> HRESULT {
+    let valid = durable_owned(store_id, owned);
+    if first_ask(store_id) {
+        tracing::info!(store_id, owned = valid, "store: durable licence asked");
+    }
+    license_for(valid, block)
+}
+
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let id = text(store_id).unwrap_or_default();
-    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
-        said.push(id.to_string());
-        tracing::info!(store_id = %id, owned, "store: durable licence asked");
-    }
-    drop(said);
-    license_for(owned, block)
+    let store_id = text(store_id).unwrap_or_default();
+    license_for_durable(&store_id, &owned_ids(), block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -438,3 +439,89 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::xasync::{XAsyncGetStatus, XTaskQueueCloseHandle, XTaskQueueCreate};
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn licence_valid(store_id: &str, owned: &[String]) -> bool {
+        let mut queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut queue), S_OK);
+        let mut block = Box::new(AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(license_for_durable(store_id, owned, &mut *block), S_OK);
+        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+        let mut licence: Handle = std::ptr::null();
+        assert_eq!(
+            license_result(std::ptr::null(), &mut *block, &mut licence),
+            S_OK
+        );
+        XTaskQueueCloseHandle(queue);
+        is_license_valid(std::ptr::null(), licence)
+    }
+
+    #[test]
+    fn owned_ids_default_to_none() {
+        assert!(owned_ids_from(None).is_empty());
+        assert!(owned_ids_from(Some("")).is_empty());
+        assert!(owned_ids_from(Some(" , ,, ")).is_empty());
+        assert!(!licence_valid("9ZZTESTADDON", &owned_ids_from(None)));
+    }
+
+    #[test]
+    fn owned_ids_are_trimmed_upper_case_and_alphanumeric() {
+        assert_eq!(
+            owned_ids_from(Some(" 9zztestaddon ,9YYTESTPACK1,\t9xx0000\n")),
+            ids(&["9ZZTESTADDON", "9YYTESTPACK1", "9XX0000"])
+        );
+        assert!(owned_ids_from(Some("*")).is_empty());
+        assert_eq!(
+            owned_ids_from(Some("9ZZ*,9ZZTESTADDON")),
+            ids(&["9ZZTESTADDON"])
+        );
+    }
+
+    #[test]
+    fn licence_is_valid_only_for_an_exactly_listed_store_id() {
+        let owned = owned_ids_from(Some("9zztestaddon, 9YYTESTPACK1"));
+        assert!(licence_valid("9ZZTESTADDON", &owned));
+        assert!(licence_valid("9zztestaddon", &owned));
+        assert!(licence_valid("9YYTESTPACK1", &owned));
+        for refused in [
+            "9XXOTHERADD1",
+            "9ZZTESTADDO",
+            "9ZZTESTADDONX",
+            "9ZZ",
+            "*",
+            ",",
+            "",
+            " 9ZZTESTADDON",
+        ] {
+            assert!(!licence_valid(refused, &owned), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_entry_grants_nothing() {
+        let owned = owned_ids_from(Some("*,9ZZ*"));
+        for refused in ["*", "9ZZ*", "9ZZTESTADDON", ""] {
+            assert!(!licence_valid(refused, &owned), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn each_store_id_is_reported_once() {
+        assert!(first_ask("9WWONCEONLY1"));
+        assert!(!first_ask("9WWONCEONLY1"));
+        assert!(first_ask("9WWONCEONLY2"));
+    }
+}

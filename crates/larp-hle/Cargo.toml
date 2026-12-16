@@ -10,24 +10,26 @@ publish.workspace = true
 [dependencies]
 larp-core.workspace = true
 larp-gpu.workspace = true
+larp-ingame-ui.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true
 larp-formats.workspace = true
-larp-game.workspace = true
 larp-deflate.workspace = true
-larp-opus.workspace = true
+larp-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
-# DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).
+# File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-sys = { workspace = true, features = [
@@ -35,6 +37,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Security",
@@ -42,6 +45,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
@@ -57,9 +61,10 @@ windows-sys = { workspace = true, features = [
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics", "windows-sys/Win32_System_Performance"]
+diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Flush LLVM PGO profile counters before TerminateProcess during `-Cprofile-generate` runs.
 
 [lints]
 workspace = true

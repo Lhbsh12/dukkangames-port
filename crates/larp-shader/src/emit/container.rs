@@ -10,7 +10,7 @@ pub(crate) struct SigElement {
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).
     pub kind: u8,
-    /// DXIL component type (4 i32, 5 u32, 9 f32, 1 i1).
+    /// DXIL component type (2 i16, 3 u16, 4 i32, 5 u32, 8 f16, 9 f32, 1 i1).
     pub comp: u8,
     /// DXIL interpolation mode (0 for none).
     pub interp: u8,
@@ -50,11 +50,18 @@ impl SigElement {
         }
     }
 
+    pub fn is_16bit(&self) -> bool {
+        matches!(self.comp, 2 | 3 | 8)
+    }
+
     fn sig_comp(&self) -> u32 {
         match self.comp {
             1 | 5 => 1, // bool and u32
             4 => 2,
             9 => 3,
+            3 => 4, // u16
+            2 => 5, // i16
+            8 => 6, // f16
             _ => 0,
         }
     }
@@ -116,11 +123,13 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
+#[allow(dead_code)]
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
 /// and primitive element, times the maxima rounded up to multiples of 32.
+#[allow(dead_code)]
 pub(crate) fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
@@ -161,13 +170,13 @@ pub(crate) struct Psv<'a> {
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
     pub wave_size: Option<u32>,
-    /// Optional exact input-to-output scalar dependency bitmasks (`deps[in_scalar]`
-    /// has bit `out_scalar` set iff `out_scalar` depends on `in_scalar`). When
-    /// `None`, falls back to the conservative all-ones dependency matrix.
-    pub deps: Option<&'a [u128]>,
+    /// Optional exact `dx.viewIdState` dependency bitmasks (`ni * no.div_ceil(32)` words).
+    pub view_id_table: Option<&'a [u32]>,
+    /// SM 6.10 uses PSV runtime info v4, including the entry name and group-shared size.
+    pub group_shared_bytes: Option<u32>,
 }
 
-/// `PSV0` with runtime info version 2 (validator 1.6).
+/// `PSV0` with runtime info version 2 or 4, according to the emitted shader model.
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -183,8 +192,17 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     };
-    u32s(&mut out, &[48]);
-    let mut info = [0u8; 48];
+    let mut strings = vec![0u8];
+    let mut info = [0u8; 60];
+    let info_size = if let Some(bytes) = p.group_shared_bytes {
+        info[48..52].copy_from_slice(&1u32.to_le_bytes()); // Offset of the entry name.
+        info[52..56].copy_from_slice(&bytes.to_le_bytes());
+        strings.extend(b"main\0");
+        60
+    } else {
+        48
+    };
+    u32s(&mut out, &[info_size]);
     info[0] = u8::from(p.flag);
     if p.stage == 0 {
         // PSInfo.SampleFrequency: an input interpolated per sample, or the
@@ -223,7 +241,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[12] = u8::from(p.flag);
         info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
-    out.extend(info);
+    out.extend(&info[..info_size as usize]);
     u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
@@ -235,7 +253,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     // Names of arbitrary semantics (system values use ""), then indices.
-    let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
@@ -277,8 +294,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     // Input-to-output dependencies, as the view-id state declares them:
-    // exact dependency bitmatrix when supplied, else every output scalar on
-    // every input scalar.
+    // every output scalar on every input scalar.
     if in_vectors > 0 && out_vectors > 0 {
         let scalars = |els: &[SigElement]| {
             els.iter()
@@ -288,24 +304,25 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         };
         let (ni, no) = (scalars(p.inputs), scalars(p.outputs));
         let per = (out_vectors * 4).div_ceil(32);
+        let dxil_per = no.div_ceil(32);
         for i in 0..in_vectors * 4 {
             for k in 0..per {
-                let mask = match p.deps {
-                    Some(deps) if (i as usize) < deps.len() => {
-                        ((deps[i as usize] >> (32 * k)) & u128::from(u32::MAX)) as u32
+                let mask = if let Some(tbl) = p.view_id_table {
+                    if i < ni && k < dxil_per {
+                        tbl[(i * dxil_per + k) as usize]
+                    } else {
+                        0
                     }
-                    Some(_) => 0,
-                    None => {
-                        let bits = if i < ni {
-                            no.saturating_sub(32 * k).min(32)
-                        } else {
-                            0
-                        };
-                        if bits == 32 {
-                            u32::MAX
-                        } else {
-                            (1u32 << bits) - 1
-                        }
+                } else {
+                    let bits = if i < ni {
+                        no.saturating_sub(32 * k).min(32)
+                    } else {
+                        0
+                    };
+                    if bits == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << bits) - 1
                     }
                 };
                 u32s(&mut out, &[mask]);

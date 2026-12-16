@@ -46,7 +46,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use crate::host::{Host, HostList, SubmissionTail};
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
 pub mod buffers;
@@ -107,7 +109,7 @@ fn add(i: usize, n: u64) {
 /// The mode of the title's lock this Map of texture `resource` serves, if
 /// `out` is that lock. `tex_lock` 0x145121690 maps a texture with Map
 /// (sub 0, the subresource's range, out = the lock itself: `r9 = rsi =
-/// lock` at 0x145121863), so `out` is a `rage_tex_lock` whose +0x30 is the
+/// lock` at 0x145121863), so `out` is a `title_tex_lock` whose +0x30 is the
 /// title's texture, whose +0x20 is this resource, and whose +0x3C is the
 /// mode the caller set (1 read, 2 write, 3 read-write, 4 discard, 5
 /// no-overwrite) [V]. Anything else has no mode here (`None`).
@@ -208,7 +210,7 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// Records into the tail of submission `number` of `runs` to copy each texture
+/// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
@@ -217,29 +219,20 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
-pub(crate) fn behind<'a>(
+pub(crate) fn behind(
     host: &Host,
-    runs: &[&'a HostList],
+    runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-    tail: &mut Option<SubmissionTail<'a>>,
-) {
-    let Some(&last) = runs.last() else { return };
+) -> Option<ID3D12CommandList> {
+    let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
-        return;
+        return None;
     }
-    if tail.is_none() {
-        *tail = last.open_behind();
-    }
-    let Some(tail) = tail else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return;
-    };
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
@@ -261,19 +254,37 @@ pub(crate) fn behind<'a>(
         to.extend(there);
         from.extend(back);
     }
-    tail.mark("layer: copies back behind the lists");
-    let list = tail.list();
-    // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
-    buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
-    tail.finish_mark();
+    let list = last.record_behind(|list| {
+        // Fuse pre-copy texture + buffer barriers into one Barrier call (and
+        // post-copy barriers into one) on `ID3D12GraphicsCommandList7`.
+        if let Ok(list7) = windows::core::Interface::cast::<
+            windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7,
+        >(list)
+        {
+            let buf_before = readbacks::before_barriers(&buffer_copies);
+            let buf_after = readbacks::after_barriers(&buffer_copies);
+            crate::barriers::record_buffers_and_textures(&list7, &buf_before, &to);
+            buffers::record(list, &kept);
+            readbacks::record_copies_only(list, &buffer_copies);
+            crate::barriers::record_buffers_and_textures(&list7, &buf_after, &from);
+        } else {
+            crate::barriers::record_textures(list, &to);
+            buffers::record(list, &kept);
+            crate::barriers::record_textures(list, &from);
+            readbacks::record(list, &buffer_copies);
+        }
+    });
+    let Some(list) = list else {
+        buffers::not_recorded(&kept);
+        readbacks::not_recorded(&buffer_copies);
+        return None;
+    };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
+    Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has

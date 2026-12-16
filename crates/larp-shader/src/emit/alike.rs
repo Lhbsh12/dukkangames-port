@@ -28,9 +28,9 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Also used to remove redundant first-lane reads when a compute wave runs natively.
+//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
 
-use std::collections::{HashMap, HashSet};
+use crate::det::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
@@ -98,7 +98,7 @@ impl Alike {
         let wave_any = |d: usize| st.wave_any.get(d).copied().flatten().is_some();
         let mut out = Vec::new();
         let mut made = vec![false; p.blocks.len()];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (d, region) in &self.regions {
             if self.together[*d]
                 || !needs
@@ -155,7 +155,7 @@ impl Alike {
                 made[b] = true;
             }
         };
-        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
+        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::default();
         let mut work = vec![v];
         while let Some(v) = work.pop() {
             // (a value once: SSA values have one writer, and a loop's joins lead back to
@@ -339,8 +339,8 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut def: HashMap<Value, usize> = HashMap::new();
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut def: HashMap<Value, usize> = HashMap::default();
+    let mut same: HashSet<Value> = HashSet::default();
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
         if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
@@ -549,18 +549,17 @@ fn rule(
                     return (src.is_some_and(|x| a.holds(x, b)) || a.all[b], false);
                 }
                 // the lane that holds it gives it to both halves where both stand
-                "v_readlane_b32" => return (a.all[b], false),
+                "v_readlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => return (a.all[b], false),
                 _ => {}
             }
             if alike_nowhere(inst) {
                 return (false, false);
             }
-            let accumulator = match name {
-                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-                    matches!(v.dst, Some(Operand::Vector { reg, .. })
-                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
-                }
-                _ => true,
+            let old_dst_ok = if crate::ir::keeps_dst_bits(name) {
+                matches!(v.dst, Some(Operand::Vector { reg, .. })
+                    if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
+            } else {
+                true
             };
             let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
                 matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
@@ -570,12 +569,20 @@ fn rule(
             } else {
                 true
             };
-            let ops = accumulator && lane_bit && operands();
+            let ops = old_dst_ok && lane_bit && operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
         Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
-            (operands() && guard(), false)
+            let partial_dst_ok = if name.ends_with("_d16") || name.ends_with("_d16_hi") {
+                inst.writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::V(_)))
+                    .all(|w| inst.read(w.0).is_some_and(|old| a.holds(old, b)))
+            } else {
+                true
+            };
+            (partial_dst_ok && operands() && guard(), false)
         }
         _ => (false, false),
     }
@@ -593,16 +600,16 @@ fn alike_nowhere(inst: &Inst) -> bool {
                 Operand::Const(251 | 252 | 254) => true,
                 _ => false,
             });
-            !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
-                && (v.dpp.is_some()
-                    || v.sdwa.is_some()
-                    || name.starts_with("v_mbcnt")
-                    || name.starts_with("v_cmpx")
-                    || name.starts_with("v_interp")
-                    || name.starts_with("v_movrel")
-                    || matches!(name, "v_swap_b32" | "v_swaprel_b32")
-                    || name.contains("lane")
-                    || reads_lane_state)
+            v.dpp.is_some()
+                || v.sdwa.is_some()
+                || !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
+                    && (name.starts_with("v_mbcnt")
+                        || name.starts_with("v_cmpx")
+                        || name.starts_with("v_interp")
+                        || name.starts_with("v_movrel")
+                        || matches!(name, "v_swap_b32" | "v_swaprel_b32")
+                        || name.contains("lane")
+                        || reads_lane_state)
         }
         Fields::Buffer { .. } => !name.starts_with("buffer_load_"),
         Fields::Image { .. } => !matches!(
@@ -625,24 +632,429 @@ fn alike_nowhere(inst: &Inst) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
-    let code: Vec<_> = [
-        0xD504_0089u32, 0x0000_160F, // v_sub_f32 v137, s15, s11
-        0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
-        0x7E18_058A, // v_readfirstlane_b32 s12, v138
-        0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
-        0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
-        0x7E1A_058B, // v_readfirstlane_b32 s13, v139
-        0xBF81_0000, // s_endpgm
-    ]
-    .into_iter()
-    .flat_map(u32::to_le_bytes)
-    .collect();
-    let program = crate::ir::build(&code, false, 140).unwrap();
-    let structured = crate::structure::structure(&program).unwrap();
-    let alike = find(&program, &structured, &[]).unwrap();
-    let insts = &program.blocks[0].insts;
-    assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
-    assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
+mod tests {
+    use super::*;
+    use crate::structure;
+
+    // Synthetic GFX10 words (SOP1, SOP2, SOPC, SOPP, VOP1, VOPC). Scalar operand codes: s0-s105,
+    // vcc 106, exec 126, the integers 0-64 from 128; a VGPR as a VALU source from 256.
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
+    }
+    /// A branch from `at` to `to` (byte offsets).
+    const fn sopp_branch(op: u32, at: u32, to: u32) -> u32 {
+        0xBF80_0000 | op << 16 | ((to - at - 4) / 4)
+    }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const VCC: u32 = 106;
+    const EXEC_LO: u32 = 126;
+    /// src0 of a VOP1 word followed by a DPP word.
+    const DPP: u32 = 0xFA;
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+    const fn v(n: u32) -> u32 {
+        256 + n
+    }
+    const S_MOV_B32: u32 = 0x03;
+    const S_BCNT1_I32_B64: u32 = 0x10;
+    const S_AND_SAVEEXEC_B64: u32 = 0x24;
+    const S_AND_B64: u32 = 0x0f;
+    const S_OR_B64: u32 = 0x11;
+    const S_CMP_EQ_U32: u32 = 0x06;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_CBRANCH_SCC1: u32 = 0x05;
+    const S_CBRANCH_EXECZ: u32 = 0x08;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_EQ_U32: u32 = 0xc2;
+    const V_CMP_GT_U32: u32 = 0xc4;
+
+    /// `words` (checked to decode as `listing`) as a wave64 program, structured and analysed.
+    fn analysed(
+        words: &[u32],
+        listing: &[&str],
+        own: impl Fn(&Program) -> Vec<Value>,
+    ) -> (Program, Structured, Alike) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        assert_eq!(text, listing);
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let a = find(&p, &st, &own(&p)).unwrap();
+        (p, st, a)
+    }
+
+    fn block_at(p: &Program, offset: usize) -> usize {
+        p.blocks.iter().position(|b| b.offset == offset).unwrap()
+    }
+
+    /// The value the instruction at `offset` writes to `reg`.
+    fn written(p: &Program, offset: usize, reg: Reg) -> Value {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.machine.offset == offset)
+            .and_then(|i| i.write(reg))
+            .unwrap()
+    }
+
+    /// A first-lane read behind a branch on a lane mask makes the scalar that a later branch
+    /// (around a block where the halves must meet) goes by: the halves cannot vote on that
+    /// scalar branch, so the lane-mask branch around the read is the one to take by the whole
+    /// wave. Where every lane runs the read, the scalar branch is the wave's already.
+    #[test]
+    fn branches_around_widen_the_lane_branch_around_a_scalar_branch_maker() {
+        let behind = [
+            sop1(S_MOV_B32, 4, int(0)),
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
+            vop1(V_READFIRSTLANE_B32, 4, v(0)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        let (p, st, a) = analysed(
+            &behind,
+            &[
+                "s_mov_b32 s4, 0",
+                "v_cmp_gt_u32 vcc, 4, v0",
+                "s_and_saveexec_b64 s[0:1], vcc",
+                "s_cbranch_execz label_0014",
+                "v_readfirstlane_b32 s4, v0",
+                "s_or_b64 exec, exec, s[0:1]",
+                "s_cmp_eq_u32 s4, 0",
+                "s_cbranch_scc1 label_0024",
+                "v_mov_b32 v1, 0",
+                "s_endpgm",
+            ],
+            |_| Vec::new(),
+        );
+        let (lanes, read, scalar, need) = (
+            block_at(&p, 0),
+            block_at(&p, 0x10),
+            block_at(&p, 0x14),
+            block_at(&p, 0x20),
+        );
+        // (the shape the test is about: a lane-mask branch around the read, and a branch on a
+        // scalar the lanes do not hold alike around the block of `needs`)
+        assert!(st.wave_any[lanes].is_some() && !a.together[lanes] && !a.all[read]);
+        assert!(st.wave_any[scalar].is_none() && !a.together[scalar]);
+        assert!(!a.holds(written(&p, 0x10, Reg::S(4)), read));
+        assert_eq!(a.branches_around(&p, &st, &[need]), Some(vec![lanes]));
+
+        let together = [
+            vop1(V_READFIRSTLANE_B32, 4, v(0)),
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
+            vop1(V_MOV_B32, 2, int(1)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        let (p, st, a) = analysed(
+            &together,
+            &[
+                "v_readfirstlane_b32 s4, v0",
+                "v_cmp_gt_u32 vcc, 4, v0",
+                "s_and_saveexec_b64 s[0:1], vcc",
+                "s_cbranch_execz label_0014",
+                "v_mov_b32 v2, 1",
+                "s_or_b64 exec, exec, s[0:1]",
+                "s_cmp_eq_u32 s4, 0",
+                "s_cbranch_scc1 label_0024",
+                "v_mov_b32 v1, 0",
+                "s_endpgm",
+            ],
+            |_| Vec::new(),
+        );
+        assert!(a.together[block_at(&p, 0x14)]);
+        assert_eq!(
+            a.branches_around(&p, &st, &[block_at(&p, 0x20)]),
+            Some(vec![])
+        );
+    }
+
+    /// The other values [`rule`] takes as alike only where every lane stands: a ballot (at the
+    /// writer of the mask it counts) and the SCC of a mask operation; a first-lane read
+    /// followed through a plain VALU operation of it, but not through a DPP one, which (as a
+    /// lane's own first-lane read) is alike nowhere and marks nothing.
+    #[test]
+    fn makers_are_where_rule_needs_the_wave_together() {
+        let words = [
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x28),
+            vopc(V_CMP_EQ_U32, int(0), 1),
+            sop1(S_BCNT1_I32_B64, 4, VCC),
+            sop2(S_AND_B64, 6, VCC, EXEC_LO),
+            vop1(V_READFIRSTLANE_B32, 5, v(0)),
+            vop1(V_MOV_B32, 3, 5),
+            // (DPP: row_shr:1 of v3, every row and bank)
+            vop1(V_MOV_B32, 2, DPP),
+            0xFF01_1103,
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            S_ENDPGM,
+        ];
+        let listing = [
+            "v_cmp_gt_u32 vcc, 4, v0",
+            "s_and_saveexec_b64 s[0:1], vcc",
+            "s_cbranch_execz label_0028",
+            "v_cmp_eq_u32 vcc, 0, v1",
+            "s_bcnt1_i32_b64 s4, vcc",
+            "s_and_b64 s[6:7], vcc, exec",
+            "v_readfirstlane_b32 s5, v0",
+            "v_mov_b32 v3, s5",
+            "v_mov_b32 v2, v3 row_shr:1",
+            "s_or_b64 exec, exec, s[0:1]",
+            "s_endpgm",
+        ];
+        let makers = |p: &Program, st: &Structured, a: &Alike, v: Value| -> Vec<usize> {
+            let mut made = vec![false; p.blocks.len()];
+            a.makers(p, st, v, &mut made, &mut HashSet::default());
+            (0..made.len()).filter(|&b| made[b]).collect()
+        };
+        let (p, st, a) = analysed(&words, &listing, |_| Vec::new());
+        let inside = block_at(&p, 0x0c);
+        assert!(!a.all[inside]);
+        let count = written(&p, 0x10, Reg::S(4));
+        let scc = written(&p, 0x14, Reg::Scc);
+        let first = written(&p, 0x18, Reg::S(5));
+        let copy = written(&p, 0x1c, Reg::V(3));
+        for v in [count, scc, first, copy] {
+            assert!(!a.holds(v, inside));
+            assert_eq!(makers(&p, &st, &a, v), vec![inside]);
+        }
+        let shifted = written(&p, 0x20, Reg::V(2));
+        assert!(!a.holds(shifted, inside));
+        assert_eq!(makers(&p, &st, &a, shifted), Vec::<usize>::new());
+        let (p, st, a) = analysed(&words, &listing, |p| vec![written(p, 0x18, Reg::S(5))]);
+        assert_eq!(
+            makers(&p, &st, &a, written(&p, 0x18, Reg::S(5))),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
+        let code: Vec<_> = [
+            0xD504_0089u32, 0x0000_160F, // v_sub_f32 v137, s15, s11
+            0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
+            0x7E18_058A, // v_readfirstlane_b32 s12, v138
+            0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
+            0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
+            0x7E1A_058B, // v_readfirstlane_b32 s13, v139
+            0xBF81_0000, // s_endpgm
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let program = crate::ir::build(&code, false, 140).unwrap();
+        let structured = structure::structure(&program).unwrap();
+        let alike = find(&program, &structured, &[]).unwrap();
+        let insts = &program.blocks[0].insts;
+        assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
+        assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
+    }
+
+    #[test]
+    fn accumulator_ops_with_divergent_dst_are_not_uniform() {
+        let vop3_vop2 = |vop2_op: u32, vdst: u32| -> [u32; 2] {
+            [0xD400_0000 | ((0x100 + vop2_op) << 16) | vdst, 1 << 9]
+        };
+        let ops: &[(u32, &str)] = &[
+            (0x2B, "v_fmac_f32"),
+            (0x1F, "v_mac_f32"),
+            (0x06, "v_mac_legacy_f32"),
+            (0x36, "v_fmac_f16"),
+            (0x3C, "v_pk_fmac_f16"),
+            (0x02, "v_dot2c_f32_f16"),
+            (0x0D, "v_dot4c_i32_i8"),
+        ];
+        for &(op, name) in ops {
+            let mut words = vec![
+                vop1(V_MOV_B32, 1, v(0)), // v1 = divergent v0
+                vop1(V_MOV_B32, 2, 0),    // v2 = uniform s0
+            ];
+            words.extend_from_slice(&vop3_vop2(op, 1));
+            words.extend_from_slice(&vop3_vop2(op, 2));
+            words.push(S_ENDPGM);
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 8).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let a = find(&p, &st, &[]).unwrap();
+            let insts = &p.blocks[0].insts;
+            assert_eq!(insts[2].name(), name);
+            assert_eq!(insts[3].name(), name);
+            assert!(
+                !a.holds(insts[2].write(Reg::V(1)).unwrap(), 0),
+                "{name} with divergent accumulator must not be uniform"
+            );
+            assert!(
+                a.holds(insts[3].write(Reg::V(2)).unwrap(), 0),
+                "{name} with uniform accumulator and uniform sources should stay uniform"
+            );
+        }
+    }
+
+    #[test]
+    fn cndmask_carry_in_and_div_fmas_require_uniform_lane_masks() {
+        let words = [
+            // Uniform compare mask in s[4:5], divergent compare mask in vcc, raw scalar mask in s[6:7].
+            vop1(V_MOV_B32, 1, 0), // v1 = s0 (uniform)
+            0xD4C2_0004,
+            0x0002_0201, // v_cmp_eq_u32 s[4:5], s1, v1 (uniform mask)
+            vopc(V_CMP_EQ_U32, int(0), 0), // v_cmp_eq_u32 vcc, 0, v0 (divergent mask)
+            sop1(S_MOV_B32, 6, int(1)), // s6 = 1 (scalar bitmask, not in st.masks)
+            sop1(S_MOV_B32, 7, int(0)), // s7 = 0
+            // v_cndmask_b32 with uniform compare mask -> uniform
+            0xD501_0002,
+            (1 << 9) | (4 << 18), // v_cndmask_b32 v2, s0, s1, s[4:5]
+            // v_cndmask_b32 with divergent vcc -> NOT uniform
+            0xD501_0003,
+            (1 << 9) | (VCC << 18), // v_cndmask_b32 v3, s0, s1, vcc
+            // v_cndmask_b32 with raw scalar constant bitmask s[6:7] -> NOT uniform
+            0xD501_0004,
+            (1 << 9) | (6 << 18), // v_cndmask_b32 v4, s0, s1, s[6:7]
+            // v_add_co_ci_u32 with divergent vcc -> NOT uniform
+            0xD528_0805,
+            (1 << 9) | (VCC << 18), // v_add_co_ci_u32 v5, s[8:9], s0, s1, vcc
+            // v_div_fmas_f32 reading implicit divergent vcc -> NOT uniform
+            0xD56F_0006,
+            (1 << 9) | (2 << 18), // v_div_fmas_f32 v6, s0, s1, s2
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let a = find(&p, &st, &[]).unwrap();
+        let insts = &p.blocks[0].insts;
+        assert_eq!(insts[5].name(), "v_cndmask_b32");
+        assert!(a.holds(insts[5].write(Reg::V(2)).unwrap(), 0));
+        assert_eq!(insts[6].name(), "v_cndmask_b32");
+        assert!(!a.holds(insts[6].write(Reg::V(3)).unwrap(), 0));
+        assert_eq!(insts[7].name(), "v_cndmask_b32");
+        assert!(!a.holds(insts[7].write(Reg::V(4)).unwrap(), 0));
+        assert_eq!(insts[8].name(), "v_add_co_ci_u32");
+        assert!(!a.holds(insts[8].write(Reg::V(5)).unwrap(), 0));
+        assert_eq!(insts[9].name(), "v_div_fmas_f32");
+        assert!(!a.holds(insts[9].write(Reg::V(6)).unwrap(), 0));
+    }
+
+    #[test]
+    fn dpp_sdwa_readfirstlane_lane_state_and_implicit_image_sample_are_not_uniform() {
+        const SDWA: u32 = 0xF9;
+        let words = [
+            vop1(V_MOV_B32, 3, 0),  // v3 = s0 (uniform)
+            vop1(V_MOV_B32, 10, 0), // v10 = s0 (uniform)
+            vop1(V_MOV_B32, 11, 1), // v11 = s1 (uniform)
+            // v_readfirstlane_b32 with DPP on uniform v3 -> NOT uniform
+            vop1(V_READFIRSTLANE_B32, 4, DPP),
+            0xFF01_1103,
+            // v_readfirstlane_b32 with SDWA on uniform v3 -> NOT uniform
+            vop1(V_READFIRSTLANE_B32, 5, SDWA),
+            0x0006_0603,
+            // v_swap_b32 v10, v11 (even with both uniform) -> NOT uniform
+            vop1(0x65, 10, v(11)),
+            // v_movrels_b32 v4, v3 -> NOT uniform
+            vop1(0x43, 4, v(3)),
+            // Const(251 | 252 | 254): vccz, execz, lds_direct -> NOT uniform
+            vop1(V_MOV_B32, 5, 251),
+            vop1(V_MOV_B32, 6, 252),
+            vop1(V_MOV_B32, 7, 254),
+            // Implicit-LOD image_sample (quad derivatives) with uniform coords v3 -> NOT uniform
+            0xF080_0100,
+            0x0082_0803, // image_sample v8, v3, s[8:15], s[16:19] dmask:0x1 dim:1D
+            // Explicit-LOD image_sample_lz with uniform coords v3 -> uniform
+            0xF09C_0100,
+            0x0082_0903, // image_sample_lz v9, v3, s[8:15], s[16:19] dmask:0x1 dim:1D
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let a = find(&p, &st, &[]).unwrap();
+        let insts = &p.blocks[0].insts;
+        assert_eq!(insts[3].name(), "v_readfirstlane_b32");
+        assert!(!a.holds(insts[3].write(Reg::S(4)).unwrap(), 0));
+        assert_eq!(insts[4].name(), "v_readfirstlane_b32");
+        assert!(!a.holds(insts[4].write(Reg::S(5)).unwrap(), 0));
+        assert_eq!(insts[5].name(), "v_swap_b32");
+        assert!(!a.holds(insts[5].write(Reg::V(10)).unwrap(), 0));
+        assert!(!a.holds(insts[5].write(Reg::V(11)).unwrap(), 0));
+        assert_eq!(insts[6].name(), "v_movrels_b32");
+        assert!(!a.holds(insts[6].write(Reg::V(4)).unwrap(), 0));
+        assert!(!a.holds(insts[7].write(Reg::V(5)).unwrap(), 0));
+        assert!(!a.holds(insts[8].write(Reg::V(6)).unwrap(), 0));
+        assert!(!a.holds(insts[9].write(Reg::V(7)).unwrap(), 0));
+        assert_eq!(insts[10].name(), "image_sample");
+        assert!(!a.holds(insts[10].write(Reg::V(8)).unwrap(), 0));
+        assert_eq!(insts[11].name(), "image_sample_lz");
+        assert!(a.holds(insts[11].write(Reg::V(9)).unwrap(), 0));
+    }
+
+    #[test]
+    fn partial_16bit_dst_writes_require_uniform_old_dst() {
+        let words = [
+            vop1(V_MOV_B32, 2, 0), // v2 = s0 (uniform)
+            vop1(V_MOV_B32, 3, 0), // v3 = s0 (uniform)
+            vop1(V_MOV_B32, 4, 0), // v4 = s0 (uniform)
+            // v_cvt_f16_f32 into divergent v0 -> NOT uniform (high half kept)
+            vop1(0x00A, 0, 0),
+            // v_cvt_f16_f32 into uniform v2 -> uniform
+            vop1(0x00A, 2, 0),
+            // v_add_f16 into divergent v1 (v1 is entry VGPR) -> NOT uniform
+            0xD532_0001,
+            1 << 9, // v_add_f16 v1, s0, s1
+            // v_add_f16 into uniform v3 -> uniform
+            0xD532_0003,
+            1 << 9, // v_add_f16 v3, s0, s1
+            // v_fma_mixlo_f16 into divergent v5 (entry VGPR) -> NOT uniform
+            0xCC21_0005,
+            (1 << 9) | (2 << 18), // v_fma_mixlo_f16 v5, s0, s1, s2
+            // v_fma_mixlo_f16 into uniform v4 -> uniform
+            0xCC21_0004,
+            (1 << 9) | (2 << 18), // v_fma_mixlo_f16 v4, s0, s1, s2
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let a = find(&p, &st, &[]).unwrap();
+        let insts = &p.blocks[0].insts;
+        assert_eq!(insts[3].name(), "v_cvt_f16_f32");
+        assert!(!a.holds(insts[3].write(Reg::V(0)).unwrap(), 0));
+        assert_eq!(insts[4].name(), "v_cvt_f16_f32");
+        assert!(a.holds(insts[4].write(Reg::V(2)).unwrap(), 0));
+        assert_eq!(insts[5].name(), "v_add_f16");
+        assert!(!a.holds(insts[5].write(Reg::V(1)).unwrap(), 0));
+        assert_eq!(insts[6].name(), "v_add_f16");
+        assert!(a.holds(insts[6].write(Reg::V(3)).unwrap(), 0));
+        assert_eq!(insts[7].name(), "v_fma_mixlo_f16");
+        assert!(!a.holds(insts[7].write(Reg::V(5)).unwrap(), 0));
+        assert_eq!(insts[8].name(), "v_fma_mixlo_f16");
+        assert!(a.holds(insts[8].write(Reg::V(4)).unwrap(), 0));
+    }
 }
+

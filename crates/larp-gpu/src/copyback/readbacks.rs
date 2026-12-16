@@ -41,44 +41,6 @@ use crate::shadow::{Shadow, joined};
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-#[test]
-fn seqlock_rejects_a_sample_taken_before_a_landing_or_upload() {
-    let bytes = [0x11; 16];
-    let start = bytes.as_ptr() as usize;
-    created(start, bytes.len(), true);
-    let rb = at(start).unwrap();
-    assert!(released(start));
-
-    let first = *blake3::hash(&bytes).as_bytes();
-    let second = *blake3::hash(&[0x22; 16]).as_bytes();
-    rb.finish_upload(first);
-    assert_eq!(rb.compare_seqlocked(|| Some(first)), Compared::Equal(first, 2));
-
-    rb.begin_land();
-    assert_eq!(rb.compare_seqlocked(|| panic!("landing in progress")), Compared::NotJudged);
-    rb.finish_land(Some(first));
-    assert_eq!(
-        rb.compare_seqlocked(|| {
-            rb.begin_land();
-            rb.finish_land(Some(second));
-            Some(first)
-        }),
-        Compared::NotJudged
-    );
-    assert_eq!(
-        rb.compare_seqlocked(|| {
-            rb.finish_upload(first);
-            Some(second)
-        }),
-        Compared::NotJudged
-    );
-    assert_eq!(
-        rb.compare_seqlocked(|| Some(second)),
-        Compared::Different { now: second, seq: 8, had_hash: true }
-    );
-}
-
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -158,18 +120,15 @@ impl Readback {
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
-        {
-            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-                b.1 = number;
-                return Some(b.0.clone());
-            }
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
+            b.1 = number;
+            return Some(b.0.clone());
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
         crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
@@ -528,21 +487,76 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
-    if copies.is_empty() {
-        return;
+/// Returns deduplicated pre-copy enhanced buffer barriers for `copies`.
+pub(super) fn before_barriers(copies: &[Copy]) -> Vec<crate::barriers::Buffer> {
+    use windows::core::Interface;
+    let mut seen: Vec<usize> = Vec::with_capacity(copies.len());
+    let mut out: Vec<crate::barriers::Buffer> = Vec::with_capacity(copies.len());
+    for c in copies {
+        let ptr = c.shadow.buffer.as_raw() as usize;
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            out.push(crate::barriers::Buffer::whole(
+                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
+                &c.shadow.buffer,
+            ));
+        }
     }
+    out
+}
+
+/// Returns deduplicated post-copy enhanced buffer barriers for `copies`.
+pub(super) fn after_barriers(copies: &[Copy]) -> Vec<crate::barriers::Buffer> {
+    use windows::core::Interface;
+    let mut seen: Vec<usize> = Vec::with_capacity(copies.len());
+    let mut out: Vec<crate::barriers::Buffer> = Vec::with_capacity(copies.len());
+    for c in copies {
+        let ptr = c.shadow.buffer.as_raw() as usize;
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            out.push(crate::barriers::Buffer::whole(
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_NONE],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_NO_ACCESS],
+                &c.shadow.buffer,
+            ));
+        }
+    }
+    out
+}
+
+/// Records the raw `CopyBufferRegion` commands for `copies` without surrounding barriers.
+pub(super) fn record_copies_only(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
+    }
+}
+
+/// Records `copies` on `list`, behind what the submission's shaders wrote.
+pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    use windows::core::Interface;
+    if copies.is_empty() {
+        return;
+    }
+    if let Ok(list7) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>() {
+        let before = before_barriers(copies);
+        let after = after_barriers(copies);
+        crate::barriers::record_buffers_and_textures(&list7, &before, &[]);
+        record_copies_only(list, copies);
+        crate::barriers::record_buffers_and_textures(&list7, &after, &[]);
+    } else {
+        // SAFETY: an open list; the card buffers are live while the copies hold them.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+        record_copies_only(list, copies);
     }
 }
 
@@ -584,8 +598,11 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        if s.len() < rb.len {
+            s.resize(rb.len, 0);
+        }
+        let buf = &mut s[..rb.len];
+        crate::host::read_title(rb.start as *const u8, buf).then(|| *blake3::hash(buf).as_bytes())
     })
 }
 
@@ -629,18 +646,11 @@ pub(crate) fn land(backs: Vec<Back>) {
                 crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
             });
         }
-        // When the landing overwrote the entire object, hash the mapped
-        // read-back buffer directly instead of re-reading title memory through
-        // `title_hash` + `SCRATCH`.
-        let direct_hash = (c.ranges.as_slice() == [(0, rb.len)]).then(|| {
-            // SAFETY: mapped above with `Begin = 0, End = rb.len`.
-            *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes()
-        });
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
-        rb.finish_land(direct_hash.or_else(|| title_hash(rb)));
+        rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);

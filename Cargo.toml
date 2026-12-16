@@ -18,16 +18,17 @@ larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }
 larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
+larp-deflate = { path = "crates/larp-deflate" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-recomp = { path = "crates/larp-recomp" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-ui = { path = "crates/larp-ui" }
+larp-ui-d3d12 = { path = "crates/larp-ui-d3d12" }
+larp-ingame-ui = { path = "crates/larp-ingame-ui" }
 larp-ultrawide = { path = "crates/larp-ultrawide" }
-larp-deflate = { path = "crates/larp-deflate" }
-larp-opus = { path = "crates/larp-opus" }
 
 # External crates
-# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
-fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -38,6 +39,7 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+unicode-ident = "1.0.27"
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
@@ -46,9 +48,12 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
-# from C++ source with the host compiler, no malloc override).
+# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built from C/C++ source, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+bytemuck = { version = "1.25", features = ["derive"] }
+fontdue = "0.9"
+png = "0.18"
+sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -71,11 +76,20 @@ undocumented_unsafe_blocks = "allow"
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
 
+[profile.dev.package.larp-ui]
+opt-level = 2
+
+[profile.dev.package.larp-ui-d3d12]
+opt-level = 2
+
+[profile.dev.package.larp-ingame-ui]
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
-# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
-lto = "fat"
-codegen-units = 1
+# Across crates: every title call enters `larp-hle` and crosses into
+# `larp-gpu`, and without this nothing is inlined over that line.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
@@ -88,3 +102,15 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Maximum cross-crate optimization (Fat LTO + single codegen unit).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# Zen 5 canonical Fat-LTO release profile (matches build_pgo_znver5.sh / mt6-merged).
+[profile.release-znver5]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

@@ -592,7 +592,7 @@ pub(crate) fn meeting(map: &BTreeMap<usize, Buf>, from: usize, to: usize) -> imp
     before.into_iter().chain(map.range(from..to)).map(|(&m, b)| (m, b))
 }
 
-/// A title resource as its object says (`rage_gpu_buffer`: mem_flags at
+/// A title resource as its object says (`title_gpu_buffer`: mem_flags at
 /// +0x10, memory at +0x18, count at +8 and stride at +0xC give `len`, the
 /// bind flags at +0xE).
 #[derive(Clone, Copy, Debug)]
@@ -620,7 +620,7 @@ impl Resource {
     }
 }
 
-/// A title lock (`rage_tex_lock`: ptr +0, size +0x18, resource +0x30,
+/// A title lock (`title_tex_lock`: ptr +0, size +0x18, resource +0x30,
 /// mode +0x3C) as it is at a call.
 #[derive(Clone, Copy, Debug)]
 pub struct Lock {
@@ -756,16 +756,12 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
-    // Read locks never open an entry in `OPEN` (`locked` returns early for
-    // `mode == 1`), so unlocking one must not decrement or remove an active
-    // write lock at the same pointer (larp #5466).
-    if lock.mode == 1 {
-        return;
-    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if let Some(object) = lock_object(&lock) {
+    if lock.mode != 1
+        && let Some(object) = lock_object(&lock)
+    {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
@@ -791,7 +787,7 @@ pub fn unlocking(lock: Lock) {
     };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && is_taken(&resource) {
+    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)

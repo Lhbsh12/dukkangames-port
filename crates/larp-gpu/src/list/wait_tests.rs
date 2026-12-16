@@ -5,8 +5,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPARISON_FUNC_EQUAL,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_EQUAL,
 };
 
 use super::{
@@ -15,13 +15,15 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{QUEUE_TEST, Releaser, release_held};
+use crate::queue::{Releaser, release_held};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const COPY_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COPY.0 as u32;
+static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct GuestObject(This);
 
@@ -42,10 +44,10 @@ impl Drop for GuestObject {
 
 fn queue(kind: u32) -> GuestObject {
     let desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: if kind == COMPUTE_KIND {
-            D3D12_COMMAND_LIST_TYPE_COMPUTE
-        } else {
-            D3D12_COMMAND_LIST_TYPE_DIRECT
+        Type: match kind {
+            COMPUTE_KIND => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            COPY_KIND => D3D12_COMMAND_LIST_TYPE_COPY,
+            _ => D3D12_COMMAND_LIST_TYPE_DIRECT,
         },
         ..Default::default()
     };
@@ -60,38 +62,6 @@ fn queue(kind: u32) -> GuestObject {
         S_OK
     );
     GuestObject(result)
-}
-
-fn fence() -> GuestObject {
-    let mut result = null();
-    assert_eq!(
-        crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut result),
-        S_OK
-    );
-    GuestObject(result)
-}
-
-#[test]
-fn fence_wait_releases_the_following_signal_without_a_present() {
-    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
-    let consumer = queue(DIRECT);
-    let gate = fence();
-    let completed = fence();
-    let slot = if crate::device::newer() { 16 } else { 14 };
-    type FenceCall = extern "system" fn(This, This, u64) -> crate::object::HRESULT;
-    let signal: FenceCall = unsafe { transmute(consumer.slot(slot)) };
-    let wait: FenceCall = unsafe { transmute(consumer.slot(slot + 1)) };
-
-    assert_eq!(wait(consumer.0, gate.0, 2), S_OK);
-    assert_eq!(signal(consumer.0, completed.0, 7), S_OK);
-    assert_eq!(crate::fence::signal(gate.0, 1), S_OK);
-    assert_eq!(crate::fence::value(completed.0), 0);
-    assert_eq!(crate::fence::signal(gate.0, 2), S_OK);
-    let deadline = Instant::now() + TIMEOUT;
-    while crate::fence::value(completed.0) == 0 && Instant::now() < deadline {
-        sleep(Duration::from_millis(1));
-    }
-    assert_eq!(crate::fence::value(completed.0), 7);
 }
 
 fn list(kind: u32, newer: bool) -> GuestObject {
@@ -256,23 +226,16 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait: producer and consumer submitted, guest counter 0 with producer held"
     );
 
-    let deferred = fence();
-    assert!(crate::host::late_signal(deferred.0 as usize, 7));
-    let refs = crate::object::add_ref(deferred.0);
-    crate::object::release(deferred.0);
-    assert_eq!(refs, 3, "the relay must hold its own fence reference");
-    drop(deferred);
     drop(gate);
     check_runs_once(host, &WORDS, "cross-queue wait after producer completion");
 }
 
 #[test]
-#[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers with two host queues"]
+#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
-    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
-    assert!(!super::thin::on(), "set LARP_DEFER_LISTS=0 for direct host-list recording");
     assert!(late(), "test requires deferred submissions");
     assert_eq!(
         for_kind(COMPUTE_KIND),
@@ -324,6 +287,345 @@ fn wait32_mask_on_guest_queues() {
         before,
         "zero mask with a nonzero reference",
     );
+}
+
+fn fence() -> GuestObject {
+    let mut result = null();
+    assert_eq!(
+        crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut result),
+        S_OK
+    );
+    GuestObject(result)
+}
+
+fn fence_call(queue: &GuestObject, slot: usize, fence: &GuestObject, value: u64) {
+    let index = if crate::device::newer() {
+        slot + 2
+    } else {
+        slot
+    };
+    let call: extern "system" fn(This, This, u64) -> i32 = unsafe { transmute(queue.slot(index)) };
+    assert_eq!(call(queue.0, fence.0, value), S_OK);
+}
+
+fn wait(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    fence_call(queue, 15, fence, value);
+}
+
+fn signal(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    fence_call(queue, 14, fence, value);
+}
+
+#[test]
+fn native_fence_wait_proof_requires_submitted_mark_and_visible_stores() {
+    use crate::host::wait_test_support::signal_marks;
+    let target = fence();
+    assert_eq!(signal_marks(target.0, 0, 0, None), None);
+    assert_eq!(signal_marks(target.0, 9, 8, None), None);
+    assert_eq!(signal_marks(target.0, 9, 9, None), Some([0, 9]));
+    for landing in [false, true] {
+        for store in [
+            Written::Value(3),
+            Written::GpuTimestamp,
+            Written::Mapped(8),
+            Written::Answer(8),
+        ] {
+            assert_eq!(signal_marks(target.0, 9, 9, Some((store, landing))), None);
+        }
+        assert_eq!(
+            signal_marks(target.0, 9, 9, Some((Written::Own(3), landing))),
+            Some([0, 9])
+        );
+    }
+}
+
+#[test]
+fn native_fence_wait_skips_stores_after_its_producer_frontier() {
+    use crate::host::{FenceFallback, wait_test_support::signal_after_foreign_store};
+    let target = fence();
+    let other = fence();
+    let disjoint = crate::fence::gpu_address(other.0) as usize;
+    let overlapping = crate::fence::gpu_address(target.0) as usize;
+    for landing in [false, true] {
+        let blocker = if landing { FenceFallback::InHand } else { FenceFallback::PriorStore };
+        assert_eq!(signal_after_foreign_store(target.0, landing, disjoint, [0, 9]), (Some([0, 9]), None));
+        assert_eq!(signal_after_foreign_store(target.0, landing, disjoint, [7, 9]), (None, Some(blocker)));
+        let overlap_reason = landing.then_some(FenceFallback::InHand);
+        assert_eq!(signal_after_foreign_store(target.0, landing, overlapping, [0, 9]), (None, overlap_reason));
+    }
+}
+
+#[test]
+fn native_fence_wait_write_guards_are_independent() {
+    use crate::host::wait_test_support::write_marks;
+    let target = fence();
+    let other = fence();
+    let at = crate::fence::gpu_address(target.0) as usize;
+    let earlier = (
+        crate::fence::gpu_address(other.0) as usize,
+        Written::Value(1),
+        8,
+    );
+    let exact = (at, Written::Value(9), 8);
+    let marks = |writes: &[_]| write_marks(target.0, writes);
+    assert_eq!(marks(&[exact]), Some([0, 9]));
+    assert_eq!(marks(&[earlier, exact]), None);
+    assert_eq!(marks(&[(at, Written::Value(9), 4)]), None);
+    assert_eq!(marks(&[exact, (at, Written::Value(1), 8)]), None);
+    assert_eq!(marks(&[exact, exact]), None);
+    assert_eq!(marks(&[(at, Written::GpuTimestamp, 8)]), None);
+}
+
+#[test]
+fn native_fence_wait_defaults_off_and_accepts_opt_in() {
+    let setting = std::env::var("LARP_NATIVE_FENCE_WAIT").unwrap_or_default();
+    let expected = matches!(setting.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+    assert_eq!(crate::perf_flags::native_fence_wait(), expected);
+}
+
+fn native_test_host() -> &'static Host {
+    let host = host().expect("D3D12 with enhanced barriers");
+    assert!(late());
+    crate::host::settle_for_fence();
+    host
+}
+
+fn check_native_order(host: &Host, before: u64, producer: u64, gate: &QueueGate) {
+    // Do not pump here: a signal alone must wake the helper.
+    let deadline = Instant::now() + TIMEOUT;
+    while queue_state(host, GRAPHICS).signalled == before && Instant::now() < deadline {
+        sleep(Duration::from_millis(1));
+    }
+    let graphics = queue_state(host, GRAPHICS);
+    assert!(
+        graphics.signalled > before,
+        "consumer still held: {graphics:?}"
+    );
+    assert_eq!(graphics.waited_for_other, producer);
+    assert!(queue_state(host, COMPUTE).completed < producer);
+    assert!(graphics.completed < graphics.signalled);
+    assert!(gate.is_closed());
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_signal_first() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    let a = fence();
+    let b = fence();
+    let forwarded = fence();
+    let before = queue_state(host, GRAPHICS).signalled;
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    submit(&producer, &list(COMPUTE_KIND, false));
+    signal(&producer, &a, 3);
+    submit(&producer, &list(COMPUTE_KIND, false));
+    let mark = queue_state(host, COMPUTE).signalled;
+    signal(&producer, &b, 9);
+    signal(&producer, &b, 2);
+    // Neither a later lower fetch_max nor a second, older wait may
+    // replace the stronger order. Each Wait can drain before the run.
+    wait(&consumer, &b, 8);
+    signal(&consumer, &forwarded, 1);
+    wait(&consumer, &a, 3);
+    submit(&consumer, &list(DIRECT, false));
+    if crate::perf_flags::native_fence_wait() {
+        check_native_order(host, before, mark, &gate);
+        let after = crate::host::late_fence_met(forwarded.0, 1, &mut None).unwrap();
+        assert_eq!(after[COMPUTE], mark);
+    } else {
+        release_held(false, Releaser::Fence);
+        assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    }
+    assert_eq!(crate::fence::value(b.0), 0);
+    assert_eq!(crate::fence::value(forwarded.0), 0);
+    assert!(gate.is_closed());
+    drop(gate);
+    crate::host::settle_for_fence();
+    release_held(false, Releaser::Fence);
+    crate::host::settle_for_fence();
+    assert_eq!(crate::fence::value(b.0), 9);
+    assert_eq!(crate::fence::value(forwarded.0), 1);
+    assert!(queue_state(host, GRAPHICS).completed > before);
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_signal_wakes_parked_consumer() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    let target = fence();
+    let before = queue_state(host, GRAPHICS).signalled;
+    wait(&consumer, &target, 5);
+    submit(&consumer, &list(DIRECT, false));
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    submit(&producer, &list(COMPUTE_KIND, false));
+    let mark = queue_state(host, COMPUTE).signalled;
+    signal(&producer, &target, 4);
+    let blocked = queue(COMPUTE_KIND);
+    let blocker = fence();
+    wait(&blocked, &blocker, 1);
+    signal(&blocked, &target, 5);
+    release_held(false, Releaser::Fence);
+    assert_eq!(crate::host::late_fence_met(target.0, 5, &mut None), None);
+    assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    signal(&producer, &target, 5);
+    if crate::perf_flags::native_fence_wait() {
+        check_native_order(host, before, mark, &gate);
+    } else {
+        release_held(false, Releaser::Fence);
+        assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    }
+    assert_eq!(crate::fence::value(target.0), 0);
+    assert!(gate.is_closed());
+    drop(gate);
+    crate::host::settle_for_fence();
+    release_held(false, Releaser::Fence);
+    crate::host::settle_for_fence();
+    assert!(queue_state(host, GRAPHICS).completed > before);
+    assert_eq!(crate::fence::value(target.0), 5);
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_address_write() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    let target = fence();
+    let before = queue_state(host, GRAPHICS).signalled;
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let commands = list(COMPUTE_KIND, false);
+    defer_write(
+        commands.0,
+        crate::fence::gpu_address(target.0),
+        Written::Value(7),
+        8,
+    );
+    submit(&producer, &commands);
+    let mark = queue_state(host, COMPUTE).signalled;
+    wait(&consumer, &target, 6);
+    submit(&consumer, &list(DIRECT, false));
+    if crate::perf_flags::native_fence_wait() {
+        check_native_order(host, before, mark, &gate);
+    } else {
+        release_held(false, Releaser::Fence);
+        assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    }
+    assert_eq!(crate::fence::value(target.0), 0);
+    assert!(gate.is_closed());
+    drop(gate);
+    crate::host::settle_for_fence();
+    release_held(false, Releaser::Fence);
+    crate::host::settle_for_fence();
+    assert_eq!(crate::fence::value(target.0), 7);
+    assert!(queue_state(host, GRAPHICS).completed > before);
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_reverse_and_shared_queue() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(DIRECT);
+    for kind in [COMPUTE_KIND, COPY_KIND] {
+        let consumer = queue(kind);
+        let dest = for_kind(kind);
+        let target = fence();
+        let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+        submit(&producer, &list(DIRECT, false));
+        let mark = queue_state(host, GRAPHICS).signalled;
+        let before = queue_state(host, dest);
+        signal(&producer, &target, 7);
+        wait(&consumer, &target, 7);
+        submit(&consumer, &list(kind, false));
+        release_held(false, Releaser::Fence);
+        let after = queue_state(host, dest);
+        if crate::perf_flags::native_fence_wait() {
+            assert!(after.signalled > before.signalled);
+            assert!(after.completed < after.signalled);
+            if dest == GRAPHICS {
+                assert_eq!(after.waited_for_other, before.waited_for_other);
+            } else {
+                assert_eq!(after.waited_for_other, mark);
+            }
+        } else {
+            assert_eq!(after.signalled, before.signalled);
+        }
+        assert!(gate.is_closed());
+        drop(gate);
+        crate::host::settle_for_fence();
+        release_held(false, Releaser::Fence);
+        crate::host::settle_for_fence();
+        assert!(queue_state(host, dest).completed > before.signalled);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_holds_for_earlier_title_store() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    let target = fence();
+    static WORD: GuestWords = GuestWords::new(0);
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let commands = list(COMPUTE_KIND, false);
+    defer_write(commands.0, WORD.address(), Written::Value(42), 8);
+    submit(&producer, &commands);
+    signal(&producer, &target, 2);
+    let before = queue_state(host, GRAPHICS).signalled;
+    wait(&consumer, &target, 2);
+    submit(&consumer, &list(DIRECT, false));
+    release_held(false, Releaser::Fence);
+    assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    assert_eq!(WORD.word.load(Ordering::Acquire), 0);
+    assert!(gate.is_closed());
+    drop(gate);
+    crate::host::settle_for_fence();
+    release_held(false, Releaser::Fence);
+    crate::host::settle_for_fence();
+    assert_eq!(WORD.word.load(Ordering::Acquire), 42);
+    assert!(queue_state(host, GRAPHICS).completed > before);
+}
+
+#[test]
+#[ignore = "requires isolated D3D12 queues with enhanced barriers"]
+fn native_fence_wait_write_keeps_last_reference() {
+    let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = native_test_host();
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    let target = fence();
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let commands = list(COMPUTE_KIND, false);
+    defer_write(
+        commands.0,
+        crate::fence::gpu_address(target.0),
+        Written::Value(4),
+        8,
+    );
+    submit(&producer, &commands);
+    wait(&consumer, &target, 4);
+    submit(&consumer, &list(DIRECT, false));
+    release_held(false, Releaser::Fence);
+    assert!(gate.is_closed());
+    // The deferred write (or the held wait with the flag off) must still
+    // own the target when the title drops its final reference.
+    let refs = crate::object::add_ref(target.0);
+    crate::object::release(target.0);
+    assert_eq!(refs, 3);
+    drop(target);
+    drop(gate);
+    crate::host::settle_for_fence();
+    release_held(false, Releaser::Fence);
+    crate::host::settle_for_fence();
 }
 
 #[test]

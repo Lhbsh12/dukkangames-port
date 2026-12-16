@@ -589,6 +589,7 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
+                // GFX10 compares into EXEC write EXEC alone, whatever SDST holds (#2068).
                 v.dst = Some(if name.starts_with("v_cmpx") {
                     scalar(EXEC, lanes)
                 } else if compare {
@@ -791,7 +792,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     let (coords, grads) = DIMS[usize::from(dim & 7)];
     // LOD queries use spatial coordinates only. Drop the array slice
     // before packing a16 pairs or deciding how many NSA registers to read.
-    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) {
+    let coords = if name == "image_get_lod" && matches!(dim & 7, 4 | 5) {
         coords - 1
     } else {
         coords

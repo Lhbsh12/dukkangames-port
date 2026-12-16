@@ -1,124 +1,97 @@
-//! Temporary names for placed buffer views of per-frame memory.
+//! `LARP_VIEW_SHAPES` (on by default; `0` turns it off): views of per-frame
+//! memory named for their frame, not by a shape kept for the run.
 //!
-//! A compact descriptor record carries a ring slot and epoch. A slot may
-//! be reused after 300 idle frames. Stale records then resolve to no view.
-//! Shapes that recur across frames are numbered in the permanent table.
+//! Descriptor set naming helpers (GPL-3.0-or-later,
+//! GPL-3.0-or-later), its `descriptor/setnames.rs`, the live mode only.
+//!
+//! A placed buffer view's record names it by its address and the number of
+//! its shape (`super::Views::shape`), and the shapes are kept for the run:
+//! a drive makes 200-420 never-seen shapes a frame, nearly all of views of
+//! per-frame memory (memory the title hands out anew every frame), and the
+//! table is full at about frame 16,000 (minute 8). Past the cap, records fall
+//! back to a view table that grows without bound: in their four-lap flights
+//! the worst 1 % went 42.7 -> 74.2 ms, 15 ms+ jumps 13.8 -> 182.4 a minute,
+//! and memory grew about 0.4 GB a minute.
+//!
+//! Here such a view, whose shape has no number and has not been seen in
+//! [`frames_to_number`] distinct frames, is named instead by a slot of a ring
+//! of views and that slot's epoch: its record is of the placed kind with the
+//! reserved shape number [`FRAMED_SHAPE`], and the 40 bits of the address
+//! hold the slot and the epoch. The slot holds the whole view. A slot is
+//! taken again only when no write or read of its view has used it for
+//! [`AGE`] frames, under a new epoch: a record of the old epoch names no view
+//! from then on, never another, and two records with the same words always
+//! name the same view. Views outside the per-frame memory, textures and mip
+//! handles keep their shapes.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
-};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
-use super::{KIND_SHIFT, PLACED, PLACED_ADDRESS_BITS, View};
+use super::View;
 
-pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_VIEW_SHAPES").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+/// Whether the ring names views (`LARP_VIEW_SHAPES`, on unless `0`, `off`,
+/// `false` or `no`).
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_VIEW_SHAPES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "views: placed buffer views of per-frame memory named by a ring of up to {RING} views (a slot taken \
+             again after {AGE} idle frames) instead of a shape kept for the run (LARP_VIEW_SHAPES)"
+        );
+        on
     })
 }
 
-pub(super) fn is_name(generation: u32, payload: u64) -> bool {
-    generation >> KIND_SHIFT == PLACED
-        && (payload >> PLACED_ADDRESS_BITS) as u32 == FRAMED_SHAPE
-        && enabled()
-}
-
 /// The shape number reserved for records named by the ring (never given to
-/// a shape while the switch is set).
+/// a shape while the ring is on, `super::Views::shape`).
 pub(super) const FRAMED_SHAPE: u32 = (super::SHAPES - 1) as u32;
 const RING_BITS: u32 = 20;
-/// The ring starts at 262,144 slots and doubles up to this limit.
+/// Views the ring can hold (about 147 MB at most); it uses [`LIMIT`] of
+/// them, from 262,144 (about 37 MB), doubled when no slot near the cursor is
+/// idle long enough.
 const RING: usize = 1 << RING_BITS;
-static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 18);
-const EPOCH_BITS: u32 = PLACED_ADDRESS_BITS - RING_BITS;
-const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
-const WRITING: u64 = 1 << EPOCH_BITS;
-const FRAME_SHIFT: u32 = EPOCH_BITS + 1;
+static LIMIT: AtomicUsize = AtomicUsize::new(1 << 18);
+const EPOCH_BITS: u32 = super::PLACED_ADDRESS_BITS - RING_BITS;
 /// Frames a slot's view must be unused before the slot is taken again.
-pub(super) const AGE: u64 = 300;
+const AGE: u64 = 300;
 const PAGE: usize = 1 << 10;
 /// A placed view as words: whether unordered, the resource description,
 /// the view's description.
 const WORDS: usize = 31;
 
 struct Slot {
-    /// Last-used frame, write flag, and epoch. Readers update the frame
-    /// in the same word that a writer claims when recycling the slot.
-    state: AtomicU64,
+    /// The epoch times two, plus one while its view is written.
+    seq: AtomicU64,
+    /// The frame of the last use plus one.
+    used: AtomicU64,
     words: [AtomicU32; WORDS],
-}
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            state: AtomicU64::new(0),
-            words: [const { AtomicU32::new(0) }; WORDS],
-        }
-    }
-
-    fn write(&self, frame: u64, words: &[u32; WORDS]) -> Option<u64> {
-        let state = self.state.load(Acquire);
-        let used = state >> FRAME_SHIFT;
-        let epoch = (state & EPOCH_MASK) + 1;
-        if state & WRITING != 0 || (used != 0 && used + AGE > frame) || epoch > EPOCH_MASK {
-            return None;
-        }
-        self.state
-            .compare_exchange(state, state | WRITING, AcqRel, Relaxed)
-            .ok()?;
-        for (cell, word) in self.words.iter().zip(words) {
-            cell.store(*word, Release);
-        }
-        self.state.store(frame << FRAME_SHIFT | epoch, Release);
-        Some(epoch)
-    }
-
-    fn read(&self, epoch: u64, frame: u64) -> Option<[u32; WORDS]> {
-        if epoch == 0 {
-            return None;
-        }
-        let mut state = self.state.load(Acquire);
-        loop {
-            if state & (EPOCH_MASK | WRITING) != epoch {
-                return None;
-            }
-            if state >> FRAME_SHIFT >= frame {
-                break;
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                frame << FRAME_SHIFT | epoch,
-                AcqRel,
-                Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => state = current,
-            }
-        }
-        let words = std::array::from_fn(|i| self.words[i].load(Acquire));
-        // A reader can be suspended while a writer recycles the slot.
-        // Acquiring any new word also observes that writer's claim.
-        (self.state.load(Relaxed) & (EPOCH_MASK | WRITING) == epoch).then_some(words)
-    }
 }
 
 static PAGES: [OnceLock<Box<[Slot]>>; RING / PAGE] = [const { OnceLock::new() }; RING / PAGE];
 static CURSOR: AtomicU64 = AtomicU64::new(0);
+/// Ring slots given since the start; namings that found no idle slot;
+/// records whose slot was taken again when read.
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+static FULL: AtomicU64 = AtomicU64::new(0);
+static GONE: AtomicU64 = AtomicU64::new(0);
 
 fn page(n: usize) -> &'static [Slot] {
-    PAGES[n].get_or_init(|| (0..PAGE).map(|_| Slot::new()).collect())
+    PAGES[n].get_or_init(|| {
+        (0..PAGE)
+            .map(|_| Slot { seq: AtomicU64::new(0), used: AtomicU64::new(0), words: [const { AtomicU32::new(0) }; WORDS] })
+            .collect()
+    })
 }
 
 fn encode(view: &View) -> Option<[u32; WORDS]> {
-    let View::Placed(unordered, resource, desc) = view else {
-        return None;
-    };
+    let View::Placed(unordered, resource, desc) = view else { return None };
     let mut w = [0u32; WORDS];
     w[0] = u32::from(*unordered);
-    w[1..15].copy_from_slice(resource);
-    w[15..].copy_from_slice(desc);
+    w[1..15].copy_from_slice(resource.as_slice());
+    w[15..].copy_from_slice(desc.as_slice());
     Some(w)
 }
 
@@ -127,16 +100,15 @@ fn decode(w: &[u32; WORDS]) -> View {
     let mut desc = [0u32; 16];
     resource.copy_from_slice(&w[1..15]);
     desc.copy_from_slice(&w[15..]);
-    View::Placed(w[0] != 0, resource, desc)
+    View::placed(w[0] != 0, resource, desc)
 }
 
 fn now() -> u64 {
     crate::frame::current() + 1
 }
 
-/// A ring name for `view`:
-/// the 40 bits a record holds in the place of the address. None if no slot
-/// near the cursor is idle long enough.
+/// A ring name for `view`: the 40 bits a record holds in the place of the
+/// address. None if no slot near the cursor is idle long enough.
 pub(super) fn name(view: &View) -> Option<u64> {
     let words = encode(view)?;
     let now = now();
@@ -150,10 +122,35 @@ pub(super) fn name(view: &View) -> Option<u64> {
             let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
         }
         let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
-        if let Some(epoch) = page(idx / PAGE)[idx % PAGE].write(now, &words) {
-            return Some(epoch << RING_BITS | idx as u64);
+        let s = &page(idx / PAGE)[idx % PAGE];
+        let seq = s.seq.load(Acquire);
+        if seq & 1 != 0 {
+            continue;
         }
+        let used = s.used.load(Relaxed);
+        if used != 0 && used + AGE > now {
+            continue;
+        }
+        let epoch = match ((seq >> 1) + 1) & ((1 << EPOCH_BITS) - 1) {
+            0 => 1,
+            e => e,
+        };
+        if s.seq.compare_exchange(seq, epoch << 1 | 1, AcqRel, Relaxed).is_err() {
+            continue;
+        }
+        for (a, w) in s.words.iter().zip(words) {
+            a.store(w, Relaxed);
+        }
+        s.used.store(now, Relaxed);
+        s.seq.store(epoch << 1, Release);
+        if (GIVEN.fetch_add(1, Relaxed) + 1).is_multiple_of(1 << 20)
+            && let Some(line) = summary()
+        {
+            tracing::info!("{line}");
+        }
+        return Some(epoch << RING_BITS | idx as u64);
     }
+    FULL.fetch_add(1, Relaxed);
     None
 }
 
@@ -162,8 +159,39 @@ pub(super) fn name(view: &View) -> Option<u64> {
 pub(super) fn view(name: u64) -> Option<View> {
     let idx = (name & (RING as u64 - 1)) as usize;
     let epoch = name >> RING_BITS;
-    let slot = PAGES[idx / PAGE].get()?.get(idx % PAGE)?;
-    Some(decode(&slot.read(epoch, now())?))
+    let gone = || {
+        GONE.fetch_add(1, Relaxed);
+        None
+    };
+    let Some(s) = PAGES[idx / PAGE].get().and_then(|p| p.get(idx % PAGE)) else { return gone() };
+    let seq = s.seq.load(Acquire);
+    if seq != epoch << 1 {
+        return gone();
+    }
+    let w: [u32; WORDS] = std::array::from_fn(|k| s.words[k].load(Relaxed));
+    std::sync::atomic::fence(Acquire);
+    if s.seq.load(Relaxed) != seq {
+        return gone();
+    }
+    let now = now();
+    if s.used.load(Relaxed) != now {
+        s.used.store(now, Relaxed);
+    }
+    Some(decode(&w))
+}
+
+/// For the log (every 1,048,576 namings): slots given, the ring's size, namings that found
+/// no slot, records read after their slot was taken again.
+fn summary() -> Option<String> {
+    on().then(|| {
+        format!(
+            "view ring (LARP_VIEW_SHAPES): {} named, {} slots, {} without a slot, {} read after reuse",
+            GIVEN.load(Relaxed),
+            LIMIT.load(Relaxed),
+            FULL.load(Relaxed),
+            GONE.load(Relaxed)
+        )
+    })
 }
 
 /// Of each shape hash's place, the top 32 bits of the hash, the number of
@@ -173,9 +201,7 @@ const SEEN_BITS: u32 = 20;
 static SEEN: [AtomicU64; 1 << SEEN_BITS] = [const { AtomicU64::new(0) }; 1 << SEEN_BITS];
 
 /// Distinct frames a shape of per-frame memory must be seen in before it is
-/// numbered (`LARP_VIEW_SHAPES_FRAMES`, default 8; 2 was F15's rule). F15:
-/// with 2, 15 shapes a frame were numbered, nearly all views of the fed heap
-/// whose width and element count vary, seen in two frames and never again.
+/// numbered (`LARP_VIEW_SHAPES_FRAMES`, default 8).
 fn frames_to_number() -> u64 {
     static K: OnceLock<u64> = OnceLock::new();
     *K.get_or_init(|| {
@@ -187,10 +213,10 @@ fn frames_to_number() -> u64 {
     })
 }
 
-/// Whether the shape whose hash is `h` has been seen in
-/// [`frames_to_number`] distinct frames, this one included (and so is
-/// numbered as today); notes it seen in this one. A collision of hashes
-/// only numbers a shape, or names one more view by the ring.
+/// Whether the shape whose hash is `h` has been seen in [`frames_to_number`]
+/// distinct frames, this one included (and so is numbered as before); notes
+/// it seen in this one. A collision of hashes only numbers a shape, or names
+/// one more view by the ring.
 pub(super) fn recurring(h: u64) -> bool {
     let place = &SEEN[(h >> 8) as usize & ((1 << SEEN_BITS) - 1)];
     let frame = crate::frame::current() & 0xFF_FFFF;
@@ -215,15 +241,27 @@ pub(super) fn recurring(h: u64) -> bool {
 mod tests {
     use super::*;
 
+    fn placed(n: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[10] = n;
+        View::placed(false, resource, desc)
+    }
+
     #[test]
-    fn recent_reads_extend_slot_life_and_recycling_invalidates_the_old_epoch() {
-        let slot = Slot::new();
-        let first = slot.write(1, &[1; WORDS]).unwrap();
-        assert_eq!(slot.read(first, 10), Some([1; WORDS]));
-        assert_eq!(slot.write(9 + AGE, &[2; WORDS]), None);
-        let second = slot.write(10 + AGE, &[2; WORDS]).unwrap();
-        assert_ne!(first, second);
-        assert_eq!(slot.read(first, 10 + AGE), None);
-        assert_eq!(slot.read(second, 10 + AGE), Some([2; WORDS]));
+    fn a_name_gives_back_its_view() {
+        let v = placed(0x1234);
+        let n = name(&v).expect("a slot");
+        assert!(n >> RING_BITS != 0, "epoch 0 is never given");
+        assert_eq!(view(n), Some(v));
+        assert_eq!(n >> super::super::PLACED_ADDRESS_BITS, 0, "fits the address bits");
+    }
+
+    #[test]
+    fn a_stale_epoch_names_nothing() {
+        let n = name(&placed(7)).expect("a slot");
+        let stale = n ^ (1 << RING_BITS);
+        assert_eq!(view(stale), None);
     }
 }

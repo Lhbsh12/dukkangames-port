@@ -112,7 +112,9 @@ impl At {
         // SAFETY: the thread's block of the title's and its fields; the
         // title's function of no argument.
         unsafe {
-            let block = crate::hooks::title_tls_block();
+            let Some(block) = crate::hooks::title_tls_block() else {
+                return self.call0(self.c.calls.thread_id);
+            };
             if get::<u8>(block + g.tls_thread_id_set) != 1 {
                 put::<u8>(block + g.tls_thread_id_set, 1);
                 let id = self.call0(self.c.calls.thread_id);

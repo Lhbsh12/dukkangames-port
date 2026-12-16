@@ -11,11 +11,9 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -27,124 +25,38 @@ macro_rules! once {
     }};
 }
 
-/// `LARP_ALIAS_DIRECT` (default on; set `0` to disable): copy compatible
-/// aliased textures directly GPU-to-GPU via `CopyResource` instead of staging
-/// through an intermediate buffer (half the VRAM bandwidth, zero staging
-/// allocation, zero staging barriers).
-fn alias_direct_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_ALIAS_DIRECT")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
-        tracing::info!(on, "alias copies: direct texture-to-texture CopyResource (LARP_ALIAS_DIRECT)");
-        on
-    })
-}
-
-/// Counts of direct vs staged alias copies for diagnostics.
-static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
-static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a typeless format-family tag for DXGI formats that D3D12 allows
-/// direct `CopyResource` between (same family => bit-compatible direct copy).
-fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
-    match f {
-        DXGI_FORMAT_R32G32B32A32_TYPELESS
-        | DXGI_FORMAT_R32G32B32A32_FLOAT
-        | DXGI_FORMAT_R32G32B32A32_UINT
-        | DXGI_FORMAT_R32G32B32A32_SINT => Some(1),
-        DXGI_FORMAT_R32G32B32_TYPELESS
-        | DXGI_FORMAT_R32G32B32_FLOAT
-        | DXGI_FORMAT_R32G32B32_UINT
-        | DXGI_FORMAT_R32G32B32_SINT => Some(2),
-        DXGI_FORMAT_R16G16B16A16_TYPELESS
-        | DXGI_FORMAT_R16G16B16A16_FLOAT
-        | DXGI_FORMAT_R16G16B16A16_UNORM
-        | DXGI_FORMAT_R16G16B16A16_UINT
-        | DXGI_FORMAT_R16G16B16A16_SNORM
-        | DXGI_FORMAT_R16G16B16A16_SINT => Some(3),
-        DXGI_FORMAT_R32G32_TYPELESS
-        | DXGI_FORMAT_R32G32_FLOAT
-        | DXGI_FORMAT_R32G32_UINT
-        | DXGI_FORMAT_R32G32_SINT => Some(4),
-        DXGI_FORMAT_R10G10B10A2_TYPELESS
-        | DXGI_FORMAT_R10G10B10A2_UNORM
-        | DXGI_FORMAT_R10G10B10A2_UINT => Some(5),
-        DXGI_FORMAT_R8G8B8A8_TYPELESS
-        | DXGI_FORMAT_R8G8B8A8_UNORM
-        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        | DXGI_FORMAT_R8G8B8A8_UINT
-        | DXGI_FORMAT_R8G8B8A8_SNORM
-        | DXGI_FORMAT_R8G8B8A8_SINT => Some(6),
-        DXGI_FORMAT_R16G16_TYPELESS
-        | DXGI_FORMAT_R16G16_FLOAT
-        | DXGI_FORMAT_R16G16_UNORM
-        | DXGI_FORMAT_R16G16_UINT
-        | DXGI_FORMAT_R16G16_SNORM
-        | DXGI_FORMAT_R16G16_SINT => Some(7),
-        DXGI_FORMAT_R32_TYPELESS
-        | DXGI_FORMAT_D32_FLOAT
-        | DXGI_FORMAT_R32_FLOAT
-        | DXGI_FORMAT_R32_UINT
-        | DXGI_FORMAT_R32_SINT => Some(8),
-        DXGI_FORMAT_R8G8_TYPELESS
-        | DXGI_FORMAT_R8G8_UNORM
-        | DXGI_FORMAT_R8G8_UINT
-        | DXGI_FORMAT_R8G8_SNORM
-        | DXGI_FORMAT_R8G8_SINT => Some(9),
-        DXGI_FORMAT_R16_TYPELESS
-        | DXGI_FORMAT_R16_FLOAT
-        | DXGI_FORMAT_D16_UNORM
-        | DXGI_FORMAT_R16_UNORM
-        | DXGI_FORMAT_R16_UINT
-        | DXGI_FORMAT_R16_SNORM
-        | DXGI_FORMAT_R16_SINT => Some(10),
-        DXGI_FORMAT_R8_TYPELESS
-        | DXGI_FORMAT_R8_UNORM
-        | DXGI_FORMAT_R8_UINT
-        | DXGI_FORMAT_R8_SNORM
-        | DXGI_FORMAT_R8_SINT => Some(11),
-        DXGI_FORMAT_B8G8R8A8_TYPELESS
-        | DXGI_FORMAT_B8G8R8A8_UNORM
-        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(12),
-        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => Some(13),
-        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => Some(14),
-        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => Some(15),
-        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => Some(16),
-        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => Some(17),
-        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => Some(18),
-        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => Some(19),
-        _ => None,
-    }
-}
-
-/// Whether `from` and `to` can be copied directly via `CopyResource` in D3D12.
-fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
-    a.Dimension == b.Dimension
-        && a.Width == b.Width
-        && a.Height == b.Height
-        && a.DepthOrArraySize == b.DepthOrArraySize
-        && a.MipLevels == b.MipLevels
-        && a.SampleDesc.Count == b.SampleDesc.Count
-        && a.SampleDesc.Quality == b.SampleDesc.Quality
-        && (a.Format == b.Format
-            || dxgi_typeless_family(a.Format)
-                .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
-}
-
-enum AliasPlan {
-    /// Direct GPU-to-GPU `CopyResource(to, from)` (same dimensions & typeless family).
-    Direct,
-    /// Staged copy through a device-local buffer for cross-family format casts.
-    Through(Through),
-}
-
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FootprintKey {
+    dimension: D3D12_RESOURCE_DIMENSION,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+}
+
+impl FootprintKey {
+    fn of(desc: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: desc.Dimension,
+            width: desc.Width,
+            height: desc.Height,
+            depth_or_array_size: desc.DepthOrArraySize,
+            mip_levels: desc.MipLevels,
+            format: desc.Format,
+        }
+    }
+}
+
 struct Through {
+    from_key: FootprintKey,
+    to_key: FootprintKey,
+    bytes: u64,
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -160,8 +72,8 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+/// The copy buffers of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -176,143 +88,127 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None)
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some((from_copy, _))) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_side(source),
     ) else {
         return false;
     };
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
-    let plan = {
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (from_key, to_key) = (FootprintKey::of(&of_from), FootprintKey::of(&of_to));
+    let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
-            None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
-                    tracing::debug!(
-                        view = ?placed,
-                        texture = ?source,
-                        width = of_from.Width,
-                        height = of_from.Height,
-                        written_as = of_from.Format.0,
-                        read_as = of_to.Format.0,
-                        "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
-                    );
-                    let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
-                    plan
-                } else {
-                    // Levels times layers (a volume's slices are one part).
-                    let count = |d: &D3D12_RESOURCE_DESC| {
-                        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                            1
-                        } else {
-                            u32::from(d.DepthOrArraySize)
-                        };
-                        u32::from(d.MipLevels) * layers
+        let existing = map.get(&(placed as usize));
+        match existing {
+            Some(through) if through.from_key == from_key && through.to_key == to_key => {
+                through.clone()
+            }
+            _ => {
+                let count = |d: &D3D12_RESOURCE_DESC| {
+                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        1
+                    } else {
+                        u32::from(d.DepthOrArraySize)
                     };
-                    let parts = count(&of_from);
-                    if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
-                        return false;
-                    }
-                    let mut rows = [(); 2]
-                        .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                    let mut bytes = [0u64; 2];
-                    // SAFETY: plain queries; the out pointers are ours and
-                    // hold `parts` layouts each.
-                    unsafe {
-                        host.device.GetCopyableFootprints(
-                            &of_from,
-                            0,
-                            parts,
-                            0,
-                            Some(rows[0].as_mut_ptr()),
-                            None,
-                            None,
-                            Some(&mut bytes[0]),
-                        );
-                        host.device.GetCopyableFootprints(
-                            &of_to,
-                            0,
-                            parts,
-                            0,
-                            Some(rows[1].as_mut_ptr()),
-                            None,
-                            None,
-                            Some(&mut bytes[1]),
-                        );
-                    }
-                    let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                        let (fa, fb) = (a.Footprint, b.Footprint);
-                        a.Offset == b.Offset
-                            && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                                == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                    });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
-                        return false;
-                    }
-                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
-                    tracing::debug!(
-                        view = ?placed,
-                        texture = ?source,
-                        width = of_from.Width,
-                        height = of_from.Height,
-                        parts,
-                        written_as = of_from.Format.0,
-                        read_as = of_to.Format.0,
-                        "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
-                    );
-                    let [of_written, of_read] = rows;
-                    let plan = Arc::new(AliasPlan::Through(Through {
-                        buffer,
-                        parts: of_written.into_iter().zip(of_read).collect(),
-                    }));
-                    map.insert(placed as usize, plan.clone());
-                    plan
+                    u32::from(d.MipLevels) * layers
+                };
+                let parts = count(&of_from);
+                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                    return false;
                 }
+                let mut rows = [(); 2]
+                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                let mut bytes = [0u64; 2];
+                // SAFETY: plain queries; the out pointers are ours and
+                // hold `parts` layouts each.
+                unsafe {
+                    host.device.GetCopyableFootprints(
+                        &of_from,
+                        0,
+                        parts,
+                        0,
+                        Some(rows[0].as_mut_ptr()),
+                        None,
+                        None,
+                        Some(&mut bytes[0]),
+                    );
+                    host.device.GetCopyableFootprints(
+                        &of_to,
+                        0,
+                        parts,
+                        0,
+                        Some(rows[1].as_mut_ptr()),
+                        None,
+                        None,
+                        Some(&mut bytes[1]),
+                    );
+                }
+                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                    let (fa, fb) = (a.Footprint, b.Footprint);
+                    a.Offset == b.Offset
+                        && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                            == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+                });
+                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    return false;
+                }
+                let buffer = match existing {
+                    Some(prev) if prev.bytes == bytes[0] => prev.buffer.clone(),
+                    _ => {
+                        let Some(buffer) =
+                            host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0])
+                        else {
+                            return false;
+                        };
+                        crate::host::name(&buffer, || {
+                            format!(
+                                "alias copy {}x{} f{} to f{}",
+                                of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                            )
+                        });
+                        buffer
+                    }
+                };
+                tracing::debug!(
+                    view = ?placed,
+                    texture = ?source,
+                    width = of_from.Width,
+                    height = of_from.Height,
+                    parts,
+                    written_as = of_from.Format.0,
+                    read_as = of_to.Format.0,
+                    "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
+                );
+                let [of_written, of_read] = rows;
+                let through = Arc::new(Through {
+                    from_key,
+                    to_key,
+                    bytes: bytes[0],
+                    buffer,
+                    parts: of_written.into_iter().zip(of_read).collect(),
+                });
+                map.insert(placed as usize, through.clone());
+                through
             }
         }
     };
     let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // Refresh on first use and whenever the source's write generation changes.
+    // A source SRV read between a write and this alias copy must not hide it.
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
+    if !first && !written && !alias_dirty {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
-    let through = match plan.as_ref() {
-        AliasPlan::Direct => {
-            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
-            crate::formatviews::add(crate::formatviews::N::Copies, 1);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
-            list.flush_pending_barriers();
-            // SAFETY: an open list and live compatible resources (`from` is in
-            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
-            unsafe { list.list.CopyResource(to, from) };
-            return true;
-        }
-        AliasPlan::Through(through) => {
-            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
-            through
-        }
-    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -370,6 +266,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    crate::barriers::flush(list);
+    list.mark_work();
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -388,6 +286,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     list.keep(&through.buffer);
     true
 }
@@ -692,4 +591,835 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_refresh_tests {
+    use std::ptr::{from_ref, null};
+    use std::sync::Arc;
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::core::{IUnknown, Interface};
+
+    use super::{THROUGH, alias};
+    use crate::host::{Host, HostList, host, transition};
+    use crate::object::{S_OK, This};
+    use crate::resource::{self, HostTexture};
+
+    const COPY_DEST: u32 = 0x400;
+    const RENDER_TARGET: u32 = 0x4;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+    const COPY_SOURCE: u32 = 0x800;
+
+    struct TitleTexture(IUnknown, Arc<HostTexture>);
+
+    impl TitleTexture {
+        fn new(format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Self {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut raw = null();
+            assert_eq!(
+                resource::create_committed(
+                    null(),
+                    from_ref(&heap).cast(),
+                    0,
+                    from_ref(&desc).cast(),
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                    null(),
+                    &resource::PAGEABLE_IIDS[0],
+                    &mut raw,
+                ),
+                S_OK
+            );
+            assert!(!raw.is_null());
+            // SAFETY: `create_committed` returns one owned guest COM reference.
+            let owner = unsafe { IUnknown::from_raw(raw.cast_mut().cast()) };
+            let copy = resource::host_copy(raw).expect("host texture");
+            Self(owner, copy)
+        }
+
+        fn guest(&self) -> This {
+            self.0.as_raw().cast()
+        }
+    }
+
+    fn copy_footprint(host: &Host, texture: &ID3D12Resource) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64) {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: live device and texture; output pointers are valid.
+        unsafe {
+            let desc = texture.GetDesc();
+            host.device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            );
+        }
+        (footprint, total)
+    }
+
+    fn upload_fill(
+        host: &Host,
+        list: &HostList,
+        texture: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        word: u32,
+    ) {
+        let (footprint, total) = copy_footprint(host, texture);
+        let (upload, ptr) = list.upload(host, total).expect("upload buffer");
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let width = footprint.Footprint.Width as usize;
+        let height = footprint.Footprint.Height as usize;
+        let bytes = word.to_le_bytes();
+        // SAFETY: `upload` is persistently mapped for `total` bytes.
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, total as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let dst = ptr.add(footprint.Offset as usize + y * pitch + x * 4);
+                    dst.copy_from_nonoverlapping(bytes.as_ptr(), 4);
+                }
+            }
+        }
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed pointer never released by copy location.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed pointer never released by copy location.
+            pResource: unsafe { std::mem::transmute_copy(&upload) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        // SAFETY: open list and live resources.
+        unsafe {
+            if before != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.list.ResourceBarrier(&[transition(texture, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            if after != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
+            }
+        }
+    }
+
+    fn snapshot_placed(
+        host: &Host,
+        list: &HostList,
+        placed: &ID3D12Resource,
+    ) -> (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        // SAFETY: open list and live texture resting in COPY_DEST.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                placed,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        let snap = crate::capture::read_back(&host.device, &list.list, placed).expect("read_back");
+        // SAFETY: restore placed texture to COPY_DEST for subsequent alias/sentinel writes.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                placed,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+        snap
+    }
+
+    fn read_uniform_word((buffer, footprint): &(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)) -> u32 {
+        let mut ptr = std::ptr::null_mut();
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let width = footprint.Footprint.Width as usize;
+        let height = footprint.Footprint.Height as usize;
+        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * height };
+        // SAFETY: readback buffer after completed execute.
+        unsafe {
+            buffer.Map(0, Some(&range), Some(&mut ptr)).expect("map readback");
+        }
+        let base = ptr.cast::<u8>();
+        let mut first = None;
+        for y in 0..height {
+            for x in 0..width {
+                let mut bytes = [0u8; 4];
+                // SAFETY: within mapped readback footprint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base.add(footprint.Offset as usize + y * pitch + x * 4),
+                        bytes.as_mut_ptr(),
+                        4,
+                    );
+                }
+                let word = u32::from_le_bytes(bytes);
+                match first {
+                    None => first = Some(word),
+                    Some(expected) => assert_eq!(word, expected, "inconsistent texel at ({x}, {y})"),
+                }
+            }
+        }
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: matching unmap for `Map` above.
+        unsafe {
+            buffer.Unmap(0, Some(&empty));
+        }
+        first.expect("non-empty texture")
+    }
+
+    #[test]
+    fn write_srv_read_then_alias_refreshes_copy() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1122_3344);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap0 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, read_state, read_state, 0x5566_7788);
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap1 = snapshot_placed(host, &list, &placed.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&snap0), 0x1122_3344);
+        assert_eq!(read_uniform_word(&snap1), 0x5566_7788);
+    }
+
+    #[test]
+    fn no_write_srv_read_then_alias_skips_redundant_copy() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1122_3344);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap0 = snapshot_placed(host, &list, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xDEAD_BEEF,
+        );
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap1 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source.guest(), &source.1, NON_PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap2 = snapshot_placed(host, &list, &placed.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&snap0), 0x1122_3344);
+        assert_eq!(read_uniform_word(&snap1), 0xDEAD_BEEF);
+        assert_eq!(read_uniform_word(&snap2), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn multiple_writes_across_interleaved_srv_reads_refresh_once_each() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1111_0001);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap0 = snapshot_placed(host, &list, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xAAAA_0001,
+        );
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap1 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source.guest(), &source.1, RENDER_TARGET);
+        upload_fill(host, &list, &source.1.texture, read_state, read_state, 0x2222_0002);
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap2 = snapshot_placed(host, &list, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xAAAA_0002,
+        );
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap3 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, read_state, read_state, 0x3333_0003);
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        list.uses(source.guest(), &source.1, NON_PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap4 = snapshot_placed(host, &list, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xAAAA_0003,
+        );
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap5 = snapshot_placed(host, &list, &placed.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&snap0), 0x1111_0001);
+        assert_eq!(read_uniform_word(&snap1), 0xAAAA_0001);
+        assert_eq!(read_uniform_word(&snap2), 0x2222_0002);
+        assert_eq!(read_uniform_word(&snap3), 0xAAAA_0002);
+        assert_eq!(read_uniform_word(&snap4), 0x3333_0003);
+        assert_eq!(read_uniform_word(&snap5), 0xAAAA_0003);
+    }
+
+    #[test]
+    fn independent_aliases_both_refresh_after_source_write() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed_a = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let placed_b = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move aliases into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&placed_a.1.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&placed_b.1.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+        }
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x1010_1010);
+        assert!(alias(&list, placed_a.guest(), source.guest()));
+        assert!(alias(&list, placed_b.guest(), source.guest()));
+        let a0 = snapshot_placed(host, &list, &placed_a.1.texture);
+        let b0 = snapshot_placed(host, &list, &placed_b.1.texture);
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, read_state, read_state, 0x2020_2020);
+        assert!(alias(&list, placed_a.guest(), source.guest()));
+        assert!(alias(&list, placed_b.guest(), source.guest()));
+        let a1 = snapshot_placed(host, &list, &placed_a.1.texture);
+        let b1 = snapshot_placed(host, &list, &placed_b.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed_a.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed_b.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&a0), 0x1010_1010);
+        assert_eq!(read_uniform_word(&b0), 0x1010_1010);
+        assert_eq!(read_uniform_word(&a1), 0x2020_2020);
+        assert_eq!(read_uniform_word(&b1), 0x2020_2020);
+    }
+
+    #[test]
+    fn title_barrier_write_refreshes_alias_after_intervening_srv_read() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source = TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        list.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(host, &list, &source.1.texture, D3D12_RESOURCE_STATE_COMMON, read_state, 0x4141_0001);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap0 = snapshot_placed(host, &list, &placed.1.texture);
+
+        crate::barriers::title_transition(
+            &list,
+            source.guest() as usize,
+            u32::MAX,
+            PIXEL_SHADER_RESOURCE | COPY_SOURCE,
+            COPY_DEST,
+        );
+        crate::barriers::flush(&list);
+        upload_fill(
+            host,
+            &list,
+            &source.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0x4242_0002,
+        );
+        crate::barriers::title_transition(
+            &list,
+            source.guest() as usize,
+            u32::MAX,
+            COPY_DEST,
+            PIXEL_SHADER_RESOURCE | COPY_SOURCE,
+        );
+        crate::barriers::flush(&list);
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap1 = snapshot_placed(host, &list, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xCCCC_0002,
+        );
+        list.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source.guest()));
+        let snap2 = snapshot_placed(host, &list, &placed.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&snap0), 0x4141_0001);
+        assert_eq!(read_uniform_word(&snap1), 0x4242_0002);
+        assert_eq!(read_uniform_word(&snap2), 0xCCCC_0002);
+    }
+
+    #[test]
+    fn source_replacement_revalidates_through_footprint_format() {
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source_rgba =
+            TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let source_rg16f =
+            TitleTexture::new(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list = host.new_list().expect("open list");
+        list.mark_work();
+        let read_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        let cached_formats = |view: This| {
+            let map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .as_ref()
+                .and_then(|m| m.get(&(view as usize)))
+                .expect("THROUGH entry");
+            (entry.parts[0].0.Footprint.Format, entry.parts[0].1.Footprint.Format)
+        };
+
+        list.uses(source_rgba.guest(), &source_rgba.1, COPY_DEST);
+        upload_fill(
+            host,
+            &list,
+            &source_rgba.1.texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            read_state,
+            0x1122_3344,
+        );
+        assert!(alias(&list, placed.guest(), source_rgba.guest()));
+        assert_eq!(
+            cached_formats(placed.guest()),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT)
+        );
+        let snap0 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source_rg16f.guest(), &source_rg16f.1, COPY_DEST);
+        upload_fill(
+            host,
+            &list,
+            &source_rg16f.1.texture,
+            D3D12_RESOURCE_STATE_COMMON,
+            read_state,
+            0x3C00_4000,
+        );
+        list.uses(source_rg16f.guest(), &source_rg16f.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source_rg16f.guest()));
+        assert_eq!(
+            cached_formats(placed.guest()),
+            (DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT)
+        );
+        let snap1 = snapshot_placed(host, &list, &placed.1.texture);
+
+        list.uses(source_rgba.guest(), &source_rgba.1, COPY_DEST);
+        upload_fill(
+            host,
+            &list,
+            &source_rgba.1.texture,
+            read_state,
+            read_state,
+            0x5566_7788,
+        );
+        list.uses(source_rgba.guest(), &source_rgba.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list, placed.guest(), source_rgba.guest()));
+        assert_eq!(
+            cached_formats(placed.guest()),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT)
+        );
+        let snap2 = snapshot_placed(host, &list, &placed.1.texture);
+
+        // SAFETY: restore resources to COMMON before close.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&source_rgba.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&source_rg16f.1.texture, read_state, D3D12_RESOURCE_STATE_COMMON),
+                transition(&placed.1.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        assert_eq!(read_uniform_word(&snap0), 0x1122_3344);
+        assert_eq!(read_uniform_word(&snap1), 0x3C00_4000);
+        assert_eq!(read_uniform_word(&snap2), 0x5566_7788);
+    }
+
+    #[test]
+    fn direct_queue_shader_resource_widens_for_in_list_and_record_ahead_alias_refresh() {
+        const GROUP_TEXTURE: u32 = 1;
+        const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+        const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+
+        #[repr(C)]
+        struct BarrierGroup {
+            kind: u32,
+            count: u32,
+            records: *const u8,
+        }
+
+        #[repr(C)]
+        struct TextureRecord {
+            sync: [u32; 2],
+            access: [u32; 2],
+            layout: [u32; 2],
+            resource: usize,
+            sub: [u32; 6],
+            flags: u32,
+            _pad: u32,
+        }
+
+        let record_title_barrier =
+            |list: &HostList, resource: This, sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| {
+                let rec = TextureRecord {
+                    sync,
+                    access,
+                    layout,
+                    resource: resource as usize,
+                    sub: crate::barriers::WHOLE,
+                    flags: 0,
+                    _pad: 0,
+                };
+                let group = BarrierGroup {
+                    kind: GROUP_TEXTURE,
+                    count: 1,
+                    records: from_ref(&rec).cast(),
+                };
+                let _ = crate::barriers::title_groups(list, 1, from_ref(&group).cast());
+            };
+
+        let Some(host) = host() else {
+            eprintln!("skip: no D3D12 device");
+            return;
+        };
+        let source =
+            TitleTexture::new(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let placed = TitleTexture::new(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_NONE);
+        let list_a = host.new_list().expect("open list A");
+        list_a.mark_work();
+        // SAFETY: move placed into COPY_DEST before alias copies.
+        unsafe {
+            list_a.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+
+        record_title_barrier(
+            &list_a,
+            source.guest(),
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
+            [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_COPY_DEST],
+        );
+        crate::barriers::flush(&list_a);
+        list_a.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(
+            host,
+            &list_a,
+            &source.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0x7171_0001,
+        );
+        record_title_barrier(
+            &list_a,
+            source.guest(),
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
+            [crate::barriers::LAYOUT_COPY_DEST, LAYOUT_DIRECT_SHADER_RESOURCE],
+        );
+        assert_eq!(list_a.layout_of_now(&source.1, 0), Some(LAYOUT_DIRECT_GENERIC_READ));
+        assert!(crate::barriers::holds(
+            LAYOUT_DIRECT_GENERIC_READ,
+            crate::barriers::ACCESS_COPY_SOURCE
+        ));
+
+        assert!(alias(&list_a, placed.guest(), source.guest()));
+        let snap_a0 = snapshot_placed(host, &list_a, &placed.1.texture);
+
+        record_title_barrier(
+            &list_a,
+            source.guest(),
+            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_DEST],
+            [LAYOUT_DIRECT_SHADER_RESOURCE, crate::barriers::LAYOUT_COPY_DEST],
+        );
+        crate::barriers::flush(&list_a);
+        list_a.uses(source.guest(), &source.1, COPY_DEST);
+        upload_fill(
+            host,
+            &list_a,
+            &source.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0x7272_0002,
+        );
+        record_title_barrier(
+            &list_a,
+            source.guest(),
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL_SHADING],
+            [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
+            [crate::barriers::LAYOUT_COPY_DEST, LAYOUT_DIRECT_SHADER_RESOURCE],
+        );
+        record_title_barrier(
+            &list_a,
+            source.guest(),
+            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL_SHADING],
+            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_SHADER_RESOURCE],
+            [crate::barriers::LAYOUT_UNDEFINED, crate::barriers::LAYOUT_UNDEFINED],
+        );
+        list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list_a, placed.guest(), source.guest()));
+        let snap_a1 = snapshot_placed(host, &list_a, &placed.1.texture);
+
+        upload_fill(
+            host,
+            &list_a,
+            &placed.1.texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            0xDEAD_7272,
+        );
+        list_a.uses(source.guest(), &source.1, PIXEL_SHADER_RESOURCE);
+        assert!(alias(&list_a, placed.guest(), source.guest()));
+        let snap_a2 = snapshot_placed(host, &list_a, &placed.1.texture);
+
+        // SAFETY: restore placed to COMMON before close; leave source in widened layout 19.
+        unsafe {
+            list_a.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list_a.close();
+
+        assert_eq!(source.1.layout_of(0), Some(crate::barriers::LAYOUT_COMMON));
+        let list_b = host.new_list().expect("open list B before A submits");
+        list_b.mark_work();
+        // SAFETY: move placed into COPY_DEST before record-ahead alias copy.
+        unsafe {
+            list_b.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+        assert_eq!(list_b.layout_of_now(&source.1, 0), Some(crate::barriers::LAYOUT_COMMON));
+        assert!(alias(&list_b, placed.guest(), source.guest()));
+        let snap_b = snapshot_placed(host, &list_b, &placed.1.texture);
+
+        record_title_barrier(
+            &list_b,
+            source.guest(),
+            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE],
+            [LAYOUT_DIRECT_SHADER_RESOURCE, crate::barriers::LAYOUT_COPY_SOURCE],
+        );
+        crate::barriers::flush(&list_b);
+        let source_snap =
+            crate::capture::read_back(&host.device, &list_b.list, &source.1.texture)
+                .expect("read_back source");
+        record_title_barrier(
+            &list_b,
+            source.guest(),
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+            [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+            [crate::barriers::LAYOUT_COPY_SOURCE, crate::barriers::LAYOUT_COMMON],
+        );
+        crate::barriers::flush(&list_b);
+        // SAFETY: restore placed to COMMON before close.
+        unsafe {
+            list_b.list.ResourceBarrier(&[transition(
+                &placed.1.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list_b.close();
+
+        host.execute(&[&list_a, &list_b]);
+
+        assert_eq!(read_uniform_word(&snap_a0), 0x7171_0001);
+        assert_eq!(read_uniform_word(&snap_a1), 0x7272_0002);
+        assert_eq!(read_uniform_word(&snap_a2), 0xDEAD_7272);
+        assert_eq!(read_uniform_word(&snap_b), 0x7272_0002);
+        assert_eq!(read_uniform_word(&source_snap), 0x7272_0002);
+        assert_eq!(source.1.layout_of(0), Some(crate::barriers::LAYOUT_COMMON));
+    }
 }

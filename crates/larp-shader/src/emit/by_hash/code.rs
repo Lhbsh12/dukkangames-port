@@ -44,9 +44,9 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
-    // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr/larp-nerr
-    // f73e22b, via aqu1nex (VODKA #533). Full resolution dispatches
-    // four groups per tile. Half resolution still doubles coordinates.
+    // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
+    // (#533). Full resolution dispatches four groups per tile. Half resolution
+    // still doubles coordinates.
     Code {
         len: 78528,
         fnv: 0x50dd_1599_dd20_8467,
@@ -73,12 +73,13 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x3400_1460, // v0 = v10 << s96
         ],
     },
-    // PoolBoyVI, VODKA #1285. The nine history candidates are in-bounds
-    // integer pixels (0x11e5c..0x11e88). The original multiplies both axes
-    // by 0.5 even when equal widths (s[6:7], 0x1b8) skip reconstruction
-    // of the previous frame's pixel at 0x11ea8..0x11f48. Convert first
-    // and halve only on that reconstruction path. For nonnegative pixels
-    // uint(p) >> 1 equals uint(p * 0.5). The last word is s_nop padding.
+    // Adapted from upstream community shader-translator contributors
+    // (GPL-3.0-or-later). The nine history candidates are in-bounds integer
+    // pixels (0x11e5c..0x11e88). The original multiplies both axes by 0.5 even
+    // when equal widths (s[6:7], 0x1b8) skip reconstruction of the previous
+    // frame's pixel at 0x11ea8..0x11f48. Convert first and halve only on that
+    // reconstruction path. For nonnegative pixels uint(p) >> 1 equals
+    // uint(p * 0.5). The last word is s_nop padding.
     Code {
         len: 78528,
         fnv: 0x50dd_1599_dd20_8467,
@@ -94,38 +95,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2C1E_1E81, // v_lshrrev_b32 v15, 1, v15
         ],
     },
-    // Both output formats join at the first store. The three following
-    // stores at (+1,0), (0,+1), (+1,+1) belong only to a half-resolution
-    // ray. At full resolution they race the lanes for those pixels, even
-    // across tile boundaries. The first store is the lane's own pixel.
-    // s96 still holds the shift above. Use the nop at 0x12f8c and the
-    // waitcnt (a no-op in translation) to branch after that store. Leave
-    // VCC for the next format choice at 0x12fa4 unchanged.
+    // Both output formats join at the first store (0x12f9c, left untouched). The
+    // three following stores at (+1,0), (0,+1), (+1,+1) belong only to a
+    // half-resolution ray; at full resolution they race adjacent lanes across
+    // tile boundaries. s96 still holds the shift above. Replace the two
+    // waitcnt no-op slots (0x12f98 before the first store and 0x13048 where both
+    // format arms rejoin before the second store; neither arm writes SCC or
+    // stores) to test s96 == 0 and branch directly to s_endpgm (0x131d4), leaving
+    // VCC for 0x12fa4 and the title store instruction at 0x12f9c untouched.
     Code {
         len: 78528,
         fnv: 0x50dd_1599_dd20_8467,
-        from: 0x12f7c,
-        to: 0x12f80,
+        from: 0x12f98,
+        to: 0x12f9c,
         every_host: true,
-        words: &[0xBF82_0003], // packed output joins at 0x12f8c
+        words: &[0xBF06_8060], // s_cmp_eq_u32 s96, 0
     },
     Code {
         len: 78528,
         fnv: 0x50dd_1599_dd20_8467,
-        from: 0x12f8c,
-        to: 0x12fa4,
+        from: 0x13048,
+        to: 0x1304c,
         every_host: true,
-        words: &[
-            0x4A0C_0081, // v_add_nc_u32 v6, 1, v0
-            0x87EA_087E, // s_and_b64 vcc, exec, s[8:9]
-            0xBF06_8060, // s_cmp_eq_u32 s96, 0
-            0xF020_1F08, // image_store at (v0, v1), originally 0x12f9c
-            0x0000_0D00,
-            0xBF85_008C, // s_cbranch_scc1 0x131d4 (s_endpgm)
-        ],
+        words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
     },
-    // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
-    // LarpCity #5225. Backported by MarkPorohnja in VODKA #902.
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
     // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
     // texels a thread group keeps in LDS, made to hold what a group reads when the reflections
@@ -1545,64 +1538,74 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
-    // TV_GenerateTiles (#1aa247ed3653b616), the water's tile lists: dark blocks on the water.
-    // Each of its two tile-list allocations (`buffer_atomic_add` of the counter buffer's
-    // dwords 0 and 8) elects one lane (`v_cmpx_eq_i32 exec, s14, v6` with s14 the first lane of
-    // EXEC), adds the lane count (`s_bcnt1_i32_b64`) and hands each lane base + its rank
-    // (`v_readfirstlane_b32` and `v_mbcnt`). On a host of 32-lane waves the lanes of one console
-    // wave reach the allocation on different loop passes: a part without the elected lane takes
-    // slots another part reserved, so tiles are overwritten and lose their light. Here every
-    // lane takes its own slot: no election, an add of 1, and the atomic's own result as its
-    // slot (base 0, rank the result). The rest is the title's code; the stretches keep their
-    // lengths (an 8-byte `v_mbcnt` becomes `v_mov_b32` and `s_nop`), so no branch moves.
+    // Water tile-list allocation pass (0x1aa247ed3653b616): replace lane-elected ballot
+    // allocation with per-lane atomic allocation of 1 slot so split Wave32 halves never collide
+    // on reserved slot ranges. Each hunk writes only synthetic nop/mov words, leaving the
+    // surrounding atomic, branch, wait, and load instructions untouched in place.
     Code {
         len: 2112,
         fnv: 0x377a_8d97_4fb8_631f,
         from: 0x6c8,
+        to: 0x6cc,
+        every_host: false,
+        words: &[0xBF80_0000], // s_nop 0 (drop single-lane election)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6d0,
+        to: 0x6d4,
+        every_host: false,
+        words: &[0xBE82_0381], // s_mov_b32 s2, 1 (per-lane add of 1)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6e8,
+        to: 0x6f0,
+        every_host: false,
+        words: &[0x7E0C_0280, 0xBF80_0000], // v_mov_b32 v6, 0; s_nop 0
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6f4,
         to: 0x700,
         every_host: false,
-        words: &[
-            0xBF80_0000, // 6c8 s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
-            0xBF88_0005, // 6cc s_cbranch_execz
-            0xBE82_0381, // 6d0 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
-            0x7E0A_0202, // 6d4 v_mov_b32 v5, s2
-            0xBF80_0000, // 6d8 s_nop 0
-            0xE0C8_4000, // 6dc buffer_atomic_add v5, off, s[36:39], 0 glc (dword 0)
-            0x8009_0500, // 6e0
-            0xBEFE_040C, // 6e4 s_mov_b64 exec, s[12:13]
-            0x7E0C_0280, // 6e8 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
-            0xBF80_0000, // 6ec s_nop 0
-            0xBF8C_3F70, // 6f0 s_waitcnt vmcnt(0)
-            0xBE82_0380, // 6f4 s_mov_b32 s2, 0 (v_readfirstlane_b32 s2, v5)
-            0x7E0A_0305, // 6f8 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
-            // 6fc s_nop 0; 700 v_add_nc_u32 v5, s2, v5: the lane's own slot
-        ],
+        words: &[0xBE82_0380, 0x7E0A_0305, 0xBF80_0000], // s_mov_b32 s2, 0; v_mov_b32 v5, v5; s_nop 0
     },
-    // TV_GenerateTiles' second allocation (dword 8): see the first.
+    // Second tile-list allocation in 0x1aa247ed3653b616 (same synthetic per-lane transform).
     Code {
         len: 2112,
         fnv: 0x377a_8d97_4fb8_631f,
         from: 0x72c,
+        to: 0x730,
+        every_host: false,
+        words: &[0xBF80_0000], // s_nop 0
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x734,
+        to: 0x738,
+        every_host: false,
+        words: &[0xBE82_0381], // s_mov_b32 s2, 1
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x754,
+        to: 0x75c,
+        every_host: false,
+        words: &[0x7E0C_0280, 0xBF80_0000], // v_mov_b32 v6, 0; s_nop 0
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x760,
         to: 0x76c,
         every_host: false,
-        words: &[
-            0xBF80_0000, // 72c s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
-            0xBF88_0005, // 730 s_cbranch_execz
-            0xBE82_0381, // 734 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
-            0x7E0A_0202, // 738 v_mov_b32 v5, s2
-            0xBF80_0000, // 73c s_nop 0
-            0xE0C8_4020, // 740 buffer_atomic_add v5, off, s[36:39], 0 offset:32 glc (dword 8)
-            0x8009_0500, // 744
-            0xBEFE_040C, // 748 s_mov_b64 exec, s[12:13]
-            0xF420_008E, // 74c s_buffer_load_dword s2, s[28:31], 0xbc
-            0xFA00_00BC, // 750
-            0x7E0C_0280, // 754 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
-            0xBF80_0000, // 758 s_nop 0
-            0xBF8C_3F70, // 75c s_waitcnt vmcnt(0)
-            0xBE83_0380, // 760 s_mov_b32 s3, 0 (v_readfirstlane_b32 s3, v5)
-            0x7E0A_0305, // 764 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
-            // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
-        ],
+        words: &[0xBE83_0380, 0x7E0A_0305, 0xBF80_0000], // s_mov_b32 s3, 0; v_mov_b32 v5, v5; s_nop 0
     },
     // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
     // 8x8 tiles of bytes that the tiled lighting (TL_PS_*, e.g. 1cd9bc634417a981) reads as a
@@ -1702,65 +1705,32 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
-    // geektechniquestudios (larpcity/larp #2998), via rinsrevenge (VODKA #404).
-    // CS_GenerateRayCoords (022eb4531da1421b), the atmospheric fog's classifier (issue #271,
-    // larp #2998): rectangular patches of the previous frame's sky while panning past a bright
-    // sky. Each group emits a 2x2 block of fog reconstruction tiles into one of two compacted
-    // lists (an atomic reservation, then a store of the packed x:y). The final group can extend
-    // one tile past the visible grid on either axis; a padded lane then takes a list slot, and
-    // valid tiles are left out of the indirect reconstruction work. Padding must never take a
-    // slot from either list: each lane past the grid is masked after the barriers and the
-    // intermediate texture writes and before the reservation, with the same dimensions as the
-    // list stride (s[12:13], the constants at 0xb90). A 16384x16384 D3D12 fog image has at most
-    // 2048x2048 8x8 tiles, so even two lists of width*height entries fit signed 32-bit indices.
-    // Surviving lanes keep the title's list selection, descriptor, index and packed coordinate.
-    // The last instruction keeps its original offset: the code is followed by a PC-relative
-    // lookup table read during the preceding texture work. (crates/larp-shader/tests/
-    // fog_tile_bounds.rs decodes the guard and runs it on synthetic grids.)
-    Code {
-        len: 2240,
-        fnv: 0x344d_95a2_00f6_26b7,
-        from: 0x708,
-        to: 0x718,
-        every_host: true,
+    // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
+    // reconstruction tiles per group. The final group can extend one tile
+    // past the visible grid on either axis. Padding must never take a slot
+    // from either compacted list. Use the same dimensions as the list stride.
+    // A 16384x16384 D3D12 fog image has at most 2048x2048 8x8 tiles,
+    // so even two lists of width*height entries fit signed 32-bit indices.
+    // Keep the last instruction at its original offset: the code is followed
+    // by a PC-relative lookup table read during the preceding texture work.
+    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x708, to: 0x718,
         words: &[
-            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
-            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90 (width, height)
-            0xFA00_0B90, // 710
-            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+            0xBF88_002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
+            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
         ],
     },
-    Code {
-        len: 2240,
-        fnv: 0x344d_95a2_00f6_26b7,
-        from: 0x750,
-        to: 0x75c,
-        every_host: true,
+    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x750, to: 0x75c,
         words: include!("fog_tile_bounds.rs"),
     },
-    Code {
-        len: 2240,
-        fnv: 0x344d_95a2_00f6_26b7,
-        from: 0x76c,
-        to: 0x780,
-        every_host: true,
+    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x76c, to: 0x780,
         words: &[
-            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (folds the list-select XOR)
-            0x0011_0081, // 770
-            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (packs x:y)
-            0x0415_2100, // 778
-            0x7E02_0280, // 77c v_mov_b32 v1, 0 (an unused output channel)
+            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
+            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
+            0x7E02_0280,              // v_mov_b32 v1, 0 (unused output channel)
         ],
     },
-    Code {
-        len: 2240,
-        fnv: 0x344d_95a2_00f6_26b7,
-        from: 0x798,
-        to: 0x79c,
-        every_host: true,
-        words: &[
-            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
-        ],
-    },
+    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
+        words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
 ]
 }

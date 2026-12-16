@@ -11,39 +11,60 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets against the Xbox console ABI.
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
+
+pub mod crashguard;
 pub mod firstperson;
+pub mod rtultra;
 mod host;
+pub mod joinwake;
+pub mod mousehook;
 pub mod modules;
-pub mod mouselook;
-pub mod native_actions;
-pub mod population;
 mod registry;
 pub mod rainrange;
+pub mod recguard;
 pub mod runtime;
+pub mod mapmouse;
 pub mod settings;
-// Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
-// default endpoint refuses it, which otherwise leaves the game silent.
-pub mod spatial_fallback;
+pub mod spin_floor;
 pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::on_frame_present;
+pub use larp_gpu::set_defer_heap_pass;
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
-pub use larp_gpu::rr;
+pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::xess;
 pub use larp_gpu::xefg;
 pub use larp_gpu::sharpen;
+pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
-pub use larp_gpu::nvprofile;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
@@ -60,26 +81,10 @@ pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
-pub use larp_gpu::fence::wait_on_address;
-pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
-
-// Adapted from readmet3xt-lab/Beer-by-Foxhound 9b40356 (GPL-3.0-or-later).
-// A return hook without a saved address cannot safely resume the caller.
-#[cold]
-pub(crate) fn abort_lost_return(site: &str) -> ! {
-    use std::io::Write;
-    let current = std::thread::current();
-    let thread = current.name().unwrap_or("unnamed");
-    tracing::error!(site, thread, "camera hook lost its return address");
-    larp_loader::log_crash(&format!("camera hook {site} lost its return address on thread {thread:?}"));
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    std::process::abort()
-}
 
 /// Resolves a title's imports against our runtime and the host.
 #[derive(Debug, Default)]
@@ -112,7 +117,7 @@ impl ImportResolver for HleResolver {
         }
         match self.host.resolve(dll, symbol) {
             Some(address) => Resolution::Found {
-                address,
+                address: spin_floor::enter_override(dll, symbol).unwrap_or(address),
                 provenance: Provenance::Host,
             },
             None => Resolution::Missing,

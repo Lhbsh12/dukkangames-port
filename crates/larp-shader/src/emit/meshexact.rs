@@ -21,7 +21,8 @@
 //!   plan keeps the maxima, counted by reason.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::det::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -131,7 +132,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
     let &[(a, ri)] = &requests[..] else {
         return Err("requests");
     };
-    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::default();
     for (b, blk) in p.blocks.iter().enumerate() {
         for (i, inst) in blk.insts.iter().enumerate() {
             for &(_, w) in &inst.writes {
@@ -351,5 +352,25 @@ mod tests {
         let (mode, unknown) = parse(Some("yes"));
         assert_eq!(mode, MeshExact::Off);
         assert_eq!(unknown.as_deref(), Some("yes"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn with_mode_restores_on_unwind() {
+        assert!(!forced());
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            with_mode(MeshExact::Live, || {
+                assert!(forced());
+                assert_eq!(mesh_exact(), MeshExact::Live);
+                panic!("meshexact unwind");
+            })
+        }));
+        assert!(r.is_err());
+        assert!(!forced());
     }
 }
