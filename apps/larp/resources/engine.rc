@@ -2,7 +2,7 @@
 
 #define IDI_ICON1 1
 
-IDI_ICON1 ICON "../../../launcher/src-tauri/icons/icon.ico"
+IDI_ICON1 ICON "game-icon.ico"
 
 1 VERSIONINFO
 FILEVERSION 0,8,0,0

@@ -10,9 +10,15 @@
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Media::Audio::{IAudioClient, IAudioSessionControl};
+use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE};
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, IAudioClient, IAudioSessionControl, IAudioSessionControl2,
+    IAudioSessionManager, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, eMultimedia, eRender,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{GUID, Interface, PCWSTR};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 #[path = "spatial.rs"]
 mod spatial;
@@ -124,15 +130,7 @@ unsafe extern "system" fn h_initialize(
     hr
 }
 
-unsafe fn apply_session_identity(client_ptr: Obj) {
-    // SAFETY: `client_ptr` is a live `IAudioClient` pointer; `from_raw_borrowed` does not take ownership.
-    let Some(client) = (unsafe { IAudioClient::from_raw_borrowed(&client_ptr) }) else {
-        return;
-    };
-    // SAFETY: querying `IAudioSessionControl` on a successfully initialized `IAudioClient`.
-    let Ok(session) = (unsafe { client.GetService::<IAudioSessionControl>() }) else {
-        return;
-    };
+unsafe fn apply_session_identity_control(session: &IAudioSessionControl) {
     let name: Vec<u16> = larp_core::title_identity::display_name()
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -150,6 +148,121 @@ unsafe fn apply_session_identity(client_ptr: Obj) {
         // SAFETY: `icon_wide` is NUL-terminated UTF-16 and `event_context` is valid for the call.
         if let Err(err) = unsafe { session.SetIconPath(PCWSTR(icon_wide.as_ptr()), &event_context) } {
             tracing::debug!(error = %err, "WASAPI session SetIconPath skipped");
+        }
+    }
+}
+
+unsafe fn apply_session_identity(client_ptr: Obj) {
+    // SAFETY: `client_ptr` is a live `IAudioClient` pointer; `from_raw_borrowed` does not take ownership.
+    let Some(client) = (unsafe { IAudioClient::from_raw_borrowed(&client_ptr) }) else {
+        return;
+    };
+    // SAFETY: querying `IAudioSessionControl` on a successfully initialized `IAudioClient`.
+    let Ok(session) = (unsafe { client.GetService::<IAudioSessionControl>() }) else {
+        return;
+    };
+    // SAFETY: `session` is a live `IAudioSessionControl` COM object.
+    unsafe { apply_session_identity_control(&session) };
+}
+
+/// Applies the title display name & icon to the current process's WASAPI audio
+/// session on `device`. Returns `true` when at least one active session belonging
+/// to this process was found in the session enumerator; `allow_default_fallback`
+/// binds the process default session only on `IMMDevice` endpoints explicitly
+/// used by the title (`ISpatialAudioClient` / default multimedia device) so we do
+/// not instantiate ghost mixer sessions on unused HDMI/virtual outputs.
+pub(super) unsafe fn apply_device_session_identity(device: &IMMDevice) -> bool {
+    unsafe { apply_device_session_identity_inner(device, true) }
+}
+
+unsafe fn apply_device_session_identity_inner(
+    device: &IMMDevice,
+    allow_default_fallback: bool,
+) -> bool {
+    let pid = unsafe { GetCurrentProcessId() };
+    match unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
+        Ok(mgr2) => {
+            let mut matched = false;
+            if let Ok(enumerator) = unsafe { mgr2.GetSessionEnumerator() }
+                && let Ok(count) = unsafe { enumerator.GetCount() }
+            {
+                for idx in 0..count {
+                    let ctl = match unsafe { enumerator.GetSession(idx) } {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                        continue;
+                    };
+                    if unsafe { ctl2.GetProcessId() }.ok() == Some(pid) {
+                        unsafe { apply_session_identity_control(&ctl) };
+                        matched = true;
+                    }
+                }
+            }
+            if !matched && allow_default_fallback
+                && let Ok(session) = unsafe { mgr2.GetAudioSessionControl(None, 0) }
+            {
+                unsafe { apply_session_identity_control(&session) };
+                matched = true;
+            }
+            matched
+        }
+        Err(err) if err.code() == E_NOINTERFACE && allow_default_fallback => {
+            if let Ok(mgr) = unsafe { device.Activate::<IAudioSessionManager>(CLSCTX_ALL, None) }
+                && let Ok(session) = unsafe { mgr.GetAudioSessionControl(None, 0) }
+            {
+                unsafe { apply_session_identity_control(&session) };
+                return true;
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Refreshes WASAPI session display name and icon across active render
+/// endpoints after `ISpatialAudioClient::ActivateSpatialAudioStream` succeeds.
+pub(super) unsafe fn apply_spatial_session_identity() {
+    let enumerator = match unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    } {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::debug!(error = %err, "WASAPI spatial session identity skipped");
+            return;
+        }
+    };
+    let mut default_id: Option<String> = None;
+    let mut matched_any = false;
+    if let Ok(default_dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) } {
+        if let Ok(id_ptr) = unsafe { default_dev.GetId() } {
+            default_id = unsafe { id_ptr.to_string() }.ok();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(id_ptr.as_ptr().cast())) };
+        }
+        matched_any = unsafe { apply_device_session_identity_inner(&default_dev, true) };
+    }
+    if !matched_any
+        && let Ok(endpoints) = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        && let Ok(count) = unsafe { endpoints.GetCount() }
+    {
+        for idx in 0..count {
+            let dev = match unsafe { endpoints.Item(idx) } {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if let Some(ref def_id) = default_id
+                && let Ok(id_ptr) = unsafe { dev.GetId() }
+            {
+                let cur_id = unsafe { id_ptr.to_string() }.ok();
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(id_ptr.as_ptr().cast())) };
+                if cur_id.as_deref() == Some(def_id.as_str()) {
+                    continue;
+                }
+            }
+            if unsafe { apply_device_session_identity_inner(&dev, false) } {
+                break;
+            }
         }
     }
 }

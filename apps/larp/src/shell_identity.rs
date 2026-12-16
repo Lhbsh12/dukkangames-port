@@ -20,6 +20,7 @@ use larp_core::title_identity::{
 const TITLE_ICON_FILE: &str = "title-icon.ico";
 const TITLE_ICON_STAMP: &str = "title-icon.ico.stamp";
 const MAX_LOGO_DIM: u32 = 8192;
+const MAX_CUSTOM_ICO_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RgbaImage {
@@ -82,34 +83,190 @@ fn read_manifest(title_dir: &Path) -> Option<String> {
     None
 }
 
+/// Finds an optional customer override icon (`title-icon.ico` or
+/// `title-icon.png`), then falls back to `<game_dir>\MicrosoftGame.Config`
+/// visuals for non-GTA VI titles while keeping GTA VI on its clean built-in
+/// Vice "VI" emblem by default.
 fn build_for_title(exe: &Path, cache_dir: &Path) -> TitleIdentity {
+    let mut roots = Vec::with_capacity(3);
+    let title_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    roots.push(title_dir.to_path_buf());
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(exe_dir) = cur_exe.parent()
+    {
+        roots.push(exe_dir.to_path_buf());
+    }
+    if let Some(data_root) = cache_dir.parent() {
+        roots.push(data_root.to_path_buf());
+    }
+    build_for_title_with_roots(
+        exe,
+        cache_dir,
+        std::env::var_os("LARP_TITLE_ICON")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .as_deref(),
+        &roots,
+    )
+}
+
+enum CustomIconSource {
+    Ico(PathBuf),
+    Png(PathBuf),
+}
+
+fn find_custom_icon(explicit: Option<&Path>, roots: &[PathBuf]) -> Option<CustomIconSource> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("ico") {
+                    return Some(CustomIconSource::Ico(path.to_path_buf()));
+                }
+                if ext.eq_ignore_ascii_case("png") {
+                    return Some(CustomIconSource::Png(path.to_path_buf()));
+                }
+            }
+            tracing::warn!(path = %path.display(), "shell identity: LARP_TITLE_ICON must be .ico or .png");
+        } else {
+            tracing::warn!(path = %path.display(), "shell identity: LARP_TITLE_ICON path not found");
+        }
+    }
+    for root in roots {
+        let ico = root.join(TITLE_ICON_FILE);
+        if ico.is_file() {
+            return Some(CustomIconSource::Ico(ico));
+        }
+        let png = root.join("title-icon.png");
+        if png.is_file() {
+            return Some(CustomIconSource::Png(png));
+        }
+    }
+    None
+}
+
+fn is_valid_ico(bytes: &[u8]) -> bool {
+    if bytes.len() < 22 || bytes[0..4] != [0, 0, 1, 0] {
+        return false;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let Some(dir_end) = count.checked_mul(16).and_then(|n| 6usize.checked_add(n)) else {
+        return false;
+    };
+    if count == 0 || bytes.len() < dir_end {
+        return false;
+    }
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let res_len = u32::from_le_bytes([
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            bytes[base + 12],
+            bytes[base + 13],
+            bytes[base + 14],
+            bytes[base + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(res_len) else {
+            return false;
+        };
+        if res_len == 0 || offset < dir_end || end > bytes.len() {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_copied_ico(src: &Path, cache_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    larp_core::ensure_outside_repo(cache_dir).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(src).map_err(|e| format!("reading metadata for {}: {e}", src.display()))?;
+    if meta.len() > MAX_CUSTOM_ICO_BYTES {
+        return Err(format!("{} exceeds maximum custom icon size ({} bytes)", src.display(), MAX_CUSTOM_ICO_BYTES));
+    }
+    let ico_path = cache_dir.join(TITLE_ICON_FILE);
+    let stamp_path = cache_dir.join(TITLE_ICON_STAMP);
+    let sig = format!("custom-ico\n{}", source_signature(&[("custom-ico".to_owned(), src.to_path_buf())])?);
+    if let (Ok(existing_stamp), Ok(existing_bytes)) =
+        (std::fs::read_to_string(&stamp_path), std::fs::read(&ico_path))
+        && existing_stamp == sig
+        && is_valid_ico(&existing_bytes)
+    {
+        return Ok(Some((ico_path, existing_bytes)));
+    }
+    let bytes = std::fs::read(src).map_err(|e| format!("reading {}: {e}", src.display()))?;
+    if !is_valid_ico(&bytes) {
+        return Err(format!("invalid or truncated ICO directory in {}", src.display()));
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("creating cache dir {}: {e}", cache_dir.display()))?;
+    write_atomic(&ico_path, &bytes)?;
+    write_atomic(&stamp_path, sig.as_bytes())?;
+    Ok(Some((ico_path, bytes)))
+}
+
+fn build_for_title_with_roots(
+    exe: &Path,
+    cache_dir: &Path,
+    explicit_icon: Option<&Path>,
+    override_roots: &[PathBuf],
+) -> TitleIdentity {
     let title_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let visuals = read_manifest(title_dir)
         .map(|xml| parse_microsoft_game_config(&xml))
         .unwrap_or_default();
     let display_name = visuals.resolve_display_name(exe.file_name().and_then(|n| n.to_str()));
 
-    let logos: Vec<(String, PathBuf)> = visuals
-        .logo_candidates()
-        .into_iter()
-        .filter_map(|rel| {
-            let mut path = title_dir.to_path_buf();
-            for seg in rel.split('/') {
-                path.push(seg);
-            }
-            path.is_file().then_some((rel, path))
-        })
-        .collect();
-
-    let (ico_path, ico_bytes) = if logos.is_empty() {
-        (None, None)
-    } else {
-        match ensure_title_ico(&logos, cache_dir) {
-            Ok(Some((path, bytes))) => (Some(path), Some(bytes)),
+    let (ico_path, ico_bytes) = match find_custom_icon(explicit_icon, override_roots) {
+        Some(CustomIconSource::Ico(path)) => match ensure_copied_ico(&path, cache_dir) {
+            Ok(Some((cached, bytes))) => (Some(cached), Some(bytes)),
             Ok(None) => (None, None),
             Err(err) => {
-                tracing::warn!(error = %err, "shell identity: unable to build title-icon.ico; using embedded icon fallback");
+                tracing::warn!(error = %err, "shell identity: unable to load custom title-icon.ico; using embedded icon fallback");
                 (None, None)
+            }
+        },
+        Some(CustomIconSource::Png(path)) => {
+            match ensure_title_ico(&[("custom-title-icon".to_owned(), path)], cache_dir) {
+                Ok(Some((cached, bytes))) => (Some(cached), Some(bytes)),
+                Ok(None) => (None, None),
+                Err(err) => {
+                    tracing::warn!(error = %err, "shell identity: unable to convert custom title-icon.png; using embedded icon fallback");
+                    (None, None)
+                }
+            }
+        }
+        None => {
+            if display_name.eq_ignore_ascii_case(larp_core::title_identity::DEFAULT_DISPLAY_NAME) {
+                // Keep Grand Theft Auto VI on the crisp built-in Vice "VI" emblem (`IDI_ICON1`)
+                // rather than overriding it with the cluttered multi-panel `xbs_logo` store collage.
+                (None, None)
+            } else {
+                let logos: Vec<(String, PathBuf)> = visuals
+                    .logo_candidates()
+                    .into_iter()
+                    .filter_map(|rel| {
+                        let mut path = title_dir.to_path_buf();
+                        for seg in rel.split('/') {
+                            path.push(seg);
+                        }
+                        path.is_file().then_some((rel, path))
+                    })
+                    .collect();
+
+                if logos.is_empty() {
+                    (None, None)
+                } else {
+                    match ensure_title_ico(&logos, cache_dir) {
+                        Ok(Some((path, bytes))) => (Some(path), Some(bytes)),
+                        Ok(None) => (None, None),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "shell identity: unable to build title-icon.ico; using embedded icon fallback");
+                            (None, None)
+                        }
+                    }
+                }
             }
         }
     };
@@ -479,13 +636,64 @@ mod tests {
     }
 
     #[test]
-    fn builds_multi_res_title_ico_from_customer_manifest_and_caches_until_source_changes() {
+    fn gta_vi_defaults_to_embedded_icon_while_custom_titles_and_local_overrides_build_ico() {
         let root = scratch_dir("build-ico");
         let game = root.join("game");
         let cache = root.join("cache");
         std::fs::create_dir_all(&game).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
 
+        std::fs::write(
+            game.join("MicrosoftGame.Config"),
+            r#"<Game>
+  <ShellVisuals
+    DefaultDisplayName="Other Title"
+    Square480x480Logo="xbs_logo_480.png"
+    Square150x150Logo="xbs_logo_150.png"
+    Square44x44Logo="xbs_logo_44.png" />
+</Game>"#,
+        )
+        .unwrap();
+        write_solid_png(&game.join("xbs_logo_480.png"), 480, [10, 20, 30, 255], png::ColorType::Rgba);
+        write_solid_png(&game.join("xbs_logo_150.png"), 150, [40, 50, 60, 255], png::ColorType::Rgba);
+        write_solid_png(&game.join("xbs_logo_44.png"), 44, [70, 80, 90, 255], png::ColorType::Rgba);
+
+        // Non-GTA VI title still builds title-icon.ico from customer manifest assets.
+        let other_exe = game.join("custom_title.exe");
+        let first = build_for_title_with_roots(&other_exe, &cache, None, std::slice::from_ref(&game));
+        assert_eq!(first.display_name, "Other Title");
+        let ico_path = first.ico_path.as_ref().expect("title-icon.ico created");
+        assert_eq!(ico_path, &cache.join("title-icon.ico"));
+        let ico_bytes = first.ico_bytes.as_ref().expect("ico bytes loaded");
+        let entries = extract_png_entries(ico_bytes);
+        let sizes: Vec<u32> = entries.iter().map(|(s, _)| *s).collect();
+        assert_eq!(sizes, vec![256, 48, 32, 16]);
+        assert_eq!(&decode_png_rgba(&entries[1].1).unwrap().rgba[..4], &[40, 50, 60, 255]);
+        assert_eq!(&decode_png_rgba(&entries[3].1).unwrap().rgba[..4], &[70, 80, 90, 255]);
+
+        // Unchanged sources reuse cached title-icon.ico cleanly.
+        let stamp_before = std::fs::read_to_string(cache.join(TITLE_ICON_STAMP)).unwrap();
+        let mtime_before = std::fs::metadata(ico_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let second = build_for_title_with_roots(&other_exe, &cache, None, std::slice::from_ref(&game));
+        let mtime_after = std::fs::metadata(ico_path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after);
+        assert_eq!(second.ico_bytes.as_deref(), Some(ico_bytes.as_slice()));
+        assert_eq!(std::fs::read_to_string(cache.join(TITLE_ICON_STAMP)).unwrap(), stamp_before);
+
+        // Changing a source logo invalidates the stamp and rebuilds atomically.
+        write_solid_png(&game.join("xbs_logo_44.png"), 44, [200, 100, 50, 255], png::ColorType::Rgba);
+        let third = build_for_title_with_roots(&other_exe, &cache, None, std::slice::from_ref(&game));
+        let updated_entries = extract_png_entries(third.ico_bytes.as_ref().unwrap());
+        assert_eq!(&decode_png_rgba(&updated_entries[3].1).unwrap().rgba[..4], &[200, 100, 50, 255]);
+
+        // A non-GTA VI title keeps its own xbs_logo visuals even if exe starts with game_scarlett.
+        let gta_exe = game.join("game_scarlett_master.exe");
+        let other_scarlett = build_for_title_with_roots(&gta_exe, &cache, None, std::slice::from_ref(&game));
+        assert_eq!(other_scarlett.display_name, "Other Title");
+        assert!(other_scarlett.ico_path.is_some());
+
+        // Default Grand Theft Auto VI skips cluttered xbs_logo collage and keeps embedded icon.
         std::fs::write(
             game.join("MicrosoftGame.Config"),
             r#"<Game>
@@ -497,44 +705,28 @@ mod tests {
 </Game>"#,
         )
         .unwrap();
-        write_solid_png(&game.join("xbs_logo_480.png"), 480, [10, 20, 30, 255], png::ColorType::Rgba);
-        write_solid_png(&game.join("xbs_logo_150.png"), 150, [40, 50, 60, 255], png::ColorType::Rgba);
-        write_solid_png(&game.join("xbs_logo_44.png"), 44, [70, 80, 90, 255], png::ColorType::Rgba);
+        let gta_default = build_for_title_with_roots(&gta_exe, &cache, None, std::slice::from_ref(&game));
+        assert_eq!(gta_default.display_name, "Grand Theft Auto VI");
+        assert!(gta_default.ico_path.is_none());
+        assert!(gta_default.ico_bytes.is_none());
 
-        let exe = game.join("game_scarlett_master.exe");
-        let first = build_for_title(&exe, &cache);
-        assert_eq!(first.display_name, "Grand Theft Auto VI");
-        assert_eq!(first.app_user_model_id, DEFAULT_APP_USER_MODEL_ID);
-        let ico_path = first.ico_path.as_ref().expect("title-icon.ico created");
-        assert_eq!(ico_path, &cache.join("title-icon.ico"));
-        let ico_bytes = first.ico_bytes.as_ref().expect("ico bytes loaded");
-        let entries = extract_png_entries(ico_bytes);
-        let sizes: Vec<u32> = entries.iter().map(|(s, _)| *s).collect();
-        assert_eq!(sizes, vec![256, 48, 32, 16]);
-        for (expected_size, png_bytes) in &entries {
-            let decoded = decode_png_rgba(png_bytes).unwrap();
-            assert_eq!((decoded.width, decoded.height), (*expected_size, *expected_size));
-        }
-        // 16x16 uses xbs_logo_44.png ([70,80,90,255]); 48x48 uses xbs_logo_150.png ([40,50,60,255]).
-        assert_eq!(&decode_png_rgba(&entries[1].1).unwrap().rgba[..4], &[40, 50, 60, 255]);
-        assert_eq!(&decode_png_rgba(&entries[3].1).unwrap().rgba[..4], &[70, 80, 90, 255]);
+        // Local custom title-icon.png overrides even on Grand Theft Auto VI.
+        let override_png = game.join("title-icon.png");
+        write_solid_png(&override_png, 256, [12, 180, 240, 255], png::ColorType::Rgba);
+        let gta_custom = build_for_title_with_roots(&gta_exe, &cache, None, std::slice::from_ref(&game));
+        let custom_entries = extract_png_entries(gta_custom.ico_bytes.as_ref().unwrap());
+        assert_eq!(&decode_png_rgba(&custom_entries[0].1).unwrap().rgba[..4], &[12, 180, 240, 255]);
 
-        // Second call with unchanged files skips rebuild (mtime/stamp preserved).
-        let stamp_before = std::fs::read_to_string(cache.join(TITLE_ICON_STAMP)).unwrap();
-        std::fs::write(ico_path, ico_bytes).unwrap();
-        let mtime_before = std::fs::metadata(ico_path).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        let second = build_for_title(&exe, &cache);
-        let mtime_after = std::fs::metadata(ico_path).unwrap().modified().unwrap();
-        assert_eq!(mtime_before, mtime_after);
-        assert_eq!(second.ico_bytes.as_deref(), Some(ico_bytes.as_slice()));
-        assert_eq!(std::fs::read_to_string(cache.join(TITLE_ICON_STAMP)).unwrap(), stamp_before);
+        // Valid custom .ico via explicit path copies cleanly; malformed .ico falls back to None.
+        let explicit_ico = root.join("explicit.ico");
+        std::fs::write(&explicit_ico, ico_bytes).unwrap();
+        let ico_override = build_for_title_with_roots(&gta_exe, &cache, Some(&explicit_ico), &[]);
+        assert_eq!(ico_override.ico_bytes.as_deref(), Some(ico_bytes.as_slice()));
 
-        // Changing a source logo invalidates the stamp and rebuilds atomically.
-        write_solid_png(&game.join("xbs_logo_44.png"), 44, [200, 100, 50, 255], png::ColorType::Rgba);
-        let third = build_for_title(&exe, &cache);
-        let updated_entries = extract_png_entries(third.ico_bytes.as_ref().unwrap());
-        assert_eq!(&decode_png_rgba(&updated_entries[3].1).unwrap().rgba[..4], &[200, 100, 50, 255]);
+        let bad_ico = root.join("bad.ico");
+        std::fs::write(&bad_ico, [0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 255, 0, 0, 0, 22, 0, 0, 0]).unwrap();
+        let bad_override = build_for_title_with_roots(&gta_exe, &cache, Some(&bad_ico), &[]);
+        assert!(bad_override.ico_bytes.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -545,7 +737,7 @@ mod tests {
         let game = root.join("game");
         let cache = root.join("cache");
         std::fs::create_dir_all(&game).unwrap();
-        let built = build_for_title(&game.join("game_scarlett_master.exe"), &cache);
+        let built = build_for_title_with_roots(&game.join("game_scarlett_master.exe"), &cache, None, &[]);
         assert_eq!(built.display_name, "Grand Theft Auto VI");
         assert!(built.ico_path.is_none());
         assert!(built.ico_bytes.is_none());

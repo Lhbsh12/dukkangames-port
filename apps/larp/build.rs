@@ -62,7 +62,7 @@ fn main() {
 /// `VS_VERSION_INFO` metadata) via Windows SDK `rc.exe` on MSVC Windows targets.
 fn windows_resources() {
     println!("cargo:rerun-if-changed=resources/engine.rc");
-    println!("cargo:rerun-if-changed=../../launcher/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=resources/game-icon.ico");
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
@@ -76,13 +76,7 @@ fn windows_resources() {
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let rc_file = manifest_dir.join("resources").join("engine.rc");
-    let ico_file = manifest_dir
-        .join("..")
-        .join("..")
-        .join("launcher")
-        .join("src-tauri")
-        .join("icons")
-        .join("icon.ico");
+    let ico_file = manifest_dir.join("resources").join("game-icon.ico");
     assert!(rc_file.is_file(), "missing Windows resource script: {}", rc_file.display());
     assert!(ico_file.is_file(), "missing engine icon: {}", ico_file.display());
 

@@ -1206,17 +1206,23 @@ fn compact_dock_line(v: &View) -> Line<128> {
 fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let drop = (1.0 - v.hud_vis) * -14.0 * v.motion();
     let fw = p.full_w();
+    let right = if v.locale.is_rtl() {
+        fw - HUD_MARGIN - v.sheet_visible_w(fw)
+    } else {
+        fw - HUD_MARGIN
+    };
+    let avail_w = (right - HUD_MARGIN).max(0.0);
+    let min_w = 260.0_f32.min(avail_w);
     let dock = compact_dock_line(v);
     let dock_w = p.measure(dock.as_str(), ty::CAPTION, true);
-    let compact_w = (12.0 + 32.0 + 10.0 + dock_w + 16.0).min(fw - 2.0 * HUD_MARGIN).max(260.0);
-    let right = fw - HUD_MARGIN;
+    let compact_w = (12.0 + 32.0 + 10.0 + dock_w + 16.0).min(avail_w).max(min_w);
     let compact = Rect::new(
         (right - compact_w).max(HUD_MARGIN),
         HUD_MARGIN + drop,
         compact_w,
         HUD_COMPACT_H,
     );
-    let expanded_w = HUD_EXPANDED_W.min(fw - 2.0 * HUD_MARGIN).max(260.0);
+    let expanded_w = HUD_EXPANDED_W.min(avail_w).max(min_w);
     let expanded = Rect::new(
         (right - expanded_w).max(HUD_MARGIN),
         HUD_MARGIN + drop,
@@ -1710,13 +1716,13 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
 }
 
 fn pause_badge(p: &mut Painter, v: &View) {
-    let (fw, fh) = (p.full_w(), p.full_h());
+    let fh = p.full_h();
     let badge_label = if v.locale.is_rtl() { "إعدادات دكّان جيمز" } else { BADGE_LABEL };
     let lw = p.measure(badge_label, ty::LABEL, false);
     let kw = caps_width(p, BADGE_KEYS);
     let w = 22.0 + lw + 12.0 + kw + 14.0;
     let rise = (1.0 - v.badge) * 12.0 * v.motion();
-    let x = if v.locale.is_rtl() { HUD_MARGIN } else { fw - HUD_MARGIN - w };
+    let x = HUD_MARGIN;
     let r = Rect::new(x, fh - HUD_MARGIN - 44.0 + rise, w, 44.0);
     toast_shell(p, r, v.badge);
     let cy = r.y + r.h * 0.5;
