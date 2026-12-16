@@ -154,7 +154,7 @@ fn recommend_hardware_profile(
         vram_gb,
         cores,
         cpu.as_deref().unwrap_or(""),
-        mode.as_deref().unwrap_or("auto"),
+        mode.as_deref().unwrap_or("balanced"),
     )
 }
 

@@ -134,6 +134,43 @@ export function renderFitBar(fit: ConfigFit): string {
   </div>`
 }
 
+export function renderCompactFitMeter(fit: ConfigFit): string {
+  if (!fit.budget_gb) return ''
+  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb)
+  const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
+  const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
+  const parts = fit.segments
+    .map((part, index) => `<i style="width:${percent(part.gb)}%;${shade(index)}" title="${esc(trExact(part.labelKey))}: ${esc(formatNum(part.gb))} GB"></i>`)
+    .join('')
+  const legend = fit.segments
+    .map((part, index) => `<span style="${shade(index)}">${esc(trExact(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .join('')
+  const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
+  const statusKey =
+    fit.verdict === 'over' ? 'vramFit.statusOver' : fit.verdict === 'tight' ? 'vramFit.statusTight' : 'vramFit.statusFits'
+  const usage = t('vramFit.compactUsage', {
+    used: formatNum(fit.estimated_gb),
+    budget: formatNum(fit.budget_gb),
+    total: formatNum(fit.total_vram_gb),
+  })
+  const reason = fit.reasons.length ? `<span class="fit-compact-reason">${esc(formatFitReason(fit.reasons[0]))}</span>` : ''
+  return `<div class="fit-meter is-compact ${fit.verdict}">
+    <div class="fit-compact-head">
+      <div class="fit-compact-title">
+        <span class="dot ${dotCls}"></span>
+        <strong>${esc(t('vramFit.title'))}</strong>
+        <span class="fit-compact-status">${esc(t(statusKey))}</span>
+      </div>
+      <span class="fit-compact-usage">${esc(usage)}</span>
+    </div>
+    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}</div>
+    <div class="fit-compact-foot">
+      <div class="fit-legend is-compact">${legend}</div>
+      ${reason}
+    </div>
+  </div>`
+}
+
 export function renderFitHint(fit: ConfigFit): string {
   if (!fit.budget_gb || dismissed || (!lastTrim && fit.verdict !== 'over')) return ''
   const over = fit.verdict === 'over'

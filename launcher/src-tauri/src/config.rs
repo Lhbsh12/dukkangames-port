@@ -181,7 +181,7 @@ fn default_true() -> bool {
 }
 
 fn default_tune_mode() -> String {
-    "auto".into()
+    "balanced".into()
 }
 
 fn default_arabic_mode() -> String {

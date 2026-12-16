@@ -2,7 +2,7 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
-export type TuneMode = 'auto' | 'dukkan-special' | 'quality' | 'custom'
+export type TuneMode = 'smooth' | 'balanced' | 'quality' | 'custom'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -120,10 +120,7 @@ export interface HardwareProfile {
   rainFix: boolean
   upscalerSharpening: string
   upscalerSharpener: string
-  rtDynamicShadows: string
-  vehicleLodBias: string
-  smallCullThreshold: string
-  bvhQuality: string
+  hdr: string
 }
 
 export interface Definition {

@@ -47,6 +47,7 @@ import {
   dismissFitWarning,
   formatFitReason,
   getLastFitTrim,
+  renderCompactFitMeter,
   renderFitBar,
   renderFitHint,
   renderHomeFitPill,
@@ -665,7 +666,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
   let configDirty = false
   if (
-    [
+    ([
+      'hdr',
       'upscaler',
       'upscaler_mode',
       'frame_generation',
@@ -679,11 +681,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
       'motion_blur',
       'upscaler_sharpening',
       'upscaler_sharpener',
-      'rt_dynamic_shadows',
-      'vehicle_lod_bias',
-      'small_cull_threshold',
-      'bvh_quality',
-    ].includes(key) &&
+    ].includes(key) ||
+      Boolean(definitions.get(key)?.advanced)) &&
     config.autoTuneMode !== 'custom'
   ) {
     config.autoTuneMode = 'custom'
@@ -1784,6 +1783,12 @@ function scheduleScrollStepperUpdate(): void {
 function updateQuickGraphics(): void {
   const pill = el('tune-summary-pill')
   if (pill) pill.innerHTML = tuneSummaryLabelHtml()
+  const fit = getCurrentFit()
+  const homeMeter = el('home-vram-meter')
+  if (homeMeter) homeMeter.innerHTML = renderCompactFitMeter(fit)
+  const quickMeter = el('quick-modal-vram-meter')
+  if (quickMeter) quickMeter.innerHTML = renderCompactFitMeter(fit)
+  updateFactsBar()
   updateChrome()
   scheduleScrollStepperUpdate()
 }
@@ -2169,11 +2174,23 @@ function renderHomeQuickStrip(): string {
     </section>`
 }
 
+function upscalerBadgeLabel(): string {
+  const rawUp = settingValue('upscaler')
+  const upKey = rawUp === 'default' ? (isNvidiaGpu() ? 'dlss' : 'fsr') : rawUp
+  if (upKey !== 'dlss') return formatChoiceLabel(upKey)
+  const int8 = config.launch.dlssInt8
+  if (int8 === 'm-int8' || int8 === 'm-perf') return 'DLSS M · INT8'
+  if (int8 === 'l-int8' || int8 === 'l-perf') return 'DLSS L · INT8'
+  const preset = config.launch.dlssPreset
+  const letter = !preset || preset === 'default' ? 'K' : preset.toUpperCase()
+  return `DLSS ${letter}`
+}
+
 function tuneSummaryLabel(): string {
   if (!hardware) return t('play.tuneSummaryPending')
   const gpuShort = compactGpuName(hardware.gpu)
   const profile = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
-  const up = formatChoiceLabel(settingValue('upscaler') || 'dlss')
+  const up = upscalerBadgeLabel()
   const fgVal = settingValue('frame_generation')
   const gen = settingValue('frame_generator')
   const fgLabel =
@@ -2187,7 +2204,7 @@ function tuneSummaryLabelHtml(): string {
   if (!hardware) return esc(t('play.tuneSummaryPending'))
   const gpuShort = compactGpuName(hardware.gpu)
   const profile = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
-  const up = formatChoiceLabel(settingValue('upscaler') || 'dlss')
+  const up = upscalerBadgeLabel()
   const fgVal = settingValue('frame_generation')
   const gen = settingValue('frame_generator')
   const fgLabel =
@@ -2202,9 +2219,9 @@ function tuneSummaryLabelHtml(): string {
 }
 
 function normalizeTuneMode(raw?: string): TuneMode {
-  if (raw === 'smooth' || raw === 'dukkan-special') return 'dukkan-special'
+  if (raw === 'smooth' || raw === 'dukkan-special' || raw === 'dukkan_special') return 'smooth'
   if (raw === 'quality' || raw === 'custom') return raw
-  return 'auto'
+  return 'balanced'
 }
 
 function renderSmartTuneCard(): string {
@@ -2229,16 +2246,16 @@ function renderSmartTuneCard(): string {
         <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
       </div>
       <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
-        <button type="button" class="tune-preset-btn" data-tune-preset="auto" aria-pressed="${mode === 'auto'}">
-          <strong>${esc(t('play.tuneAuto'))}</strong>
-          <span>${esc(t('play.tuneAutoDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn is-dukkan-special" data-tune-preset="dukkan-special" aria-pressed="${mode === 'dukkan-special'}">
+        <button type="button" class="tune-preset-btn is-smooth" data-tune-preset="smooth" aria-pressed="${mode === 'smooth'}">
           <div class="tune-preset-top">
-            <strong>${esc(t('play.tuneDukkanSpecial'))}</strong>
-            <span class="tune-preset-badge">${esc(t('play.tuneDukkanSpecialBadge'))}</span>
+            <strong>${esc(t('play.tuneSmooth'))}</strong>
+            <span class="tune-preset-badge">${esc(t('play.tuneSmoothBadge'))}</span>
           </div>
-          <span>${esc(t('play.tuneDukkanSpecialDesc'))}</span>
+          <span>${esc(t('play.tuneSmoothDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="balanced" aria-pressed="${mode === 'balanced'}">
+          <strong>${esc(t('play.tuneBalanced'))}</strong>
+          <span>${esc(t('play.tuneBalancedDesc'))}</span>
         </button>
         <button type="button" class="tune-preset-btn" data-tune-preset="quality" aria-pressed="${mode === 'quality'}">
           <strong>${esc(t('play.tuneQuality'))}</strong>
@@ -2264,6 +2281,7 @@ function renderSmartTuneCard(): string {
             </div>`
           : ''
       }
+      <div class="home-vram-slot" id="home-vram-meter">${renderCompactFitMeter(getCurrentFit())}</div>
     </section>`
 }
 
@@ -2303,6 +2321,7 @@ function renderQuickSettingsModal(): string {
             ${icons.close}
           </button>
         </header>
+        <div class="quick-vram-slot" id="quick-modal-vram-meter">${renderCompactFitMeter(getCurrentFit())}</div>
         <div class="quick-modal-grid">
           <div class="quick-modal-tile">
             <span class="quick-tile-label">${esc(trExact('Console Profile'))}</span>
@@ -4329,10 +4348,11 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-const hardwareProfileCache = new Map<'auto' | 'dukkan-special' | 'quality', HardwareProfile>()
+const hardwareProfileCache = new Map<'smooth' | 'balanced' | 'quality', HardwareProfile>()
 
-async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth' | 'quality' = 'auto'): Promise<HardwareProfile> {
-  const normalizedMode = mode === 'smooth' ? 'dukkan-special' : mode
+async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special' = 'balanced'): Promise<HardwareProfile> {
+  const normalizedMode: 'smooth' | 'balanced' | 'quality' =
+    mode === 'smooth' || mode === 'dukkan-special' ? 'smooth' : mode === 'quality' ? 'quality' : 'balanced'
   const cached = hardwareProfileCache.get(normalizedMode)
   if (cached) return cached
   try {
@@ -4344,7 +4364,7 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
       mode: normalizedMode,
     })
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'auto' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'balanced' || !hardwareProfile) hardwareProfile = profile
     return profile
   } catch {
     const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
@@ -4359,73 +4379,72 @@ async function resolveHardwareProfile(mode: 'auto' | 'dukkan-special' | 'smooth'
     const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
     const isRtx = is50 || is40 || gpuLower.includes('rtx')
     const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
-    const isSpecial = normalizedMode === 'dukkan-special'
+    const isSmooth = normalizedMode === 'smooth'
     const isQuality = normalizedMode === 'quality'
-    const consoleProfile = isSpecial ? (has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s') : has12Gb ? 'series-x' : 'series-s'
-    const specialUpscalerMode = is6Gb ? 'performance' : has12Gb ? 'quality' : 'balanced'
+    const consoleProfile = isSmooth ? (has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s') : has12Gb ? 'series-x' : 'series-s'
+    const presetUpscalerMode = isQuality
+      ? (is6Gb ? 'balanced' : 'quality')
+      : is6Gb
+        ? 'performance'
+        : has12Gb
+          ? 'quality'
+          : 'balanced'
+    const rtxPreset = isQuality ? 'L' : isSmooth ? 'default' : 'M'
+    const rtx2030Int8 = isQuality ? 'l-int8' : isSmooth ? 'off' : 'm-int8'
     const profile: HardwareProfile = {
       tier,
       cpuTier,
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: consoleProfile,
-      resolution: isSpecial ? '1920x1080' : 'default',
-      ultrawide: isSpecial ? false : null,
-      texture: isSpecial && is6Gb ? '1 level down' : 'default',
+      resolution: isSmooth ? '1920x1080' : 'default',
+      ultrawide: isSmooth ? false : null,
+      texture: isSmooth && is6Gb ? '1 level down' : 'default',
       upscaler: isRtx ? 'dlss' : 'fsr',
-      upscalerMode: isSpecial ? specialUpscalerMode : isQuality ? 'quality' : 'balanced',
-      dlssPreset: isRtx ? 'L' : 'default',
-      dlssInt8: tier === 'rtx2030' ? 'l-int8' : 'off',
+      upscalerMode: presetUpscalerMode,
+      dlssPreset: isRtx ? rtxPreset : 'default',
+      dlssInt8: tier === 'rtx2030' ? rtx2030Int8 : 'off',
       frameGeneration:
         tier === 'rtx50'
-          ? isSpecial
-            ? (is6Gb ? '2x' : '3x')
-            : isQuality
-              ? '2x'
-              : '3x'
+          ? (isQuality || (isSmooth && is6Gb) ? '2x' : '3x')
           : tier === 'rtx40'
-            ? (isSpecial && has12Gb ? '3x' : '2x')
-            : tier === 'rtx2030'
-              ? '2x'
-              : isSpecial
-                ? '2x'
-                : 'off',
+            ? (!isQuality && has12Gb ? '3x' : '2x')
+            : '2x',
       frameGenerator: is50 || is40 ? 'dlss' : isRtx ? 'xess' : 'fsr',
       useMfgUnlocker: is50 || is40,
       reflex: isRtx ? 'on' : 'off',
-      drawScale: isSpecial ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' ? '90%' : '80%') : '125%',
-      crowdDensity: isSpecial ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
-      trafficDensity: isSpecial ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
-      frameRate: isSpecial ? '30' : 'default',
+      drawScale: isSmooth ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' ? '90%' : '80%') : isQuality ? '125%' : '100%',
+      crowdDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
+      trafficDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
+      frameRate: isQuality ? 'default' : '30',
       motionBlur: 'off',
       subrenderWorkers: 0,
       asyncCompute: true,
       allowTearing: true,
       vsync: false,
       rainFix: true,
-      upscalerSharpening: isSpecial ? '0.3' : '0.2',
+      upscalerSharpening: isQuality ? '0.3' : '0.2',
       upscalerSharpener: 'default',
-      rtDynamicShadows: isSpecial ? 'off' : 'default',
-      vehicleLodBias: isSpecial ? '0.5' : 'default',
-      smallCullThreshold: isSpecial ? (cpuTier === 'low' ? '1' : '0.5') : 'default',
-      bvhQuality: isSpecial && consoleProfile === 'series-x' ? 'medium' : 'default',
+      hdr: 'off',
     }
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'auto' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'balanced' || !hardwareProfile) hardwareProfile = profile
     return profile
   }
 }
 
 async function applyHardwareTune(
-  mode: 'auto' | 'dukkan-special' | 'smooth' | 'quality',
+  mode: 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special',
   { silent = false, signature }: { silent?: boolean; signature?: string } = {},
 ): Promise<void> {
-  const normalizedMode = mode === 'smooth' ? 'dukkan-special' : mode
+  const normalizedMode: 'smooth' | 'balanced' | 'quality' =
+    mode === 'smooth' || mode === 'dukkan-special' ? 'smooth' : mode === 'quality' ? 'quality' : 'balanced'
   const profile = await resolveHardwareProfile(normalizedMode)
 
   config.launch.console = profile.console
   config.launch.resolution = profile.resolution
   if (profile.ultrawide !== null) config.launch.ultrawide = profile.ultrawide
+  else config.launch.ultrawide = boot.defaultLaunch.ultrawide
   config.launch.dlssPreset = profile.dlssPreset
   config.launch.dlssInt8 = profile.dlssInt8
   config.launch.useMfgUnlocker = profile.useMfgUnlocker
@@ -4434,7 +4453,13 @@ async function applyHardwareTune(
   config.launch.allowTearing = profile.allowTearing
   config.launch.vsync = profile.vsync
   config.launch.rainFix = profile.rainFix
-  if (normalizedMode === 'dukkan-special') {
+  config.launch.mipBias = null
+  config.launch.streamBudget = null
+  config.launch.cardBudget = null
+  config.launch.keptMipsMb = null
+  config.launch.lazyPipelines = false
+  config.launch.weatherFix = false
+  if (normalizedMode === 'smooth') {
     config.launch.autoMinimize = true
   }
   config.autoTuneMode = normalizedMode
@@ -4446,6 +4471,41 @@ async function applyHardwareTune(
     else values[k] = v
     pendingSettingWrites[k] = v
   }
+
+  // Strictly restore every [untested] feature back to pure VODKA v0.7.6 default.
+  for (const def of definitions.values()) {
+    if (def.advanced && !def.launchOnly) {
+      applyVal(def.key, 'default')
+    }
+  }
+  // Reset any stale non-preset [picture], [hdr], and [fx] overrides cleanly.
+  for (const resetKey of [
+    'hdr_peak_brightness',
+    'hdr_black_level',
+    'hdr_brightness',
+    'hdr_paper_white',
+    'ray_reconstruction',
+    'neural_rendering',
+    'neural_rendering_scale',
+    'frame_warp',
+    'frame_warp_reach',
+    'depth_of_field',
+    'vignette',
+    'aim_vignette',
+    'dark_edges',
+    'heat_haze',
+    'scaling_mode',
+    'taa',
+    'motion_blur_limit',
+    'motion_blur_scale',
+    'gamma',
+    'sync_interval',
+    'rain_fix',
+  ]) {
+    applyVal(resetKey, 'default')
+  }
+
+  applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
   applyVal('frame_generator', profile.frameGenerator)
@@ -4459,11 +4519,6 @@ async function applyHardwareTune(
   applyVal('motion_blur', profile.motionBlur)
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
   applyVal('upscaler_sharpener', profile.upscalerSharpener)
-  applyVal('rt_dynamic_shadows', profile.rtDynamicShadows)
-  applyVal('vehicle_lod_bias', profile.vehicleLodBias)
-  applyVal('small_cull_threshold', profile.smallCullThreshold)
-  applyVal('bvh_quality', profile.bvhQuality)
-  applyVal('rain_fix', 'default')
 
   await saveConfig()
   const summary = tuneSummaryLabel()
@@ -4962,7 +5017,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 async function applyBestPreset(): Promise<void> {
-  await applyHardwareTune('auto')
+  await applyHardwareTune('balanced')
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -5429,7 +5484,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'reset-auto-tune':
-      await applyHardwareTune('auto')
+      await applyHardwareTune('balanced')
       break
     case 'retry-auto-runtimes':
       autoRuntimeError = ''
@@ -5985,7 +6040,7 @@ function wireEvents(): void {
         void persistBindings(t('keybinds.autoCenter'))
         return
       } else if (button.dataset.tunePreset) {
-        await applyHardwareTune(button.dataset.tunePreset as 'auto' | 'dukkan-special' | 'quality')
+        await applyHardwareTune(button.dataset.tunePreset as 'smooth' | 'balanced' | 'quality')
       } else if (button.dataset.frameBoost) {
         await setFrameBoost(button.dataset.frameBoost as '2x' | '3x' | '4x')
       } else if (button.dataset.jumpSettings) {
@@ -6640,11 +6695,11 @@ async function main(): Promise<void> {
       hardwarePending = false
       await settingsReady
       await resolveHardwareProfile()
-      const sig = `v4|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
+      const sig = `v5|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
       if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
         const normalized = normalizeTuneMode(config.autoTuneMode)
-        const targetMode: 'auto' | 'dukkan-special' | 'quality' =
-          normalized === 'custom' ? 'auto' : normalized
+        const targetMode: 'smooth' | 'balanced' | 'quality' =
+          normalized === 'custom' ? 'balanced' : normalized
         await applyHardwareTune(targetMode, { silent: true, signature: sig })
       } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {
         config.autoTunedSignature = sig

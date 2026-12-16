@@ -1085,12 +1085,12 @@
   white-space: nowrap;
 }
 
-.tune-preset-btn.is-dukkan-special {
+.tune-preset-btn.is-smooth {
   border-color: rgba(246, 196, 83, 0.42);
   background: linear-gradient(155deg, rgba(36, 30, 18, 0.72), rgba(15, 27, 50, 0.82));
 }
 
-.tune-preset-btn.is-dukkan-special[aria-pressed='true'] {
+.tune-preset-btn.is-smooth[aria-pressed='true'] {
   border-color: #f6c453;
   background: linear-gradient(155deg, rgba(66, 51, 20, 0.85), rgba(23, 99, 255, 0.24));
   box-shadow: 0 0 0 1px rgba(246, 196, 83, 0.45);
@@ -1297,13 +1297,17 @@
 }
 
 /* Compact Smart PC Auto-Tune card tuning for zero-scroll Home */
+.home-vram-slot:empty {
+  display: none;
+}
+
 .canvas.is-home .tune-card {
   gap: 5px;
-  padding: 8px 13px;
+  padding: 7px 13px;
 }
 
 .canvas.is-home .tune-preset-btn {
-  padding: 6px 9px;
+  padding: 5px 9px;
   gap: 2px;
 }
 
@@ -1313,11 +1317,11 @@
 
 .canvas.is-home .tune-preset-btn span {
   font-size: 10.5px;
-  line-height: 1.25;
+  line-height: 1.22;
 }
 
 .canvas.is-home .tune-boost-row {
-  padding-top: 5px;
+  padding-top: 4px;
 }
 
 .canvas.is-home .facts-bar {

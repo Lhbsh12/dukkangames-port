@@ -144,3 +144,69 @@
   color: var(--warn);
   margin-top: 3px;
 }
+
+.fit-meter.is-compact {
+  gap: 5px;
+  padding: 7px 10px 8px;
+  margin-bottom: 0;
+  border-radius: 9px;
+  background: rgba(9, 17, 34, 0.72);
+  font-size: 11px;
+}
+
+.fit-compact-head,
+.fit-compact-title,
+.fit-compact-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.fit-compact-head,
+.fit-compact-foot {
+  justify-content: space-between;
+}
+
+.fit-compact-title {
+  gap: 6px;
+}
+
+.fit-compact-title strong {
+  color: var(--fg);
+  font-size: 11.5px;
+}
+
+.fit-compact-status {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--fit);
+  background: color-mix(in srgb, var(--fit) 14%, transparent);
+}
+
+.fit-compact-usage {
+  color: var(--fg);
+  font-weight: 650;
+  font-size: 11.5px;
+}
+
+.fit-meter.is-compact .fit-track {
+  height: 6px;
+}
+
+.fit-legend.is-compact {
+  gap: 3px 10px;
+  font-size: 10.5px;
+}
+
+.fit-compact-reason {
+  color: var(--fit);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.quick-vram-slot {
+  margin-top: -2px;
+}

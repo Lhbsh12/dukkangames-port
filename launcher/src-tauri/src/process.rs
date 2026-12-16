@@ -335,8 +335,6 @@ const UNMANAGED_DRED: &str = "LARP_D3D12_DRED";
 const UNMANAGED_DUALSENSE: &str = "LARP_DUALSENSE";
 const UNMANAGED_DS_SDL: &str = "LARP_DS_SDL";
 const UNMANAGED_RAW_MOUSE: &str = "LARP_MOUSE_RAW_THREAD";
-const UNMANAGED_SUBMIT_AHEAD: &str = "LARP_SUBMIT_AHEAD";
-const UNMANAGED_IN_WORLD_PIPELINE_WORKERS: &str = "LARP_IN_WORLD_PIPELINE_WORKERS";
 const USER_WARP_ENV: &str = "LARP_WARP";
 
 fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
@@ -397,24 +395,6 @@ fn apply_unmanaged_user_launch_env(child: &mut Command, config: &Config) {
         }
         PlayStationInput::Sdl => {
             child.env(UNMANAGED_DUALSENSE, "auto").env(UNMANAGED_DS_SDL, "1");
-        }
-    }
-    // Default proven CPU frame-pacing knobs for Play while preserving user env overrides.
-    apply_proven_cpu_launch_defaults(child, |key| std::env::var_os(key));
-}
-
-fn apply_proven_cpu_launch_defaults<F>(child: &mut Command, env_lookup: F)
-where
-    F: Fn(&str) -> Option<std::ffi::OsString>,
-{
-    for key in [UNMANAGED_SUBMIT_AHEAD, UNMANAGED_IN_WORLD_PIPELINE_WORKERS] {
-        match env_lookup(key) {
-            Some(val) => {
-                child.env(key, val);
-            }
-            None => {
-                child.env(key, "1");
-            }
         }
     }
 }
@@ -625,8 +605,6 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
-    "LARP_SUBMIT_AHEAD",
-    "LARP_IN_WORLD_PIPELINE_WORKERS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -2013,6 +1991,8 @@ mod tests {
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
+            "LARP_SUBMIT_AHEAD",
+            "LARP_IN_WORLD_PIPELINE_WORKERS",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
@@ -2023,8 +2003,6 @@ mod tests {
         assert!(is_managed_larp_env("LARP_HIDE_PIPELINE_BANNER"));
         assert!(is_managed_larp_env("LARP_GAME_LANGUAGE"));
         assert!(is_managed_larp_env("LARP_MODS_DIR"));
-        assert!(is_managed_larp_env("LARP_SUBMIT_AHEAD"));
-        assert!(is_managed_larp_env("LARP_IN_WORLD_PIPELINE_WORKERS"));
     }
 
     #[test]
@@ -2182,33 +2160,14 @@ mod tests {
     }
 
     #[test]
-    fn play_sets_proven_cpu_defaults_without_clobbering_user_overrides() {
-        let mut child_default = Command::new("DukkanGamesEngine.exe");
-        apply_proven_cpu_launch_defaults(&mut child_default, |_| None);
-        let envs_default: std::collections::HashMap<_, _> = child_default
+    fn play_preserves_pure_vodka_cpu_env_defaults() {
+        let mut child = Command::new("DukkanGamesEngine.exe");
+        apply_unmanaged_user_launch_env(&mut child, &Config::default());
+        let envs: std::collections::HashMap<_, _> = child
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
-        assert_eq!(envs_default.get(UNMANAGED_SUBMIT_AHEAD).map(String::as_str), Some("1"));
-        assert_eq!(
-            envs_default.get(UNMANAGED_IN_WORLD_PIPELINE_WORKERS).map(String::as_str),
-            Some("1")
-        );
-
-        let mut child_override = Command::new("DukkanGamesEngine.exe");
-        apply_proven_cpu_launch_defaults(&mut child_override, |key| match key {
-            UNMANAGED_SUBMIT_AHEAD => Some(std::ffi::OsString::from("0")),
-            UNMANAGED_IN_WORLD_PIPELINE_WORKERS => Some(std::ffi::OsString::from("2")),
-            _ => None,
-        });
-        let envs_override: std::collections::HashMap<_, _> = child_override
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs_override.get(UNMANAGED_SUBMIT_AHEAD).map(String::as_str), Some("0"));
-        assert_eq!(
-            envs_override.get(UNMANAGED_IN_WORLD_PIPELINE_WORKERS).map(String::as_str),
-            Some("2")
-        );
+        assert!(!envs.contains_key("LARP_SUBMIT_AHEAD"));
+        assert!(!envs.contains_key("LARP_IN_WORLD_PIPELINE_WORKERS"));
     }
 }
