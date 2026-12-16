@@ -125,7 +125,7 @@ const TITLE_CASE: Values = {
   dittosr: 'DittoSR',
   ditto: 'DittoSR',
   mvfg: 'MVFG',
-  skodar: 'Skodar',
+  skodar: 'MVFG Streamline',
   rcas: 'RCAS',
   cas: 'CAS',
   off: 'Off',

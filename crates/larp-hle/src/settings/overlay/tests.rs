@@ -410,3 +410,23 @@ fn dittosr_round_trips_through_settings_ini() {
     assert_eq!(upscaler_index(larp_gpu::dlss::DITTO), Some(value::UPSCALER_DITTO));
     assert_eq!(apply(&mut s, SettingId::Upscaler, value::UPSCALER_OFF + 1), Err(HostError::Rejected));
 }
+
+#[test]
+fn language_setting_switches_live_and_persists_to_settings_ini() {
+    let path = scratch("language-live").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(boot_from(&s).known(SettingId::Language), Some(value::LANG_EN));
+
+    assert_eq!(change(&mut s, SettingId::Language, value::LANG_AR), Ok(Takes::Now));
+    assert_eq!(larp_core::i18n::language(), "ar");
+    let ini = kept(&path, "settings.ini");
+    assert!(ini.lines().any(|l| l.trim() == "language = ar"), "{ini}");
+    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::Language), Some(value::LANG_AR));
+
+    assert_eq!(change(&mut s, SettingId::Language, value::LANG_EN), Ok(Takes::Now));
+    assert_eq!(larp_core::i18n::language(), "en");
+    let ini = kept(&path, "settings.ini");
+    assert!(ini.lines().any(|l| l.trim() == "language = en"), "{ini}");
+    assert_eq!(boot_from(&fresh(path)).known(SettingId::Language), Some(value::LANG_EN));
+    assert_eq!(apply(&mut s, SettingId::Language, 2), Err(HostError::Rejected));
+}

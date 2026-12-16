@@ -1012,10 +1012,21 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, "DukkanGames Port (Shift+F10)", Tone::Heading)];
+    let ar = larp_core::i18n::language() == "ar";
+    let mut title = vec![span(
+        1,
+        if ar {
+            "دكّان جيمز (Shift+F10)"
+        } else {
+            "DukkanGames Port (Shift+F10)"
+        },
+        Tone::Heading,
+    )];
+    let controls_page = larp_core::i18n::lookup("menu.page.controls")
+        .unwrap_or(if ar { "التحكم" } else { "Controls" });
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        controls_page,
         larp_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
@@ -1038,65 +1049,98 @@ fn title_row(page: usize) -> Row {
 }
 
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
+    let ar = larp_core::i18n::language() == "ar";
+    let on_off = |v: bool| {
+        larp_core::i18n::text(if v { "menu.choice.on" } else { "menu.choice.off" }).to_owned()
+    };
     match item {
         ControlRow::Profile => (
-            "Controls profile",
+            if ar { "نمط التحكم" } else { "Controls profile" },
             mouse::profile().label().to_owned(),
             "preset",
-            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
+            if ar {
+                "النمط الحديث = التوزيع المدمج، النمط الكلاسيكي = توزيع ألعاب الأكشن التقليدي. أي تعديل يحوّله إلى مخصّص."
+            } else {
+                "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom."
+            },
         ),
         ControlRow::Enabled => (
-            "Mouse & keyboard",
+            if ar { "الماوس ولوحة المفاتيح" } else { "Mouse & keyboard" },
             on_off(mouse::live_enabled()),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
+            if ar {
+                "تفعيل إدخال الماوس ولوحة المفاتيح على الحاسوب (تبقى يد التحكم فعّالة)."
+            } else {
+                "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off)."
+            },
         ),
         ControlRow::MixedInput => (
-            "Mixed input",
+            if ar { "الإدخال المشترك" } else { "Mixed input" },
             on_off(crate::modules::gameinput::mixed_input_enabled()),
             "now",
-            "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT=0|1).",
+            if ar {
+                "يستخدم يد التحكم والماوس ولوحة المفاتيح معاً في الوقت نفسه."
+            } else {
+                "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT=0|1)."
+            },
         ),
         ControlRow::Sensitivity => (
-            "Mouse sensitivity",
+            if ar { "حساسية الماوس" } else { "Mouse sensitivity" },
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            if ar {
+                "معامل سرعة دوران الكاميرا بالماوس ([ و ] للتعديل الفوري)."
+            } else {
+                "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live)."
+            },
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
+            if ar { "عكس محور Y للماوس" } else { "Invert mouse Y" },
             on_off(mouse::look_invert_y()),
             "now",
-            "Invert vertical mouse camera look.",
+            if ar {
+                "عكس اتجاه النظر العمودي بالماوس."
+            } else {
+                "Invert vertical mouse camera look."
+            },
         ),
         ControlRow::WheelInvert => (
-            "Invert wheel scroll",
+            if ar { "عكس عجلة الماوس" } else { "Invert wheel scroll" },
             on_off(mouse::wheel_invert()),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            if ar {
+                "عكس اتجاه التمرير بعجلة الماوس للأسلحة والراديو."
+            } else {
+                "Reverse scroll wheel direction for weapon/radio cycling."
+            },
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
+            if ar { "توسيط كاميرا المركبة" } else { "Vehicle auto-center" },
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
+                mouse::AutoCenterMode::Off => larp_core::i18n::text("menu.choice.off").to_owned(),
+                mouse::AutoCenterMode::Auto => {
+                    if ar { "تلقائي (1.5s)" } else { "auto (1.5s)" }.to_owned()
+                }
+                mouse::AutoCenterMode::On => larp_core::i18n::text("menu.choice.on").to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            if ar {
+                "توسيط الكاميرا خلف المركبة: تشغيل، تلقائي، أو إيقاف (يبدّله F8)."
+            } else {
+                "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked)."
+            },
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
-            larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            on_off(mouse::keyboard_driving_wanted()),
             if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
                 "now"
             } else {
@@ -1109,15 +1153,20 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             (m.label, mouse::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
+            if ar { "إعادة ضبط / نمط" } else { "Reset / Preset" },
+            if ar { "اختر..." } else { "choose..." }.to_owned(),
             "action",
-            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            if ar {
+                "استعادة الافتراضي أو تطبيق النمط القياسي للتصويب."
+            } else {
+                "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl)."
+            },
         ),
     }
 }
 
 fn show_controls(s: &State) {
+    let ar = larp_core::i18n::language() == "ar";
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
@@ -1128,7 +1177,11 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                if ar {
+                    "إعدادات الماوس ولوحة المفاتيح الفورية (تُحفظ في controls.ini)."
+                } else {
+                    "Live Mouse & Keyboard settings (saved to controls.ini)."
+                },
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1150,19 +1203,36 @@ fn show_controls(s: &State) {
             "restart" => Tone::Later,
             _ => Tone::Now,
         };
+        let localized_tag = if ar {
+            match tag {
+                "env" => "بيئة",
+                "restart" => "تشغيل تالٍ",
+                "now" => "فوري",
+                "preset" => "نمط",
+                "rebind" => "تعيين",
+                "action" => "إجراء",
+                other => other,
+            }
+        } else {
+            tag
+        };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(
+                VALUE_AT,
+                if ar { "[ اضغط مفتاحاً... ]" } else { "[ Press key... ]" },
+                Tone::Later,
+            ));
+            spans.push(span(WHEN_AT, if ar { "بانتظار" } else { "listening" }, Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, localized_tag, tag_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, localized_tag, tag_tone));
         }
         rows.push(row(
             if selected {
@@ -1186,12 +1256,26 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        if ar {
+            "اضغط أي مفتاح أو Mouse3/4/5 للتعيين. Esc للإلغاء و Delete للمسح."
+        } else {
+            "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding."
+        }
+        .to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
-        )
+        if ar {
+            format!(
+                "الافتراضي: {}. يُطبّق فوراً ويُحدّث controls.ini (الأيقونات تتحدّث عند إعادة التشغيل).",
+                mouse::CONTROLS[i].default_text
+            )
+        } else {
+            format!(
+                "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
+                mouse::CONTROLS[i].default_text
+            )
+        }
+    } else if ar {
+        "يُطبّق فوراً ويُحدّث controls.ini. اختصار الحساسية: [ / ].".to_owned()
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
             .to_owned()
@@ -1218,7 +1302,13 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+        .unwrap_or_else(|| {
+            if ar {
+                format!("الملف: {}", mouse::controls_path().display())
+            } else {
+                format!("File: {}", mouse::controls_path().display())
+            }
+        });
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -1234,9 +1324,15 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        if ar {
+            "اضغط مفتاحاً أو Mouse3-5   Esc إلغاء   Delete مسح"
+        } else {
+            "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        }
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        larp_core::i18n::text("menu.hints.edit")
+    } else if ar {
+        "فوق/تحت تحرك   يمين/يسار تبويب   Enter تعديل   Esc إغلاق   F10 إخفاء"
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };

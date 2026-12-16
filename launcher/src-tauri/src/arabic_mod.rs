@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -455,7 +455,7 @@ mod tests {
         for spec in MOD_FILES {
             let dest = mods.join(spec.rel_dest);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            let file = File::create(&dest).unwrap();
+            let file = std::fs::File::create(&dest).unwrap();
             file.set_len(spec.bytes).unwrap();
         }
     }

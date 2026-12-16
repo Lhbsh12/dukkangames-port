@@ -1,4 +1,4 @@
-//! `larp nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! `DukkanGamesEngine nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
 //!
 //! NVIDIA driver profile helper (GPL-3.0-or-later).
 //! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
@@ -24,7 +24,13 @@ pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// The disk cache size set with the folder unless another is asked for, MiB.
 pub const DEFAULT_DXCACHE_MB: u32 = 10240;
 /// Our profile's name.
-pub const PROFILE: &str = "Larp (shader heap)";
+pub const PROFILE: &str = "DukkanGames (shader heap)";
+/// Legacy upstream profile name cleaned up during migration/removal.
+const LEGACY_PROFILE: &str = "Larp (shader heap)";
+/// Primary canonical engine executable name.
+const ENGINE_EXE: &str = "DukkanGamesEngine.exe";
+/// Legacy upstream executable name kept as a fallback alias during migration.
+const LEGACY_ENGINE_EXE: &str = "larp.exe";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 
@@ -201,7 +207,7 @@ fn dxcache_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         return None;
     }
     let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
-    Some(local.join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+    Some(local.join("DukkanGames").join("Port").join("cache-v06").join("dxcache"))
 }
 
 fn prepare_dxcache_dir(path: &Path) -> Result<String> {
@@ -234,7 +240,7 @@ pub fn bytes_of(mb: u32) -> u32 {
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("larp.exe")
+    let candidates = std::iter::once(ENGINE_EXE)
         .chain(own)
         .chain(extra.iter().map(String::as_str));
     for name in candidates {
@@ -554,12 +560,12 @@ fn query_startup_heaps(exe: &str) -> (Option<Option<u32>>, Option<Option<u32>>) 
         return (None, None);
     };
     let own = heap_mb_in(&drs, exe);
-    let larp = if !exe.eq_ignore_ascii_case("larp.exe") && own == Some(None) {
-        heap_mb_in(&drs, "larp.exe")
+    let canonical = if !exe.eq_ignore_ascii_case(ENGINE_EXE) && own == Some(None) {
+        heap_mb_in(&drs, ENGINE_EXE).or_else(|| heap_mb_in(&drs, LEGACY_ENGINE_EXE))
     } else {
         own
     };
-    (own, larp)
+    (own, canonical)
 }
 
 pub fn startup_shader_heap() -> Option<Option<u32>> {
@@ -568,14 +574,14 @@ pub fn startup_shader_heap() -> Option<Option<u32>> {
         .as_deref()
         .and_then(std::path::Path::file_name)
         .and_then(|n| n.to_str())
-        .unwrap_or("larp.exe")
+        .unwrap_or(ENGINE_EXE)
         .to_owned();
     let agility_core = running
         .as_deref()
         .and_then(std::path::Path::parent)
         .is_some_and(|d| d.join("D3D12").join("D3D12Core.dll").is_file());
-    let (own, larp) = query_startup_heaps(&exe);
-    let (warn, line) = shader_heap_report(&exe, own, larp, agility_core);
+    let (own, canonical) = query_startup_heaps(&exe);
+    let (warn, line) = shader_heap_report(&exe, own, canonical, agility_core);
     if warn {
         tracing::warn!("{line}");
     } else {
@@ -587,19 +593,19 @@ pub fn startup_shader_heap() -> Option<Option<u32>> {
 pub fn shader_heap_report(
     exe: &str,
     own: Option<Option<u32>>,
-    larp: Option<Option<u32>>,
+    canonical: Option<Option<u32>>,
     agility_core: bool,
 ) -> (bool, String) {
-    let renamed = !exe.eq_ignore_ascii_case("larp.exe");
+    let renamed = !exe.eq_ignore_ascii_case(ENGINE_EXE);
     let (mut warn, mut line) = match own {
         None => (false, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: no NVIDIA profile store")),
         Some(Some(mb)) if mb >= 2048 => (false, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {mb} MiB")),
         Some(Some(mb)) => (true, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {mb} MiB, under 2048 MiB")),
         Some(None) => (true, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: not set, the driver default 512 MiB")),
     };
-    if renamed && let (Some(None), Some(Some(mb))) = (own, larp) {
+    if renamed && let (Some(None), Some(Some(mb))) = (own, canonical) {
         line.push_str(&format!(
-            "; larp.exe has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile` as admin"
+            "; {ENGINE_EXE} has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile` as admin"
         ));
     }
     if !agility_core {
@@ -683,6 +689,14 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
     for exe in exes {
         match drs.profile_for_exe(exe)? {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((handle, name)) if name == LEGACY_PROFILE => {
+                // Migrate legacy profile attachment onto the canonical DukkanGames profile
+                // without deleting legacy entries unconditionally while removing its stale hook.
+                write(handle)?;
+                println!(
+                    "{exe}: updated legacy profile \"{name}\"; run `DukkanGamesEngine.exe nv-profile --remove` to clear legacy profile entries"
+                );
+            }
             Some((handle, name)) => {
                 write(handle)?;
                 println!(
@@ -697,7 +711,7 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB. Start the game again for it to apply; `DukkanGamesEngine.exe nv-profile --remove` takes it away."
     );
     if let Some(path) = &dxcache {
         let mb = cap.map_or_else(|| "the size asked for".to_owned(), |(_, mb)| format!("{mb} MiB"));
@@ -711,15 +725,18 @@ pub fn remove(force: bool) -> Result<()> {
         bail!(refusal);
     }
     let drs = Drs::open()?;
-    match drs.find_profile(PROFILE)? {
-        Some(handle) => {
+    let mut removed_any = false;
+    for name in [PROFILE, LEGACY_PROFILE] {
+        if let Some(handle) = drs.find_profile(name)? {
             drs.delete_profile(handle)?;
-            drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            removed_any = true;
+            println!("removed the profile \"{name}\"; the driver's own settings apply again");
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+    }
+    if removed_any {
+        drs.save()?;
+    } else {
+        println!("there is no profile \"{PROFILE}\": nothing to remove");
     }
     Ok(())
 }
@@ -767,7 +784,7 @@ mod tests {
         let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
         assert_eq!(
             dxcache_dir(env(&local)),
-            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("DukkanGames").join("Port").join("cache-v06").join("dxcache"))
         );
         let bench = [("LOCALAPPDATA", r"C:\fixture\AppData\Local"), ("LARP_CACHE_DIR", r"D:\bench\cache")];
         assert_eq!(dxcache_dir(env(&bench)), None);
@@ -809,7 +826,7 @@ mod tests {
     #[test]
     fn dxcache_folders_are_local_drive_paths_the_driver_can_take() {
         assert_eq!(normalize_dxcache_dir("c:/fixture/cache/dxcache").unwrap(), (r"C:\fixture\cache\dxcache".to_owned(), 'C'));
-        assert_eq!(normalize_dxcache_dir(r"\\?\D:\larp\dxcache").unwrap(), (r"D:\larp\dxcache".to_owned(), 'D'));
+        assert_eq!(normalize_dxcache_dir(r"\\?\D:\dukkan\dxcache").unwrap(), (r"D:\dukkan\dxcache".to_owned(), 'D'));
         assert_eq!(normalize_dxcache_dir(r"E:\x\").unwrap().0, r"E:\x");
         for bad in [
             "",
@@ -853,19 +870,20 @@ mod tests {
     }
 
     #[test]
-    fn larp_exe_at_2048_with_agility_is_quiet() {
-        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), true);
+    fn engine_exe_at_2048_with_agility_is_quiet() {
+        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some(Some(2048)), true);
         assert!(!warn, "{line}");
-        assert!(line.contains("larp.exe: 2048 MiB"), "{line}");
+        assert!(line.contains("DukkanGamesEngine.exe: 2048 MiB"), "{line}");
     }
 
     #[test]
     fn missing_agility_or_default_heap_warns() {
-        let (warn, line) = shader_heap_report("larp.exe", Some(Some(2048)), Some(Some(2048)), false);
+        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some(Some(2048)), false);
         assert!(warn, "{line}");
         assert!(line.contains("D3D12Core.dll"), "{line}");
-        let (warn2, line2) = shader_heap_report("larp.exe", Some(None), Some(None), true);
+        let (warn2, line2) = shader_heap_report("DukkanGamesEngine.exe", Some(None), Some(None), true);
         assert!(warn2, "{line2}");
         assert!(line2.contains("512 MiB"), "{line2}");
+        assert_eq!(PROFILE, "DukkanGames (shader heap)");
     }
 }

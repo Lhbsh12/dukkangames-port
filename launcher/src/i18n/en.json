@@ -159,7 +159,7 @@
     "subSettings": "Synced with settings.ini and the launcher config. Changes save automatically on next launch.",
     "subRuntimesVerified": "{verified} / {total} verified · SHA-256",
     "subRuntimesDefault": "Signed runtimes & MFG-Unlocker",
-    "subMods": "Manage DLL & ASI mods, load order, and Arabic transcription.",
+    "subMods": "Manage DLL, ASI, and ZIP mods, load order, and Arabic transcription.",
     "subConsole": "{count} lines captured"
   },
   "play": {
@@ -568,7 +568,7 @@
     "allOffBtn": "Turn user mods off",
     "allOnBtn": "Turn user mods back on",
     "securityTitle": "Mods are native code with full access to your PC.",
-    "securityBody": "Only install mods from sources you trust. Changes apply the next time the game starts.",
+    "securityBody": "Only install .dll, .asi, or .zip mod files from sources you trust. Changes apply the next time the game starts.",
     "envOffTitle": "LARP_NO_MODS=1 is set.",
     "envOffBody": "100% of mods—including Arabic localization—stay disabled until you remove LARP_NO_MODS and restart the launcher.",
     "allOffTitle": "Third-party user mods are off (all-off.txt).",
@@ -595,7 +595,7 @@
     "removedNotice": "Moved {name} to mods\\removed.",
     "arabicProtectedError": "{name} is managed by Arabic Localization. Use the Arabic Selector to switch or disable it.",
     "dialogTitle": "Add a mod (only from a source you trust)",
-    "dialogFilter": "Mods",
+    "dialogFilter": "Mods (.dll, .asi, .zip)",
     "listAriaLabel": "Installed mods"
   },
   "exact": {},

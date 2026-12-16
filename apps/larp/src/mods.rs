@@ -1,4 +1,4 @@
-//! Native mod DLL/ASI loader, `mods` CLI runner, and MFG Unlocker loader for `larp`.
+//! Native mod DLL/ASI loader, `mods` CLI runner, and MFG Unlocker loader for DukkanGames Engine.
 //!
 //! - `LARP_MFG_UNLOCKER=1` (or `true`/`on`) or `LARP_MFG_UNLOCKER_DLL=<path>`: enables the
 //!   built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada / RTX 50 Blackwell) and also loads
@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
+/// Non-system `winmm.dll` proxy loaded beside `DukkanGamesEngine.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
@@ -172,7 +172,7 @@ fn proxy_stands_down_builtin(is_system: bool, external_loaded: bool) -> bool {
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
+/// `mfg` folders, falling back to a `winmm.dll` proxy beside `DukkanGamesEngine.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
@@ -192,6 +192,8 @@ fn mfg_candidates() -> Vec<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        dirs.push(local.join("DukkanGames").join("Port").join("mfg"));
+        dirs.push(local.join("DukkanGames").join("Port").join("mfg-unlocker"));
         dirs.push(local.join("larp").join("mfg"));
         dirs.push(local.join("larp").join("mfg-unlocker"));
     }
@@ -226,7 +228,7 @@ struct FgChoice {
 }
 
 /// The frame generation backend with MFG Unlocker. The unlocker lets DLSS
-/// frame generation through only once Streamline has started; on larp's own
+/// frame generation through only once Streamline has started; on the engine's own
 /// NGX path it refuses every creation (`0xBAD00001`). So with the unlocker
 /// asked for (`unlocker`), no backend named by the user (`backend_named`:
 /// `LARP_FG_BACKEND` is set), Streamline's files found (`streamline`) and
@@ -266,7 +268,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
             "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
             folders(proxy)
         ));
-        lines.push("put it in the mfg folder beside larp.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
+        lines.push("put it in the mfg folder beside DukkanGamesEngine.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
@@ -278,7 +280,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
         ));
         lines.push(
             "put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline \
-             folder beside larp.exe, or set LARP_STREAMLINE_DIR to their folder"
+             folder beside DukkanGamesEngine.exe, or set LARP_STREAMLINE_DIR to their folder"
                 .to_owned(),
         );
     }
@@ -336,7 +338,7 @@ pub fn load_mfg() {
         }
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+            "MFG Unlocker active via winmm.dll proxy already loaded beside DukkanGamesEngine.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
@@ -373,7 +375,7 @@ pub fn load_mfg() {
     }
 }
 
-/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
+/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks the engine's
 /// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
 /// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
 fn warn_ampere_external_unlocker_dlss() {
@@ -381,7 +383,7 @@ fn warn_ampere_external_unlocker_dlss() {
         return;
     }
     tracing::warn!(
-        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS \
+        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make the engine's DLSS \
          upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
          SuperSampling without that error, unset LARP_MFG_UNLOCKER or remove the unlocker DLL \
          (see #818 / #1080)."
@@ -833,6 +835,7 @@ fn mod_dirs_from(
         }
     }
     if let Some(local) = local_appdata {
+        push_unique(local.join("DukkanGames").join("Port").join("mods"));
         push_unique(local.join("larp").join("mods"));
     }
     dirs
@@ -1043,7 +1046,7 @@ fn run_cli_with(
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
-/// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
+/// `DukkanGamesEngine.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
@@ -1104,7 +1107,7 @@ fn load_winmm(host_name: Option<&str>) {
     if proxy_stands_down_builtin(is_system, larp_hle::mfg::external_loaded()) {
         larp_hle::mfg::set_winmm_proxy_loaded(true);
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
+    let kind = if is_system { "Windows' own" } else { "proxy beside engine" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
@@ -1115,8 +1118,8 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
+        tracing::warn!("a winmm.dll beside DukkanGamesEngine.exe exists, but Windows' own is the one loaded");
+        println!("mods           winmm.dll beside DukkanGamesEngine.exe NOT in use: Windows' own was loaded first");
     }
 }
 

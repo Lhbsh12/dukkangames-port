@@ -280,8 +280,32 @@ fn hook(hwnd: HWND) {
         }
     }
     super::theme::apply(hwnd);
+    apply_shell_identity(hwnd);
     detach_ime(hwnd);
     start_pgo_stop_watcher();
+}
+
+fn apply_shell_identity(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let title: Vec<u16> = larp_core::title_identity::display_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let (hicon_big, hicon_small) = larp_core::title_identity::hicons();
+    // SAFETY: `hwnd` is a valid window created on this thread; `title` is NUL-terminated UTF-16.
+    unsafe {
+        let _ = wm::SetWindowTextW(hwnd, title.as_ptr());
+        if hicon_big != 0 {
+            let _ = wm::SetClassLongPtrW(hwnd, wm::GCLP_HICON, hicon_big);
+            let _ = wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, hicon_big as LPARAM);
+        }
+        if hicon_small != 0 {
+            let _ = wm::SetClassLongPtrW(hwnd, wm::GCLP_HICONSM, hicon_small);
+            let _ = wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, hicon_small as LPARAM);
+        }
+    }
 }
 
 fn start_pgo_stop_watcher() {

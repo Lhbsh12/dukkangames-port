@@ -351,6 +351,7 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
     parts.join(";")
 }
 
+#[cfg(test)]
 const UNMANAGED_NO_MODS: &str = "LARP_NO_MODS";
 const UNMANAGED_DRED: &str = "LARP_D3D12_DRED";
 const UNMANAGED_DUALSENSE: &str = "LARP_DUALSENSE";
@@ -616,6 +617,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_LANGUAGE",
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
@@ -696,6 +698,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if kind == Kind::Profile {
         return Ok(child);
     }
+    let saved_settings = if paths.data_dir.is_absolute() {
+        crate::settings::load(&paths.data_dir).unwrap_or_default()
+    } else {
+        Values::new()
+    };
+    if let Some(ui_lang) = resolve_effective_ui_language(config, root, &saved_settings) {
+        child.env("LARP_LANGUAGE", ui_lang);
+    }
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
@@ -718,7 +728,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     } else if let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) {
         let audit = crate::pcsetup::audit_shader_replace(&dir);
-        if audit.dxil_files > 0 || audit.is_source_tree {
+        if audit.dxil_files > 0 {
             child.env("LARP_SHADER_REPLACE", dir);
         } else {
             child.env("LARP_SHADER_REPLACE", "0");
@@ -799,11 +809,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let saved_settings = if paths.data_dir.is_absolute() {
-        crate::settings::load(&paths.data_dir).unwrap_or_default()
-    } else {
-        Values::new()
-    };
     let chosen_generator = saved_settings
         .get("frame_generator")
         .map(String::as_str)
@@ -2437,4 +2442,204 @@ mod tests {
         assert_eq!(off_envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
         assert!(!off_envs.contains_key("LARP_XESS_FG"));
     }
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn play_syncs_dukkan_config_language_unless_overridden_in_settings_ini() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
+        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let cfg_path = temp.path().join("dukkan-config.json");
+        crate::dukkan_config::save_to_path(
+            &cfg_path,
+            &crate::dukkan_config::DukkanConfig {
+                language: "ar".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
+        unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path) };
+
+        let config = Config {
+            paths: crate::config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
+
+        crate::settings::save(&data, &Values::from([("language".into(), "fr".into())])).unwrap();
+        let overridden = prepare_command(&config, &root, Kind::Play).unwrap();
+        let over_envs: std::collections::HashMap<_, _> = overridden
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(!over_envs.contains_key("LARP_LANGUAGE"));
+
+        match prev_cfg {
+            Some(v) => unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", v) },
+            None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
+        }
+    }
+
+    #[test]
+    fn play_auto_switches_to_arabic_ui_when_arabic_subs_or_full_mod_active() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        let mods = root.join("mods");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
+        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let cfg_path = temp.path().join("dukkan-config.json");
+        crate::dukkan_config::save_to_path(
+            &cfg_path,
+            &crate::dukkan_config::DukkanConfig {
+                language: "en".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
+        let prev_no_mods = std::env::var_os(UNMANAGED_NO_MODS);
+        unsafe {
+            std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path);
+            std::env::remove_var(UNMANAGED_NO_MODS);
+        }
+
+        let config = Config {
+            paths: crate::config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: data.clone(),
+                cache_dir: temp.path().join("cache"),
+                mods_dir: mods.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        for dll in ["gta6_arabic_subs.dll", "gta6_arabic_fr.dll"] {
+            let dll_path = mods.join(dll);
+            std::fs::write(&dll_path, b"mod").unwrap();
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let envs: std::collections::HashMap<_, _> = child
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+                .collect();
+            assert_eq!(envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"), "{dll}");
+            std::fs::remove_file(&dll_path).unwrap();
+        }
+
+        // Explicit settings.ini language still wins over active Arabic mod.
+        let subs_path = mods.join("gta6_arabic_subs.dll");
+        std::fs::write(&subs_path, b"mod").unwrap();
+        crate::settings::save(&data, &Values::from([("language".into(), "en".into())])).unwrap();
+        let child_override = prepare_command(&config, &root, Kind::Play).unwrap();
+        let over_envs: std::collections::HashMap<_, _> = child_override
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(!over_envs.contains_key("LARP_LANGUAGE"));
+
+        // Kind::Shaders also receives LARP_LANGUAGE=ar while an Arabic mod is active.
+        crate::settings::save(
+            &data,
+            &Values::from([("language".into(), crate::settings::DEFAULT.into())]),
+        )
+        .unwrap();
+        let shaders_ar = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        let sh_envs: std::collections::HashMap<_, _> = shaders_ar
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(sh_envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
+
+        // Trimmed LARP_NO_MODS=1 suppresses Arabic mod detection.
+        unsafe { std::env::set_var(UNMANAGED_NO_MODS, " 1 ") };
+        let child_nomods = prepare_command(&config, &root, Kind::Play).unwrap();
+        let nm_envs: std::collections::HashMap<_, _> = child_nomods
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_ne!(nm_envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
+
+        match prev_cfg {
+            Some(v) => unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", v) },
+            None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
+        }
+        match prev_no_mods {
+            Some(v) => unsafe { std::env::set_var(UNMANAGED_NO_MODS, v) },
+            None => unsafe { std::env::remove_var(UNMANAGED_NO_MODS) },
+        }
+    }
+}
+
+fn resolve_effective_ui_language(
+    config: &Config,
+    root: &Path,
+    saved_settings: &Values,
+) -> Option<String> {
+    let explicit_override = saved_settings
+        .get("language")
+        .map(String::as_str)
+        .is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("default")
+                && !t.eq_ignore_ascii_case("auto")
+        });
+    if explicit_override {
+        return None;
+    }
+    if !larp_modman::env_off() {
+        let mut candidate_roots: Vec<PathBuf> = Vec::new();
+        if !config.paths.mods_dir.as_os_str().is_empty() {
+            if let Some(parent) = config.paths.mods_dir.parent() {
+                candidate_roots.push(parent.to_path_buf());
+            }
+        } else {
+            candidate_roots.push(root.to_path_buf());
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+                candidate_roots.push(local.join("DukkanGames").join("Port"));
+            }
+        }
+        let arabic_active = candidate_roots.iter().any(|r| {
+            let status = crate::arabic_mod::inspect(Some(r), &config.arabic_font);
+            status.active_mode != crate::arabic_mod::MODE_OFF
+                || !larp_modman::active_arabic_mods(&r.join("mods"))
+                    .unwrap_or_default()
+                    .is_empty()
+        });
+        if arabic_active {
+            return Some("ar".to_owned());
+        }
+    }
+    crate::dukkan_config::saved_language_default()
 }

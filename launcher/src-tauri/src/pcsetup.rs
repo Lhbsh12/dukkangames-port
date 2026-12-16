@@ -902,10 +902,13 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     if !config.paths.shader_replace.as_os_str().is_empty() {
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    [root.join("shader-replace"), source_shaders]
-        .into_iter()
-        .find(|p| p.is_dir())
+    [
+        Some(root.join("shader-replace")),
+        config.paths.larp_exe.parent().map(|dir| dir.join("shader-replace")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_dir())
 }
 
 pub(crate) fn shader_extension(name: &str) -> Option<&str> {
@@ -1560,14 +1563,25 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 /// previous launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and `extra`.
 /// DukkanGames Port's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    find_saves_with_roots(current, extra, app_data.as_deref(), local.as_deref())
+}
+
+fn find_saves_with_roots(
+    current: &Path,
+    extra: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+    if let Some(app_data) = app_data {
         candidates.push((
             app_data.join("com.dukkangames.port").join("data"),
             "DukkanGames Port profile (Roaming)".into(),
         ));
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+    if let Some(local) = local {
         candidates.push((
             local.join("DukkanGames").join("Port").join("data"),
             "DukkanGames Port profile (Local)".into(),
@@ -1577,7 +1591,7 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
             "DukkanGames Port profile".into(),
         ));
         candidates.push((local.join("larp").join("data"), "Legacy saves (AppData)".into()));
-        for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta") || name.contains("dukkan")) {
                 continue;
@@ -2315,11 +2329,11 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let port_dir = temp.path().join("port");
+        let port_dir = temp.path().join("gta").join("port");
         let own = port_dir.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&port_dir, Some(&larp));
+        let found = find_saves_with_roots(&port_dir, Some(&larp), None, None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
@@ -2352,10 +2366,15 @@ mod tests {
         cfg.paths.shader_replace = dir.clone();
         assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
 
-        // Pack mode requires .dxil files; once present in 6_10/, pack mode is Ok.
+        // Pack mode requires .dxil files; once a recognized pack DXIL is present, pack mode is Ok.
         cfg.launch.shader_replace_mode = "pack".into();
         assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Bad);
-        fs::write(dir.join("6_10").join("a53a7977fe762268.compute.dxil"), b"dxil").unwrap();
+        let sample_dxil = SHIPPED_SHADERS
+            .iter()
+            .find(|s| s.ends_with(".dxil"))
+            .copied()
+            .unwrap_or("a53a7977fe762268.compute.dxil");
+        fs::write(dir.join("6_10").join(sample_dxil), b"dxil").unwrap();
         let pack_ok = check_shader_replace(&cfg, temp.path());
         assert_eq!(pack_ok.status, Status::Ok);
         assert!(pack_ok.fix.is_none());
@@ -2369,7 +2388,7 @@ mod tests {
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 1"), "{msg}");
-        assert!(dir.join("6_10").join("a53a7977fe762268.compute.dxil").is_file());
+        assert!(dir.join("6_10").join(sample_dxil).is_file());
         assert!(!dir.join(".shader-pack-version").exists());
         assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
     }

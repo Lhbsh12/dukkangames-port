@@ -285,9 +285,28 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
 
   async function addMod(source: string, overwrite: boolean): Promise<void> {
     pendingReplace = undefined
-    if (await change('mods_add', { source, overwrite })) {
-      notify(t('mods.addedNotice', { name: baseName(source) }))
+    if (modsBusy || unmounted) return
+    modsBusy = true
+    render()
+    const request = ++modsRequest
+    try {
+      const next = await invoke<ModList>('mods_add', { config: getConfig(), source, overwrite })
+      if (!unmounted && request === modsRequest) {
+        modList = next
+        modsError = undefined
+        emitCounts()
+        notify(t('mods.addedNotice', { name: baseName(source) }))
+      }
+    } catch (error) {
+      const msg = String(error)
+      if (!overwrite && /already installed/i.test(msg)) {
+        pendingReplace = source
+      } else {
+        notify(msg, true)
+      }
     }
+    modsBusy = false
+    render()
   }
 
   async function pickMod(): Promise<void> {
@@ -295,7 +314,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       title: t('mods.dialogTitle'),
       directory: false,
       multiple: false,
-      filters: [{ name: t('mods.dialogFilter'), extensions: ['dll', 'asi'] }],
+      filters: [{ name: t('mods.dialogFilter'), extensions: ['dll', 'asi', 'zip'] }],
     })
     if (typeof chosen !== 'string' || unmounted) return
     const fileName = baseName(chosen)

@@ -97,7 +97,7 @@ impl Opt {
                 let msg = if is_xess_pick(self.def, self.wanted) || is_xess_pick(self.def, self.running) {
                     "Intel XeSS frame generation picks its swap chain before the host device is made"
                 } else {
-                    "Skodar hooks Streamline before the host device is made"
+                    "Streamline MVFG frame generation initializes before the host device is made"
                 };
                 When::Start(msg)
             }
@@ -852,7 +852,10 @@ pub fn env_takes_every_choice(s: &Setting) -> bool {
 }
 
 pub fn env_locks(s: &Setting) -> bool {
-    !matches!(s.target, Target::HdrTonemap { .. } | Target::TextureBias)
+    !matches!(
+        s.target,
+        Target::HdrTonemap { .. } | Target::TextureBias | Target::Language
+    )
 }
 
 const TESSELLATION: [&str; 3] = ["tessellation", "tree_tessellation_enabled", "water_tessellation_quality"];
@@ -927,6 +930,14 @@ fn seed_unlocked_env_value(o: &mut Opt) -> Option<f64> {
                 None
             }
         }
+        Target::Language => {
+            if o.wanted.is_none() {
+                o.wanted = choice_pick(o.def, v);
+                Some(v)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -990,8 +1001,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::Language => {
-            const LANG_TAGS: [&str; 10] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "ar"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -1384,6 +1395,9 @@ pub fn load(path: PathBuf) {
         crate::modules::gameinput::set_mixed_input_enabled(on);
     }
     apply_startup_with(&mut opts, ours);
+    if let Some(tag) = extra::standalone_arabic_language(&file, None) {
+        larp_core::i18n::set_language(Some(tag));
+    }
     if let Some(fps) = opts
         .iter()
         .find(|o| o.def.key == "frame_rate" && o.env.is_none())
@@ -2423,7 +2437,7 @@ mod tests {
         assert_eq!(restarting.len(), 4, "{restarting:?}");
         assert!(restarting.contains(&"frame_generator"));
         let unlocked: Vec<&str> = SETTINGS.iter().filter(|s| s.env.is_some() && !super::env_locks(s)).map(|s| s.key).collect();
-        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && !unlocked.contains(&"frame_rate"));
+        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && unlocked.contains(&"language") && !unlocked.contains(&"frame_rate"));
     }
 
     #[test]

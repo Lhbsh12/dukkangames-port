@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::approx_constant)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
 pub use title::{Page, SETTINGS};

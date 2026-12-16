@@ -10,6 +10,7 @@ enum Link {
     Upscaler,
     RayReconstruction,
     MenuStyle,
+    Language,
     Unbacked,
 }
 
@@ -68,6 +69,7 @@ fn link(id: SettingId) -> Link {
         }
         SettingId::BootHint => Link::Kept { key: "overlay_hint", var: None, values: &["0", ""], takes: Takes::Now },
         SettingId::MenuStyle => Link::MenuStyle,
+        SettingId::Language => Link::Language,
     }
 }
 
@@ -174,6 +176,18 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
             value::STYLE_QUICK | value::STYLE_CLASSIC => Ok(Takes::Now),
             _ => Err(HostError::Rejected),
         },
+        Link::Language => {
+            let tag = language_tag(v)?;
+            if let Ok(o) = opt(s, "language") {
+                if s.opts[o].env.is_some() {
+                    return Err(HostError::Rejected);
+                }
+                let pick = pick_of(s, o, Some(tag))?;
+                menu::apply_pick(s, o, pick);
+            }
+            larp_core::i18n::set_language(Some(tag));
+            Ok(Takes::Now)
+        }
     }
 }
 
@@ -186,6 +200,13 @@ fn persist(s: &mut State, id: SettingId, v: u8) -> Result<(), HostError> {
         }
         Link::MenuStyle => {
             return super::write_overlay_style(s, v == value::STYLE_CLASSIC).map_err(|_| HostError::Io);
+        }
+        Link::Language => {
+            let tag = language_tag(v)?;
+            let o = opt(s, "language")?;
+            let pick = pick_of(s, o, Some(tag))?;
+            menu::apply_pick(s, o, pick);
+            return menu::persist_pick(s, o).map_err(|_| HostError::Io);
         }
         Link::Opt { key, .. } => opt(s, key)?,
         Link::Upscaler | Link::RayReconstruction => opt(s, UPSCALER)?,
@@ -219,6 +240,14 @@ fn shown(s: &State, id: SettingId) -> Option<u8> {
             Some(u8::from(text.is_some_and(|t| t.eq_ignore_ascii_case(DLSS_RR))))
         }
         Link::MenuStyle => Some(u8::from(super::overlay_style_classic(s))),
+        Link::Language => {
+            let configured = opt(s, "language").ok().and_then(|o| chosen(&s.opts[o]));
+            if configured.is_some_and(|c| language_value(c).is_none()) {
+                None
+            } else {
+                language_value(larp_core::i18n::language())
+            }
+        }
         Link::Kept { key, var, values, .. } => {
             let env = var.filter(|v| extra::fixed_by_user(v)).map(|var| std::env::var(var).ok());
             let kept = kept_text(key, env, menu::value(s, key));
@@ -279,6 +308,25 @@ fn fixed(s: &State, id: SettingId) -> bool {
         Link::Opt { key, .. } => by_env(key),
         Link::Upscaler | Link::RayReconstruction => by_env(UPSCALER),
         Link::MenuStyle => larp_gpu::overlay::ingame::legacy_forced(),
+        Link::Language => by_env("language"),
+    }
+}
+
+fn language_tag(v: u8) -> Result<&'static str, HostError> {
+    match v {
+        value::LANG_EN => Ok("en"),
+        value::LANG_AR => Ok("ar"),
+        _ => Err(HostError::Rejected),
+    }
+}
+
+fn language_value(tag: &str) -> Option<u8> {
+    if tag.eq_ignore_ascii_case("ar") {
+        Some(value::LANG_AR)
+    } else if tag.eq_ignore_ascii_case("en") {
+        Some(value::LANG_EN)
+    } else {
+        None
     }
 }
 
@@ -310,7 +358,7 @@ fn timing(s: &State, id: SettingId) -> Takes {
     match link(id) {
         Link::Unbacked => id.spec().when,
         Link::Kept { takes, .. } => takes,
-        Link::MenuStyle => Takes::Now,
+        Link::MenuStyle | Link::Language => Takes::Now,
         Link::Opt { key, .. } => opt(s, key).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
         Link::Upscaler | Link::RayReconstruction => opt(s, UPSCALER).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
     }

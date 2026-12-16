@@ -1,6 +1,6 @@
 Third-party software in this package
 
-larp itself (bin\larp.exe, bin\larp-znver5.exe, bin\shader_tune_table.json, the built-in shader translator, the launcher scripts) is
+DukkanGames Engine (DukkanGamesEngine.exe, DukkanGamesPort.exe; upstream larp, bin\larp-znver5.exe, bin\shader_tune_table.json, the built-in shader translator, the launcher scripts) is
 licensed under the GNU GPL v3 or later (GPL-3.0-or-later), built upon upstream open-source
 Xbox Series / GDK compatibility-layer work under GPL-3.0-or-later.
 The files below are their makers' and are included as their licences allow for redistribution with an
@@ -29,7 +29,7 @@ bin\fsr\amd_fidelityfx_*_dx12.dll
 bin\SDL3.dll
     SDL 3.4.20. zlib licence, see https://github.com/libsdl-org/SDL
 
-Statically linked open-source libraries in bin\larp.exe and bin\larp-znver5.exe:
+Statically linked open-source libraries in DukkanGamesEngine.exe (upstream larp) and bin\larp-znver5.exe:
     libdeflate 1.27 (Eric Biggers), MIT licence (built from third-party\libdeflate-1.27 in the source):
     zlib decompression. https://github.com/ebiggers/libdeflate
     libopus 1.5.2 (Xiph.Org Foundation and others), BSD 3-clause licence (linked via crates\larp-hle\lib\opus.lib):
@@ -39,3 +39,12 @@ No game files are part of this package: you must supply your own GDK title direc
 
 RenoDX (https://github.com/clshortfuse/renodx), MIT License, Copyright (c) 2023-2026 Carlos Lopez (clshortfuse) and
 RenoDX Contributors: the tone mapping methodology (RenoDRT) and grading conventions used by the HDR shaders.
+
+Embedded UI Typography:
+    Inter (crates\larp-ui\assets\fonts\Inter-Regular.ttf, Inter-SemiBold.ttf)
+    Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+    Licensed under the SIL Open Font License, Version 1.1 (licenses\Inter-LICENSE.txt).
+
+    IBM Plex Sans Arabic (crates\larp-ui\assets\fonts\IBMPlexSansArabic-Regular.ttf, IBMPlexSansArabic-SemiBold.ttf)
+    Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
+    Licensed under the SIL Open Font License, Version 1.1 (licenses\IBMPlexSansArabic-LICENSE.txt).

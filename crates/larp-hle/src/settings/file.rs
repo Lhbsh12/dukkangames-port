@@ -73,6 +73,14 @@ impl File {
         })
     }
 
+    /// Last value for `key` (matching `set`), without inline comments.
+    pub(super) fn get(&self, key: &str) -> Option<&str> {
+        self.lines
+            .iter()
+            .rev()
+            .find_map(|l| entry(l).filter(|(k, _)| *k == key).map(|(_, v)| v))
+    }
+
     /// `key = value` in place of the key's last line; a key the file does
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file. The replaced line's inline comment stays
@@ -170,6 +178,7 @@ fn localize_start_reason(why: &str) -> &str {
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "Skodar hooks Streamline before the host device is made" => "setting.start_reason.skodar",
+        "Intel XeSS frame generation picks its swap chain before the host device is made" => "setting.start_reason.xess",
         _ => return why,
     };
     larp_core::i18n::text(key)

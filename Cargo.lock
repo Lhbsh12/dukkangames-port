@@ -384,6 +384,7 @@ dependencies = [
  "larp-ultrawide",
  "memchr",
  "mimalloc",
+ "png",
  "tracing",
  "walkdir",
  "windows-sys",

@@ -1,3 +1,30 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiLocale {
+    #[default]
+    En,
+    Ar,
+}
+
+impl UiLocale {
+    pub fn is_rtl(self) -> bool {
+        matches!(self, UiLocale::Ar)
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            UiLocale::En => UiLocale::Ar,
+            UiLocale::Ar => UiLocale::En,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            UiLocale::En => "en",
+            UiLocale::Ar => "ar",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum When {
     Now,
@@ -7,10 +34,17 @@ pub enum When {
 
 impl When {
     pub fn badge(self) -> &'static str {
-        match self {
-            When::Now => "Live",
-            When::Reset => "Resets frame",
-            When::Start => "Restart needed",
+        self.badge_for(UiLocale::En)
+    }
+
+    pub fn badge_for(self, locale: UiLocale) -> &'static str {
+        match (locale, self) {
+            (UiLocale::En, When::Now) => "Live",
+            (UiLocale::En, When::Reset) => "Resets frame",
+            (UiLocale::En, When::Start) => "Restart needed",
+            (UiLocale::Ar, When::Now) => "فوري",
+            (UiLocale::Ar, When::Reset) => "إعادة ضبط الإطار",
+            (UiLocale::Ar, When::Start) => "يتطلب إعادة التشغيل",
         }
     }
 }
@@ -27,11 +61,19 @@ impl Tab {
     pub const ALL: [Tab; 4] = [Tab::Quick, Tab::Upscaling, Tab::Display, Tab::Controls];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Tab::Quick => "Quick",
-            Tab::Upscaling => "Upscaling & FG",
-            Tab::Display => "Display & HDR",
-            Tab::Controls => "Controls & HUD",
+        self.label_for(UiLocale::En)
+    }
+
+    pub fn label_for(self, locale: UiLocale) -> &'static str {
+        match (locale, self) {
+            (UiLocale::En, Tab::Quick) => "Quick",
+            (UiLocale::En, Tab::Upscaling) => "Upscaling",
+            (UiLocale::En, Tab::Display) => "Display",
+            (UiLocale::En, Tab::Controls) => "HUD",
+            (UiLocale::Ar, Tab::Quick) => "سريع",
+            (UiLocale::Ar, Tab::Upscaling) => "رفع الدقة",
+            (UiLocale::Ar, Tab::Display) => "العرض",
+            (UiLocale::Ar, Tab::Controls) => "المؤشرات",
         }
     }
 
@@ -68,9 +110,10 @@ pub enum SettingId {
     ReduceMotion,
     BootHint,
     MenuStyle,
+    Language,
 }
 
-pub const SETTING_COUNT: usize = 20;
+pub const SETTING_COUNT: usize = 21;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -94,6 +137,7 @@ impl SettingId {
         SettingId::ReduceMotion,
         SettingId::BootHint,
         SettingId::MenuStyle,
+        SettingId::Language,
     ];
 
     pub fn index(self) -> usize {
@@ -126,6 +170,22 @@ pub struct SettingSpec {
     pub blurb: [&'static str; 2],
 }
 
+impl SettingSpec {
+    pub fn label_for(&self, locale: UiLocale) -> &'static str {
+        match locale {
+            UiLocale::En => self.label,
+            UiLocale::Ar => arabic_setting_label(self.id).unwrap_or(self.label),
+        }
+    }
+
+    pub fn blurb_for(&self, locale: UiLocale) -> [&'static str; 2] {
+        match locale {
+            UiLocale::En => self.blurb,
+            UiLocale::Ar => arabic_setting_blurb(self.id),
+        }
+    }
+}
+
 pub mod value {
     pub const OFF: u8 = 0;
     pub const ON: u8 = 1;
@@ -156,6 +216,8 @@ pub mod value {
     pub const PROMPTS_KEYBOARD: u8 = 3;
     pub const STYLE_QUICK: u8 = 0;
     pub const STYLE_CLASSIC: u8 = 1;
+    pub const LANG_EN: u8 = 0;
+    pub const LANG_AR: u8 = 1;
 }
 
 const OFF_ON: &[&str] = &["Off", "On"];
@@ -173,8 +235,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["DLSS", "FSR", "XeSS", "DittoSR", "Off"],
         default: 0,
         blurb: [
-            "Draws fewer pixels, then rebuilds a sharp full-size image.",
-            "Off keeps the game's own scaler; DLSS suits NVIDIA.",
+            "Renders lower and rebuilds a sharp image.",
+            "Off uses the game scaler; DLSS suits NVIDIA.",
         ],
     },
     SettingSpec {
@@ -188,8 +250,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Performance", "Balanced", "Quality", "Native"],
         default: 0,
         blurb: [
-            "How far below your screen's resolution the game is drawn.",
-            "Performance gives the most frames; Native keeps every pixel.",
+            "Sets internal render scale below screen size.",
+            "Performance boosts FPS; Native keeps every pixel.",
         ],
     },
     SettingSpec {
@@ -203,7 +265,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Preset J", "Preset K"],
         default: 1,
         blurb: [
-            "Picks which NVIDIA image model cleans up the picture.",
+            "Selects which NVIDIA AI model cleans the frame.",
             "Most players can leave this alone.",
         ],
     },
@@ -218,7 +280,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Uses NVIDIA's AI to clean up ray-traced light and reflections.",
+            "Uses NVIDIA AI to denoise ray-traced lighting.",
             "Needs DLSS as the upscaler.",
         ],
     },
@@ -233,7 +295,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Auto", "Native", "Quality", "Balanced", "Performance", "Ultra Perf"],
         default: 0,
         blurb: [
-            "How sharp the picture is while Ray Reconstruction runs.",
+            "Sets render scale while Ray Reconstruction runs.",
             "Auto follows Upscale Quality.",
         ],
     },
@@ -248,8 +310,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "2×", "3×", "4×", "5×", "6×"],
         default: 0,
         blurb: [
-            "Adds extra frames between real ones so motion looks smoother.",
-            "Adds a little input delay, so it works best above 60 FPS.",
+            "Generates extra frames for smoother motion.",
+            "Best above 60 FPS; adds slight input delay.",
         ],
     },
     SettingSpec {
@@ -263,7 +325,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Sends DLSS frame generation through NVIDIA Streamline.",
+            "Routes DLSS frame gen via NVIDIA Streamline.",
             "Takes effect the next time the game starts.",
         ],
     },
@@ -278,8 +340,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "On", "On + Boost"],
         default: 1,
         blurb: [
-            "Cuts the delay between pressing a button and seeing it happen.",
-            "Boost goes a bit further at the cost of a little more power.",
+            "Cuts input lag between action and display.",
+            "Boost pushes clocks higher for extra power use.",
         ],
     },
     SettingSpec {
@@ -293,8 +355,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Default (stock)", "Crisp", "Max", "Auto"],
         default: 0,
         blurb: [
-            "Fine-tunes how ray-traced lighting is cleaned up each frame.",
-            "Default keeps the stock look; Crisp and Max look sharper.",
+            "Tunes ray-traced lighting cleanup per frame.",
+            "Crisp and Max sharpen fine details.",
         ],
     },
     SettingSpec {
@@ -308,7 +370,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Unlimited", "30 FPS", "60 FPS", "120 FPS"],
         default: 0,
         blurb: [
-            "Caps how many frames the game draws each second.",
+            "Caps maximum frames rendered per second.",
             "A cap keeps motion steady and fans quieter.",
         ],
     },
@@ -323,7 +385,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Brighter highlights and richer colour on an HDR screen.",
+            "Unlocks brighter highlights and HDR colour.",
             "Turn it on only if your display supports HDR.",
         ],
     },
@@ -338,8 +400,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["400 nits", "600 nits", "800 nits", "1000 nits", "1400 nits"],
         default: 3,
         blurb: [
-            "Tells the game how bright your screen can get.",
-            "Match your display so highlights neither clip nor look dull.",
+            "Sets peak display brightness in nits.",
+            "Match your screen to avoid clipped highlights.",
         ],
     },
     SettingSpec {
@@ -368,8 +430,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Full", "1 level down", "2 levels down"],
         default: 0,
         blurb: [
-            "Lower detail frees video memory and steadies the frame rate.",
-            "Use it when the VRAM bar fills; Full looks sharpest.",
+            "Lower detail saves VRAM and steadies pacing.",
+            "Use it when VRAM fills; Full looks sharpest.",
         ],
     },
     SettingSpec {
@@ -398,7 +460,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "Compact", "Expanded"],
         default: value::HUD_COMPACT,
         blurb: [
-            "Shows frame rate and frame time on screen while you play.",
+            "Shows live frame rate and latency on screen.",
             "Press F9 to cycle it at any time.",
         ],
     },
@@ -414,7 +476,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: [
             "Chooses which button icons the game shows.",
-            "Auto follows the controller or keyboard you used last.",
+            "Auto tracks your active gamepad or keyboard.",
         ],
     },
     SettingSpec {
@@ -428,7 +490,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Turns off the sliding and fading animations in this menu.",
+            "Disables slide and fade animations here.",
             "Changes apply straight away.",
         ],
     },
@@ -443,7 +505,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Shows a short reminder of the menu keys when the game starts.",
+            "Shows a brief hotkey hint when the game starts.",
             "It hides itself after a few seconds.",
         ],
     },
@@ -462,7 +524,167 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Classic opens the full settings menu.",
         ],
     },
+    SettingSpec {
+        id: SettingId::Language,
+        label: "Language",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["English", "العربية"],
+        default: 0,
+        blurb: [
+            "Switches the overlay between English and Arabic.",
+            "Applies live without restarting the game.",
+        ],
+    },
 ];
+
+fn arabic_setting_label(id: SettingId) -> Option<&'static str> {
+    Some(match id {
+        SettingId::Upscaler => "رافع الدقة",
+        SettingId::UpscaleQuality => "جودة رفع الدقة",
+        SettingId::DlssPreset => "إعداد DLSS المسبق",
+        SettingId::RayReconstruction => "إعادة بناء الأشعة",
+        SettingId::RrMode => "وضع إعادة بناء الأشعة",
+        SettingId::FrameGen => "توليد الإطارات",
+        SettingId::StreamlineFg => "Streamline لإطارات FG",
+        SettingId::Reflex => "NVIDIA Reflex",
+        SettingId::RtQuality => "جودة تتبع الأشعة",
+        SettingId::Refresh => "حد معدل الإطارات",
+        SettingId::Hdr => "إخراج HDR",
+        SettingId::HdrPeak => "ذروة سطوع HDR",
+        SettingId::Sharpening => "الحدّة",
+        SettingId::TextureDetail => "تفاصيل الخامات",
+        SettingId::MotionBlur => "ضبابية الحركة",
+        SettingId::PerfHud => "شاشة الأداء (F9)",
+        SettingId::Prompts => "أيقونات الأزرار",
+        SettingId::ReduceMotion => "تقليل الحركة",
+        SettingId::BootHint => "تلميح البدء",
+        SettingId::MenuStyle => "نمط القائمة",
+        SettingId::Language => "اللغة",
+    })
+}
+
+fn arabic_setting_blurb(id: SettingId) -> [&'static str; 2] {
+    match id {
+        SettingId::Upscaler => [
+            "يرفع دقة الصورة بوضوح عالٍ وأداء أعلى.",
+            "إيقاف يُبقي رافع اللعبة؛ DLSS لبطاقات NVIDIA.",
+        ],
+        SettingId::UpscaleQuality => [
+            "يضبط دقة التصيير مقارنة بحجم الشاشة.",
+            "أداء لأعلى إطارات؛ أصلي يحفظ كل بكسل.",
+        ],
+        SettingId::DlssPreset => [
+            "يختار نموذج الذكاء لتحسين صورة DLSS.",
+            "الوضع الافتراضي مناسب لمعظم اللاعبين.",
+        ],
+        SettingId::RayReconstruction => [
+            "ينقّي إضاءة وانعكاس الأشعة بالذكاء.",
+            "يتطلب تفعيل DLSS كرافع دقة.",
+        ],
+        SettingId::RrMode => [
+            "يحدد دقة الصورة مع إعادة بناء الأشعة.",
+            "تلقائي يتبع جودة رفع الدقة تلقائياً.",
+        ],
+        SettingId::FrameGen => [
+            "يولّد إطارات إضافية لحركة أكثر سلاسة.",
+            "يفضّل فوق 60 إطاراً لتقليل التأخير.",
+        ],
+        SettingId::StreamlineFg => [
+            "يمرّر توليد إطارات DLSS عبر Streamline.",
+            "يُطبّق في المرة القادمة عند تشغيل اللعبة.",
+        ],
+        SettingId::Reflex => [
+            "يقلّل زمن الاستجابة بين الزر والشاشة.",
+            "وضع المعزّز يرفع التردد لطاقة أعلى.",
+        ],
+        SettingId::RtQuality => [
+            "يضبط جودة تنقية إضاءة تتبع الأشعة.",
+            "الوضع الحاد والأقصى يمنحان تفاصيل أوضح.",
+        ],
+        SettingId::Refresh => [
+            "يحدّد سقف الإطارات بالثانية للاستقرار.",
+            "تثبيت المعدل يقلّل تقلب الأداء وحرارة المراوح.",
+        ],
+        SettingId::Hdr => [
+            "سطوع أقوى وألوان أغنى لشاشات HDR.",
+            "فعّله فقط إذا كانت شاشتك تدعم HDR.",
+        ],
+        SettingId::HdrPeak => [
+            "يحدد ذروة سطوع شاشتك بوحدة nit.",
+            "طابقه مع مواصفات الشاشة لمنع قص السطوع.",
+        ],
+        SettingId::Sharpening => [
+            "يبرز التفاصيل الدقيقة في الصورة المرفوعة.",
+            "القيم المرتفعة جداً قد تجعل الحواف حادة.",
+        ],
+        SettingId::TextureDetail => [
+            "خفض التفاصيل يوفّر VRAM ويثبّت الإطارات.",
+            "خفّضه عند امتلاء الذاكرة؛ كامل أوضح جودة.",
+        ],
+        SettingId::MotionBlur => [
+            "يضيف تمويهاً للحركة السريعة بالكاميرا.",
+            "إيقافه يجعل الصورة أوضح أثناء الحركة السريعة.",
+        ],
+        SettingId::PerfHud => [
+            "يعرض الإطارات وVRAM وزمن الإطار.",
+            "اضغط F9 في أي وقت للتبديل بين الأوضاع.",
+        ],
+        SettingId::Prompts => [
+            "يختار شكل أيقونات الأزرار الظاهرة داخل اللعبة.",
+            "تلقائي يتبع يد التحكم أو لوحة المفاتيح.",
+        ],
+        SettingId::ReduceMotion => [
+            "يعطّل حركات الانزلاق والتلاشي بالقائمة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::BootHint => [
+            "يعرض تذكير مفاتيح القائمة عند البدء.",
+            "يختفي تلقائياً بعد بضع ثوانٍ.",
+        ],
+        SettingId::MenuStyle => [
+            "يحدد قائمة F10 أو Start+Select.",
+            "الكلاسيكية تفتح قائمة الإعدادات الكاملة.",
+        ],
+        SettingId::Language => [
+            "يبدّل واجهة الأداء بين العربية والإنجليزية.",
+            "يُطبّق فوراً دون إعادة تشغيل اللعبة.",
+        ],
+    }
+}
+
+fn arabic_option_label(id: SettingId, value_idx: u8, fallback: &'static str) -> &'static str {
+    match (id, fallback) {
+        (SettingId::Language, _) => if value_idx == value::LANG_AR { "العربية" } else { "English" },
+        (_, "Off") => "إيقاف",
+        (_, "On") => "تشغيل",
+        (_, "On + Boost") => "تشغيل + معزّز",
+        (_, "Performance") => "أداء",
+        (_, "Balanced") => "متوازن",
+        (_, "Quality") => "جودة",
+        (_, "Native") => "أصلي",
+        (_, "Auto") => "تلقائي",
+        (_, "Ultra Perf") => "أداء فائق",
+        (_, "Preset J") => "نموذج J",
+        (_, "Preset K") => "نموذج K",
+        (_, "Default (stock)") => "الافتراضي",
+        (_, "Crisp") => "حاد",
+        (_, "Max") => "أقصى",
+        (_, "Unlimited") => "بلا حد",
+        (_, "Full") => "كامل",
+        (_, "1 level down") => "أقل بمستوى 1",
+        (_, "2 levels down") => "أقل بمستويين",
+        (_, "Compact") => "مختصر",
+        (_, "Expanded") => "موسّع",
+        (_, "Keyboard") => "لوحة المفاتيح",
+        (_, "Quick side panel") => "لوحة دكّان السريعة",
+        (_, "Classic full menu") => "القائمة الكلاسيكية",
+        _ => fallback,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
@@ -522,11 +744,22 @@ impl Settings {
         self
     }
 
-    pub fn label(&self, id: SettingId) -> &'static str {
+    pub fn label_for(&self, id: SettingId, locale: UiLocale) -> &'static str {
         if !self.is_known(id) {
-            return CUSTOM;
+            return match locale {
+                UiLocale::En => CUSTOM,
+                UiLocale::Ar => "مخصّص",
+            };
         }
-        id.spec().options[self.get(id) as usize]
+        let fallback = id.spec().options[self.get(id) as usize];
+        match locale {
+            UiLocale::En => fallback,
+            UiLocale::Ar => arabic_option_label(id, self.get(id), fallback),
+        }
+    }
+
+    pub fn label(&self, id: SettingId) -> &'static str {
+        self.label_for(id, UiLocale::En)
     }
 
     pub fn stepped(&self, id: SettingId, delta: i32, wrap: bool) -> u8 {
@@ -698,6 +931,8 @@ mod tests {
         assert_eq!(s.label(SettingId::FrameGen), "Off");
         assert_eq!(s.label(SettingId::UpscaleQuality), "Performance");
         assert_eq!(s.label(SettingId::MenuStyle), "Quick side panel");
+        assert_eq!(s.label(SettingId::Language), "English");
+        assert_eq!(s.with(SettingId::Language, value::LANG_AR).label(SettingId::Language), "العربية");
         assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_DITTO as usize], "DittoSR");
         assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_OFF as usize], "Off");
     }

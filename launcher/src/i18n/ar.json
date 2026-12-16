@@ -159,7 +159,7 @@
     "subSettings": "متزامن مع settings.ini وإعدادات المشغّل. تُحفظ التغييرات تلقائياً.",
     "subRuntimesVerified": "تم التحقق من {verified} / {total} · SHA-256",
     "subRuntimesDefault": "مكتبات التشغيل الموقعة و MFG-Unlocker",
-    "subMods": "إدارة إضافات DLL وASI، وترتيب التحميل، والتعريب العربي.",
+    "subMods": "إدارة إضافات DLL وASI وZIP، وترتيب التحميل، والتعريب العربي.",
     "subConsole": "تم التقاط {count} سطر"
   },
   "play": {
@@ -568,7 +568,7 @@
     "allOffBtn": "إيقاف إضافات المستخدم",
     "allOnBtn": "إعادة تشغيل الإضافات",
     "securityTitle": "الإضافات هي ملفات برمجية بصلاحيات كاملة على جهازك.",
-    "securityBody": "ثبّت الإضافات من مصادر موثوقة فقط. تُطبّق التغييرات عند تشغيل اللعبة القادم.",
+    "securityBody": "ثبّت فقط ملفات الإضافات (.dll أو .asi أو .zip) من مصادر موثوقة. تُطبّق التغييرات عند تشغيل اللعبة القادم.",
     "envOffTitle": "المتغير LARP_NO_MODS=1 مفعّل.",
     "envOffBody": "تبقى جميع الإضافات—بما فيها التعريب العربي—معطّلة حتى تزيل LARP_NO_MODS وتعيد تشغيل المشغّل.",
     "allOffTitle": "إضافات المستخدم متوقفة عبر all-off.txt.",
@@ -595,7 +595,7 @@
     "removedNotice": "تم نقل {name} إلى mods\\removed بأمان.",
     "arabicProtectedError": "الملف {name} مُدار بواسطة قسم التعريب العربي. استخدم محدّد التعريب لتغييره أو إيقافه.",
     "dialogTitle": "إضافة إضافة جديدة (من مصدر موثوق فقط)",
-    "dialogFilter": "ملفات الإضافات",
+    "dialogFilter": "ملفات الإضافات (.dll, .asi, .zip)",
     "listAriaLabel": "الإضافات المثبّتة"
   },
   "exact": {
@@ -1117,7 +1117,7 @@
     "E": "النموذج E",
     "F": "النموذج F",
     "MVFG": "توليد MVFG",
-    "Skodar": "توليد Skodar",
+    "MVFG Streamline": "توليد MVFG (Streamline)",
     "DualSense Controller Speaker (USB)": "مكبر صوت يد DualSense (USB)",
     "Routes DualSense speaker audio output over USB instead of muting the controller speaker.": "يوجّه صوت مكبر يد DualSense عبر سلك USB بدلاً من كتمه.",
     "Shader Replacement Mode": "وضع استبدال المظللات",
@@ -1169,7 +1169,7 @@
     "HDR grade upgrade (RenoDX)": "ترقية التدرج اللوني (RenoDX)",
     "HDR dither": "تنعيم التدرج في HDR",
     "Display language for the menu, performance overlay and advisor. Takes effect immediately.": "لغة عرض القائمة ومؤشر الأداء والمستشار داخل اللعبة؛ تُطبّق فوراً.",
-    "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), or Intel XeSS (xess\\libxess.dll beside larp.exe, or LARP_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).": "مُحسّن الدقة المستخدم: NVIDIA DLSS أو AMD FSR أو DittoSR أو Intel XeSS بدلاً من مُحسّن اللعبة الافتراضي.",
+    "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside DukkanGamesEngine.exe, or LARP_DITTOSR_PATH), or Intel XeSS (xess\\libxess.dll beside DukkanGamesEngine.exe, or LARP_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).": "مُحسّن الدقة المستخدم: NVIDIA DLSS أو AMD FSR أو DittoSR أو Intel XeSS بدلاً من مُحسّن اللعبة الافتراضي.",
     "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.": "دقة التصيير الداخلية مع DLSS أو FSR أو DittoSR نسبةً إلى دقة العرض النهائية (من 0.333 حتى الدقة الكاملة 1).",
     "Render scale used when DLSS Ray Reconstruction is active (default follows upscaler_mode).": "مقياس التصيير المستخدم عند تفعيل إعادة بناء الأشعة DLSS Ray Reconstruction (يتبع جودة التحسين افتراضياً).",
     "DLSS Ray Reconstruction transformer model preset (D, E, F or the NVIDIA default).": "نموذج المحوّل الخاص بإعادة بناء الأشعة DLSS Ray Reconstruction (D أو E أو F أو الافتراضي من NVIDIA).",
@@ -1178,7 +1178,7 @@
     "Experimental radar size, anchored at the bottom left.": "حجم الخريطة المصغرة التجريبي المثبت في أسفل اليسار.",
     "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.": "تعديل فوري لسطوع الصورة النهائية بوحدة EV (-2.0 إلى +2.0) بدون إعادة تشغيل.",
     "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.": "الإطارات المولّدة بين إطارات اللعبة (2× إلى 6×؛ ويولّد FSR وDittoSR إطاراً واحداً).",
-    "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Skodar (NVIDIA Streamline swap chain; takes effect on next start). Each works with each upscaler.": "محرك توليد الإطارات بين إطارات اللعبة: DLSS أو FSR أو MVFG أو DittoSR أو Skodar؛ كل محرك يعمل مع أي مُحسّن دقة.",
+    "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), MVFG Streamline (NVIDIA Streamline swap chain; takes effect on next start), or Intel XeSS (takes effect on next start). Each works with each upscaler.": "محرك توليد الإطارات بين إطارات اللعبة: DLSS أو FSR أو MVFG أو DittoSR أو MVFG Streamline أو Intel XeSS (عند إعادة التشغيل)؛ كل محرك يعمل مع أي مُحسّن دقة.",
     "Holds the layer to a share of the card's own memory (50% to 90%): kept textures and pools stay under it.": "يُبقي استهلاك طبقة التوافق ضمن نسبة محددة من ذاكرة البطاقة (50% إلى 90%).",
     "Upscaler mip LOD bias offset (auto adjusts by render scale to keep textures sharp without moire; 0 uses raw title bias).": "إزاحة حدة القوام مع مُحسّن الدقة (التلقائي يوازن الحدة حسب الدقة؛ 0 يبقي قيمة اللعبة الأصلية).",
     "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.": "تفعيل ذاكرة NVAPI المرئية للمعالج لبطاقات NVIDIA الداعمة لـ Resizable BAR عند تعذر GPU_UPLOAD (يُطبّق عند التشغيل القادم).",

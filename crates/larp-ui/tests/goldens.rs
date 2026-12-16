@@ -6,7 +6,7 @@ use larp_ui::text::{ATLAS_SIZE, TextSystem};
 use larp_ui::views::{Scene, SceneState, build};
 use sha2::{Digest, Sha256};
 
-const GOLDENS_1080P: [(Scene, &str); 4] = [
+const GOLDENS_1080P: [(Scene, &str); 5] = [
     (
         Scene::LauncherHome,
         "7ae99854ba4f2b4a839f946ca1ac0de2275fce5b80b2ce5a8cb7b9f70ccd56d2",
@@ -17,11 +17,15 @@ const GOLDENS_1080P: [(Scene, &str); 4] = [
     ),
     (
         Scene::IngameQuicksheetHud,
-        "3058343e8c095cac161e56c65421f634af238d22a424721d85a49ef8637fe041",
+        "f91e806cc53851bca7ba8a71668e35939e132404c5098c5a6d05aa24b9ccca30",
     ),
     (
         Scene::IngameCompactHud,
-        "dbe9a9d4b2f0af48e4d14565da1f2cf910073c6cb0f61995a513cf24b53a2c97",
+        "b3263323b4eb5d99ec1ad0eff7eec47d620aec49341b28569813056ab17edfc6",
+    ),
+    (
+        Scene::IngameQuicksheetArabic,
+        "4b95a0bd43831f673c96d6d9b452fa4fb06c9db0770bcbb27fd6b517778e2d5b",
     ),
 ];
 
@@ -72,5 +76,13 @@ fn rendering_twice_is_bit_identical() {
     assert_eq!(
         rendered_hash(Scene::IngameQuicksheetHud, 640, 360),
         rendered_hash(Scene::IngameQuicksheetHud, 640, 360)
+    );
+    assert_eq!(
+        rendered_hash(Scene::IngameQuicksheetArabic, 1280, 720),
+        rendered_hash(Scene::IngameQuicksheetArabic, 1280, 720)
+    );
+    assert_ne!(
+        rendered_hash(Scene::IngameQuicksheetArabic, 1920, 1080),
+        rendered_hash(Scene::IngameQuicksheetHud, 1920, 1080)
     );
 }

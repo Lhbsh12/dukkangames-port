@@ -352,6 +352,213 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// Returns `Some("ar")` when running standalone without an explicit `LARP_LANGUAGE`
+/// or `settings.ini` `language` override, and either an active Arabic mod DLL
+/// (`gta6_arabic_fr.dll` / `gta6_arabic_subs.dll` unless `LARP_NO_MODS=1`) or
+/// Launcher `config.json` selects `"ar"`. Never writes to `settings.ini`.
+pub(super) fn standalone_arabic_language(
+    file: &super::file::File,
+    launcher_config: Option<&std::path::Path>,
+) -> Option<&'static str> {
+    if std::env::var_os("LARP_LANGUAGE").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("default") && !t.eq_ignore_ascii_case("auto")
+    }) {
+        return None;
+    }
+    if file.get("language").is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("default") && !t.eq_ignore_ascii_case("auto")
+    }) {
+        return None;
+    }
+    let no_mods = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    if !no_mods {
+        let mod_dirs = standalone_mod_dirs();
+        if mod_dirs.iter().any(|dir| arabic_mod_active(dir)) {
+            return Some("ar");
+        }
+    }
+    let owned_cfg;
+    let cfg_path = match launcher_config {
+        Some(p) => Some(p),
+        None => {
+            owned_cfg = default_launcher_config_path();
+            owned_cfg.as_deref()
+        }
+    };
+    if cfg_path.is_some_and(config_language_is_ar) {
+        return Some("ar");
+    }
+    None
+}
+
+fn default_launcher_config_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("DUKKAN_PORT_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(p));
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|b| std::path::PathBuf::from(b).join("DukkanGames").join("Port").join("config.json"))
+}
+
+fn standalone_mod_dirs() -> Vec<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
+        return vec![std::path::PathBuf::from(explicit)];
+    }
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.join("mods"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(local).join("DukkanGames").join("Port").join("mods"));
+    }
+    dirs
+}
+
+fn arabic_mod_active(mods_dir: &std::path::Path) -> bool {
+    const MODS: [(&str, &str); 2] = [
+        ("gta6_arabic_fr.dll", "gta6_arabic_fr.ini"),
+        ("gta6_arabic_subs.dll", "gta6_arabic_subs.ini"),
+    ];
+    MODS.iter().any(|&(dll, ini)| {
+        mods_dir.join(dll).is_file() && arabic_ini_enabled(&mods_dir.join(ini))
+    })
+}
+
+fn arabic_ini_enabled(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return true;
+    };
+    let text = crate::modules::gameinput::mouse::decode_controls(&bytes);
+    let mut in_arabic = true;
+    let mut enabled = true;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with([';', '#']) {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            in_arabic = t[1..t.len() - 1].trim().eq_ignore_ascii_case("arabic");
+            continue;
+        }
+        if in_arabic
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("enabled")
+        {
+            let val = v.split([';', '#']).next().unwrap_or("").trim();
+            enabled = !matches!(val.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+        }
+    }
+    enabled
+}
+
+fn config_language_is_ar(path: &std::path::Path) -> bool {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > 64 * 1024 {
+        return false;
+    }
+    std::fs::read_to_string(path).ok().is_some_and(|raw| {
+        json_top_level_str(raw.trim_start_matches('\u{FEFF}'), "language")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ar"))
+    })
+}
+
+fn json_top_level_str<'a>(s: &'a str, target: &str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(b, i);
+        match b.get(i)? {
+            b'}' => return None,
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let (key, next) = read_json_str(s, i)?;
+        i = skip_ws(b, next);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(b, i + 1);
+        if key == target {
+            return read_json_str(s, i).map(|(v, _)| v);
+        }
+        i = skip_json_value(s, i)?;
+    }
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while matches!(b.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    i
+}
+
+fn read_json_str(s: &str, start: usize) -> Option<(&str, usize)> {
+    let b = s.as_bytes();
+    if b.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'\\' => {
+                b.get(i + 1)?;
+                i += 2;
+            }
+            b'"' => return Some((&s[start + 1..i], i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = start;
+    match *b.get(i)? {
+        b'"' => read_json_str(s, i).map(|(_, n)| n),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            i += 1;
+            while let Some(&c) = b.get(i) {
+                match c {
+                    b'"' => i = read_json_str(s, i)?.1,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while matches!(b.get(i), Some(c) if !matches!(c, b',' | b'}' | b']')) {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -772,5 +979,29 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn standalone_arabic_detection_reads_config_and_active_mod_inis() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-ar-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{\"theme\":\"dark\",\"language\":\"ar\"}").unwrap();
+        let default_file = super::super::file::File::parse("[picture]\nlanguage = default\n");
+        let en_file = super::super::file::File::parse("[picture]\nlanguage = en\n");
+
+        assert!(arabic_ini_enabled(&mods.join("missing.ini")));
+        std::fs::write(mods.join("gta6_arabic_subs.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("gta6_arabic_subs.ini"), b"[arabic]\nenabled = true\n").unwrap();
+        assert!(arabic_mod_active(&mods));
+
+        std::fs::write(mods.join("gta6_arabic_subs.ini"), b"[arabic]\nenabled = false\n").unwrap();
+        assert!(!arabic_mod_active(&mods));
+
+        assert_eq!(standalone_arabic_language(&default_file, Some(&cfg)), Some("ar"));
+        assert_eq!(standalone_arabic_language(&en_file, Some(&cfg)), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

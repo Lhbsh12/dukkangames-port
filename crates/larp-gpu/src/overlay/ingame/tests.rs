@@ -618,9 +618,9 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
             assert!(lit > 100);
             if !is_open() {
                 let corner = img.rgba.chunks_exact(4).enumerate().filter(|(i, px)| {
-                    *i % (WIDTH as usize) < WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
+                    *i % (WIDTH as usize) >= WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
                 }).count();
-                assert_eq!(corner, lit, "HUD pixels must be in the top left");
+                assert_eq!(corner, lit, "HUD pixels must be in the top right");
             }
             lit
         };

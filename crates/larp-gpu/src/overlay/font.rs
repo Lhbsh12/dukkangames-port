@@ -174,15 +174,32 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
+#[inline]
+fn is_arabic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
 /// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
-/// greyscale coverage mask (0..=255) using Windows GDI, cached per character
-/// and size. Returns `None` on non-Windows targets or if GDI setup fails.
+/// greyscale coverage mask (0..=255) using the bundled IBM Plex Sans Arabic
+/// rasterizer for Arabic scripts and Windows GDI for other scripts.
 pub(super) fn rasterize_unicode(
     c: char,
     width_px: u32,
     height_px: u32,
     traditional_cjk: bool,
 ) -> Option<Vec<u8>> {
+    if is_arabic(c)
+        && let Some(mask) = larp_ui::text::rasterize_arabic_cell(c, width_px, height_px)
+    {
+        return Some(mask);
+    }
     #[cfg(windows)]
     {
         windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
@@ -305,6 +322,7 @@ mod windows_gdi {
 
     fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
         static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
+        static ARABIC: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
         if larp_core::i18n::char_width(c) == 2 {
@@ -313,6 +331,8 @@ mod windows_gdi {
             } else {
                 CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
             }
+        } else if super::is_arabic(c) {
+            ARABIC.get_or_init(|| installed(&["Segoe UI", "Tahoma", "Arial"]))
         } else {
             LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
         }
@@ -422,5 +442,19 @@ mod windows_gdi {
         }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rasterize_unicode;
+
+    #[test]
+    fn arabic_glyphs_and_ligatures_rasterize_without_missing_boxes() {
+        for ch in ['ع', '\u{FEE0}', '\u{FEFB}', '\u{FEF7}'] {
+            let mask = rasterize_unicode(ch, 12, 18, false).expect("Arabic mask present");
+            assert_eq!(mask.len(), 12 * 18);
+            assert!(mask.iter().any(|&a| a > 0), "blank mask for U+{:04X}", ch as u32);
+        }
     }
 }

@@ -106,7 +106,7 @@ fn start() -> bool {
     *lock(&NOTICE) = None;
     let (tx, rx) = sync_channel(1);
     let request = ARM.arm(tx);
-    let spawned = std::thread::Builder::new().name("larp-bug-bundle".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("dukkan-bug-bundle".into()).spawn(move || {
         let notice = make(request, &rx);
         *lock(&NOTICE) = Some(notice);
         BUSY.store(false, Release);
@@ -444,7 +444,7 @@ fn summary(
         Err(why) => line(format!("Screenshot: none ({why})")),
     }
     line(String::new());
-    line("LARP_ environment".into());
+    line("Engine environment".into());
     for (k, v) in vars {
         line(format!("  {k}={v}"));
     }

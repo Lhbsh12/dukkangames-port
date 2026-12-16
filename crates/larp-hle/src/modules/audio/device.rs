@@ -11,6 +11,8 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Media::Audio::{IAudioClient, IAudioSessionControl};
+use windows::core::{GUID, Interface, PCWSTR};
 
 #[path = "spatial.rs"]
 mod spatial;
@@ -105,6 +107,10 @@ unsafe extern "system" fn h_initialize(
         // SAFETY: fallback to the exact arguments asked by the title.
         hr = unsafe { f(this, mode, flags, duration, period, format, session) };
     }
+    if hr >= 0 {
+        // SAFETY: `this` is a successfully initialized live `IAudioClient` COM object.
+        unsafe { apply_session_identity(this) };
+    }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
@@ -116,6 +122,36 @@ unsafe extern "system" fn h_initialize(
         );
     }
     hr
+}
+
+unsafe fn apply_session_identity(client_ptr: Obj) {
+    // SAFETY: `client_ptr` is a live `IAudioClient` pointer; `from_raw_borrowed` does not take ownership.
+    let Some(client) = (unsafe { IAudioClient::from_raw_borrowed(&client_ptr) }) else {
+        return;
+    };
+    // SAFETY: querying `IAudioSessionControl` on a successfully initialized `IAudioClient`.
+    let Ok(session) = (unsafe { client.GetService::<IAudioSessionControl>() }) else {
+        return;
+    };
+    let name: Vec<u16> = larp_core::title_identity::display_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let event_context = GUID::zeroed();
+    // SAFETY: `name` is NUL-terminated UTF-16 and `event_context` is valid for the call.
+    if let Err(err) = unsafe { session.SetDisplayName(PCWSTR(name.as_ptr()), &event_context) } {
+        tracing::debug!(error = %err, "WASAPI session SetDisplayName skipped");
+    }
+    if let Some(icon_spec) = larp_core::title_identity::icon_resource_spec() {
+        let icon_wide: Vec<u16> = icon_spec
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `icon_wide` is NUL-terminated UTF-16 and `event_context` is valid for the call.
+        if let Err(err) = unsafe { session.SetIconPath(PCWSTR(icon_wide.as_ptr()), &event_context) } {
+            tracing::debug!(error = %err, "WASAPI session SetIconPath skipped");
+        }
+    }
 }
 
 /// Original methods are published before the slot changes; only

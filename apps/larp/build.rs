@@ -53,8 +53,134 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    windows_resources();
     source_commit();
     build_id();
+}
+
+/// Compiles `resources/engine.rc` (embedded `IDI_ICON1` fallback icon and
+/// `VS_VERSION_INFO` metadata) via Windows SDK `rc.exe` on MSVC Windows targets.
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=resources/engine.rc");
+    println!("cargo:rerun-if-changed=../../launcher/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rc_file = manifest_dir.join("resources").join("engine.rc");
+    let ico_file = manifest_dir
+        .join("..")
+        .join("..")
+        .join("launcher")
+        .join("src-tauri")
+        .join("icons")
+        .join("icon.ico");
+    assert!(rc_file.is_file(), "missing Windows resource script: {}", rc_file.display());
+    assert!(ico_file.is_file(), "missing engine icon: {}", ico_file.display());
+
+    let rc_exe = find_rc_exe().unwrap_or_else(|| {
+        panic!("MSVC Windows build requires rc.exe (set RC or WindowsSdkDir, or install Windows 10/11 SDK)")
+    });
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let res_file = out_dir.join("engine.res");
+    let output = Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_file)
+        .arg(&rc_file)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to invoke rc.exe ({}): {e}", rc_exe.display()));
+    assert!(
+        output.status.success(),
+        "rc.exe ({}) failed on {}:\nstdout: {}\nstderr: {}",
+        rc_exe.display(),
+        rc_file.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(res_file.is_file(), "rc.exe did not produce {}", res_file.display());
+    println!("cargo:rustc-link-arg-bin=DukkanGamesEngine={}", res_file.display());
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(target) = std::env::var("TARGET") {
+        let underscored = target.replace('-', "_");
+        for key in [format!("RC_{target}"), format!("RC_{underscored}")] {
+            println!("cargo:rerun-if-env-changed={key}");
+            if let Some(val) = std::env::var_os(&key).filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    if let Some(val) = std::env::var_os("RC").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(val));
+    }
+
+    let arch_dir = match std::env::var("HOST").unwrap_or_default().as_str() {
+        h if h.starts_with("aarch64") => "arm64",
+        h if h.starts_with("x86_64") => "x64",
+        _ => "x86",
+    };
+
+    if let Some(sdk_dir) = std::env::var_os("WindowsSdkDir").filter(|v| !v.is_empty()) {
+        let sdk_bin = PathBuf::from(sdk_dir).join("bin");
+        if let Some(sdk_ver) = std::env::var_os("WindowsSDKVersion").filter(|v| !v.is_empty()) {
+            let ver = sdk_ver.to_string_lossy();
+            let ver = ver.trim_end_matches(['\\', '/']);
+            let candidate = sdk_bin.join(ver).join(arch_dir).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(found) = newest_sdk_tool(&sdk_bin, arch_dir, "rc.exe") {
+            return Some(found);
+        }
+        let direct = sdk_bin.join(arch_dir).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+
+    let kits_10 = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Some(found) = newest_sdk_tool(kits_10, arch_dir, "rc.exe") {
+        return Some(found);
+    }
+
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+        for kit in ["10", "11"] {
+            let kits = PathBuf::from(&pf86).join("Windows Kits").join(kit).join("bin");
+            if let Some(found) = newest_sdk_tool(&kits, arch_dir, "rc.exe") {
+                return Some(found);
+            }
+        }
+    }
+
+    Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+        .then(|| PathBuf::from("rc.exe"))
+}
+
+fn newest_sdk_tool(kits_bin: &Path, arch_dir: &str, tool: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits_bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|version| version.path().join(arch_dir).join(tool))
+        .filter(|exe| exe.is_file())
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 /// Embeds `DUKKAN_PORT_BUILD_ID` (set by `scripts/build-release.ps1` to the commit

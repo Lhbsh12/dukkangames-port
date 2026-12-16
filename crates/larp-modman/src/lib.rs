@@ -32,6 +32,8 @@ pub const NO_MODS_ENV: &str = "LARP_NO_MODS";
 
 /// Directory inside `mods\` reserved for Arabic localization payloads; ignored on mod scans.
 pub const ARABIC_DATA_DIR: &str = "arabic_data";
+/// Hidden directory inside `mods\` storing `.zip` package companion manifests.
+pub const MANIFESTS_DIR: &str = ".manifests";
 /// Filenames inside `mods\` reserved exclusively for Arabic localization management.
 pub const ARABIC_MANAGED_FILES: &[&str] = &[
     "gta6_arabic_fr.dll",
@@ -494,7 +496,9 @@ pub fn remove(dir: &Path, name: &str) -> io::Result<()> {
     if found.is_empty() {
         return Err(not_found(name));
     }
-    found.iter().try_for_each(|path| move_to_removed(dir, path))
+    found.iter().try_for_each(|path| move_to_removed(dir, path))?;
+    remove_package_companions(dir, name);
+    Ok(())
 }
 
 /// Moves an enabled user mod to `position` (1-based; clamped to the end) and
@@ -613,6 +617,69 @@ fn file_name(path: &Path) -> String {
 
 fn same_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+/// Validates a normalized relative path inside a `.zip` mod package against Zip-Slip,
+/// Windows reserved device names, Arabic localization files, and mod-manager directories.
+pub fn validate_archive_rel_path(rel: &str) -> io::Result<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') || rel.starts_with(['/', '\\']) {
+        return Err(fail(ErrorKind::InvalidInput, format!("unsafe archive entry: {rel}")));
+    }
+    let mut out = PathBuf::new();
+    for (idx, part) in rel.split(['/', '\\']).enumerate() {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            return Err(fail(
+                ErrorKind::InvalidInput,
+                format!("unsafe archive path component: {rel}"),
+            ));
+        }
+        if part.ends_with([' ', '.'])
+            || part
+                .chars()
+                .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+            || windows_reserved(part)
+        {
+            return Err(fail(
+                ErrorKind::InvalidInput,
+                format!("invalid Windows name in archive: {rel}"),
+            ));
+        }
+        if idx == 0 {
+            let reserved_top = is_arabic_data_dir(part)
+                || is_arabic_managed(part)
+                || part.eq_ignore_ascii_case(DISABLED_DIR)
+                || part.eq_ignore_ascii_case(REMOVED_DIR)
+                || part.eq_ignore_ascii_case(MANIFESTS_DIR)
+                || part.eq_ignore_ascii_case(ORDER_FILE)
+                || part.eq_ignore_ascii_case(OFF_MARKER);
+            if reserved_top {
+                return Err(fail(
+                    ErrorKind::PermissionDenied,
+                    format!("{part} is reserved and cannot be overwritten by a mod archive"),
+                ));
+            }
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+fn remove_package_companions(dir: &Path, mod_name: &str) {
+    let manifest = dir
+        .join(MANIFESTS_DIR)
+        .join(format!("{}.txt", mod_name.to_ascii_lowercase()));
+    let Ok(raw) = fs::read_to_string(&manifest) else {
+        return;
+    };
+    for rel in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(clean) = validate_archive_rel_path(rel) {
+            let target = dir.join(&clean);
+            if target.is_file() && check_not_link(&target).is_ok() {
+                let _ = move_to_removed(dir, &target);
+            }
+        }
+    }
+    let _ = fs::remove_file(&manifest);
 }
 
 /// Validates that `name` is a bare `.dll`/`.asi` filename, not a Windows DOS
@@ -1198,5 +1265,53 @@ mod tests {
         }
         let source = temp.file("downloads/b.dll", "b");
         assert_eq!(kind(add(&dir, &source, false)), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn validate_archive_rel_path_rejects_traversal_and_reserved_paths() {
+        for bad in [
+            "",
+            "/abs.dll",
+            "../evil.dll",
+            "sub/../../evil.dll",
+            "C:evil.dll",
+            "CON.dll",
+            "arabic_data/ar_strings_packed.bin",
+            "gta6_arabic_fr.dll",
+            "disabled/x.dll",
+            "removed/x.dll",
+            ".manifests/x.txt",
+            "load-order.txt",
+            "all-off.txt",
+            ".manifests /x.txt",
+            "disabled /x.dll",
+            "arabic_data /x.bin",
+            "load-order.txt ",
+            "foo.dll.",
+        ] {
+            assert!(validate_archive_rel_path(bad).is_err(), "expected err for {bad}");
+        }
+        assert_eq!(
+            validate_archive_rel_path("catalog/vehicles/car.png").unwrap(),
+            Path::new("catalog").join("vehicles").join("car.png")
+        );
+    }
+
+    #[test]
+    fn remove_cleans_up_tracked_zip_companions() {
+        let temp = Temp::new();
+        let dir = temp.mods();
+        temp.file("mods/phonemod-v6.dll", "dll");
+        temp.file("mods/pandamart.ini", "[pm]");
+        temp.file("mods/catalog/vehicles/car.png", "png");
+        temp.file("mods/.manifests/phonemod-v6.dll.txt", "pandamart.ini\r\ncatalog/vehicles/car.png\r\n");
+
+        remove(&dir, "phonemod-v6.dll").unwrap();
+        assert!(!temp.has("mods/phonemod-v6.dll"));
+        assert!(!temp.has("mods/pandamart.ini"));
+        assert!(!temp.has("mods/catalog/vehicles/car.png"));
+        assert!(temp.has("mods/removed/phonemod-v6.dll"));
+        assert!(temp.has("mods/removed/pandamart.ini"));
+        assert!(temp.has("mods/removed/car.png"));
     }
 }

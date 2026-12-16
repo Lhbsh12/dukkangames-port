@@ -33,6 +33,7 @@ mod rain;
 mod run;
 mod settings_schema;
 mod shader;
+mod shell_identity;
 mod subrender;
 mod thread_policy;
 mod title_opt;
@@ -275,7 +276,7 @@ static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "DukkanGamesEngine",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -352,11 +353,11 @@ enum Command {
     /// where `LARP_SITES_LOCAL` names the folder. From your own copy of the programs; data only.
     Sites {
         paths: Vec<PathBuf>,
-        /// The folder the entries are written to (default: `sites` in larp's data folder,
+        /// The folder the entries are written to (default: `sites` in the engine's data folder,
         /// which the translator reads when explicitly enabled).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Also write entries for the programs larp's own table lists.
+        /// Also write entries for the programs the engine's own table lists.
         #[arg(long)]
         listed: bool,
         /// Only these programs: the starts of their hashes, separated by commas.
@@ -373,7 +374,7 @@ enum Command {
         /// (`RT-LOCAL` says what was read, `RT-HOST` what became of each program).
         #[arg(long)]
         check: bool,
-        /// With --check: the folder's entries alone, larp's own table set aside (to try an
+        /// With --check: the folder's entries alone, the engine's own table set aside (to try an
         /// entry for a program the table lists).
         #[arg(long)]
         alone: bool,
@@ -431,13 +432,13 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        /// Remove the "DukkanGames (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
         /// Remove the profile even while `LARP_CACHE_DIR` names a preset cache.
         #[arg(long, requires = "remove")]
         force: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executable names to include alongside `DukkanGamesEngine.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
         /// Additional driver profile settings offered by the launcher (ID=VALUE).
@@ -696,6 +697,7 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             let host = execute.then(host_name::apply);
             if execute {
+                shell_identity::apply_app_user_model_id();
                 mods::load_xinput()?;
             }
             // The start options chosen in the settings menu, where the

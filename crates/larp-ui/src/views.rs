@@ -16,14 +16,16 @@ pub enum Scene {
     LauncherGraphics,
     IngameQuicksheetHud,
     IngameCompactHud,
+    IngameQuicksheetArabic,
 }
 
 impl Scene {
-    pub const ALL: [Scene; 4] = [
+    pub const ALL: [Scene; 5] = [
         Scene::LauncherHome,
         Scene::LauncherGraphics,
         Scene::IngameQuicksheetHud,
         Scene::IngameCompactHud,
+        Scene::IngameQuicksheetArabic,
     ];
 
     pub fn file_name(self) -> &'static str {
@@ -32,6 +34,7 @@ impl Scene {
             Scene::LauncherGraphics => "launcher_graphics.png",
             Scene::IngameQuicksheetHud => "ingame_quicksheet_hud.png",
             Scene::IngameCompactHud => "ingame_compact_hud.png",
+            Scene::IngameQuicksheetArabic => "ingame_quicksheet_arabic.png",
         }
     }
 
@@ -42,9 +45,9 @@ impl Scene {
 
 pub const HUD_ALPHA: u8 = 250;
 pub const MAX_CLIP_DEPTH: usize = 8;
-pub const SHEET_MIN_W: f32 = 560.0;
-pub const SHEET_MAX_W: f32 = 760.0;
-pub const SHEET_FRACTION: f32 = 0.35;
+pub const SHEET_MIN_W: f32 = vd::DECK_MIN_W;
+pub const SHEET_MAX_W: f32 = vd::DECK_MAX_W;
+pub const SHEET_FRACTION: f32 = vd::DECK_TARGET_W / DESIGN_WIDTH;
 pub const MENU_KEY: &str = "≡";
 pub const PRODUCT_NAME: &str = "DukkanGames Port";
 
@@ -426,6 +429,28 @@ impl<'a> Painter<'a> {
         baseline + n.saturating_sub(1) as f32 * token.line
     }
 
+    pub fn wrap_right(
+        &mut self,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        max_w: f32,
+        token: TypeToken,
+        color: Rgba,
+    ) -> f32 {
+        let n = self.wrap_lines(s, max_w, token, |p, l, i| {
+            p.text_right(
+                l,
+                right,
+                baseline + i as f32 * token.line,
+                token,
+                color,
+                false,
+            );
+        });
+        baseline + n.saturating_sub(1) as f32 * token.line
+    }
+
     pub fn wrapped_height(&mut self, s: &str, max_w: f32, token: TypeToken) -> f32 {
         let n = self.wrap_lines(s, max_w, token, |_, _, _| {});
         n as f32 * token.line
@@ -566,15 +591,21 @@ pub fn build(
         }
         Scene::IngameQuicksheetHud => {
             p.begin_slot(SLOT_CORNER);
-            full_hud(&mut p);
+            full_hud(&mut p, true);
             p.begin_slot(SLOT_MIDDLE);
-            quicksheet(&mut p, state);
+            quicksheet(&mut p, state, false);
         }
         Scene::IngameCompactHud => {
             p.begin_slot(SLOT_CORNER);
             compact_hud(&mut p);
             p.begin_slot(SLOT_TOP);
             hint_pill(&mut p);
+        }
+        Scene::IngameQuicksheetArabic => {
+            p.begin_slot(SLOT_CORNER);
+            full_hud(&mut p, false);
+            p.begin_slot(SLOT_MIDDLE);
+            quicksheet(&mut p, state, true);
         }
     }
     if p.depth != 0 {
@@ -1473,18 +1504,28 @@ fn pill_tag_with_icon(
     w
 }
 
-fn full_hud(p: &mut Painter) {
+pub fn dukkan_emblem(p: &mut Painter, x: f32, y: f32, size: f32) {
+    let r = Rect::new(x, y, size, size);
+    p.rect(r, vd::ACCENT_MAGENTA, vd::RADIUS_XS);
+    p.border(r, vd::FOCUS_RING.with_alpha(180), 1.0, vd::RADIUS_XS, None);
+    p.text_center("D", x + size * 0.5, y + size * 0.72, ty::LABEL, vd::ON_ACCENT);
+}
+
+fn full_hud(p: &mut Painter, right_side: bool) {
     p.set_screen_origin();
-    let panel = Rect::new(32.0, 84.0, 452.0, 360.0);
-    p.rect(panel, vd::SURFACE_VOID.with_alpha(HUD_ALPHA), vd::RADIUS_M);
-    p.border(panel, vd::BORDER_STRONG, 1.0, vd::RADIUS_M, None);
+    let fw = p.full_w();
+    let panel_w = 452.0;
+    let panel_x = if right_side { fw - 32.0 - panel_w } else { 32.0 };
+    let panel = Rect::new(panel_x, 84.0, panel_w, 360.0);
+    p.rect(panel, vd::SURFACE_VOID.with_alpha(HUD_ALPHA), vd::RADIUS_CARD);
+    p.border(panel, vd::BORDER_STRONG, 1.0, vd::RADIUS_CARD, None);
     let x = panel.x + 22.0;
     p.text(
-        "F9 · FULLGRAPH",
+        "F9 · DUKKAN PERF DECK",
         x,
         panel.y + 30.0,
         ty::OVERLINE,
-        vd::TEXT_SECONDARY,
+        vd::ACCENT_CYAN,
         false,
     );
     p.text(
@@ -1573,29 +1614,30 @@ fn full_hud(p: &mut Painter) {
 
 fn compact_hud(p: &mut Painter) {
     p.set_screen_origin();
-    let r = Rect::new(32.0, 32.0, 290.0, 64.0);
-    p.rect(r, vd::SURFACE_VOID.with_alpha(HUD_ALPHA), vd::RADIUS_PILL);
-    p.border(r, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
-    p.rect(
-        Rect::new(r.x + 22.0, r.y + 27.0, 10.0, 10.0),
-        vd::STATUS_SUCCESS,
-        vd::RADIUS_PILL,
-    );
+    let fw = p.full_w();
+    let dock_text = "138 FPS | 14.5 ms | 1% 61 | DLSS · 2× | VRAM 9.8/32 GB";
+    let badge_w = 34.0;
+    let w = (badge_w + 20.0 + p.measure(dock_text, ty::CAPTION, true) + 22.0).max(420.0);
+    let r = Rect::new(fw - 28.0 - w, 28.0, w, 44.0);
+    p.rect(r, vd::SURFACE_VOID.with_alpha(HUD_ALPHA), vd::RADIUS_S);
+    p.border(r, vd::BORDER_STRONG, 1.0, vd::RADIUS_S, None);
+    let badge = Rect::new(r.x + 10.0, r.y + 8.0, badge_w, 24.0);
+    p.rect(badge, vd::ACCENT_MAGENTA, vd::RADIUS_XS);
+    p.text_center("DK", badge.x + badge.w * 0.5, badge.y + 17.0, ty::OVERLINE, vd::ON_ACCENT);
     p.text(
-        COMPACT_RATE,
-        r.x + 44.0,
-        r.y + 29.0,
-        ty::LABEL,
+        dock_text,
+        badge.right() + 12.0,
+        r.y + 26.0,
+        ty::CAPTION,
         vd::TEXT_PRIMARY,
         true,
     );
-    p.text(
-        "MVFG 2× · 1% low 61.4",
-        r.x + 44.0,
-        r.y + 50.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        true,
+    let bar = Rect::new(r.x + 10.0, r.bottom() - 6.0, r.w - 20.0, 3.0);
+    p.rect(bar, vd::SURFACE_HOVER, vd::RADIUS_PILL);
+    p.rect(
+        Rect::new(bar.x, bar.y, bar.w * (9.8 / 32.0), bar.h),
+        vd::STATUS_INFO,
+        vd::RADIUS_PILL,
     );
 }
 
@@ -1605,105 +1647,150 @@ pub fn sheet_width(full_w: f32) -> f32 {
         .min(full_w)
 }
 
-fn quicksheet(p: &mut Painter, state: &SceneState) {
+fn quicksheet(p: &mut Painter, state: &SceneState, rtl: bool) {
     p.set_screen_origin();
     let (fw, fh) = (p.full_w(), p.full_h());
     let sw = sheet_width(fw);
-    let sheet = Rect::new(fw - sw, 0.0, sw, fh);
-    p.glass(
-        sheet,
-        vd::GLASS_TINT_SHEET,
-        [vd::RADIUS_L * 1.4, 0.0, 0.0, vd::RADIUS_L * 1.4],
-        0.08,
-    );
-    let x = sheet.x + 40.0;
-    let right = sheet.right() - 40.0;
-    let inner = right - x;
-    p.text(
-        "Quick Settings",
-        x,
-        76.0,
-        ty::TITLE_L,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    p.text(
-        PRODUCT_NAME,
-        x,
-        104.0,
-        ty::CAPTION,
-        vd::TEXT_TERTIARY,
-        false,
-    );
+    let sheet_x = if rtl { fw - sw } else { 0.0 };
+    let sheet = Rect::new(sheet_x, 0.0, sw, fh);
+    let glass_radii = if rtl {
+        [vd::RADIUS_CARD, 0.0, 0.0, vd::RADIUS_CARD]
+    } else {
+        [0.0, vd::RADIUS_CARD, vd::RADIUS_CARD, 0.0]
+    };
+    p.glass(sheet, vd::GLASS_TINT_SHEET, glass_radii, 0.06);
 
-    let tabs = ["Visual", "Display", "Perf"];
-    let tab_w = inner / 3.0;
-    let seg = Rect::new(x, 128.0, inner, 46.0);
-    p.rect(seg, vd::SURFACE_BASE.with_alpha(200), vd::RADIUS_PILL);
-    let tx = spring_pos(SPRING_FOCUS, (x + tab_w) as f64, x as f64, state.t);
-    p.rect(
-        Rect::new(tx + 4.0, 132.0, tab_w - 8.0, 38.0),
-        vd::SURFACE_HOVER,
-        vd::RADIUS_PILL,
-    );
-    p.gradient(
-        Rect::new(tx + tab_w * 0.5 - 18.0, 165.0, 36.0, 3.0),
-        vd::SUNSET_STOPS,
-        90.0,
-        1.5,
-    );
-    for (i, t) in tabs.iter().enumerate() {
-        let c = if i == 0 {
-            vd::TEXT_PRIMARY
-        } else {
-            vd::TEXT_SECONDARY
-        };
-        p.text_center(t, x + tab_w * (i as f32 + 0.5), 158.0, ty::LABEL, c);
-        p.hit(
-            node::TAB_BASE + i as u32,
-            Part::Tab,
-            Rect::new(x + tab_w * i as f32, 128.0, tab_w, 46.0),
-        );
+    let rail_w = vd::NAV_RAIL_W;
+    let rail_x = if rtl { sheet.right() - rail_w } else { sheet.x };
+    let rail = Rect::new(rail_x, 0.0, rail_w, fh);
+    p.rect(rail, vd::RAIL_SURFACE, 0.0);
+    let div_x = if rtl { rail.x } else { rail.right() - 1.0 };
+    p.rect(Rect::new(div_x, 0.0, 1.0, fh), vd::BORDER_HAIRLINE, 0.0);
+
+    let stage_x = if rtl { sheet.x + 24.0 } else { rail.right() + 24.0 };
+    let stage_right = if rtl { rail.x - 24.0 } else { sheet.right() - 24.0 };
+    let inner = stage_right - stage_x;
+
+    // Emblem + stacked rail tabs
+    if rtl {
+        dukkan_emblem(p, rail.right() - 48.0, 28.0, 28.0);
+        p.text_right("دكّان جيمز", rail.right() - 56.0, 48.0, ty::CAPTION, vd::TEXT_PRIMARY, false);
+    } else {
+        dukkan_emblem(p, rail.x + 18.0, 28.0, 28.0);
+        p.text("Dukkan", rail.x + 54.0, 48.0, ty::LABEL, vd::TEXT_PRIMARY, false);
     }
 
-    let sliders = [
-        ("HDR Brightness", "400 nits", 0.4, 0.4),
-        ("Sharpening", "0.35", 0.35, 0.25),
-        ("Exposure", "+0.2 EV", 0.55, 0.5),
-    ];
-    let row_step = 88.0;
-    for (i, (label, value, v, d)) in sliders.iter().enumerate() {
-        let y = 226.0 + i as f32 * row_step;
-        let row = Rect::new(x - 16.0, y - 30.0, inner + 32.0, 80.0);
-        let focused = i == 0;
-        if focused {
-            p.rect(row, vd::FOCUS_FILL, vd::RADIUS_M);
-            p.border(
-                row,
-                vd::FOCUS_RING,
-                2.0,
-                vd::RADIUS_M,
-                Some((vd::FOCUS_GLOW, 12.0)),
+    let tabs_en = ["Quick", "Upscaling", "Display", "HUD"];
+    let tabs_ar = ["سريع", "رفع الدقة", "العرض", "المؤشرات"];
+    let tabs = if rtl { &tabs_ar } else { &tabs_en };
+    for (i, t) in tabs.iter().enumerate() {
+        let ty_top = 86.0 + i as f32 * 48.0;
+        let item = Rect::new(rail.x + 12.0, ty_top, rail_w - 24.0, 40.0);
+        let active = i == 0;
+        if active {
+            p.rect(item, vd::SURFACE_HOVER, vd::RADIUS_XS);
+            let stripe_x = if rtl {
+                item.right() - vd::FOCUS_STRIPE_W
+            } else {
+                item.x
+            };
+            p.rect(
+                Rect::new(stripe_x, item.y + 4.0, vd::FOCUS_STRIPE_W, item.h - 8.0),
+                vd::FOCUS_STRIPE,
+                1.5,
             );
         }
-        let value_color = if focused {
-            vd::TEXT_PRIMARY
+        let color = if active { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
+        if rtl {
+            p.text_right(t, item.right() - 14.0, ty_top + 26.0, ty::LABEL, color, false);
         } else {
-            vd::TEXT_SECONDARY
-        };
+            p.text(t, item.x + 16.0, ty_top + 26.0, ty::LABEL, color, false);
+        }
+        p.hit(node::TAB_BASE + i as u32, Part::Tab, item);
+    }
+
+    // Top Live Telemetry Ribbon
+    let ribbon = Rect::new(stage_x, 28.0, inner, 38.0);
+    p.rect(ribbon, vd::RIBBON_SURFACE, vd::RADIUS_S);
+    p.border(ribbon, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_S, None);
+    let ribbon_text = if rtl {
+        "الإطار 60 FPS • DLSS 2× · VRAM 31%"
+    } else {
+        "76 FPS · 13.1 ms · DLSS · 2× · VRAM 31%"
+    };
+    if rtl {
+        p.text_right(ribbon_text, ribbon.right() - 14.0, ribbon.y + 24.0, ty::CAPTION, vd::ACCENT_CYAN, true);
+    } else {
+        p.text(ribbon_text, ribbon.x + 14.0, ribbon.y + 24.0, ty::CAPTION, vd::ACCENT_CYAN, true);
+    }
+
+    let heading = if rtl { "الإعدادات السريعة" } else { "Quick Command Deck" };
+    let subhead = if rtl { "DukkanGames Port · العربية" } else { "DukkanGames Port · EN" };
+    if rtl {
+        p.text_right(heading, stage_right, 108.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        p.text_right(subhead, stage_right, 134.0, ty::CAPTION, vd::TEXT_TERTIARY, false);
+    } else {
+        p.text(heading, stage_x, 108.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        p.text(subhead, stage_x, 134.0, ty::CAPTION, vd::TEXT_TERTIARY, false);
+    }
+
+    let sliders = if rtl {
+        [
+            ("سطوع HDR", "400 nits", 0.4, 0.4),
+            ("حدّة الصورة", "0.35", 0.35, 0.25),
+            ("التعريض", "+0.2 EV", 0.55, 0.5),
+        ]
+    } else {
+        [
+            ("HDR Brightness", "400 nits", 0.4, 0.4),
+            ("Sharpening", "0.35", 0.35, 0.25),
+            ("Exposure", "+0.2 EV", 0.55, 0.5),
+        ]
+    };
+    let row_step = 88.0;
+    let _ = state.t;
+    for (i, (label, value, v, d)) in sliders.iter().enumerate() {
+        let y = 196.0 + i as f32 * row_step;
+        let row = Rect::new(stage_x - 10.0, y - 26.0, inner + 20.0, 76.0);
+        let focused = i == 0;
+        if focused {
+            p.rect(row, vd::FOCUS_FILL, vd::RADIUS_S);
+            p.border(row, vd::BORDER_CONTROL, 1.0, vd::RADIUS_S, None);
+            let stripe_x = if rtl {
+                row.right() - vd::FOCUS_STRIPE_W
+            } else {
+                row.x
+            };
+            p.rect(
+                Rect::new(stripe_x, row.y + 6.0, vd::FOCUS_STRIPE_W, row.h - 12.0),
+                vd::FOCUS_STRIPE,
+                1.5,
+            );
+        }
+        let value_color = if focused { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
         let vw = p.measure(value, ty::LABEL, true);
-        p.hit_row(
-            node::QUICK_ROW_BASE + i as u32,
-            Rect::new(row.x, row.y, row.w, 40.0),
-            right - vw - 8.0,
-        );
-        p.text(label, x, y, ty::LABEL, vd::TEXT_PRIMARY, false);
-        p.text_right(value, right, y, ty::LABEL, value_color, true);
+        if rtl {
+            p.hit_row(
+                node::QUICK_ROW_BASE + i as u32,
+                Rect::new(row.x, row.y, row.w, 40.0),
+                stage_x + vw + 8.0,
+            );
+            p.text_right(label, stage_right - 10.0, y, ty::LABEL, vd::TEXT_PRIMARY, false);
+            p.text(value, stage_x + 10.0, y, ty::LABEL, value_color, true);
+        } else {
+            p.hit_row(
+                node::QUICK_ROW_BASE + i as u32,
+                Rect::new(row.x, row.y, row.w, 40.0),
+                stage_right - vw - 8.0,
+            );
+            p.text(label, stage_x + 10.0, y, ty::LABEL, vd::TEXT_PRIMARY, false);
+            p.text_right(value, stage_right - 10.0, y, ty::LABEL, value_color, true);
+        }
         slider(
             p,
-            x,
+            stage_x + 10.0,
             y + 28.0,
-            inner,
+            inner - 20.0,
             *v,
             *d,
             focused,
@@ -1711,118 +1798,92 @@ fn quicksheet(p: &mut Painter, state: &SceneState) {
         );
     }
 
-    let fg_y = 226.0 + 3.0 * row_step + 12.0;
-    p.rect(
-        Rect::new(x, fg_y - 24.0, inner, 1.0),
-        vd::BORDER_HAIRLINE,
-        0.0,
-    );
-    p.text(
-        "Frame Generation",
-        x,
-        fg_y + 16.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    let label = "DLSS FG 2×";
-    let pw = p.measure(label, ty::LABEL, false) + 30.0;
-    p.hit_row(
-        node::QUICK_FG,
-        Rect::new(x, fg_y - 12.0, inner, 70.0),
-        right - pw,
-    );
-    let pill = Rect::new(right - pw, fg_y - 8.0, pw, 36.0);
-    p.gradient(
-        pill,
-        [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
-        vd::SUNSET_ANGLE_DEG,
-        vd::RADIUS_PILL,
-    );
-    p.text(
-        label,
-        pill.x + 15.0,
-        fg_y + 16.0,
-        ty::LABEL,
-        vd::ON_ACCENT,
-        false,
-    );
-    p.text(
-        FG_ROW_TEXT,
-        x,
-        fg_y + 46.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        true,
-    );
+    let fg_y = 196.0 + 3.0 * row_step + 12.0;
+    p.rect(Rect::new(stage_x, fg_y - 24.0, inner, 1.0), vd::BORDER_HAIRLINE, 0.0);
+    let fg_title = if rtl { "توليد الإطارات" } else { "Frame Generation" };
+    let fg_label = "DLSS FG 2×";
+    let pw = p.measure(fg_label, ty::LABEL, false) + 30.0;
+    if rtl {
+        p.hit_row(node::QUICK_FG, Rect::new(stage_x, fg_y - 12.0, inner, 70.0), stage_x + pw);
+        p.text_right(fg_title, stage_right, fg_y + 16.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        let pill = Rect::new(stage_x, fg_y - 8.0, pw, 36.0);
+        p.rect(pill, vd::ACCENT_MAGENTA, vd::RADIUS_PILL);
+        p.text(fg_label, pill.x + 15.0, fg_y + 16.0, ty::LABEL, vd::ON_ACCENT, false);
+        p.text_right("144 Hz VRR → 69 base / ~138 shown", stage_right, fg_y + 46.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
+    } else {
+        p.hit_row(node::QUICK_FG, Rect::new(stage_x, fg_y - 12.0, inner, 70.0), stage_right - pw);
+        p.text(fg_title, stage_x, fg_y + 16.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        let pill = Rect::new(stage_right - pw, fg_y - 8.0, pw, 36.0);
+        p.gradient(
+            pill,
+            [vd::ACCENT_CORAL, vd::ACCENT_CORAL, vd::ACCENT_MAGENTA],
+            vd::SUNSET_ANGLE_DEG,
+            vd::RADIUS_PILL,
+        );
+        p.text(fg_label, pill.x + 15.0, fg_y + 16.0, ty::LABEL, vd::ON_ACCENT, false);
+        p.text(FG_ROW_TEXT, stage_x, fg_y + 46.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
+    }
 
-    let bar = Rect::new(sheet.x + 24.0, fh - 24.0 - 92.0, sheet.w - 48.0, 92.0);
+    let bar = Rect::new(stage_x, fh - 24.0 - 92.0, inner, 92.0);
     let cmp_y = bar.y - 36.0;
-    p.rect(
-        Rect::new(x, cmp_y - 28.0, inner, 1.0),
-        vd::BORDER_HAIRLINE,
-        0.0,
-    );
-    let kw = p.keycap("X", x, cmp_y, vd::TEXT_PRIMARY);
-    p.text(
-        "Hold",
-        x + kw + 10.0,
-        cmp_y + 6.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        false,
-    );
-    let hw = p.measure("Hold", ty::CAPTION, false);
-    let cw = p.text(
-        "Compare with original",
-        x + kw + 16.0 + hw,
-        cmp_y + 6.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    p.hit(
-        node::COMPARE,
-        Part::Button,
-        Rect::new(x, cmp_y - 18.0, kw + 16.0 + hw + cw, 36.0),
-    );
+    p.rect(Rect::new(stage_x, cmp_y - 28.0, inner, 1.0), vd::BORDER_HAIRLINE, 0.0);
+    if rtl {
+        let hold_lbl = "مع الاستمرار";
+        let cmp_lbl = "المقارنة مع الأصل";
+        let kw = p.measure("X", ty::OVERLINE, false) + 14.0;
+        let kx = stage_right - kw.max(26.0);
+        p.keycap("X", kx, cmp_y, vd::TEXT_PRIMARY);
+        let hx = p.text_right(hold_lbl, kx - 10.0, cmp_y + 6.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        let cx = p.text_right(cmp_lbl, hx - 8.0, cmp_y + 6.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.hit(node::COMPARE, Part::Button, Rect::new(cx, cmp_y - 18.0, stage_right - cx, 36.0));
+    } else {
+        let kw = p.keycap("X", stage_x, cmp_y, vd::TEXT_PRIMARY);
+        p.text("Hold", stage_x + kw + 10.0, cmp_y + 6.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        let hw = p.measure("Hold", ty::CAPTION, false);
+        let cw = p.text(
+            "Compare with original",
+            stage_x + kw + 16.0 + hw,
+            cmp_y + 6.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            false,
+        );
+        p.hit(node::COMPARE, Part::Button, Rect::new(stage_x, cmp_y - 18.0, kw + 16.0 + hw + cw, 36.0));
+    }
 
-    p.rect(bar, vd::STATUS_WARNING.with_alpha(30), vd::RADIUS_M);
-    p.border(
-        bar,
-        vd::STATUS_WARNING.with_alpha(150),
-        1.0,
-        vd::RADIUS_M,
-        None,
-    );
-    p.restart_icon(bar.x + 36.0, bar.y + 46.0, 11.0, vd::STATUS_WARNING);
-    p.text(
-        "Restart pending",
-        bar.x + 64.0,
-        bar.y + 40.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    p.text(
-        RESTART_REASON,
-        bar.x + 64.0,
-        bar.y + 66.0,
-        ty::CAPTION,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    let bw = p.measure("Restart", ty::LABEL, false) + 36.0;
-    let btn = Rect::new(bar.right() - 20.0 - bw, bar.y + 26.0, bw, 40.0);
+    p.rect(bar, vd::STATUS_WARNING.with_alpha(30), vd::RADIUS_CARD);
+    p.border(bar, vd::STATUS_WARNING.with_alpha(150), 1.0, vd::RADIUS_CARD, None);
+    let restart_lbl = if rtl { "إعادة" } else { "Restart" };
+    let bw = p.measure(restart_lbl, ty::LABEL, false) + 32.0;
+    let max_caption = (bar.w - 56.0 - bw - 28.0).max(80.0);
+    let full_reason = if rtl {
+        "تُطبّق جودة تتبع الأشعة عند التشغيل التالي"
+    } else {
+        RESTART_REASON
+    };
+    let short_reason = if rtl {
+        "تُطبّق عند التشغيل التالي"
+    } else {
+        "Applies on next launch"
+    };
+    let reason = if p.measure(full_reason, ty::CAPTION, false) <= max_caption {
+        full_reason
+    } else {
+        short_reason
+    };
+    let btn = if rtl {
+        p.restart_icon(bar.right() - 32.0, bar.y + 46.0, 11.0, vd::STATUS_WARNING);
+        p.text_right("يتطلب إعادة التشغيل", bar.right() - 56.0, bar.y + 40.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text_right(reason, bar.right() - 56.0, bar.y + 66.0, ty::CAPTION, vd::TEXT_PRIMARY, false);
+        Rect::new(bar.x + 16.0, bar.y + 26.0, bw, 40.0)
+    } else {
+        p.restart_icon(bar.x + 32.0, bar.y + 46.0, 11.0, vd::STATUS_WARNING);
+        p.text("Restart pending", bar.x + 56.0, bar.y + 40.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text(reason, bar.x + 56.0, bar.y + 66.0, ty::CAPTION, vd::TEXT_PRIMARY, false);
+        Rect::new(bar.right() - 16.0 - bw, bar.y + 26.0, bw, 40.0)
+    };
     p.rect(btn, vd::STATUS_WARNING, vd::RADIUS_PILL);
-    p.text(
-        "Restart",
-        btn.x + 18.0,
-        btn.y + 27.0,
-        ty::LABEL,
-        vd::SURFACE_VOID,
-        false,
-    );
+    p.text(restart_lbl, btn.x + 16.0, btn.y + 27.0, ty::LABEL, vd::SURFACE_VOID, false);
     p.hit(node::RESTART, Part::Button, btn);
 }
 
@@ -1881,6 +1942,13 @@ mod tests {
             "DLSS FG 2×",
             "+310 MB VRAM",
             "9.8 / 32 GB",
+            "دكّان جيمز",
+            "سريع",
+            "رفع الدقة",
+            "العرض",
+            "المؤشرات",
+            "الإطار 60 FPS • DLSS 2× · VRAM 31%",
+            "الإعدادات السريعة",
         ]);
         for s in all {
             assert!(
@@ -1980,17 +2048,17 @@ mod tests {
     }
 
     #[test]
-    fn quicksheet_glass_is_clamped_and_anchored_right() {
+    fn quicksheet_glass_anchors_left_for_ltr_and_right_for_rtl() {
         let p = built(Scene::IngameQuicksheetHud, 3840, 2160);
         assert_eq!(p.glass().len(), 1);
-        assert_eq!(p.glass()[0].rect, [2496, 0, 3840, 2160]);
+        assert_eq!(p.glass()[0].rect, [0, 0, 1360, 2160]);
+        let ar = built(Scene::IngameQuicksheetArabic, 3840, 2160);
+        assert_eq!(ar.glass().len(), 1);
+        assert_eq!(ar.glass()[0].rect, [3840 - 1360, 0, 3840, 2160]);
         let uw = built(Scene::IngameQuicksheetHud, 3440, 1440);
         let s: f32 = 1440.0 / 1080.0;
-        assert_eq!(uw.glass()[0].rect[2], 3440);
-        assert_eq!(
-            uw.glass()[0].rect[0],
-            (3440.0 - (SHEET_MAX_W * s)).round() as i32
-        );
+        assert_eq!(uw.glass()[0].rect[0], 0);
+        assert_eq!(uw.glass()[0].rect[2], (SHEET_MAX_W * s).round() as i32);
         assert_eq!(sheet_width(1000.0), SHEET_MIN_W);
         let compact = built(Scene::IngameCompactHud, 3840, 2160);
         assert!(compact.glass().is_empty());

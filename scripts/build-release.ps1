@@ -577,7 +577,7 @@ if ($IncludeZnver5) { $rootFiles += 'DukkanGamesEngine-znver5.exe' }
 
 $subfolders = [ordered]@{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$'
 }
 if ($shaderMode -ne 'native') {
     $subfolders['shader-replace'] = $shaderFileRegex
@@ -593,6 +593,8 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'licenses/Inter-LICENSE.txt' = 'crates\larp-ui\assets\fonts\Inter-LICENSE.txt'
+    'licenses/IBMPlexSansArabic-LICENSE.txt' = 'crates\larp-ui\assets\fonts\IBMPlexSansArabic-LICENSE.txt'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.

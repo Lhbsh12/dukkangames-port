@@ -150,9 +150,24 @@ pub mod vd {
 
     pub const RADIUS_XS: f32 = 6.0;
     pub const RADIUS_S: f32 = 10.0;
+    pub const RADIUS_CARD: f32 = 12.0;
     pub const RADIUS_M: f32 = 14.0;
     pub const RADIUS_L: f32 = 20.0;
     pub const RADIUS_PILL: f32 = 999.0;
+
+    pub const DECK_MIN_W: f32 = 600.0;
+    pub const DECK_MAX_W: f32 = 720.0;
+    pub const DECK_TARGET_W: f32 = 680.0;
+    pub const NAV_RAIL_W: f32 = 168.0;
+    pub const FOCUS_STRIPE_W: f32 = 3.0;
+    pub const FOCUS_STRIPE: Rgba = Rgba::hex(0x3B82F6);
+    pub const RAIL_SURFACE: Rgba = Rgba {
+        r: 0x08,
+        g: 0x0F,
+        b: 0x20,
+        a: 238,
+    };
+    pub const RIBBON_SURFACE: Rgba = Rgba::hex(0x0D182F);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -376,6 +391,17 @@ mod tests {
         assert!((tertiary - 6.53).abs() < 0.05 && tertiary >= 4.5);
         assert!((worst_tertiary - 5.40).abs() < 0.05 && worst_tertiary >= 4.5);
         assert!(contrast_ratio(vd::ON_ACCENT, vd::ACCENT_CORAL) >= 4.5);
+        assert!(contrast_ratio(vd::ON_ACCENT, vd::ACCENT_MAGENTA) >= 7.0);
+    }
+
+    #[test]
+    fn dukkan_architectural_tokens_clear_wcag_aa() {
+        let opaque_rail = Rgba::hex(0x080F20);
+        assert!(contrast_ratio(vd::TEXT_PRIMARY, opaque_rail) >= 7.0);
+        assert!(contrast_ratio(vd::TEXT_SECONDARY, opaque_rail) >= 7.0);
+        assert!(contrast_ratio(vd::TEXT_PRIMARY, vd::RIBBON_SURFACE) >= 7.0);
+        assert!(contrast_ratio(vd::TEXT_SECONDARY, vd::RIBBON_SURFACE) >= 7.0);
+        assert!(contrast_ratio(vd::TEXT_TERTIARY, vd::RIBBON_SURFACE) >= 4.5);
         assert!(contrast_ratio(vd::ON_ACCENT, vd::ACCENT_MAGENTA) >= 7.0);
     }
 
