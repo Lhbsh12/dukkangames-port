@@ -91,6 +91,200 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+# Maps a PE RVA to a raw file offset via the section table (or header table before the first section).
+function Resolve-PeRva([int64]$Rva, [int64]$SizeOfHeaders, [object[]]$Sections, [int]$BytesLength) {
+    if ($Rva -lt 0) { return $null }
+    foreach ($sec in $Sections) {
+        $span = if ($sec.VirtualSize -gt 0) { $sec.VirtualSize } else { $sec.SizeOfRawData }
+        if ($Rva -ge $sec.VirtualAddress -and $Rva -lt ($sec.VirtualAddress + $span)) {
+            $delta = $Rva - $sec.VirtualAddress
+            if ($sec.PointerToRawData -le 0 -or $delta -ge $sec.SizeOfRawData) { return $null }
+            $fileOffset = $sec.PointerToRawData + $delta
+            if ($fileOffset -ge 0 -and $fileOffset -lt $BytesLength) { return $fileOffset }
+            return $null
+        }
+    }
+    if ($Rva -lt $SizeOfHeaders -and $Rva -lt $BytesLength) { return $Rva }
+    return $null
+}
+
+# Reads a NUL-terminated ASCII string from a PE byte array at the given file offset.
+function Read-PeAsciiZ([byte[]]$Bytes, [int64]$Offset, [string]$Context) {
+    if ($Offset -lt 0 -or $Offset -ge $Bytes.Length) {
+        throw "$Context points outside PE bounds (offset $Offset)."
+    }
+    $end = $Offset
+    $limit = [Math]::Min([int64]$Bytes.Length, $Offset + 512)
+    while ($end -lt $limit -and $Bytes[[int]$end] -ne 0) {
+        $end++
+    }
+    if ($end -ge $Bytes.Length -or $Bytes[[int]$end] -ne 0) {
+        throw "$Context has an unterminated import DLL name at offset $Offset."
+    }
+    [Text.Encoding]::ASCII.GetString($Bytes, [int]$Offset, [int]($end - $Offset))
+}
+
+# Parses PE32+/PE32 DataDirectory[1] (Import) and DataDirectory[13] (Delay Import) DLL names.
+function Get-PeImportedDlls([string]$Name, [byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -lt 64) {
+        throw "$Name is not a valid PE executable (file too small)."
+    }
+    if ([BitConverter]::ToUInt16($Bytes, 0) -ne 0x5A4D) {
+        throw "$Name is not a valid PE executable (missing MZ signature)."
+    }
+    $peOffset = [int64][BitConverter]::ToUInt32($Bytes, 0x3C)
+    if ($peOffset -lt 64 -or ($peOffset + 24) -gt $Bytes.Length) {
+        throw "$Name is not a valid PE executable (invalid PE header offset $peOffset)."
+    }
+    if ([BitConverter]::ToUInt32($Bytes, [int]$peOffset) -ne 0x00004550) {
+        throw "$Name is not a valid PE executable (missing PE signature)."
+    }
+
+    $coffOffset = $peOffset + 4
+    $numSections = [int][BitConverter]::ToUInt16($Bytes, [int]($coffOffset + 2))
+    $sizeOfOpt = [int][BitConverter]::ToUInt16($Bytes, [int]($coffOffset + 16))
+    $optOffset = $coffOffset + 20
+    $optEnd = $optOffset + $sizeOfOpt
+    if ($sizeOfOpt -lt 2 -or $optEnd -gt $Bytes.Length) {
+        throw "$Name is not a valid PE executable (truncated optional header)."
+    }
+
+    $magic = [BitConverter]::ToUInt16($Bytes, [int]$optOffset)
+    if ($magic -eq 0x020B) {
+        if ($sizeOfOpt -lt 112) { throw "$Name has a truncated PE32+ optional header." }
+        $imageBase = [uint64][BitConverter]::ToUInt64($Bytes, [int]($optOffset + 24))
+        $sizeOfHeaders = [int64][BitConverter]::ToUInt32($Bytes, [int]($optOffset + 60))
+        $numRvaAndSizes = [int64][BitConverter]::ToUInt32($Bytes, [int]($optOffset + 108))
+        $dataDirOffset = $optOffset + 112
+    } elseif ($magic -eq 0x010B) {
+        if ($sizeOfOpt -lt 96) { throw "$Name has a truncated PE32 optional header." }
+        $imageBase = [uint64][BitConverter]::ToUInt32($Bytes, [int]($optOffset + 28))
+        $sizeOfHeaders = [int64][BitConverter]::ToUInt32($Bytes, [int]($optOffset + 60))
+        $numRvaAndSizes = [int64][BitConverter]::ToUInt32($Bytes, [int]($optOffset + 92))
+        $dataDirOffset = $optOffset + 96
+    } else {
+        throw "$Name has unsupported PE optional header magic 0x$($magic.ToString('X4'))."
+    }
+
+    $secTableOffset = $optEnd
+    if (($secTableOffset + ([int64]$numSections * 40)) -gt $Bytes.Length) {
+        throw "$Name has a truncated PE section table."
+    }
+    $sections = New-Object 'System.Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $numSections; $i++) {
+        $secOff = [int]($secTableOffset + ($i * 40))
+        $sections.Add([pscustomobject]@{
+            VirtualSize      = [int64][BitConverter]::ToUInt32($Bytes, $secOff + 8)
+            VirtualAddress   = [int64][BitConverter]::ToUInt32($Bytes, $secOff + 12)
+            SizeOfRawData    = [int64][BitConverter]::ToUInt32($Bytes, $secOff + 16)
+            PointerToRawData = [int64][BitConverter]::ToUInt32($Bytes, $secOff + 20)
+        })
+    }
+    $sectionArray = $sections.ToArray()
+    $dlls = New-Object 'System.Collections.Generic.List[string]'
+
+    # DataDirectory[1]: IMAGE_IMPORT_DESCRIPTOR (20 bytes each, NUL-terminated).
+    if ($numRvaAndSizes -ge 2 -and ($dataDirOffset + 16) -le $optEnd) {
+        $importRva = [int64][BitConverter]::ToUInt32($Bytes, [int]($dataDirOffset + 8))
+        $importSize = [int64][BitConverter]::ToUInt32($Bytes, [int]($dataDirOffset + 12))
+        if ($importRva -ne 0) {
+            $cursor = Resolve-PeRva $importRva $sizeOfHeaders $sectionArray $Bytes.Length
+            if ($null -eq $cursor) {
+                throw "$Name has an unmapped PE import directory RVA 0x$($importRva.ToString('X'))."
+            }
+            $bytesRead = [int64]0
+            while (($cursor + 20) -le $Bytes.Length) {
+                $d0 = [BitConverter]::ToUInt32($Bytes, [int]$cursor)
+                $d1 = [BitConverter]::ToUInt32($Bytes, [int]($cursor + 4))
+                $d2 = [BitConverter]::ToUInt32($Bytes, [int]($cursor + 8))
+                $nameRva = [int64][BitConverter]::ToUInt32($Bytes, [int]($cursor + 12))
+                $d4 = [BitConverter]::ToUInt32($Bytes, [int]($cursor + 16))
+                if ($d0 -eq 0 -and $d1 -eq 0 -and $d2 -eq 0 -and $nameRva -eq 0 -and $d4 -eq 0) { break }
+                if ($importSize -gt 0 -and ($bytesRead + 20) -gt $importSize) { break }
+                if ($nameRva -eq 0) {
+                    throw "$Name has a malformed PE import descriptor (Name RVA is 0)."
+                }
+                $nameOffset = Resolve-PeRva $nameRva $sizeOfHeaders $sectionArray $Bytes.Length
+                if ($null -eq $nameOffset) {
+                    throw "$Name has an unmapped import DLL name RVA 0x$($nameRva.ToString('X'))."
+                }
+                $dllName = Read-PeAsciiZ $Bytes $nameOffset "$Name import descriptor"
+                if ($dllName) { $dlls.Add($dllName) }
+                $cursor += 20
+                $bytesRead += 20
+            }
+        }
+    }
+
+    # DataDirectory[13]: IMAGE_DELAYLOAD_DESCRIPTOR (32 bytes each, NUL-terminated).
+    if ($numRvaAndSizes -ge 14 -and ($dataDirOffset + 112) -le $optEnd) {
+        $delayRva = [int64][BitConverter]::ToUInt32($Bytes, [int]($dataDirOffset + 104))
+        $delaySize = [int64][BitConverter]::ToUInt32($Bytes, [int]($dataDirOffset + 108))
+        if ($delayRva -ne 0) {
+            $cursor = Resolve-PeRva $delayRva $sizeOfHeaders $sectionArray $Bytes.Length
+            if ($null -eq $cursor) {
+                throw "$Name has an unmapped PE delay-import directory RVA 0x$($delayRva.ToString('X'))."
+            }
+            $bytesRead = [int64]0
+            while (($cursor + 32) -le $Bytes.Length) {
+                $attrs = [BitConverter]::ToUInt32($Bytes, [int]$cursor)
+                $dllNameRaw = [uint64][BitConverter]::ToUInt32($Bytes, [int]($cursor + 4))
+                $anyNonZero = ($attrs -ne 0) -or ($dllNameRaw -ne 0)
+                if (-not $anyNonZero) {
+                    for ($w = 8; $w -lt 32; $w += 4) {
+                        if ([BitConverter]::ToUInt32($Bytes, [int]($cursor + $w)) -ne 0) {
+                            $anyNonZero = $true
+                            break
+                        }
+                    }
+                }
+                if (-not $anyNonZero) { break }
+                if ($delaySize -gt 0 -and ($bytesRead + 32) -gt $delaySize) { break }
+                if ($dllNameRaw -eq 0) {
+                    throw "$Name has a malformed PE delay-import descriptor (DllName is 0)."
+                }
+                if (($attrs -band 1) -ne 0) {
+                    $nameRva = [int64]$dllNameRaw
+                } else {
+                    if ($dllNameRaw -lt $imageBase) {
+                        throw "$Name has an invalid legacy delay-import VA 0x$($dllNameRaw.ToString('X'))."
+                    }
+                    $nameRva = [int64]($dllNameRaw - $imageBase)
+                }
+                $nameOffset = Resolve-PeRva $nameRva $sizeOfHeaders $sectionArray $Bytes.Length
+                if ($null -eq $nameOffset) {
+                    throw "$Name has an unmapped delay-import DLL name RVA 0x$($nameRva.ToString('X'))."
+                }
+                $dllName = Read-PeAsciiZ $Bytes $nameOffset "$Name delay-import descriptor"
+                if ($dllName) { $dlls.Add($dllName) }
+                $cursor += 32
+                $bytesRead += 32
+            }
+        }
+    }
+
+    return $dlls.ToArray()
+}
+
+# Throws if the executable imports non-standalone GNU/MinGW or dynamic WebView2Loader runtime DLLs.
+function Assert-NoForbiddenImports([string]$Name, [byte[]]$Bytes) {
+    $forbidden = @(
+        'webview2loader.dll'
+        'libunwind.dll'
+        'libgcc_s_seh-1.dll'
+        'libgcc_s_dw2-1.dll'
+        'libstdc++-6.dll'
+        'libwinpthread-1.dll'
+    )
+    $imports = @(Get-PeImportedDlls $Name $Bytes)
+    $bad = @($imports | Where-Object {
+        $forbidden -contains ($_.Trim() -split '[\\/]')[-1].ToLowerInvariant()
+    } | Select-Object -Unique)
+    if ($bad.Count -gt 0) {
+        throw "$Name imports forbidden runtime DLL(s): $($bad -join ', '). Build with --target x86_64-pc-windows-msvc so the binary stays standalone."
+    }
+}
+
 # Runs a native command in a folder with extra environment variables, restoring them after.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
@@ -189,7 +383,7 @@ if ($NativeShadersOnly) {
 
 $exe = Join-Path $TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
 $znver5Exe = Join-Path $znver5TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
-$launcherExe = Join-Path $launcherTargetDir 'release\DukkanGamesPort.exe'
+$launcherExe = Join-Path $launcherTargetDir "$targetTriple\release\DukkanGamesPort.exe"
 
 if ($SkipBuild) {
     $requiredExes = @($exe, $launcherExe)
@@ -289,13 +483,19 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $launcherTargetDir
         DUKKAN_PORT_UPDATE_REPO = $updateRepo
         DUKKAN_PORT_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    } { cargo build --release --locked --target $targetTriple }
 }
 
-Assert-BuildId 'DukkanGamesEngine.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'DukkanGamesPort.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+$exeBytes = [IO.File]::ReadAllBytes($exe)
+Assert-BuildId 'DukkanGamesEngine.exe' $exeBytes $buildId
+Assert-NoForbiddenImports 'DukkanGamesEngine.exe' $exeBytes
+$launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
+Assert-BuildId 'DukkanGamesPort.exe' $launcherBytes $buildId
+Assert-NoForbiddenImports 'DukkanGamesPort.exe' $launcherBytes
 if ($IncludeZnver5) {
-    Assert-BuildId 'DukkanGamesEngine-znver5.exe' ([IO.File]::ReadAllBytes($znver5Exe)) $buildId
+    $znver5Bytes = [IO.File]::ReadAllBytes($znver5Exe)
+    Assert-BuildId 'DukkanGamesEngine-znver5.exe' $znver5Bytes $buildId
+    Assert-NoForbiddenImports 'DukkanGamesEngine-znver5.exe' $znver5Bytes
 }
 
 # Collect replacement shaders (relative path under shader-replace/ -> FileInfo) when enabled.
@@ -492,9 +692,15 @@ try {
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
         foreach ($name in $exeChecks.Keys) {
             $memory = New-Object IO.MemoryStream
-            $stream = $entries[$name].Open()
-            try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-            Assert-BuildId "zipped $name" $memory.ToArray() $buildId
+            try {
+                $stream = $entries[$name].Open()
+                try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+                $entryBytes = $memory.ToArray()
+            } finally {
+                $memory.Dispose()
+            }
+            Assert-BuildId "zipped $name" $entryBytes $buildId
+            Assert-NoForbiddenImports "zipped $name" $entryBytes
         }
     } finally {
         $archive.Dispose()

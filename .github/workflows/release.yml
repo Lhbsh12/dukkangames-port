@@ -62,10 +62,10 @@ jobs:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
           DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
         run: |
-          cargo test --workspace --exclude larp --lib --locked
+          cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
-          cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked
+          cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build x64 release executables & dukkangames-port-win64.zip (LMB v0.8.0)
