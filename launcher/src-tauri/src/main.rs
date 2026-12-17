@@ -723,6 +723,11 @@ fn main() {
             });
             let base = if let Some(dir) = portable {
                 dir
+            } else if let Some(dir) = std::env::var_os("DUKKAN_PORT_APP_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                dir
             } else {
                 app.path().app_config_dir()?
             };

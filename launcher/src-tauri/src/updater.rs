@@ -191,6 +191,29 @@ pub fn check_space_for_update(
     asset_size: Option<u64>,
     require_new_cache_headroom: bool,
 ) -> crate::pcsetup::SpacePreflight {
+    let has_saves = collect_save_backup_candidates(base, &[])
+        .iter()
+        .any(|d| crate::pcsetup::has_saved_game_data(d));
+    let mirror_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| p.join("DukkanGames").join("Port").join("save-backups"));
+    check_space_for_update_with_mirror_and_saves(
+        base,
+        asset_size,
+        require_new_cache_headroom,
+        has_saves,
+        mirror_dir,
+    )
+}
+
+fn check_space_for_update_with_mirror_and_saves(
+    base: &Path,
+    asset_size: Option<u64>,
+    require_new_cache_headroom: bool,
+    has_saves: bool,
+    mirror_dir: Option<PathBuf>,
+) -> crate::pcsetup::SpacePreflight {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NEW_CACHE_TARGET_BYTES: u64 = 4_831_838_208;
     const NEW_CACHE_MIN_HEADROOM: u64 = 1_610_612_736;
@@ -217,15 +240,7 @@ pub fn check_space_for_update(
         owned_entries.push((cache_dir, cache_required));
     }
 
-    let has_saves = collect_save_backup_candidates(base, &[])
-        .iter()
-        .any(|d| crate::pcsetup::has_saved_game_data(d));
-    if has_saves
-        && let Some(mirror_dir) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .map(|p| p.join("DukkanGames").join("Port").join("save-backups"))
-    {
+    if has_saves && let Some(mirror_dir) = mirror_dir {
         owned_entries.push((mirror_dir, SAVE_BACKUP_MIRROR_BYTES));
     }
 
@@ -2028,11 +2043,44 @@ mod tests {
         assert!(is_protected_user_path(Path::new("cache-v06/shaders.bin")));
 
         let dir = tempfile::tempdir().unwrap();
-        let classic = check_space_for_update(dir.path(), Some(100 * 1024 * 1024), false);
+        let temp_mirror = dir.path().join("save-backups");
+        let classic = check_space_for_update_with_mirror_and_saves(
+            dir.path(),
+            Some(100 * 1024 * 1024),
+            false,
+            false,
+            Some(temp_mirror.clone()),
+        );
         assert!(!classic.drives.is_empty());
         assert_eq!(classic.drives[0].required_bytes, 1024 * 1024 * 1024);
 
-        let next_gen = check_space_for_update(dir.path(), Some(100 * 1024 * 1024), true);
-        assert!(next_gen.drives.iter().map(|d| d.required_bytes).sum::<u64>() > classic.drives[0].required_bytes);
+        let classic_with_saves = check_space_for_update_with_mirror_and_saves(
+            dir.path(),
+            Some(100 * 1024 * 1024),
+            false,
+            true,
+            Some(temp_mirror.clone()),
+        );
+        assert!(!classic_with_saves.drives.is_empty());
+        assert_eq!(
+            classic_with_saves.drives[0].required_bytes,
+            1024 * 1024 * 1024 + 256 * 1024 * 1024
+        );
+
+        let next_gen = check_space_for_update_with_mirror_and_saves(
+            dir.path(),
+            Some(100 * 1024 * 1024),
+            true,
+            false,
+            Some(temp_mirror),
+        );
+        assert!(
+            next_gen
+                .drives
+                .iter()
+                .map(|d| d.required_bytes)
+                .sum::<u64>()
+                > classic.drives[0].required_bytes
+        );
     }
 }
