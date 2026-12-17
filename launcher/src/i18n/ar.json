@@ -489,7 +489,10 @@
     "newestMeta": "{dir} · الأحدث {date}",
     "unknownDate": "تاريخ غير معروف",
     "pickPreviousSavesTitle": "اختر المجلد الذي يحتوي على ملفات الحفظ",
-    "noSavesInFolder": "لم يتم العثور على ملفات حفظ في هذا المجلد."
+    "noSavesInFolder": "لم يتم العثور على ملفات حفظ في هذا المجلد.",
+    "autoFindBtn": "ابحث عن اللعبة تلقائياً",
+    "autoFindFound": "تم العثور على لعبتك هنا: {path}",
+    "autoFindNotFound": "لم نتمكن من العثور على لعبتك تلقائياً. يرجى اختيار المجلد بنفسك."
   },
   "runtimes": {
     "headerTitle": "المكتبات الموثقة و MFG-Unlocker",

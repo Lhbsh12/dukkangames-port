@@ -74,20 +74,30 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let beside_game = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().and_then(Path::parent).map(|p| p.join("Game Files")));
-    let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
-    let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
-        && dukkan_game_dir.join(config::GAME_EXE).is_file()
-    {
-        Some(dukkan_game_dir)
-    } else {
-        beside_game.filter(|d| d.join(config::GAME_EXE).is_file())
-    };
-    if let Some(found_game_dir) = fallback_game_dir {
-        let current_valid = !config.paths.game_dir.as_os_str().is_empty()
-            && config.paths.game_dir.join(config::GAME_EXE).is_file();
-        if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
+    let current_valid = !config.paths.game_dir.as_os_str().is_empty()
+        && config.paths.game_dir.join(config::GAME_EXE).is_file();
+    if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
+        let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
+        let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
+            && dukkan_game_dir.join(config::GAME_EXE).is_file()
+        {
+            Some(dukkan_game_dir)
+        } else {
+            beside_game
+                .filter(|d| d.join(config::GAME_EXE).is_file())
+                .or_else(|| {
+                    if cfg!(test) {
+                        None
+                    } else {
+                        pcsetup::auto_find_game_dir(Some(&state.base))
+                    }
+                })
+        };
+        if let Some(found_game_dir) = fallback_game_dir {
             config.paths.game_dir = found_game_dir.clone();
-            let _ = dukkan_config::sync_game_path_default(&found_game_dir);
+            if !cfg!(test) {
+                let _ = dukkan_config::sync_game_path_default(&found_game_dir);
+            }
             let game_data = found_game_dir.join("data");
             let current_has_saves = pcsetup::has_saved_game_data(&config.paths.data_dir);
             let game_has_saves = pcsetup::has_saved_game_data(&game_data);
@@ -102,6 +112,9 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             let game_bindings = found_game_dir.join("bindings.ini");
             if config.paths.bindings.as_os_str().is_empty() && game_bindings.is_file() {
                 config.paths.bindings = game_bindings;
+            }
+            if !cfg!(test) && !config.paths.data_dir.as_os_str().is_empty() {
+                let _ = config.save(&state.base);
             }
         }
     }
@@ -176,8 +189,17 @@ fn recommend_hardware_profile(
 }
 
 #[tauri::command]
+fn auto_find_game_dir(state: State<'_, Launcher>) -> Option<PathBuf> {
+    pcsetup::auto_find_game_dir(Some(&state.base))
+}
+
+#[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+    let result = validate_path(&key, &path);
+    if result.is_ok() && key == "gameDir" && !cfg!(test) {
+        let _ = dukkan_config::sync_game_path_default(&path);
+    }
+    reply(result)
 }
 
 #[tauri::command]
@@ -851,6 +873,7 @@ fn main() {
             set_audio_muted,
             hardware_info,
             recommend_hardware_profile,
+            auto_find_game_dir,
             check_path,
             save_config,
             load_settings,

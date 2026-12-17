@@ -3058,6 +3058,207 @@ pub fn restore_saves_zip(src_zip: &Path, data_dir: &Path) -> Result<String> {
     Ok(format!("Restored {restored_files} save files.{note}"))
 }
 
+const GAME_ROOT_NAMES: &[&str] = &[
+    "GTA 6",
+    "GTA VI",
+    "Grand Theft Auto VI",
+    "Games",
+    "DukkanGames",
+    "Dukkan",
+    "Game Files",
+];
+
+const GAME_SUBFOLDER_NAMES: &[&str] = &[
+    "Game Files",
+    "GTA 6",
+    "GTA VI",
+    "Grand Theft Auto VI",
+];
+
+fn is_valid_game_dir(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && dir.join(crate::config::GAME_EXE).is_file()
+}
+
+fn consider_game_candidate(candidate: &Path, best_stub: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if !is_valid_game_dir(candidate) {
+        return None;
+    }
+    if candidate.join("appdata0.rpf").is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    if best_stub.is_none() {
+        *best_stub = Some(candidate.to_path_buf());
+    }
+    None
+}
+
+fn scan_named_tree(root: &Path, best_stub: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(full) = consider_game_candidate(root, best_stub) {
+        return Some(full);
+    }
+    for name in GAME_ROOT_NAMES {
+        let level1 = root.join(name);
+        if let Some(full) = consider_game_candidate(&level1, best_stub) {
+            return Some(full);
+        }
+        if let Ok(entries) = fs::read_dir(&level1) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    if let Some(full) = consider_game_candidate(&child, best_stub) {
+                        return Some(full);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    let mut roots = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let wide = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 root path.
+        if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == 3 {
+            roots.push(PathBuf::from(format!("{}:\\", letter as char)));
+        }
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Deterministic game-directory locator used by both runtime startup and unit tests.
+/// Prefers a folder containing both `game_scarlett_master.exe` and `appdata0.rpf`.
+pub fn auto_find_game_dir_with_roots(
+    base: Option<&Path>,
+    exe_dir: Option<&Path>,
+    remembered: Option<&Path>,
+    user_roots: &[PathBuf],
+    drive_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut best_stub: Option<PathBuf> = None;
+
+    // a) Remembered AppData gamePath
+    if let Some(dir) = remembered {
+        if let Some(full) = consider_game_candidate(dir, &mut best_stub) {
+            return Some(full);
+        }
+    }
+
+    // b) Relative to base and exe_dir
+    for anchor in [base, exe_dir].into_iter().flatten() {
+        let game_files = anchor.join("Game Files");
+        if let Some(full) = consider_game_candidate(anchor, &mut best_stub) {
+            return Some(full);
+        }
+        if let Some(full) = consider_game_candidate(&game_files, &mut best_stub) {
+            return Some(full);
+        }
+        if let Some(parent) = anchor.parent() {
+            let parent_game = parent.join("Game Files");
+            if let Some(full) = consider_game_candidate(parent, &mut best_stub) {
+                return Some(full);
+            }
+            if let Some(full) = consider_game_candidate(&parent_game, &mut best_stub) {
+                return Some(full);
+            }
+        }
+    }
+
+    // c) User profile roots (depth 0..=2 over named subfolders and their direct children)
+    for user_root in user_roots {
+        if let Some(full) = scan_named_tree(user_root, &mut best_stub) {
+            return Some(full);
+        }
+        for sub in ["Desktop", "Downloads", "Documents", "Saved Games", "Games"] {
+            let sub_path = user_root.join(sub);
+            if sub_path.is_dir() {
+                if let Some(full) = scan_named_tree(&sub_path, &mut best_stub) {
+                    return Some(full);
+                }
+            }
+        }
+    }
+
+    // d) Fixed local drive roots (bounded depth <= 2, no full disk walk)
+    for drive in drive_roots {
+        if let Some(full) = consider_game_candidate(drive, &mut best_stub) {
+            return Some(full);
+        }
+        for name in GAME_ROOT_NAMES {
+            let root = drive.join(name);
+            if let Some(full) = consider_game_candidate(&root, &mut best_stub) {
+                return Some(full);
+            }
+            if *name != "Game Files" {
+                for sub in GAME_SUBFOLDER_NAMES {
+                    let nested = root.join(sub);
+                    if let Some(full) = consider_game_candidate(&nested, &mut best_stub) {
+                        return Some(full);
+                    }
+                }
+            }
+        }
+        let users = drive.join("Users");
+        if let Ok(entries) = fs::read_dir(&users) {
+            for entry in entries.flatten() {
+                let user_dir = entry.path();
+                if !user_dir.is_dir() {
+                    continue;
+                }
+                for folder in ["Desktop", "Downloads", "Documents"] {
+                    let base_folder = user_dir.join(folder);
+                    if let Some(full) = consider_game_candidate(&base_folder, &mut best_stub) {
+                        return Some(full);
+                    }
+                    for name in GAME_ROOT_NAMES {
+                        let nested = base_folder.join(name);
+                        if let Some(full) = consider_game_candidate(&nested, &mut best_stub) {
+                            return Some(full);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_stub
+}
+
+/// Automatically locates the customer's Game Files folder across remembered AppData config,
+/// launcher-relative paths, user profile folders, and fixed local drives.
+pub fn auto_find_game_dir(base: Option<&Path>) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let remembered = {
+        let cfg = crate::dukkan_config::load_default();
+        let p = PathBuf::from(cfg.game_path.trim());
+        (!p.as_os_str().is_empty()).then_some(p)
+    };
+    let user_roots = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|v| vec![PathBuf::from(v)])
+        .unwrap_or_default();
+    let drive_roots = fixed_drive_roots();
+    auto_find_game_dir_with_roots(
+        base,
+        exe_dir.as_deref(),
+        remembered.as_deref(),
+        &user_roots,
+        &drive_roots,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3765,5 +3966,63 @@ mod tests {
             crate::settings::save(&sub, &changes)
                 .unwrap_or_else(|e| panic!("Preset {mode} failed writing settings.ini: {e:#}"));
         }
+    }
+
+    #[test]
+    fn auto_find_game_dir_prefers_full_game_over_stub_and_ignores_junk() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Launcher");
+        let exe_dir = temp.path().join("ExeDir");
+        let user_root = temp.path().join("UserProfile");
+        let drive_root = temp.path().join("FixedDrive");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&user_root).unwrap();
+        fs::create_dir_all(&drive_root).unwrap();
+
+        // Junk folder with no game exe must be ignored.
+        let junk = drive_root.join("RandomJunk").join("GTA 6");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("readme.txt"), b"not the game").unwrap();
+
+        // Earlier remembered stub has game exe without appdata0.rpf.
+        let stub = temp.path().join("StubGame");
+        fs::create_dir_all(&stub).unwrap();
+        fs::write(stub.join(crate::config::GAME_EXE), b"stub").unwrap();
+
+        // Mock fixed drive full game folder with both exe and appdata0.rpf.
+        let full = drive_root.join("GTA 6").join("Game Files");
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join(crate::config::GAME_EXE), b"full").unwrap();
+        fs::write(full.join("appdata0.rpf"), b"rpf").unwrap();
+
+        let found = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            Some(&stub),
+            &[user_root.clone()],
+            &[drive_root.clone()],
+        );
+        assert_eq!(found.as_deref(), Some(full.as_path()));
+
+        // Without any full game folder, falls back to the stub folder.
+        let found_stub_only = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            Some(&stub),
+            &[user_root],
+            &[],
+        );
+        assert_eq!(found_stub_only.as_deref(), Some(stub.as_path()));
+
+        // With only junk present, returns None.
+        let found_none = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            None,
+            &[],
+            &[temp.path().join("EmptyDrive")],
+        );
+        assert_eq!(found_none, None);
     }
 }

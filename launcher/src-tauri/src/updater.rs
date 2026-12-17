@@ -140,8 +140,8 @@ pub struct ClassicRollbackStatus {
     pub captured_at_unix: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct ClassicBackupManifest {
     classic_version: String,
     classic_tag: String,
@@ -152,6 +152,7 @@ struct ClassicBackupManifest {
     #[serde(default)]
     has_classic_config: bool,
 }
+
 
 #[derive(Deserialize)]
 struct GitHubRelease {

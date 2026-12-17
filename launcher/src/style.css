@@ -675,8 +675,8 @@ dd {
   border-color: var(--border-strong);
   transform: translateY(-1px);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 6px 16px rgba(0, 0, 0, 0.28);
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    0 4px 12px rgba(0, 0, 0, 0.24);
 }
 
 .btn:active:not(:disabled) {
@@ -684,21 +684,21 @@ dd {
 }
 
 .btn.primary {
-  background: linear-gradient(135deg var(--in-oklab), #2f74ff 0%, var(--accent) 100%);
-  border-color: color-mix(in srgb, var(--accent-text) 48%, var(--accent));
+  background: linear-gradient(180deg var(--in-oklab), var(--accent-hover) 0%, var(--accent) 100%);
+  border-color: rgba(147, 197, 253, 0.36);
   color: var(--accent-fg);
   font-weight: 650;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 6px 18px color-mix(in srgb, var(--accent) 30%, transparent);
+    0 4px 14px rgba(37, 99, 235, 0.28);
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: linear-gradient(135deg var(--in-oklab), #3b82f6 0%, #2563eb 100%);
-  border-color: color-mix(in srgb, var(--accent-text) 72%, #ffffff);
+  background: linear-gradient(180deg var(--in-oklab), #4b8ff7 0%, var(--accent-hover) 100%);
+  border-color: rgba(147, 197, 253, 0.56);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 10px 24px color-mix(in srgb, var(--accent) 42%, transparent);
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 6px 18px rgba(37, 99, 235, 0.36);
 }
 
 .btn.primary:active:not(:disabled) {

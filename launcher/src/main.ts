@@ -1766,6 +1766,9 @@ function renderFirstRunSetup(): string {
               step1Done ? config.paths.gameDir : pathStates.gameDir.state === 'error' ? formatPathDetail('gameDir') : t('play.step1Default'),
             )}</small>
           </div>
+          <button type="button" class="btn sm" data-action="auto-find-game">
+            <span>${esc(t('setup.autoFindBtn'))}</span>
+          </button>
           <button type="button" class="btn ${step1Done ? 'sm' : 'primary sm'}" data-pick="gameDir">
             ${icons.folder}<span>${esc(step1Done ? t('actions.change') : t('actions.chooseFolder'))}</span>
           </button>
@@ -2937,6 +2940,7 @@ function renderPathSettingRow(key: keyof Paths): string {
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
           value="${esc(val)}" placeholder="${esc(fieldHelp)}" title="${esc(val)}">
         ${clearBtn}
+        ${field.key === 'gameDir' ? `<button type="button" class="btn sm" data-action="auto-find-game"><span>${esc(t('setup.autoFindBtn'))}</span></button>` : ''}
         <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>${esc(t('actions.browse'))}</span></button>
       </div>
     </div>`
@@ -5953,6 +5957,14 @@ async function refreshSetup(): Promise<void> {
   setupLoading = true
   if (tab === 'Setup') renderPane()
   try {
+    if (!config.paths.gameDir) {
+      try {
+        const found = await invoke<string | null>('auto_find_game_dir')
+        if (found) await changePath('gameDir', found)
+      } catch {
+        // Ignore auto-find errors during background setup refresh
+      }
+    }
     const [checks, saves] = await Promise.all([
       invoke<SetupCheck[]>('pc_checks', {
         config,
@@ -6234,6 +6246,20 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
+    case 'auto-find-game': {
+      try {
+        const found = await invoke<string | null>('auto_find_game_dir')
+        if (found) {
+          await changePath('gameDir', found)
+          setNotice(t('setup.autoFindFound', { path: found }))
+        } else {
+          setNotice(t('setup.autoFindNotFound'))
+        }
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    }
     case 'notice-open-setup':
       selectTab('Setup')
       break
@@ -7205,6 +7231,16 @@ function wireEvents(): void {
         return
       }
 
+      if (event.key === 'Escape' && classicModalOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!classicRollbackBusy) {
+          classicModalOpen = false
+          syncQuickModal()
+        }
+        return
+      }
+
       if (event.key === 'Escape' && releaseNotesModalOpen) {
         event.preventDefault()
         event.stopPropagation()
@@ -7493,7 +7529,9 @@ function mountShell(): void {
       </div>
     </div>
     <div id="modal-root" hidden></div>`
+  syncQuickModal(true)
 }
+
 
 const STUDIO_DESIGN_W = 1360
 const STUDIO_DESIGN_H = 880

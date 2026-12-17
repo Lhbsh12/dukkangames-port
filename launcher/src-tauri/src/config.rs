@@ -268,6 +268,15 @@ impl Config {
                 .find(|dir| dir.join(GAME_EXE).is_file())
                 .map(Path::to_owned)
             })
+            .or_else(|| {
+                if cfg!(test) {
+                    None
+                } else {
+                    let found = crate::pcsetup::auto_find_game_dir(Some(base))?;
+                    let _ = crate::dukkan_config::sync_game_path_default(&found);
+                    Some(found)
+                }
+            })
             .unwrap_or_default();
         let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
             .into_iter()
@@ -1101,5 +1110,31 @@ mod tests {
         assert!(!loaded.launch.dualsense_speaker);
         assert!(!loaded.launch.overlay_legacy);
         assert!(!loaded.launch.use_mfg_unlocker);
+    }
+
+    #[test]
+    fn initial_config_honors_larp_game_dir_and_skips_system_scan_in_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("OverrideGame");
+        fs::create_dir_all(&override_dir).unwrap();
+        let prev = env::var_os("LARP_GAME_DIR");
+        // Safety: single-threaded unit test check for env override precedence.
+        unsafe { env::set_var("LARP_GAME_DIR", &override_dir) };
+        let cfg = Config::initial(dir.path());
+        match prev {
+            Some(v) => unsafe { env::set_var("LARP_GAME_DIR", v) },
+            None => unsafe { env::remove_var("LARP_GAME_DIR") },
+        }
+        assert_eq!(cfg.paths.game_dir, override_dir);
+
+        // Without LARP_GAME_DIR and no local game exe, unit tests never scan fixed drives.
+        let prev_empty = env::var_os("LARP_GAME_DIR");
+        unsafe { env::remove_var("LARP_GAME_DIR") };
+        let empty = tempfile::tempdir().unwrap();
+        let cfg_empty = Config::initial(empty.path());
+        if let Some(v) = prev_empty {
+            unsafe { env::set_var("LARP_GAME_DIR", v) };
+        }
+        assert_eq!(cfg_empty.paths.game_dir, PathBuf::new());
     }
 }

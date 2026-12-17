@@ -489,8 +489,12 @@
     "newestMeta": "{dir} · newest {date}",
     "unknownDate": "unknown date",
     "pickPreviousSavesTitle": "Select folder with previous saves",
-    "noSavesInFolder": "No saves were found in that folder."
+    "noSavesInFolder": "No saves were found in that folder.",
+    "autoFindBtn": "Auto-Find Game",
+    "autoFindFound": "Found your game here: {path}",
+    "autoFindNotFound": "We couldn't find your game automatically. Please pick the folder yourself."
   },
+
   "runtimes": {
     "headerTitle": "Verified Runtimes & MFG-Unlocker",
     "verifiedSummary": "{verified}/{total} Verified",
