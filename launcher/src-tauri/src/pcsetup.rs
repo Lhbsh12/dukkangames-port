@@ -135,6 +135,7 @@ pub struct HardwareProfile {
     pub draw_scale: &'static str,
     pub crowd_density: &'static str,
     pub traffic_density: &'static str,
+    pub small_cull_threshold: &'static str,
     pub frame_rate: &'static str,
     pub motion_blur: &'static str,
     pub subrender_workers: u8,
@@ -247,15 +248,24 @@ pub fn recommend_hardware_profile(
     let (draw_scale, crowd_density, traffic_density) = if is_smooth {
         match cpu_tier {
             CpuTier::Low => ("70%", "65%", "65%"),
-            CpuTier::Mid => ("80%", "75%", "75%"),
+            CpuTier::Mid if is_6gb => ("80%", "75%", "75%"),
+            CpuTier::Mid => ("90%", "75%", "75%"),
             CpuTier::High => ("90%", "85%", "85%"),
         }
     } else if is_quality {
-        ("125%", "default", "default")
+        let ds = if has_12gb && cpu_tier != CpuTier::Low { "125%" } else { "100%" };
+        (ds, "default", "default")
+    } else if cpu_tier == CpuTier::Low {
+        ("90%", "85%", "85%")
     } else {
         ("100%", "default", "default")
     };
-    let frame_rate = if is_quality { "default" } else { "30" };
+    let small_cull_threshold = if is_smooth || (!is_quality && (!has_12gb || cpu_tier == CpuTier::Low)) {
+        "2"
+    } else {
+        "default"
+    };
+    let frame_rate = if is_quality && !is_6gb { "default" } else { "30" };
     let upscaler_sharpening = if is_quality { "0.3" } else { "0.2" };
 
     let preset_upscaler_mode = if is_quality {
@@ -372,6 +382,7 @@ pub fn recommend_hardware_profile(
         draw_scale,
         crowd_density,
         traffic_density,
+        small_cull_threshold,
         frame_rate,
         motion_blur: "off",
         subrender_workers: 0,
@@ -2045,6 +2056,7 @@ mod tests {
         assert_eq!(p2060.draw_scale, "100%");
         assert_eq!(p2060.crowd_density, "default");
         assert_eq!(p2060.traffic_density, "default");
+        assert_eq!(p2060.small_cull_threshold, "2");
         assert_eq!(p2060.frame_rate, "30");
         assert_eq!(p2060.upscaler_sharpening, "0.2");
         assert_eq!(p2060.hdr, "off");
@@ -2081,6 +2093,7 @@ mod tests {
         assert_eq!(p5080.dlss_int8, "off");
         assert_eq!(p5080.frame_generator, "dlss");
         assert_eq!(p5080.frame_generation, "3x");
+        assert_eq!(p5080.small_cull_threshold, "default");
         assert!(!p5080.use_mfg_unlocker);
 
         let p_arc = recommend_hardware_profile("Intel(R) Arc(TM) B580 Graphics", 12.0, 16, "Intel Core i5-14600K", "balanced");
@@ -2118,11 +2131,12 @@ mod tests {
         assert_eq!(r2060_low.draw_scale, "70%");
         assert_eq!(r2060_low.crowd_density, "65%");
         assert_eq!(r2060_low.traffic_density, "65%");
+        assert_eq!(r2060_low.small_cull_threshold, "2");
         assert_eq!(r2060_low.frame_rate, "30");
         assert_eq!(r2060_low.upscaler_sharpening, "0.2");
         assert_eq!(r2060_low.hdr, "off");
 
-        // Smooth + 8 GB RTX 3070 + Mid CPU (16T) -> 1080p, DLSS K (`default`), INT8 off, XeSS 2x, 80/75/75%, 30 fps
+        // Smooth + 8 GB RTX 3070 + Mid CPU (16T) -> 1080p, DLSS K (`default`), INT8 off, XeSS 2x, 90/75/75%, cull=2, 30 fps
         let r3070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "smooth");
         assert_eq!(r3070_mid.console, "series-s");
         assert_eq!(r3070_mid.resolution, "1920x1080");
@@ -2133,11 +2147,17 @@ mod tests {
         assert_eq!(r3070_mid.dlss_int8, "off");
         assert_eq!(r3070_mid.frame_generator, "xess");
         assert_eq!(r3070_mid.frame_generation, "2x");
-        assert_eq!(r3070_mid.draw_scale, "80%");
+        assert_eq!(r3070_mid.draw_scale, "90%");
         assert_eq!(r3070_mid.crowd_density, "75%");
         assert_eq!(r3070_mid.traffic_density, "75%");
+        assert_eq!(r3070_mid.small_cull_threshold, "2");
         assert_eq!(r3070_mid.frame_rate, "30");
         assert_eq!(r3070_mid.upscaler_sharpening, "0.2");
+
+        // Smooth + 6 GB RTX 2060 + Mid CPU (12T) -> tighter 80% draw scale for 6 GB VRAM protection + cull=2
+        let r2060_mid = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "smooth");
+        assert_eq!(r2060_mid.draw_scale, "80%");
+        assert_eq!(r2060_mid.small_cull_threshold, "2");
 
         // Legacy `dukkan-special` alias maps cleanly to `smooth`
         assert_eq!(
@@ -2154,7 +2174,7 @@ mod tests {
         assert_eq!(r4070_low.dlss_int8, "off");
         assert_eq!(r4070_low.draw_scale, "70%");
 
-        // Smooth + 12 GB + Mid CPU (12T) -> Series X + DLSS K + DLSS 2x (LMB native RTX 40) + 80%
+        // Smooth + 12 GB + Mid CPU (12T) -> Series X + DLSS K + DLSS 2x (LMB native RTX 40) + 90% + cull=2
         let r4070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "smooth");
         assert_eq!(r4070_mid.console, "series-x");
         assert_eq!(r4070_mid.upscaler_mode, "quality");
@@ -2163,7 +2183,8 @@ mod tests {
         assert_eq!(r4070_mid.frame_generator, "dlss");
         assert_eq!(r4070_mid.frame_generation, "2x");
         assert!(!r4070_mid.use_mfg_unlocker);
-        assert_eq!(r4070_mid.draw_scale, "80%");
+        assert_eq!(r4070_mid.draw_scale, "90%");
+        assert_eq!(r4070_mid.small_cull_threshold, "2");
 
         // Smooth + 16 GB RTX 5080 + High X3D CPU -> Series X + 90%/85%/85% + DLSS 3x
         let r5080_x3d = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D 8-Core", "smooth");
@@ -2176,7 +2197,7 @@ mod tests {
         assert_eq!(r5080_x3d.crowd_density, "85%");
         assert_eq!(r5080_x3d.traffic_density, "85%");
 
-        // Balanced + 8 GB RTX 3070 -> DLSS M + m-int8, 100% draw, default density, 30 fps
+        // Balanced + 8 GB RTX 3070 -> DLSS M + m-int8, 100% draw, cull=2, default density, 30 fps
         let b3070 = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "balanced");
         assert_eq!(b3070.console, "series-s");
         assert_eq!(b3070.resolution, "default");
@@ -2189,10 +2210,11 @@ mod tests {
         assert_eq!(b3070.draw_scale, "100%");
         assert_eq!(b3070.crowd_density, "default");
         assert_eq!(b3070.traffic_density, "default");
+        assert_eq!(b3070.small_cull_threshold, "2");
         assert_eq!(b3070.frame_rate, "30");
         assert_eq!(b3070.upscaler_sharpening, "0.2");
 
-        // Quality + 8 GB RTX 3070 -> DLSS L + l-int8, Quality upscaler, 125% draw, sharpening 0.3, default frame_rate
+        // Quality + 8 GB RTX 3070 -> DLSS L + l-int8, Quality upscaler, 100% draw (8 GB budget guard), sharpening 0.3, default frame_rate
         let q3070 = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "quality");
         assert_eq!(q3070.console, "series-s");
         assert_eq!(q3070.resolution, "default");
@@ -2203,19 +2225,22 @@ mod tests {
         assert_eq!(q3070.dlss_int8, "l-int8");
         assert_eq!(q3070.frame_generator, "xess");
         assert_eq!(q3070.frame_generation, "2x");
-        assert_eq!(q3070.draw_scale, "125%");
+        assert_eq!(q3070.draw_scale, "100%");
         assert_eq!(q3070.crowd_density, "default");
         assert_eq!(q3070.traffic_density, "default");
+        assert_eq!(q3070.small_cull_threshold, "default");
         assert_eq!(q3070.frame_rate, "default");
         assert_eq!(q3070.upscaler_sharpening, "0.3");
         assert_eq!(q3070.hdr, "off");
 
-        // Quality + 6 GB RTX 2060 -> balanced upscaler + Full textures + L + l-int8
+        // Quality + 6 GB RTX 2060 -> balanced upscaler + Full textures + L + l-int8 + 100% + 30 fps guard
         let q2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "quality");
         assert_eq!(q2060.upscaler_mode, "balanced");
         assert_eq!(q2060.texture, "default");
         assert_eq!(q2060.dlss_preset, "L");
         assert_eq!(q2060.dlss_int8, "l-int8");
+        assert_eq!(q2060.draw_scale, "100%");
+        assert_eq!(q2060.frame_rate, "30");
 
         // Quality + 12 GB RTX 4070 -> DLSS L, int8 off, DLSS 2x FG
         let q4070 = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "quality");

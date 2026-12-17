@@ -4428,10 +4428,15 @@ async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 
       frameGenerator: is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr',
       useMfgUnlocker: false,
       reflex: isRtx ? 'on' : 'off',
-      drawScale: isSmooth ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' ? '90%' : '80%') : isQuality ? '125%' : '100%',
-      crowdDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
-      trafficDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : 'default',
-      frameRate: isQuality ? 'default' : '30',
+      drawScale: isSmooth
+        ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' || !is6Gb ? '90%' : '80%')
+        : isQuality
+          ? (has12Gb && cpuTier !== 'low' ? '125%' : '100%')
+          : (cpuTier === 'low' ? '90%' : '100%'),
+      crowdDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : !isQuality && cpuTier === 'low' ? '85%' : 'default',
+      trafficDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : !isQuality && cpuTier === 'low' ? '85%' : 'default',
+      smallCullThreshold: isSmooth || (!isQuality && (!has12Gb || cpuTier === 'low')) ? '2' : 'default',
+      frameRate: isQuality && !is6Gb ? 'default' : '30',
       motionBlur: 'off',
       subrenderWorkers: 0,
       asyncCompute: true,
@@ -4534,6 +4539,7 @@ async function applyHardwareTune(
   applyVal('draw_scale', profile.drawScale)
   applyVal('crowd_density', profile.crowdDensity)
   applyVal('traffic_density', profile.trafficDensity)
+  applyVal('small_cull_threshold', profile.smallCullThreshold)
   applyVal('frame_rate', profile.frameRate)
   applyVal('motion_blur', profile.motionBlur)
   applyVal('upscaler_sharpening', profile.upscalerSharpening)

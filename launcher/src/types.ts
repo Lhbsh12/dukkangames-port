@@ -117,6 +117,7 @@ export interface HardwareProfile {
   drawScale: string
   crowdDensity: string
   trafficDensity: string
+  smallCullThreshold: string
   frameRate: string
   motionBlur: string
   subrenderWorkers: number
