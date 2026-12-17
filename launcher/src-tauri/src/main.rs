@@ -109,6 +109,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         let recovery_sources = [
             state.base.join("data"),
             config.paths.game_dir.join("data"),
+            state.base.clone(),
         ];
         let restored = pcsetup::auto_recover_saves_from_vault(&config.paths.data_dir, &recovery_sources)
             .unwrap_or(0);

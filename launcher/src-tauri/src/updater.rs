@@ -1709,6 +1709,17 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
         dirs.push(local.join("DukkanGames").join("Port").join("data"));
         dirs.push(local.join("com.dukkangames.port").join("data"));
     }
+    if let Some(vault) = crate::pcsetup::default_saves_vault_dir() {
+        dirs.push(vault);
+    }
+    if let Some(persistent) = crate::pcsetup::persistent_appdata_data_dir() {
+        dirs.push(persistent);
+    }
+    for source in crate::pcsetup::find_saves(&install_dir.join("data"), extra_data_dirs.first().map(PathBuf::as_path)) {
+        if !source.data_dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == &source.data_dir) {
+            dirs.push(source.data_dir);
+        }
+    }
     dirs
 }
 
@@ -1845,6 +1856,38 @@ fn detect_classic_version_from_receipt(receipt: &serde_json::Value) -> (String, 
     (DEFAULT_CLASSIC_VERSION.to_owned(), DEFAULT_CLASSIC_TAG.to_owned())
 }
 
+fn detect_classic_version_from_receipt_or_config(
+    base: &Path,
+    receipt: &serde_json::Value,
+) -> (String, String) {
+    let extract = |val: &serde_json::Value| -> Option<(String, String)> {
+        let ver = val
+            .get("classicPortVersion")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let tag = val
+            .get("classicPortTag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("v{ver}"));
+        Some((ver.to_owned(), tag))
+    };
+
+    if let Ok(bytes) = fs::read(base.join("launcher-config.json"))
+        && let Ok(cfg_json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(found) = extract(&cfg_json)
+    {
+        return found;
+    }
+    if let Some(found) = extract(receipt) {
+        return found;
+    }
+    detect_classic_version_from_receipt(receipt)
+}
+
 fn is_classic_receipt_json(receipt: &serde_json::Value) -> bool {
     let Some(fp) = receipt.get("fingerprint") else {
         return false;
@@ -1928,7 +1971,8 @@ pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
         false
     };
 
-    let (classic_version, classic_tag) = detect_classic_version_from_receipt(&receipt_json);
+    let (classic_version, classic_tag) =
+        detect_classic_version_from_receipt_or_config(base, &receipt_json);
     let captured_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -3156,5 +3200,30 @@ mod tests {
             restored["paths"]["dataDir"].as_str(),
             Some(active_data.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn capture_classic_snapshot_uses_explicit_config_version_and_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let classic_receipt =
+            br#"{"fingerprint":{"schemaVersion":1,"buildId":"2764303-classic","shaderAbiSig":""}}"#;
+        let classic_cfg = serde_json::json!({
+            "classicPortVersion": "0.7.5-dukkangames.5",
+            "classicPortTag": "v0.7.5-dukkangames.5",
+            "paths": { "cacheDir": "cache" }
+        });
+        fs::write(base.join("shader-prep-receipt.json"), classic_receipt).unwrap();
+        fs::write(
+            base.join("launcher-config.json"),
+            serde_json::to_vec(&classic_cfg).unwrap(),
+        )
+        .unwrap();
+
+        assert!(capture_classic_snapshot(base).unwrap());
+        let manifest: ClassicBackupManifest =
+            serde_json::from_slice(&fs::read(classic_manifest_path(base)).unwrap()).unwrap();
+        assert_eq!(manifest.classic_version, "0.7.5-dukkangames.5");
+        assert_eq!(manifest.classic_tag, "v0.7.5-dukkangames.5");
     }
 }

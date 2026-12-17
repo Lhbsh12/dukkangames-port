@@ -4632,7 +4632,6 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'pom_quality',
   'reflection_quality',
   'reflex',
-  'resolution',
   'rr_mode',
   'rr_preset',
   'rt_directional_shadows',
@@ -4698,7 +4697,6 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
 
 const PS5_PRO_GAME_SETTINGS: Values = {
   sync_interval: 'default',
-  resolution: 'default',
   frame_rate: 'unlimited',
   upscaler: 'dlss-rr',
   upscaler_mode: 'quality',
@@ -4800,7 +4798,6 @@ const PS5_PRO_GAME_SETTINGS: Values = {
 
 const CINEMATIC_GAME_SETTINGS: Values = {
   sync_interval: '2',
-  resolution: '3840x2160',
   frame_rate: 'unlimited',
   upscaler: 'dlss-rr',
   upscaler_mode: 'balanced',
@@ -4952,7 +4949,6 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       hdr: 'off',
       gameSettings: {
         sync_interval: 'default',
-        resolution: '1920x1080',
         frame_rate: '30',
         upscaler: baseUpscaler,
         upscaler_mode: 'performance',
@@ -5001,7 +4997,6 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       hdr: 'off',
       gameSettings: {
         sync_interval: 'default',
-        resolution: '2560x1440',
         frame_rate: 'unlimited',
         upscaler: baseUpscaler,
         upscaler_mode: 'balanced',
@@ -5050,7 +5045,6 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       hdr: 'off',
       gameSettings: {
         sync_interval: 'default',
-        resolution: '2560x1440',
         frame_rate: 'unlimited',
         upscaler: baseUpscaler,
         upscaler_mode: 'quality',
@@ -5185,7 +5179,6 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
     upscalerSharpening: '0.2',
     hdr: 'off',
     gameSettings: {
-      resolution: '1920x1080',
       upscaler: baseUpscaler,
       upscaler_mode: upscalerMode,
       upscaler_sharpening: '0.2',
@@ -5268,6 +5261,7 @@ async function applyHardwareTune(
 
   // Strictly restore every preset-managed key back to 'default' first so switching down leaves zero stale ultra flags.
   for (const key of PRESET_MANAGED_KEYS) {
+    if (definitions.get(key)?.launchOnly) continue
     applyVal(key, 'default')
   }
   for (const def of definitions.values()) {
@@ -5323,7 +5317,8 @@ async function applyHardwareTune(
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
   if (profile.gameSettings) {
     for (const [k, v] of Object.entries(profile.gameSettings)) {
-      if (k !== 'texture_quality') applyVal(k, v)
+      if (k === 'texture_quality' || definitions.get(k)?.launchOnly) continue
+      applyVal(k, v)
     }
   }
 
@@ -6346,7 +6341,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'toggle-simple-mode':
       config.simpleMode = !config.simpleMode
-      if (config.simpleMode && !['Play', 'Settings'].includes(tab)) {
+      if (config.simpleMode && !['Play', 'Mods', 'Settings'].includes(tab)) {
         tab = 'Play'
       }
       if (config.simpleMode && !['keybinds', 'game'].includes(settingsTab)) {
@@ -7381,7 +7376,7 @@ function wireEvents(): void {
  * ============================================================================ */
 
 function visibleNavTabs() {
-  return config.simpleMode ? TABS.filter(item => item.id === 'Play' || item.id === 'Settings') : TABS
+  return config.simpleMode ? TABS.filter(item => item.id === 'Play' || item.id === 'Mods' || item.id === 'Settings') : TABS
 }
 
 function mountShell(): void {

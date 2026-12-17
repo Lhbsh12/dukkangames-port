@@ -236,7 +236,6 @@ pub fn recommend_hardware_profile(
     match normalized_mode {
         "low-pc" => {
             game_settings.insert("sync_interval", "default");
-            game_settings.insert("resolution", "1920x1080");
             game_settings.insert("frame_rate", "30");
             game_settings.insert("upscaler", std_upscaler);
             game_settings.insert("upscaler_mode", "performance");
@@ -284,7 +283,6 @@ pub fn recommend_hardware_profile(
         }
         "series-s" => {
             game_settings.insert("sync_interval", "default");
-            game_settings.insert("resolution", "2560x1440");
             game_settings.insert("frame_rate", "unlimited");
             game_settings.insert("upscaler", std_upscaler);
             game_settings.insert("upscaler_mode", "balanced");
@@ -332,7 +330,6 @@ pub fn recommend_hardware_profile(
         }
         "series-x" => {
             game_settings.insert("sync_interval", "default");
-            game_settings.insert("resolution", "2560x1440");
             game_settings.insert("frame_rate", "unlimited");
             game_settings.insert("upscaler", std_upscaler);
             game_settings.insert("upscaler_mode", "quality");
@@ -382,7 +379,6 @@ pub fn recommend_hardware_profile(
             let rr_mode = if is_rtx { "balanced" } else { "default" };
             for (k, v) in [
                 ("sync_interval", "default"),
-                ("resolution", "default"),
                 ("frame_rate", "unlimited"),
                 ("upscaler", rr_upscaler),
                 ("upscaler_mode", "quality"),
@@ -521,7 +517,6 @@ pub fn recommend_hardware_profile(
             let rr_mode = if is_rtx { "balanced" } else { "default" };
             for (k, v) in [
                 ("sync_interval", "2"),
-                ("resolution", "3840x2160"),
                 ("frame_rate", "unlimited"),
                 ("upscaler", rr_upscaler),
                 ("upscaler_mode", "balanced"),
@@ -2011,7 +2006,279 @@ fn unique_backup_dir(title: &Path, stamp: u128) -> PathBuf {
     title.join(format!("saves-backup-{stamp}-{}", std::process::id()))
 }
 
+pub fn parse_xbox_save_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        rest = &tail[len..];
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+pub fn parse_version_dir_num(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProgressionScore {
+    pub valid_story_slots: usize,
+    pub max_story_revision: u64,
+    pub total_story_bytes: u64,
+    pub max_any_revision: u64,
+    pub total_files: usize,
+    pub newest_valid_unix: u64,
+}
+
+impl SaveProgressionScore {
+    fn rank_key(&self) -> (bool, usize, u64, u64, u64, u64, usize) {
+        (
+            self.valid_story_slots > 0,
+            self.valid_story_slots,
+            self.max_story_revision,
+            self.total_story_bytes,
+            self.max_any_revision,
+            self.newest_valid_unix,
+            self.total_files,
+        )
+    }
+}
+
+impl PartialOrd for SaveProgressionScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SaveProgressionScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank_key().cmp(&other.rank_key())
+    }
+}
+
+struct ValidContainerInfo {
+    rev: u64,
+    blob0_bytes: u64,
+    total_bytes: u64,
+    newest_unix: u64,
+    file_count: usize,
+}
+
+fn mtime_unix(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn inspect_container_dir(container_dir: &Path, is_story: bool) -> (Option<ValidContainerInfo>, usize, u64) {
+    let Ok(entries) = fs::read_dir(container_dir) else {
+        return (None, 0, 0);
+    };
+    let mut versions: Vec<(u64, PathBuf)> = Vec::new();
+    let mut flat_files = 0usize;
+    let mut flat_newest = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") || name_str.ends_with(".new") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Some(rev) = parse_version_dir_num(&name_str) {
+                versions.push((rev, path));
+            }
+        } else if meta.is_file() {
+            flat_files += 1;
+            flat_newest = flat_newest.max(mtime_unix(&meta));
+        }
+    }
+
+    versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (rev, vdir) in versions {
+        let manifest_path = vdir.join("manifest");
+        let Some(manifest_meta) = unlinked_metadata(&manifest_path) else {
+            continue;
+        };
+        if !manifest_meta.is_file() {
+            continue;
+        }
+        let Ok(manifest_bytes) = fs::read(&manifest_path) else {
+            continue;
+        };
+        let Some(names) = parse_xbox_save_manifest(&manifest_bytes) else {
+            continue;
+        };
+        let blobs = &names[2..];
+        let mut blob0_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        let mut newest_unix = mtime_unix(&manifest_meta);
+        let mut complete = true;
+        for b in 0..blobs.len() {
+            let blob_path = vdir.join(b.to_string());
+            let Some(blob_meta) = unlinked_metadata(&blob_path) else {
+                complete = false;
+                break;
+            };
+            if !blob_meta.is_file() {
+                complete = false;
+                break;
+            }
+            let len = blob_meta.len();
+            if b == 0 {
+                blob0_bytes = len;
+            }
+            total_bytes = total_bytes.saturating_add(len);
+            newest_unix = newest_unix.max(mtime_unix(&blob_meta));
+        }
+        if !complete {
+            continue;
+        }
+        if is_story && (blobs.is_empty() || blob0_bytes == 0) {
+            continue;
+        }
+        let file_count = blobs.len() + 1;
+        return (
+            Some(ValidContainerInfo {
+                rev,
+                blob0_bytes,
+                total_bytes,
+                newest_unix,
+                file_count,
+            }),
+            flat_files + file_count,
+            flat_newest.max(newest_unix),
+        );
+    }
+
+    (None, flat_files, flat_newest)
+}
+
+fn score_saves_dir(saves: &Path) -> SaveProgressionScore {
+    let mut score = SaveProgressionScore::default();
+    if !saves.is_dir() {
+        return score;
+    }
+    let Ok(profiles) = fs::read_dir(saves) else {
+        return score;
+    };
+    for profile in profiles.flatten() {
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_path = profile.path();
+        let Some(p_meta) = unlinked_metadata(&p_path) else {
+            continue;
+        };
+        if !p_meta.is_dir() {
+            if p_meta.is_file() {
+                score.total_files += 1;
+            }
+            continue;
+        }
+        let Ok(titles) = fs::read_dir(&p_path) else {
+            continue;
+        };
+        for title in titles.flatten() {
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_path = title.path();
+            let Some(t_meta) = unlinked_metadata(&t_path) else {
+                continue;
+            };
+            if !t_meta.is_dir() {
+                if t_meta.is_file() {
+                    score.total_files += 1;
+                }
+                continue;
+            }
+            // Flat legacy layout: <xuid>/SARC*/* (no <scid> nesting)
+            if t_str.starts_with("SARC") {
+                let (valid, files, newest) = inspect_container_dir(&t_path, true);
+                score.total_files += files;
+                if let Some(info) = valid {
+                    score.valid_story_slots += 1;
+                    score.max_story_revision = score.max_story_revision.max(info.rev);
+                    score.max_any_revision = score.max_any_revision.max(info.rev);
+                    score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
+                    score.newest_valid_unix = score.newest_valid_unix.max(info.newest_unix);
+                } else if files > 0 {
+                    score.newest_valid_unix = score.newest_valid_unix.max(newest);
+                }
+                continue;
+            }
+            let Ok(containers) = fs::read_dir(&t_path) else {
+                continue;
+            };
+            for container in containers.flatten() {
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_path = container.path();
+                let Some(c_meta) = unlinked_metadata(&c_path) else {
+                    continue;
+                };
+                if !c_meta.is_dir() {
+                    if c_meta.is_file() {
+                        score.total_files += 1;
+                    }
+                    continue;
+                }
+                let is_story = c_str.starts_with("SARC");
+                let (valid, files, newest) = inspect_container_dir(&c_path, is_story);
+                score.total_files += files;
+                if let Some(info) = valid {
+                    score.max_any_revision = score.max_any_revision.max(info.rev);
+                    score.newest_valid_unix = score.newest_valid_unix.max(info.newest_unix);
+                    if is_story {
+                        score.valid_story_slots += 1;
+                        score.max_story_revision = score.max_story_revision.max(info.rev);
+                        score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
+                    }
+                } else if files > 0 && is_story {
+                    score.newest_valid_unix = score.newest_valid_unix.max(newest);
+                }
+            }
+        }
+    }
+    score
+}
+
+pub fn score_save_data_dir(data_dir: &Path) -> SaveProgressionScore {
+    if data_dir.as_os_str().is_empty() {
+        return SaveProgressionScore::default();
+    }
+    score_saves_dir(&data_dir.join(TITLE).join("saves"))
+}
+
+pub fn has_story_saves(data_dir: &Path) -> bool {
+    score_save_data_dir(data_dir).valid_story_slots > 0
+}
+
 fn story_slots(saves: &Path) -> (usize, u64) {
+    let score = score_saves_dir(saves);
+    if score.valid_story_slots > 0 {
+        return (score.valid_story_slots, score.newest_valid_unix);
+    }
+    // Fallback for legacy flat SARC* folders without versioned manifest+blobs
     let mut slots = 0;
     let mut newest = 0;
     let Ok(profiles) = fs::read_dir(saves) else { return (0, 0) };
@@ -2024,10 +2291,8 @@ fn story_slots(saves: &Path) -> (usize, u64) {
                     slots += 1;
                     let time = item
                         .metadata()
-                        .and_then(|m| m.modified())
                         .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs());
+                        .map_or(0, |m| mtime_unix(&m));
                     newest = newest.max(time);
                 }
             }
@@ -2119,7 +2384,11 @@ fn find_saves_with_roots(
             found.push(SaveSource { data_dir: dir, label, slots, newest });
         }
     }
-    found.sort_by(|a, b| b.newest.cmp(&a.newest));
+    found.sort_by(|a, b| {
+        let sa = score_save_data_dir(&a.data_dir);
+        let sb = score_save_data_dir(&b.data_dir);
+        sb.cmp(&sa).then_with(|| b.newest.cmp(&a.newest))
+    });
     found
 }
 
@@ -2346,8 +2615,24 @@ fn sync_saves_tree_newer(from: &Path, to: &Path) -> Result<usize> {
     Ok(copied)
 }
 
-/// Mirrors `<active_data_dir>/7952987A/saves` safely (additive & newer-only) into
-/// `vault_root` so customer progress survives game deletions, reinstalls, or folder moves.
+fn should_skip_vault_container_overwrite(src_container: &Path, dst_container: &Path, is_story: bool) -> bool {
+    let (Some(dst_info), _, _) = inspect_container_dir(dst_container, is_story) else {
+        return false;
+    };
+    let (Some(src_info), _, _) = inspect_container_dir(src_container, is_story) else {
+        return true;
+    };
+    if dst_info.rev > src_info.rev {
+        return true;
+    }
+    if is_story && dst_info.rev == src_info.rev && dst_info.blob0_bytes > src_info.blob0_bytes {
+        return true;
+    }
+    false
+}
+
+/// Mirrors `<active_data_dir>/7952987A/saves` safely (additive, progression-guarded & newer-only)
+/// into `vault_root` so customer progress survives game deletions, reinstalls, or folder moves.
 pub fn sync_saves_to_vault_with(active_data_dir: &Path, vault_root: Option<&Path>) -> Result<usize> {
     if active_data_dir.as_os_str().is_empty() || !has_saved_game_data(active_data_dir) {
         return Ok(0);
@@ -2360,9 +2645,80 @@ pub fn sync_saves_to_vault_with(active_data_dir: &Path, vault_root: Option<&Path
     if canon_src == canon_vault {
         return Ok(0);
     }
+    let active_score = score_save_data_dir(active_data_dir);
+    let vault_score = score_save_data_dir(vault);
+    if vault_score.valid_story_slots > 0 && active_score.valid_story_slots == 0 {
+        return Ok(0);
+    }
     let src_saves = active_data_dir.join(TITLE).join("saves");
     let dst_saves = vault.join(TITLE).join("saves");
-    sync_saves_tree_newer(&src_saves, &dst_saves)
+    fs::create_dir_all(&dst_saves)?;
+    let mut copied = 0usize;
+    for profile in fs::read_dir(&src_saves)? {
+        let profile = profile?;
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_src = profile.path();
+        let Some(p_meta) = unlinked_metadata(&p_src) else {
+            continue;
+        };
+        let p_dst = dst_saves.join(&p_name);
+        if !p_meta.is_dir() {
+            if p_meta.is_file() {
+                copied += sync_saves_tree_newer(&src_saves, &dst_saves)?;
+                break;
+            }
+            continue;
+        }
+        for title in fs::read_dir(&p_src)? {
+            let title = title?;
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_src = title.path();
+            let Some(t_meta) = unlinked_metadata(&t_src) else {
+                continue;
+            };
+            let t_dst = p_dst.join(&t_name);
+            if !t_meta.is_dir() {
+                continue;
+            }
+            if t_str.starts_with("SARC") {
+                if should_skip_vault_container_overwrite(&t_src, &t_dst, true) {
+                    continue;
+                }
+                copied += sync_saves_tree_newer(&t_src, &t_dst)?;
+                continue;
+            }
+            for container in fs::read_dir(&t_src)? {
+                let container = container?;
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_src = container.path();
+                let Some(c_meta) = unlinked_metadata(&c_src) else {
+                    continue;
+                };
+                if !c_meta.is_dir() {
+                    continue;
+                }
+                let c_dst = t_dst.join(&c_name);
+                let is_story = c_str.starts_with("SARC");
+                if should_skip_vault_container_overwrite(&c_src, &c_dst, is_story) {
+                    continue;
+                }
+                copied += sync_saves_tree_newer(&c_src, &c_dst)?;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 pub fn sync_saves_to_vault(active_data_dir: &Path) -> Result<usize> {
@@ -2372,31 +2728,89 @@ pub fn sync_saves_to_vault(active_data_dir: &Path) -> Result<usize> {
     sync_saves_to_vault_with(active_data_dir, default_saves_vault_dir().as_deref())
 }
 
-/// If `active_data_dir` currently contains NO saves, automatically recovers saves from
-/// `vault_root` (first priority) or fallback persistent/previous locations without ever overwriting
-/// any existing active save files.
+pub fn discover_all_save_candidates_with_roots(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<PathBuf> {
+    let active_canon = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if let Some(vault) = vault_root {
+        raw.push(vault.to_path_buf());
+    }
+    if let Some(app_data) = app_data {
+        raw.push(app_data.join("com.dukkangames.port").join("data"));
+    }
+    if let Some(local) = local {
+        raw.push(local.join("DukkanGames").join("Port").join("data"));
+        raw.push(local.join("com.dukkangames.port").join("data"));
+        raw.push(local.join("larp").join("data"));
+    }
+    for src in find_saves_with_roots(active_data_dir, None, app_data, local) {
+        raw.push(src.data_dir);
+    }
+    raw.extend(extra_sources.iter().cloned());
+
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for cand in raw {
+        if cand.as_os_str().is_empty() {
+            continue;
+        }
+        let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if canon == active_canon || seen.iter().any(|s| s == &canon) {
+            continue;
+        }
+        seen.push(canon);
+        out.push(cand);
+    }
+    out
+}
+
+/// Automatically recovers saves into `active_data_dir` from `vault_root` or any discovered
+/// higher-progression save source. Never downgrades or loses existing active saves: any displaced
+/// active `<data_dir>/7952987A/saves` directory is renamed to `saves-backup-<stamp>` first.
 pub fn auto_recover_saves_from_vault_with(
     active_data_dir: &Path,
     extra_sources: &[PathBuf],
     vault_root: Option<&Path>,
 ) -> Result<usize> {
-    if active_data_dir.as_os_str().is_empty() || has_saved_game_data(active_data_dir) {
+    if active_data_dir.as_os_str().is_empty() {
         return Ok(0);
     }
-    let active_canon = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(vault) = vault_root {
-        candidates.push(vault.to_path_buf());
-    }
-    candidates.extend(extra_sources.iter().cloned());
+    let active_score = score_save_data_dir(active_data_dir);
+    let active_has_data = has_saved_game_data(active_data_dir);
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let candidates = discover_all_save_candidates_with_roots(
+        active_data_dir,
+        extra_sources,
+        vault_root,
+        app_data.as_deref(),
+        local.as_deref(),
+    );
 
-    let Some(source_root) = candidates.into_iter().find(|cand| {
-        !cand.as_os_str().is_empty()
-            && fs::canonicalize(cand).unwrap_or_else(|_| cand.clone()) != active_canon
-            && has_saved_game_data(cand)
-    }) else {
+    let mut best: Option<(SaveProgressionScore, PathBuf)> = None;
+    for cand in candidates {
+        if !has_saved_game_data(&cand) {
+            continue;
+        }
+        let cand_score = score_save_data_dir(&cand);
+        if best.as_ref().is_none_or(|(best_score, _)| cand_score > *best_score) {
+            best = Some((cand_score, cand));
+        }
+    }
+
+    let Some((best_score, source_root)) = best else {
         return Ok(0);
     };
+    let should_recover = best_score > active_score
+        && (best_score.valid_story_slots > 0 || !active_has_data);
+    if !should_recover {
+        return Ok(0);
+    }
 
     let from = source_root.join(TITLE).join("saves");
     let title = active_data_dir.join(TITLE);
@@ -3192,5 +3606,164 @@ mod tests {
             fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
             b"chapter-9-newer"
         );
+    }
+
+    fn write_xbox_save_container(
+        data_dir: &Path,
+        xuid: &str,
+        scid: &str,
+        container: &str,
+        rev: u64,
+        blobs: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let vdir = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join(xuid)
+            .join(scid)
+            .join(container)
+            .join(format!("v{rev}"));
+        fs::create_dir_all(&vdir).unwrap();
+        let mut manifest = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut manifest, container);
+        push_str(&mut manifest, container);
+        for (name, _) in blobs {
+            push_str(&mut manifest, name);
+        }
+        fs::write(vdir.join("manifest"), &manifest).unwrap();
+        for (i, (_, data)) in blobs.iter().enumerate() {
+            fs::write(vdir.join(i.to_string()), data).unwrap();
+        }
+        vdir
+    }
+
+    #[test]
+    fn save_progression_scorer_prefers_campaign_over_empty_settings_and_tutorial() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_only = temp.path().join("SettingsOnly");
+        write_xbox_save_container(
+            &settings_only,
+            "0009000000000001",
+            "scid",
+            "SettingsProfileSettings",
+            50,
+            &[("0", b"settings-data")],
+        );
+
+        let campaign = temp.path().join("Campaign");
+        write_xbox_save_container(
+            &campaign,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            104,
+            &[("0", &vec![b'A'; 4096])],
+        );
+        write_xbox_save_container(
+            &campaign,
+            "0009000000000001",
+            "scid",
+            "SARC0002~slot2",
+            104,
+            &[("0", &vec![b'B'; 4096])],
+        );
+        // Corrupt newer v105 (manifest without blob 0) must fall back to valid v104
+        let corrupt_v105 = campaign
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("scid")
+            .join("SARC0001~slot1")
+            .join("v105");
+        fs::create_dir_all(&corrupt_v105).unwrap();
+        fs::write(corrupt_v105.join("manifest"), b"bad").unwrap();
+
+        let tutorial = temp.path().join("Tutorial");
+        write_xbox_save_container(
+            &tutorial,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            1,
+            &[("0", b"tiny")],
+        );
+
+        let s_settings = score_save_data_dir(&settings_only);
+        let s_tutorial = score_save_data_dir(&tutorial);
+        let s_campaign = score_save_data_dir(&campaign);
+        assert_eq!(s_settings.valid_story_slots, 0);
+        assert_eq!(s_tutorial.valid_story_slots, 1);
+        assert_eq!(s_campaign.valid_story_slots, 2);
+        assert_eq!(s_campaign.max_story_revision, 104);
+        assert!(s_campaign > s_tutorial);
+        assert!(s_tutorial > s_settings);
+
+        // Recovering into tutorial active dir must install campaign and preserve tutorial in saves-backup-*
+        let recovered = auto_recover_saves_from_vault_with(&tutorial, &[campaign.clone()], Some(&settings_only)).unwrap();
+        assert!(recovered > 0);
+        assert_eq!(score_save_data_dir(&tutorial).valid_story_slots, 2);
+        let has_backup = fs::read_dir(tutorial.join(TITLE))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"));
+        assert!(has_backup, "Expected displaced active saves to be backed up in saves-backup-*");
+    }
+
+    #[test]
+    fn saves_vault_sync_never_downgrades_higher_progression_campaign() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("Vault");
+        let active_settings = temp.path().join("ActiveSettingsOnly");
+        let active_tutorial = temp.path().join("ActiveTutorial");
+
+        write_xbox_save_container(
+            &vault,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            104,
+            &[("0", &vec![b'X'; 2048])],
+        );
+        write_xbox_save_container(
+            &active_settings,
+            "0009000000000001",
+            "scid",
+            "SettingsProfileSettings",
+            200,
+            &[("0", b"settings")],
+        );
+        write_xbox_save_container(
+            &active_tutorial,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            1,
+            &[("0", b"tiny")],
+        );
+
+        assert_eq!(sync_saves_to_vault_with(&active_settings, Some(&vault)).unwrap(), 0);
+        assert_eq!(sync_saves_to_vault_with(&active_tutorial, Some(&vault)).unwrap(), 0);
+        assert_eq!(score_save_data_dir(&vault).max_story_revision, 104);
+    }
+
+    #[test]
+    fn all_preset_game_settings_persist_cleanly_to_settings_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in ["dukkan-enhanced", "low-pc", "series-s", "series-x", "ps5-pro", "cinematic"] {
+            let profile = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 8.0, 12, "AMD Ryzen 5 5600", mode);
+            let changes: crate::settings::Values = profile
+                .game_settings
+                .iter()
+                .map(|(&k, &v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let sub = dir.path().join(mode);
+            fs::create_dir_all(&sub).unwrap();
+            crate::settings::save(&sub, &changes)
+                .unwrap_or_else(|e| panic!("Preset {mode} failed writing settings.ini: {e:#}"));
+        }
     }
 }
