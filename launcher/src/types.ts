@@ -311,6 +311,7 @@ export interface ShaderStats {
   total: number | null
   cached: number | null
   pipelines: number | null
+  pipelinesTotal: number | null
 }
 
 export interface LiveTelemetry {

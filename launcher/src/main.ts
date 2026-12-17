@@ -281,7 +281,7 @@ let lookKeysOpen = false
 let quickModalOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
-let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
+let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null, pipelinesTotal: null }
 let shaderPipelineSum = 0
 
 /* ============================================================================
@@ -753,7 +753,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
-    shaderStats = { translated: null, total: null, cached: null, pipelines: null }
+    shaderStats = { translated: null, total: null, cached: null, pipelines: null, pipelinesTotal: null }
     shaderPipelineSum = 0
   }
 }
@@ -804,11 +804,28 @@ function ingestLogMetrics(line: LogLine): void {
       shaderStats.pipelines = Number.parseInt(pipeKv[1], 10)
       changed = true
     } else {
-      const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
-      if (dxilPipe) {
-        shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
-        shaderStats.pipelines = shaderPipelineSum
+      const precompileProg = text.match(/precompile:\s*(\d+)\/(\d+)\s+compiled\b/i)
+      if (precompileProg) {
+        shaderStats.pipelines = Number.parseInt(precompileProg[1], 10)
+        shaderStats.pipelinesTotal = Number.parseInt(precompileProg[2], 10)
         changed = true
+      } else {
+        const precompilePlan = text.match(/precompile:\s*\d+\s+recipes listed,\s*\d+\s+chosen,\s*\d+\s+already compiled,\s*(\d+)\s+to compile\b/i)
+        if (precompilePlan) {
+          const toCompile = Number.parseInt(precompilePlan[1], 10)
+          if (toCompile > 0) {
+            shaderStats.pipelines = 0
+            shaderStats.pipelinesTotal = toCompile
+            changed = true
+          }
+        } else {
+          const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
+          if (dxilPipe) {
+            shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
+            shaderStats.pipelines = shaderPipelineSum
+            changed = true
+          }
+        }
       }
     }
     if (changed) updateHeroShaderDock()
@@ -1228,11 +1245,13 @@ function updateTopbarLiveChip(): void {
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         label.textContent = `${t('status.running', { elapsed })}${fpsPart}`
       } else if (process.kind === 'shaders') {
-        const pct =
-          process.done != null && process.total != null && process.total > 0
-            ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
-            : ''
-        label.textContent = t('status.shaders', { pct })
+        const { pct, inPipelines, inFinalizing } = resolveShaderDockProgress()
+        const pctPart = pct != null ? ` ${pct}%` : ''
+        label.textContent = inFinalizing
+          ? t('status.pipelinesFinalizing')
+          : inPipelines
+            ? t('status.pipelines', { pct: pctPart })
+            : t('status.shaders', { pct: pctPart })
       } else {
         label.textContent = t('status.nvProfile')
       }
@@ -1281,11 +1300,13 @@ function updateChrome(): void {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         statusText.textContent = t('status.running', { elapsed })
       } else if (process.kind === 'shaders') {
-        const pct =
-          process.done != null && process.total != null && process.total > 0
-            ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
-            : ''
-        statusText.textContent = t('status.shaders', { pct })
+        const { pct, inPipelines, inFinalizing } = resolveShaderDockProgress()
+        const pctPart = pct != null ? ` · ${pct}%` : ''
+        statusText.textContent = inFinalizing
+          ? t('status.pipelinesFinalizing')
+          : inPipelines
+            ? t('status.pipelines', { pct: pctPart })
+            : t('status.shaders', { pct: pctPart })
       } else {
         statusText.textContent = t('status.nvProfile')
       }
@@ -1637,34 +1658,17 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
             ? t('play.shaderGateCheckingTitle')
             : t('play.shaderGateNeededTitle')
 
-  const done = process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated
-  const total = process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total
-  const hasDeterminate = done != null && total != null && total > 0
-  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
-
-  let statusLine = shaderReasonSummary(shaderPrep.reason)
-  if (lowSpace) {
-    statusLine = t('play.shaderGateLowSpaceDesc', {
-      drive: shaderPrep.spaceDrive ?? 'C:',
-      free: formatGbShort(shaderPrep.spaceFreeBytes ?? 0),
-      required: formatGbShort(shaderPrep.spaceRequiredBytes ?? 0),
-      shortage: formatGbShort(shaderPrep.spaceShortageBytes ?? 0),
-    })
-  } else if (compiling) {
-    if (hasDeterminate) {
-      statusLine = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
-    } else if (process?.code === 'shaders_compat_running') {
-      statusLine = t('process.shaders_compat_running')
-    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
-      statusLine = t('play.shaderGateStartingStatus')
-    } else {
-      statusLine = trExact(process.message)
-    }
-  } else if (canceled) {
-    statusLine = t('process.canceled')
-  } else if (failed && process) {
-    statusLine = localizeProcessMessage(process)
-  }
+  const {
+    inPipelines,
+    inFinalizing,
+    done,
+    total,
+    hasDeterminate,
+    pct,
+    statusLine,
+    translatedText,
+    pipelinesText,
+  } = resolveShaderDockProgress({ compiling, lowSpace, canceled, failed })
 
   const actionHtml = compiling
     ? `<button type="button" class="btn sm" id="hero-shader-pause-btn" data-action="pause-shaders"${stopping || !process?.active ? ' disabled' : ''}>${icons.stop}<span>${esc(t('actions.pauseShaders'))}</span></button>`
@@ -1677,6 +1681,9 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
           : ''
 
   const showCounters = compiling || shaderStats.translated != null || shaderStats.cached != null || shaderStats.pipelines != null
+  const fillClasses = ['hero-shader-progress-fill']
+  if (!hasDeterminate && (compiling || checking || inFinalizing)) fillClasses.push('is-indeterminate')
+  else if (compiling && hasDeterminate) fillClasses.push('is-active')
 
   return `
     <div class="hero-shader-dock${dockClass}" id="hero-shader-dock" role="region" aria-label="${esc(t('status.shaderPrepLabel'))}">
@@ -1691,14 +1698,14 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
         </div>
       </div>
       <div class="hero-shader-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}" aria-label="${esc(t('status.shaderProgressLabel'))}">
-        <div class="hero-shader-progress-fill${!hasDeterminate && (compiling || checking) ? ' is-indeterminate' : ''}" id="hero-shader-fill" style="width:${pct != null ? `${pct}%` : '0%'}"></div>
+        <div class="${fillClasses.join(' ')}" id="hero-shader-fill" style="width:${pct != null ? `${pct}%` : '0%'}"></div>
       </div>
       ${
         showCounters
           ? `<div class="hero-shader-stats">
-              <span>${esc(t('play.translated'))}: <strong id="hero-shader-c-translated">${done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'}</strong></span>
+              <span>${esc(t('play.translated'))}: <strong id="hero-shader-c-translated">${translatedText}</strong></span>
               <span>${esc(t('play.cached'))}: <strong id="hero-shader-c-cached">${shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'}</strong></span>
-              <span>${esc(t('play.pipelines'))}: <strong id="hero-shader-c-pipelines">${shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'}</strong></span>
+              <span>${esc(t('play.pipelines'))}: <strong id="hero-shader-c-pipelines">${pipelinesText}</strong></span>
               <span>${esc(t('play.elapsed'))}: <strong id="hero-shader-c-elapsed">${telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'}</strong></span>
             </div>`
           : ''
@@ -1711,6 +1718,78 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
         </div>
       </div>
     </div>`
+}
+
+function resolveShaderDockProgress(opts: {
+  compiling?: boolean
+  lowSpace?: boolean
+  canceled?: boolean
+  failed?: boolean
+} = {}) {
+  const code = process?.kind === 'shaders' ? process.code : undefined
+  const inFinalizing = code === 'shaders_finalizing'
+  const inPipelines = code === 'shaders_pipelines_running'
+  const done = inFinalizing
+    ? null
+    : inPipelines
+      ? (process?.done ?? shaderStats.pipelines)
+      : (process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated)
+  const total = inFinalizing
+    ? null
+    : inPipelines
+      ? (process?.total ?? shaderStats.pipelinesTotal)
+      : (process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total)
+  const hasDeterminate = !inFinalizing && done != null && total != null && total > 0
+  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+
+  let statusLine = shaderReasonSummary(shaderPrep.reason)
+  if (opts.lowSpace) {
+    statusLine = t('play.shaderGateLowSpaceDesc', {
+      drive: shaderPrep.spaceDrive ?? 'C:',
+      free: formatGbShort(shaderPrep.spaceFreeBytes ?? 0),
+      required: formatGbShort(shaderPrep.spaceRequiredBytes ?? 0),
+      shortage: formatGbShort(shaderPrep.spaceShortageBytes ?? 0),
+    })
+  } else if (opts.compiling) {
+    if (inFinalizing) {
+      statusLine = t('play.finalizingPipelines')
+    } else if (inPipelines) {
+      statusLine = hasDeterminate
+        ? t('play.compilingPipelines', { done: done.toLocaleString(), total: total.toLocaleString() })
+        : t('play.startingPipelines')
+    } else if (hasDeterminate) {
+      statusLine = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
+    } else if (code === 'shaders_compat_running') {
+      statusLine = t('process.shaders_compat_running')
+    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
+      statusLine = t('play.shaderGateStartingStatus')
+    } else {
+      statusLine = trExact(process.message)
+    }
+  } else if (opts.canceled) {
+    statusLine = t('process.canceled')
+  } else if (opts.failed && process) {
+    statusLine = localizeProcessMessage(process)
+  }
+
+  const sDone = shaderStats.translated
+  const sTotal = shaderStats.total
+  const translatedText = sDone != null && sTotal != null
+    ? `${sDone.toLocaleString()} / ${sTotal.toLocaleString()}`
+    : sDone != null
+      ? sDone.toLocaleString()
+      : !inPipelines && !inFinalizing && done != null && total != null
+        ? `${done.toLocaleString()} / ${total.toLocaleString()}`
+        : '—'
+  const pDone = shaderStats.pipelines ?? (inPipelines ? done : null)
+  const pTotal = shaderStats.pipelinesTotal ?? (inPipelines ? total : null)
+  const pipelinesText = pDone != null && pTotal != null
+    ? `${pDone.toLocaleString()} / ${pTotal.toLocaleString()}`
+    : pDone != null
+      ? pDone.toLocaleString()
+      : '—'
+
+  return { inPipelines, inFinalizing, done, total, hasDeterminate, pct, statusLine, translatedText, pipelinesText }
 }
 
 function updateHeroShaderDock(): void {
@@ -1731,36 +1810,26 @@ function updateHeroShaderDock(): void {
 
   if (gate.reason !== 'shaders_compiling') return
 
-  const done = process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated
-  const total = process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total
-  const hasDeterminate = done != null && total != null && total > 0
-  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+  const { inFinalizing, hasDeterminate, pct, statusLine, translatedText, pipelinesText } = resolveShaderDockProgress({ compiling: true })
 
   const msgEl = el('hero-shader-msg')
-  if (msgEl) {
-    if (hasDeterminate) {
-      msgEl.textContent = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
-    } else if (process?.code === 'shaders_compat_running') {
-      msgEl.textContent = t('process.shaders_compat_running')
-    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
-      msgEl.textContent = t('play.shaderGateStartingStatus')
-    } else {
-      msgEl.textContent = trExact(process.message)
-    }
-  }
+  if (msgEl) msgEl.textContent = statusLine
   const pctEl = el('hero-shader-pct')
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   const fill = el('hero-shader-fill')
   if (fill) {
-    fill.classList.toggle('is-indeterminate', !hasDeterminate)
+    fill.classList.toggle('is-indeterminate', !hasDeterminate || inFinalizing)
+    fill.classList.toggle('is-active', hasDeterminate && !inFinalizing)
     fill.style.width = pct != null ? `${pct}%` : '34%'
   }
+  const bar = fill?.parentElement
+  if (bar) bar.setAttribute('aria-valuenow', String(pct ?? 0))
   const cTrans = el('hero-shader-c-translated')
-  if (cTrans) cTrans.textContent = done != null && total != null ? `${done.toLocaleString()} / ${total.toLocaleString()}` : done != null ? done.toLocaleString() : '—'
+  if (cTrans) cTrans.textContent = translatedText
   const cCached = el('hero-shader-c-cached')
   if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
   const cPipes = el('hero-shader-c-pipelines')
-  if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'
+  if (cPipes) cPipes.textContent = pipelinesText
   const cElapsed = el('hero-shader-c-elapsed')
   if (cElapsed) cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
 }

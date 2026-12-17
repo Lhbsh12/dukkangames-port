@@ -1057,12 +1057,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     Ok(child)
 }
 
+fn parse_slash_pair(head: &str) -> Option<(u64, u64)> {
+    let (done, total) = head.split_once('/')?;
+    let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
+    (total > 0).then_some((done.min(total), total))
+}
+
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("PROGRESS ") {
-        let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
-        let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
-        return (total > 0).then_some((done.min(total), total));
+        return parse_slash_pair(rest.split_whitespace().next()?);
     }
     if let Some(rest) = text.strip_prefix("programs ") {
         let (done, total) = rest.trim().split_once(" translated of ")?;
@@ -1073,6 +1077,24 @@ fn progress(text: &str) -> Option<(u64, u64)> {
         return (total > 0).then_some((done.min(total), total));
     }
     None
+}
+
+fn precompile_progress(text: &str) -> Option<(u64, u64)> {
+    let rest = text.trim().strip_prefix("precompile: ")?;
+    let counts = rest.strip_suffix(" compiled")
+        .or_else(|| rest.split_once(" compiled, ").map(|(head, _)| head))?;
+    parse_slash_pair(counts.trim())
+}
+
+fn precompile_plan_count(text: &str) -> Option<u64> {
+    let rest = text.trim().strip_prefix("precompile: ")?;
+    let (_, after_warm) = rest.split_once(" already compiled, ")?;
+    let count_str = after_warm.split_whitespace().next()?;
+    count_str.parse::<u64>().ok()
+}
+
+fn is_precompile_workers_finished(text: &str) -> bool {
+    text.trim().starts_with("precompile: workers finished ")
 }
 
 fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line>) {
@@ -1214,11 +1236,17 @@ fn finalize_shader_prep_with_hardware(
                 };
             }
             if crate::shader_prep::shader_cache_has_entries(&config.paths.cache_dir) {
+                let (rec_done, rec_total, rec_pipelines) = match report.preparation.report {
+                    Some((prepared, shader_total, pipelines)) if shader_total > 0 => {
+                        (Some(prepared), Some(shader_total), Some(pipelines))
+                    }
+                    _ => (done, total, total),
+                };
                 let _guard = settings_io
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match crate::shader_prep::save_receipt_with_hardware(
-                    base, config, root, hw, done, total, total,
+                    base, config, root, hw, rec_done, rec_total, rec_pipelines,
                 ) {
                     Ok(_) => ShaderFinalizeOutcome {
                         code: "shaders_finished",
@@ -1606,9 +1634,30 @@ impl Runner {
                             || lower.contains("unknown subcommand")));
                 if output.status.kind == Kind::Shaders {
                     preparation.observe(line);
-                    if let Some((done, total)) = progress(&line.text) {
+                    let trimmed = line.text.trim();
+                    if let Some((done, total)) = progress(trimmed) {
+                        if output.status.code != Some("shaders_compat_running") {
+                            output.status.code = Some("shaders_running");
+                        }
                         output.status.done = Some(done);
                         output.status.total = Some(total);
+                        update = Some(line.text.clone());
+                    } else if let Some((done, total)) = precompile_progress(trimmed) {
+                        output.status.code = Some("shaders_pipelines_running");
+                        output.status.done = Some(done);
+                        output.status.total = Some(total);
+                        update = Some(line.text.clone());
+                    } else if let Some(to_compile) = precompile_plan_count(trimmed) {
+                        if to_compile > 0 {
+                            output.status.code = Some("shaders_pipelines_running");
+                            output.status.done = Some(0);
+                            output.status.total = Some(to_compile);
+                            update = Some(line.text.clone());
+                        }
+                    } else if is_precompile_workers_finished(trimmed) {
+                        output.status.code = Some("shaders_finalizing");
+                        output.status.done = None;
+                        output.status.total = None;
                         update = Some(line.text.clone());
                     } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
                         update = Some(line.text.clone());
@@ -1958,6 +2007,16 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+        assert_eq!(
+            precompile_progress("precompile: 52251/60619 compiled, 52251 made, 0 faulty, 5207.4/s"),
+            Some((52_251, 60_619))
+        );
+        assert_eq!(precompile_progress("precompile: 0/0 compiled, 0 made"), None);
+        assert_eq!(
+            precompile_plan_count("precompile: 60619 recipes listed, 60619 chosen, 0 already compiled, 60619 to compile, 0 without shaders"),
+            Some(60_619)
+        );
+        assert!(is_precompile_workers_finished("precompile: workers finished 60619 records in 187.36 s"));
     }
 
     #[test]

@@ -458,15 +458,27 @@
 }
 
 .hero-shader-progress-fill {
+  position: relative;
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, var(--accent) 0%, var(--accent-hover) 100%);
-  transition: width 180ms ease;
+  transition: width 240ms ease;
+}
+
+.hero-shader-progress-fill.is-active {
+  background: linear-gradient(90deg, var(--accent) 0%, #36d6ff 50%, var(--accent-hover) 100%);
+  background-size: 200% 100%;
+  animation: heroShaderShimmer 1.8s linear infinite;
 }
 
 .hero-shader-progress-fill.is-indeterminate {
   width: 34% !important;
   animation: heroShaderPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes heroShaderShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 @keyframes heroShaderPulse {

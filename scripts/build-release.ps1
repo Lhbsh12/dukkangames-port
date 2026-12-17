@@ -35,6 +35,7 @@ Also builds and packages DukkanGamesEngine-znver5.exe (-C target-cpu=znver5).
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$PackageName = 'dukkangames-port-win64',
+    [string]$PrebuiltEngineExe = '',
     [switch]$SkipBuild,
     [switch]$AllowDirty,
     [switch]$NativeShadersOnly,
@@ -390,6 +391,7 @@ if ($NativeShadersOnly) {
 $exe = Join-Path $TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
 $znver5Exe = Join-Path $znver5TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
 $launcherExe = Join-Path $launcherTargetDir "$targetTriple\release\DukkanGamesPort.exe"
+$engineBuildId = $null
 
 if ($SkipBuild) {
     $requiredExes = @($exe, $launcherExe)
@@ -404,8 +406,10 @@ if ($SkipBuild) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
     $buildId = $ids[0]
+    $engineBuildId = $buildId
 } else {
     $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    $engineBuildId = $buildId
     $dxc = $null
     if ($shaderMode -eq 'source') {
         $dxc = Find-Dxc
@@ -441,17 +445,36 @@ if ($SkipBuild) {
     $stripHome = "--remap-path-prefix=$HOME=build"
     $appFlags = @('-C', 'target-cpu=x86-64-v3', $stripHome) -join [char]31
 
-    # DukkanGamesEngine.exe: fat LTO and one codegen unit, as the published builds are.
-    Invoke-Build $repo @{
-        DXC = $dxc
-        RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $appFlags
-        CARGO_PROFILE_RELEASE_DEBUG = '0'
-        CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-        DUKKAN_PORT_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    # DukkanGamesEngine.exe: fat LTO and one codegen unit, or reuse an already-verified unchanged release binary.
+    if ($PrebuiltEngineExe) {
+        if ($IncludeZnver5) {
+            throw '-PrebuiltEngineExe cannot currently be combined with -IncludeZnver5.'
+        }
+        if (-not (Test-Path -LiteralPath $PrebuiltEngineExe -PathType Leaf)) {
+            throw "PrebuiltEngineExe not found at '$PrebuiltEngineExe'."
+        }
+        $prebuiltBytes = [IO.File]::ReadAllBytes($PrebuiltEngineExe)
+        Assert-NoForbiddenImports 'Prebuilt DukkanGamesEngine.exe' $prebuiltBytes
+        $prebuiltIds = @(Get-BuildIds $prebuiltBytes)
+        if ($prebuiltIds.Count -ne 1) {
+            throw "Prebuilt DukkanGamesEngine.exe has invalid build ID(s): $($prebuiltIds -join ', ')."
+        }
+        $engineBuildId = $prebuiltIds[0]
+        New-Item -ItemType Directory -Path (Split-Path -Parent $exe) -Force | Out-Null
+        Copy-Item -LiteralPath $PrebuiltEngineExe -Destination $exe -Force
+        Write-Host "Reusing verified prebuilt DukkanGamesEngine.exe (build $engineBuildId)"
+    } else {
+        Invoke-Build $repo @{
+            DXC = $dxc
+            RUSTFLAGS = $null
+            CARGO_ENCODED_RUSTFLAGS = $appFlags
+            CARGO_PROFILE_RELEASE_DEBUG = '0'
+            CARGO_TARGET_DIR = $TargetDir
+            CARGO_PROFILE_RELEASE_LTO = 'fat'
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            DUKKAN_PORT_BUILD_ID = $buildId
+        } { cargo build --release --locked -p larp --target $targetTriple }
+    }
 
     if ($IncludeZnver5) {
         $znver5Flags = @('-C', 'target-cpu=znver5', $stripHome) -join [char]31
@@ -493,7 +516,7 @@ if ($SkipBuild) {
 }
 
 $exeBytes = [IO.File]::ReadAllBytes($exe)
-Assert-BuildId 'DukkanGamesEngine.exe' $exeBytes $buildId
+Assert-BuildId 'DukkanGamesEngine.exe' $exeBytes $engineBuildId
 Assert-NoForbiddenImports 'DukkanGamesEngine.exe' $exeBytes
 $launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
 Assert-BuildId 'DukkanGamesPort.exe' $launcherBytes $buildId
@@ -707,7 +730,8 @@ try {
             } finally {
                 $memory.Dispose()
             }
-            Assert-BuildId "zipped $name" $entryBytes $buildId
+            $expectedEntryId = if ($name -eq 'DukkanGamesPort.exe') { $buildId } else { $engineBuildId }
+            Assert-BuildId "zipped $name" $entryBytes $expectedEntryId
             Assert-NoForbiddenImports "zipped $name" $entryBytes
         }
     } finally {

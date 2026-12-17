@@ -401,8 +401,7 @@ pub fn check_with_hardware(
     } else if receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
         Some("shader_replace_changed")
     } else if receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig
-        || receipt.fingerprint.build_id != expected.build_id
-        || receipt.fingerprint.engine_identity != expected.engine_identity
+        || engine_changed(&receipt.fingerprint, &expected, &config.paths.larp_exe)
     {
         Some("engine_updated")
     } else if !cache_has_entries {
@@ -431,6 +430,27 @@ pub fn check_with_hardware(
         space_required_bytes: None,
         space_shortage_bytes: None,
     }
+}
+
+fn engine_path_key(identity: &str) -> &str {
+    identity.rsplit_once('|').map_or(identity, |(path, _)| path)
+}
+
+fn engine_changed(
+    receipt: &ShaderPrepFingerprint,
+    expected: &ShaderPrepFingerprint,
+    larp_exe: &Path,
+) -> bool {
+    if receipt.build_id == expected.build_id && receipt.engine_identity == expected.engine_identity {
+        return false;
+    }
+    if engine_path_key(&receipt.engine_identity) != engine_path_key(&expected.engine_identity) {
+        return true;
+    }
+    // Preserve warm v0.8.0+ receipts when only launcher code or non-shader engine code updates
+    // (same schema_version and identical SHADER_ABI_SIG) as long as the binary on disk carries a
+    // valid Dukkan Port build stamp; synthetic/foreign replacements still invalidate.
+    crate::updater::installed_build_id(larp_exe).is_none()
 }
 
 pub fn check(base: &Path, config: &Config, root: &Path) -> ShaderPrepStatus {
@@ -704,5 +724,58 @@ mod tests {
         assert!(!status.verified);
         assert!(status.space_required_bytes.is_some_and(|b| b >= crate::updater::MIN_UPDATE_CACHE_GROWTH_BYTES));
         assert!(status.space_drive.is_some());
+    }
+
+    #[test]
+    fn same_shader_abi_with_dukkan_engine_update_preserves_receipt() {
+        let fix = TestFixture::new();
+        fs::write(
+            &fix.config.paths.larp_exe,
+            b"MZ\0\0DUKKAN-PORT-BUILD-ID:54947626422b-20261217152527;",
+        )
+        .unwrap();
+        let mut old = save_receipt_with_hardware(
+            &fix.base,
+            &fix.config,
+            &fix.root,
+            &fix.hw,
+            Some(25_758),
+            Some(25_985),
+            Some(60_619),
+        )
+        .unwrap();
+        old.fingerprint.build_id = "other-launcher-build".into();
+        fs::write(receipt_path(&fix.base), serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        // Simulate extracting a new non-shader engine hotfix build with a new size & mtime.
+        fs::write(
+            &fix.config.paths.larp_exe,
+            b"MZ\0\0padding-for-new-size-DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
+        )
+        .unwrap();
+        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(status.verified);
+        assert_eq!(status.reason, "verified");
+    }
+
+    #[test]
+    fn same_shader_abi_still_invalidates_when_engine_path_changes() {
+        let mut fix = TestFixture::new();
+        fs::write(
+            &fix.config.paths.larp_exe,
+            b"MZ\0\0DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
+        )
+        .unwrap();
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None)
+            .unwrap();
+        let alt_exe = fix.root.join("DukkanGamesEngine-alt.exe");
+        fs::write(
+            &alt_exe,
+            b"MZ\0\0DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
+        )
+        .unwrap();
+        fix.config.paths.larp_exe = alt_exe;
+        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(!status.verified);
+        assert_eq!(status.reason, "engine_updated");
     }
 }

@@ -73,8 +73,52 @@ jobs:
         env:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
           DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly
+          $prebuiltArgs = @()
+          $prevTag = (& git describe --tags --abbrev=0 --match "v0.8.0-dukkangames.*" "HEAD^" 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -eq 0 -and $prevTag) {
+            $changed = @(& git diff --name-only "$prevTag..HEAD")
+            $engineChanged = @($changed | Where-Object { $_ -match '^(apps/larp/|crates/|shaders/|Cargo\.toml$|Cargo\.lock$|\.cargo/)' })
+            if ($engineChanged.Count -eq 0) {
+              Write-Host "No engine changes since $prevTag ($($changed.Count) file(s) changed); verifying and reusing $prevTag DukkanGamesEngine.exe"
+              $prevDir = Join-Path $env:RUNNER_TEMP 'prev-release-engine'
+              if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+              New-Item -ItemType Directory -Force $prevDir | Out-Null
+              & gh release download $prevTag -R "${{ github.repository }}" -p dukkangames-port-win64.zip -p SHA256SUMS.txt -p SHA256SUMS.txt.sig -D $prevDir
+              if ($LASTEXITCODE -eq 0) {
+                $verifyScript = @"
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const pubRaw = fs.readFileSync('launcher/src-tauri/dukkan-update-ed25519.pub');
+const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pubRaw]);
+const key = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+const sums = fs.readFileSync(process.argv[1]);
+const sigHex = fs.readFileSync(process.argv[2], 'utf8').trim();
+if (!crypto.verify(null, sums, key, Buffer.from(sigHex, 'hex'))) throw new Error('Invalid SHA256SUMS.txt.sig');
+const zipBytes = fs.readFileSync(process.argv[3]);
+const actual = crypto.createHash('sha256').update(zipBytes).digest('hex');
+const line = sums.toString('utf8').split(/\r?\n/).find((l) => l.endsWith('  dukkangames-port-win64.zip'));
+if (!line || line.split(/\s+/)[0].toLowerCase() !== actual.toLowerCase()) throw new Error('SHA256 mismatch for dukkangames-port-win64.zip');
+console.log('Verified signed SHA-256 ' + actual);
+"@
+                node -e $verifyScript (Join-Path $prevDir 'SHA256SUMS.txt') (Join-Path $prevDir 'SHA256SUMS.txt.sig') (Join-Path $prevDir 'dukkangames-port-win64.zip')
+                if ($LASTEXITCODE -ne 0) { throw "Failed Ed25519 verification of $prevTag release" }
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $zipArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $prevDir 'dukkangames-port-win64.zip'))
+                try {
+                  $entry = $zipArchive.GetEntry('DukkanGamesEngine.exe')
+                  if (-not $entry) { throw 'DukkanGamesEngine.exe missing in previous release zip' }
+                  $engineOut = Join-Path $prevDir 'DukkanGamesEngine.exe'
+                  [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $engineOut, $true)
+                  $prebuiltArgs = @('-PrebuiltEngineExe', $engineOut)
+                } finally {
+                  $zipArchive.Dispose()
+                }
+              }
+            }
+          }
+          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly @prebuiltArgs
 
       - name: Optional Authenticode signing (when ENABLE_AUTHENTICODE=true)
         if: env.ENABLE_AUTHENTICODE == 'true'
@@ -97,7 +141,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
             }
             Compress-Archive -Path dist/dukkangames-port-win64/* -DestinationPath dist/dukkangames-port-win64.zip -Force
-            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64/*.exe | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value })); if (\$ids.Count -lt 2 -or (@(\$ids | Select-Object -Unique).Count -ne 1)) { throw 'Signed binaries lost or mismatched DUKKAN-PORT-BUILD-ID' } }"
+            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64/*.exe | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value }) | Where-Object { \$_ }); if (\$ids.Count -lt 2) { throw 'Signed binaries lost DUKKAN-PORT-BUILD-ID' } }"
           } finally {
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }

@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.8.0-dukkangames.3 - Smooth Pipeline Progress UI & Zero-Rebuild Launcher Updates
+
+- Fixed the shader preparation progress bar appearing stuck at `100%` during `precompile`: **ProcessRunner** now tracks Stage 2 (`Compiling graphics pipelines · done / 60,619`) and final cache merge (`Finalizing & saving pipeline cache…`) across the Hero dock, top live status chip, and sidebar in both **EN & AR RTL**, with a smooth animated progress fill and preserved Stage 1 shader totals.
+- Preserved verified LMB `v0.8.0+` shader receipts across launcher and non-shader engine updates whenever `shaderAbiSig`, hardware, game files, and cache path remain unchanged (with valid signed Dukkan Port engine binary), preventing needless 3+ minute `60,619`-pipeline rebuilds on `0.8.0-dukkangames.1` / `.2` -> `.3` upgrades.
+- Added `-PrebuiltEngineExe` reuse in `scripts/build-release.ps1` and automatic signed-engine reuse in `.github/workflows/release.yml` when zero engine crate/shader files changed.
+
 ## 0.8.0-dukkangames.2 - Arabic Localization Early-Load Hotfix (LMB v0.6.3)
 
 - Fixed **Arabic localization** (`Full Arabic` via `gta6_arabic_fr.dll` and `Arabic Subtitles-Only` via `gta6_arabic_subs.dll`) not activating on LMB **v0.6.3**: moved active Arabic DLLs into `plan.early` (`load_early`) so their `LdrRegisterDllNotification` hook attaches before `larp_loader::load` maps `larp-image-*.dll` and before `gfxfontlib_efigs` DStorage font chunks load, while still keeping Arabic active when `mods/all-off.txt` is present and skipping under `LARP_NO_MODS=1`.
