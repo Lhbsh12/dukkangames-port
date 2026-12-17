@@ -357,7 +357,8 @@ function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  const rtx2030 = Boolean(hardwareProfile?.isRtx && !hardwareProfile?.supportsMfgSelector)
+  if (!xessNonIntel && !fsrOnly2x && !rtx2030) return segmentedTitleControls.frame_generation
   const reason = fsrOnly2x
     ? t('play.fgFsrOnlyTip')
     : t('play.fgXessOnlyTip')
@@ -1441,9 +1442,28 @@ function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
+  const maxW = hardware?.monitorMaxWidth ?? 0
+  const maxH = hardware?.monitorMaxHeight ?? 0
+  const hasLimit = maxW > 0 && maxH > 0
+  const alwaysAllowed: Record<string, true> = {
+    default: true,
+    '1280x720': true,
+    '1600x900': true,
+    '1920x1080': true,
+  }
+  const isAboveMonitor = (res: string): boolean => {
+    if (!hasLimit || alwaysAllowed[res]) return false
+    const match = /^(\d+)x(\d+)$/.exec(res)
+    if (!match) return false
+    return Number(match[1]) > maxW || Number(match[2]) > maxH
+  }
+  const filtered = choices.filter(c => c === current || !isAboveMonitor(c))
+  if (current && current !== 'default' && !filtered.includes(current)) {
+    filtered.push(current)
+  }
   const opts: [string, string][] = [
     ['default', t('settings.autoDesktop')],
-    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
+    ...filtered.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
     <div class="select-wrap">
@@ -2308,7 +2328,11 @@ function renderSmartTuneCard(): string {
   const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector)
   const activeFg = settingValue('frame_generation')
   const currentGen = settingValue('frame_generator')
-  const mfgActiveBoost = currentGen === 'dlss' ? activeFg : ''
+  const mfgActiveBoost =
+    currentGen === 'dlss' ||
+    (currentGen === 'default' && Boolean(hardwareProfile?.isRtx && hardwareProfile?.supportsMfgSelector))
+      ? activeFg
+      : ''
 
   return `
     <section class="tune-card" id="smart-tune-card" aria-label="${esc(t('play.smartTuneTitle'))}">
@@ -2439,6 +2463,23 @@ function renderQuickSettingsModal(): string {
             <div class="quick-modal-fg-pair">
               ${renderSegmentedHtml('setting', 'frame_generation', settingValue('frame_generation'), frameGenerationOptions(), fgDim)}
               ${renderSegmentedHtml('setting', 'frame_generator', settingValue('frame_generator'), segmentedTitleControls.frame_generator, fgGenDim)}
+            </div>
+          </div>
+          <div class="quick-modal-tile">
+            <label class="quick-tile-label" for="quick-dlss-preset">${esc(trExact('DLSS Render Preset'))}</label>
+            <div class="select-wrap">
+              <select id="quick-dlss-preset" class="select-native" data-option="dlssPreset">
+                ${([
+                  ['default', trExact('Default (K)')],
+                  ['K', 'K'],
+                  ['L', 'L'],
+                  ['M', 'M'],
+                  ['J', 'J'],
+                ] as [string, string][])
+                  .map(([v, l]) => `<option value="${esc(v)}"${config.launch.dlssPreset === v ? ' selected' : ''}>${esc(l)}</option>`)
+                  .join('')}
+              </select>
+              <span class="select-chevron">${icons.chevron}</span>
             </div>
           </div>
           <div class="quick-modal-tile">
@@ -4934,7 +4975,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       upscalerMode: 'performance',
       dlssPreset: isRtx ? 'K' : 'default',
       dlssInt8: 'off',
-      frameGeneration: 'off',
+      frameGeneration: '2x',
       frameGenerator: baseFgGen,
       useMfgUnlocker: false,
       reflex: isRtx ? 'on' : 'off',
@@ -4958,7 +4999,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
         upscaler_mode: 'performance',
         upscaler_sharpening: '0.2',
         texture_bias: 'auto',
-        frame_generation: 'off',
+        frame_generation: '2x',
         frame_generator: baseFgGen,
         reflex: isRtx ? 'on' : 'off',
         vram_limit: 'off',
@@ -4975,7 +5016,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: 'series-s',
-      resolution: '2560x1440',
+      resolution: '1920x1080',
       ultrawide: null,
       texture: 'default',
       upscaler: baseUpscaler,
@@ -5023,7 +5064,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: 'series-x',
-      resolution: '2560x1440',
+      resolution: '1920x1080',
       ultrawide: null,
       texture: 'default',
       upscaler: baseUpscaler,
@@ -5072,7 +5113,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: 'series-x',
-      resolution: 'default',
+      resolution: '1920x1080',
       ultrawide: null,
       texture: 'default',
       upscaler: up,
@@ -5113,7 +5154,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       isRtx,
       supportsMfgSelector: is50 || is40,
       console: 'series-x',
-      resolution: '3840x2160',
+      resolution: '1920x1080',
       ultrawide: null,
       texture: 'default',
       upscaler: up,
@@ -5341,7 +5382,7 @@ async function applyHardwareTune(
 async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
   const profile = await resolveHardwareProfile()
   if (!profile.supportsMfgSelector) return
-  config.launch.useMfgUnlocker = true
+  config.launch.useMfgUnlocker = boost === '3x' || boost === '4x'
   config.autoTuneMode = 'custom'
   values.frame_generator = 'dlss'
   values.frame_generation = boost

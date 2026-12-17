@@ -217,6 +217,8 @@ export interface Hardware {
   cpu?: string | null
   os: string
   driver?: string | null
+  monitorMaxWidth?: number | null
+  monitorMaxHeight?: number | null
 }
 
 export interface ProcessStatus {

@@ -220,8 +220,15 @@ pub fn recommend_hardware_profile(
     let supports_mfg_selector = matches!(tier, GpuTier::Rtx50 | GpuTier::Rtx40);
     let lower_gpu = gpu.to_ascii_lowercase();
     let is_amd = lower_gpu.contains("radeon") || lower_gpu.contains("amd");
+    let is_intel = lower_gpu.contains("arc") || lower_gpu.contains("intel");
 
-    let std_upscaler = if is_rtx { "dlss" } else { "fsr" };
+    let std_upscaler = if is_rtx {
+        "dlss"
+    } else if is_intel {
+        "xess"
+    } else {
+        "fsr"
+    };
     let rr_upscaler = if is_rtx { "dlss-rr" } else { "fsr" };
     let fg_gen = match tier {
         GpuTier::Rtx50 | GpuTier::Rtx40 => "dlss",
@@ -241,7 +248,7 @@ pub fn recommend_hardware_profile(
             game_settings.insert("upscaler_mode", "performance");
             game_settings.insert("upscaler_sharpening", "0.2");
             game_settings.insert("texture_bias", "auto");
-            game_settings.insert("frame_generation", "off");
+            game_settings.insert("frame_generation", "2x");
             game_settings.insert("frame_generator", fg_gen);
             game_settings.insert("reflex", "on");
             game_settings.insert("vram_limit", "off");
@@ -261,7 +268,7 @@ pub fn recommend_hardware_profile(
                 upscaler_mode: "performance",
                 dlss_preset: "K",
                 dlss_int8: "off",
-                frame_generation: "off",
+                frame_generation: "2x",
                 frame_generator: fg_gen,
                 use_mfg_unlocker: false,
                 reflex: "on",
@@ -301,7 +308,7 @@ pub fn recommend_hardware_profile(
                 is_rtx,
                 supports_mfg_selector,
                 console: "series-s",
-                resolution: "2560x1440",
+                resolution: "1920x1080",
                 ultrawide: None,
                 texture: "default",
                 upscaler: std_upscaler,
@@ -348,7 +355,7 @@ pub fn recommend_hardware_profile(
                 is_rtx,
                 supports_mfg_selector,
                 console: "series-x",
-                resolution: "2560x1440",
+                resolution: "1920x1080",
                 ultrawide: None,
                 texture: "default",
                 upscaler: std_upscaler,
@@ -486,7 +493,7 @@ pub fn recommend_hardware_profile(
                 is_rtx,
                 supports_mfg_selector,
                 console: "series-x",
-                resolution: "default",
+                resolution: "1920x1080",
                 ultrawide: None,
                 texture: "default",
                 upscaler: rr_upscaler,
@@ -624,7 +631,7 @@ pub fn recommend_hardware_profile(
                 is_rtx,
                 supports_mfg_selector,
                 console: "series-x",
-                resolution: "3840x2160",
+                resolution: "1920x1080",
                 ultrawide: None,
                 texture: "default",
                 upscaler: rr_upscaler,
@@ -2068,7 +2075,6 @@ struct ValidContainerInfo {
     blob0_bytes: u64,
     total_bytes: u64,
     newest_unix: u64,
-    file_count: usize,
 }
 
 fn mtime_unix(meta: &fs::Metadata) -> u64 {
@@ -2155,7 +2161,6 @@ fn inspect_container_dir(container_dir: &Path, is_story: bool) -> (Option<ValidC
                 blob0_bytes,
                 total_bytes,
                 newest_unix,
-                file_count,
             }),
             flat_files + file_count,
             flat_newest.max(newest_unix),
@@ -2269,6 +2274,7 @@ pub fn score_save_data_dir(data_dir: &Path) -> SaveProgressionScore {
     score_saves_dir(&data_dir.join(TITLE).join("saves"))
 }
 
+#[allow(dead_code)]
 pub fn has_story_saves(data_dir: &Path) -> bool {
     score_save_data_dir(data_dir).valid_story_slots > 0
 }
@@ -3382,7 +3388,7 @@ mod tests {
         assert_eq!(low_pc.dlss_preset, "K");
         assert_eq!(low_pc.frame_rate, "30");
         assert_eq!(low_pc.upscaler_mode, "performance");
-        assert_eq!(low_pc.frame_generation, "off");
+        assert_eq!(low_pc.frame_generation, "2x");
         assert_eq!(low_pc.frame_generator, "xess");
         assert_eq!(low_pc.game_settings.get("bvh_quality"), Some(&"default"));
         assert_eq!(low_pc.game_settings.get("texture_bias"), Some(&"auto"));
@@ -3390,7 +3396,7 @@ mod tests {
         // Series S (legacy aliases: balanced, auto, optimized)
         let ss = recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "series-s");
         assert_eq!(ss.console, "series-s");
-        assert_eq!(ss.resolution, "2560x1440");
+        assert_eq!(ss.resolution, "1920x1080");
         assert_eq!(ss.dlss_preset, "K");
         assert_eq!(ss.frame_rate, "unlimited");
         assert_eq!(ss.upscaler_mode, "balanced");
@@ -3409,7 +3415,7 @@ mod tests {
         // Series X
         let sx = recommend_hardware_profile("AMD Radeon RX 7900 XT", 20.0, 24, "AMD Ryzen 9 7900X", "series-x");
         assert_eq!(sx.console, "series-x");
-        assert_eq!(sx.resolution, "2560x1440");
+        assert_eq!(sx.resolution, "1920x1080");
         assert_eq!(sx.upscaler, "fsr");
         assert_eq!(sx.upscaler_mode, "quality");
         assert_eq!(sx.upscaler_sharpening, "off");
@@ -3420,7 +3426,7 @@ mod tests {
         // PS5 Pro (RTX uses dlss-rr + rr_mode=balanced; non-RTX falls back to fsr + rr_mode=default)
         let ps5_rtx = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", "ps5-pro");
         assert_eq!(ps5_rtx.console, "series-x");
-        assert_eq!(ps5_rtx.resolution, "default");
+        assert_eq!(ps5_rtx.resolution, "1920x1080");
         assert_eq!(ps5_rtx.upscaler, "dlss-rr");
         assert_eq!(ps5_rtx.motion_blur, "on");
         assert_eq!(ps5_rtx.game_settings.get("rr_mode"), Some(&"balanced"));
@@ -3436,7 +3442,7 @@ mod tests {
         // Cinematic (legacy alias: quality)
         let cin = recommend_hardware_profile("NVIDIA GeForce RTX 4090", 24.0, 24, "Intel Core i9-14900K", "cinematic");
         assert_eq!(cin.console, "series-x");
-        assert_eq!(cin.resolution, "3840x2160");
+        assert_eq!(cin.resolution, "1920x1080");
         assert_eq!(cin.dlss_preset, "M");
         assert_eq!(cin.upscaler, "dlss-rr");
         assert_eq!(cin.upscaler_mode, "balanced");

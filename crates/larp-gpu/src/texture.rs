@@ -761,7 +761,9 @@ mod alias_refresh_tests {
         let pitch = footprint.Footprint.RowPitch as usize;
         let width = footprint.Footprint.Width as usize;
         let height = footprint.Footprint.Height as usize;
-        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * height };
+        let buf_width = unsafe { buffer.GetDesc() }.Width as usize;
+        let unpadded_end = footprint.Offset as usize + height.checked_sub(1).map_or(0, |h| h * pitch + width * 4);
+        let range = D3D12_RANGE { Begin: 0, End: unpadded_end.min(buf_width) };
         // SAFETY: readback buffer after completed execute.
         unsafe {
             buffer.Map(0, Some(&range), Some(&mut ptr)).expect("map readback");

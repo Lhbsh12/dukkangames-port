@@ -332,6 +332,8 @@ mod tests {
             cpu: None,
             os: String::new(),
             driver: None,
+            monitor_max_width: None,
+            monitor_max_height: None,
         }
     }
 

@@ -20399,6 +20399,9 @@ mod meter_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
             let hwnd = window();
+            let mut drain = Meter::new();
+            second(&mut drain, hwnd, 1, Duration::from_secs(5));
+            lines.lock().unwrap().clear();
             let mut meter = Meter::new();
             // Nothing of ours queued for 250 ms of each second's 10
             // frames, as far as the clock's threads counted: none watches
@@ -20490,6 +20493,9 @@ mod meter_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();
+            let mut drain = Meter::new();
+            second(&mut drain, hwnd, 1, Duration::from_secs(5));
+            lines.lock().unwrap().clear();
             let mut meter = Meter::new();
             {
                 // On with no game tick: counted for the diagnostics' line only.
@@ -20559,6 +20565,9 @@ mod meter_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();
+            let mut drain = Meter::new();
+            second(&mut drain, hwnd, 1, Duration::from_secs(5));
+            lines.lock().unwrap().clear();
             let mut meter = Meter::new();
             // 400 of each over the 40 frames of two seconds, the first
             // of which logs no line.

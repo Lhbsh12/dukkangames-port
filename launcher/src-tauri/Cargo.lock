@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "dukkangames-port"
-version = "0.8.0"
+version = "0.8.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "larp-modman",

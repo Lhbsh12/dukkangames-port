@@ -3092,6 +3092,38 @@ mod tests {
         let dir = TempDir::new("sparse-index");
         let path = dir.0.join("blobs.index");
         let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn DeviceIoControl(
+                    hdevice: *mut core::ffi::c_void,
+                    dw_io_control_code: u32,
+                    lp_in_buffer: *const core::ffi::c_void,
+                    n_in_buffer_size: u32,
+                    lp_out_buffer: *mut core::ffi::c_void,
+                    n_out_buffer_size: u32,
+                    lp_bytes_returned: *mut u32,
+                    lp_overlapped: *mut core::ffi::c_void,
+                ) -> i32;
+            }
+            let mut returned = 0u32;
+            // Mark temporary test file sparse on NTFS so setting a 256 GiB virtual EOF consumes zero disk space.
+            unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as *mut core::ffi::c_void,
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
         let claimed = 256u64 << 30;
         file.set_len(claimed).unwrap();
         assert!(try_load_index(&file, claimed, claimed).unwrap().is_none());

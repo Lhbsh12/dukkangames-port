@@ -174,6 +174,8 @@ mod tests {
             cpu: Some("13th Gen Intel(R) Core(TM) i5-13400F".into()),
             os: "Windows 11".into(),
             driver: Some("572.16".into()),
+            monitor_max_width: None,
+            monitor_max_height: None,
         };
 
         let report = build_report(&config, &root, &[], &hw);

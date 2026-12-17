@@ -124,10 +124,11 @@ pub struct UpdateProgress {
     pub total: Option<u64>,
 }
 
-const DEFAULT_CLASSIC_VERSION: &str = "0.7.5-dukkangames.4";
-const DEFAULT_CLASSIC_TAG: &str = "v0.7.5-dukkangames.4";
+const DEFAULT_CLASSIC_VERSION: &str = "0.7.5-dukkangames.5";
+const DEFAULT_CLASSIC_TAG: &str = "v0.7.5-dukkangames.5";
 const CLASSIC_BACKUP_DIR: &str = "classic-backup";
 const CLASSIC_MANIFEST_NAME: &str = "manifest.json";
+const CLASSIC_BACKUP_HEADROOM_BYTES: u64 = 52 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +143,13 @@ pub struct ClassicRollbackStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct ClassicBackupFile {
+    rel_path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct ClassicBackupManifest {
     classic_version: String,
     classic_tag: String,
@@ -151,6 +159,10 @@ struct ClassicBackupManifest {
     has_classic_receipt: bool,
     #[serde(default)]
     has_classic_config: bool,
+    #[serde(default)]
+    classic_exe_captured: bool,
+    #[serde(default)]
+    files: Vec<ClassicBackupFile>,
 }
 
 
@@ -579,14 +591,24 @@ pub fn check_space_for_update(
         .iter()
         .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
     let mirror = crate::pcsetup::default_pre_update_backup_mirror();
-    assess_update_space_for_paths(
+    let mut preflight = assess_update_space_for_paths(
         &install_dir,
         &cache_dir,
         mirror.as_deref(),
         has_saves,
         asset_size,
         require_new_cache_headroom,
-    )
+    );
+    if require_new_cache_headroom && needs_classic_snapshot_capture(base) {
+        let classic_extra = crate::pcsetup::assess_space_requirements(&[(
+            base,
+            CLASSIC_BACKUP_HEADROOM_BYTES,
+        )]);
+        if !classic_extra.ok {
+            preflight = classic_extra;
+        }
+    }
+    preflight
 }
 
 fn format_space_error(preflight: &crate::pcsetup::SpacePreflight, action_label: &str) -> String {
@@ -1936,13 +1958,74 @@ fn has_classic_shader_cache(base: &Path) -> bool {
     false
 }
 
-/// Captures a one-time snapshot of a pre-0.8.0 classic `shader-prep-receipt.json` and
-/// `launcher-config.json` into `<base>/classic-backup/` before v0.8.0 overwrites them.
-pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
-    let manifest_path = classic_manifest_path(base);
-    if manifest_path.is_file() {
-        return Ok(false);
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn manifest_has_verified_classic_binaries(
+    base: &Path,
+    manifest: &ClassicBackupManifest,
+) -> bool {
+    let backup_dir = classic_backup_dir(base);
+    let mut has_engine = false;
+    for entry in &manifest.files {
+        let rel = entry.rel_path.replace('\\', "/");
+        if rel.eq_ignore_ascii_case("DukkanGamesEngine.exe") {
+            let p = backup_dir.join("DukkanGamesEngine.exe");
+            if let Ok(bytes) = fs::read(&p)
+                && sha256_hex(&bytes) == entry.sha256.to_ascii_lowercase()
+            {
+                has_engine = true;
+            }
+        }
     }
+    has_engine
+}
+
+fn needs_classic_snapshot_capture(base: &Path) -> bool {
+    let receipt_src = base.join("shader-prep-receipt.json");
+    let Ok(receipt_bytes) = fs::read(&receipt_src) else {
+        return false;
+    };
+    let Ok(receipt_json) = serde_json::from_slice::<serde_json::Value>(&receipt_bytes) else {
+        return false;
+    };
+    if !is_classic_receipt_json(&receipt_json) {
+        return false;
+    }
+    let manifest_path = classic_manifest_path(base);
+    if let Ok(bytes) = fs::read(&manifest_path)
+        && let Ok(existing) = serde_json::from_slice::<ClassicBackupManifest>(&bytes)
+        && manifest_has_verified_classic_binaries(base, &existing)
+    {
+        return false;
+    }
+    true
+}
+
+fn copy_file_into_classic_backup(
+    src: &Path,
+    backup_dir: &Path,
+    rel_path: &str,
+) -> Result<ClassicBackupFile> {
+    let bytes = fs::read(src).with_context(|| format!("Reading {}", src.display()))?;
+    let dest = backup_dir.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Creating {}", parent.display()))?;
+    }
+    crate::settings::atomic_write(&dest, &bytes)
+        .with_context(|| format!("Writing {}", dest.display()))?;
+    Ok(ClassicBackupFile {
+        rel_path: rel_path.replace('\\', "/"),
+        sha256: sha256_hex(&bytes),
+    })
+}
+
+/// Captures a one-time snapshot of a pre-0.8.0 classic `shader-prep-receipt.json`,
+/// `launcher-config.json`, classic binaries (`DukkanGamesEngine.exe`, `DukkanGamesPort.exe`),
+/// and `shader-replace/` files into `<base>/classic-backup/` before v0.8.0 overwrites them.
+pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
     let receipt_src = base.join("shader-prep-receipt.json");
     if !receipt_src.is_file() {
         return Ok(false);
@@ -1953,6 +2036,13 @@ pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
         return Ok(false);
     };
     if !is_classic_receipt_json(&receipt_json) {
+        return Ok(false);
+    }
+
+    let manifest_path = classic_manifest_path(base);
+    if let Ok(bytes) = fs::read(&manifest_path)
+        && serde_json::from_slice::<ClassicBackupManifest>(&bytes).is_ok()
+    {
         return Ok(false);
     }
 
@@ -1972,6 +2062,63 @@ pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
         false
     };
 
+    let mut files = Vec::new();
+    let mut classic_exe_captured = false;
+    let engine_src = base.join("DukkanGamesEngine.exe");
+    let port_src = base.join("DukkanGamesPort.exe");
+    // Never capture v0.8.0's own binaries as Classic if a user upgraded straight from .4 skipping .5.
+    let running_id = std::env::current_exe()
+        .ok()
+        .and_then(|p| installed_build_id(&p));
+    let disk_port_id = installed_build_id(&port_src);
+    let disk_matches_running = running_id.is_some() && running_id == disk_port_id;
+    if !disk_matches_running && engine_src.is_file() {
+        files.push(copy_file_into_classic_backup(
+            &engine_src,
+            &backup_dir,
+            "DukkanGamesEngine.exe",
+        )?);
+        classic_exe_captured = true;
+    }
+    if !disk_matches_running && port_src.is_file() {
+        files.push(copy_file_into_classic_backup(
+            &port_src,
+            &backup_dir,
+            "DukkanGamesPort.exe",
+        )?);
+    }
+    if !disk_matches_running {
+        let shader_dir = base.join("shader-replace");
+        if shader_dir.is_dir() {
+            fn collect_shader_files(
+                root: &Path,
+                dir: &Path,
+                backup_dir: &Path,
+                out: &mut Vec<ClassicBackupFile>,
+            ) -> Result<()> {
+                for entry in fs::read_dir(dir)
+                    .with_context(|| format!("Reading {}", dir.display()))?
+                {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path.is_dir() {
+                        collect_shader_files(root, &path, backup_dir, out)?;
+                    } else if path.is_file() {
+                        let rel_sub = path
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let rel = format!("shader-replace/{rel_sub}");
+                        out.push(copy_file_into_classic_backup(&path, backup_dir, &rel)?);
+                    }
+                }
+                Ok(())
+            }
+            collect_shader_files(&shader_dir, &shader_dir, &backup_dir, &mut files)?;
+        }
+    }
+
     let (classic_version, classic_tag) =
         detect_classic_version_from_receipt_or_config(base, &receipt_json);
     let captured_at_unix = std::time::SystemTime::now()
@@ -1984,12 +2131,44 @@ pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
         captured_at_unix,
         has_classic_receipt: true,
         has_classic_config,
+        classic_exe_captured,
+        files,
     };
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .context("Serializing classic backup manifest")?;
     manifest_bytes.push(b'\n');
     crate::settings::atomic_write(&manifest_path, &manifest_bytes)?;
     Ok(true)
+}
+
+/// Safely and idempotently retires only exact `LEGACY_RETIRED_VODKA_SHADERS` files directly under
+/// `<base>/shader-replace/` (e.g. after a direct `.4 -> v0.8.0` update), keeping custom user shaders
+/// and Classic `cache/` untouched.
+pub fn retire_legacy_shaders_on_boot(base: &Path) -> Result<usize> {
+    let shader_dir = base.join("shader-replace");
+    if !shader_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(&shader_dir)
+        .with_context(|| format!("Reading {}", shader_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_retired = name
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| LEGACY_RETIRED_VODKA_SHADERS.contains(&stem));
+        if is_retired {
+            fs::remove_file(&path)
+                .with_context(|| format!("Retiring legacy shader {}", path.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn classic_rollback_status(base: &Path) -> ClassicRollbackStatus {
@@ -2102,9 +2281,61 @@ fn restore_classic_user_files(base: &Path, install_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Download, Ed25519 + SHA-256 verify, back up saves, restore the classic Port release
-/// (`v0.7.5-dukkangames.4`) + classic receipt/config without touching `cache/` or `cache-v06/`,
-/// and relaunch the classic `DukkanGamesPort.exe`.
+fn verified_offline_classic_files(
+    base: &Path,
+    manifest: &ClassicBackupManifest,
+) -> Option<(ExtractedArchive, u64)> {
+    if manifest.files.is_empty() {
+        return None;
+    }
+    let backup_dir = classic_backup_dir(base);
+    let mut has_engine = false;
+    let mut launcher_bytes = None;
+    let mut entries = Vec::new();
+    let mut new_shader_files = std::collections::HashSet::new();
+    let mut total_bytes = 0u64;
+
+    for item in &manifest.files {
+        let rel = item.rel_path.replace('\\', "/");
+        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+            return None;
+        }
+        let disk_path = backup_dir.join(&rel);
+        let bytes = fs::read(&disk_path).ok()?;
+        if sha256_hex(&bytes) != item.sha256.to_ascii_lowercase() {
+            return None;
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if rel.eq_ignore_ascii_case("DukkanGamesPort.exe") {
+            launcher_bytes = Some(bytes);
+        } else if rel.eq_ignore_ascii_case("DukkanGamesEngine.exe") {
+            has_engine = true;
+            entries.push((PathBuf::from("DukkanGamesEngine.exe"), bytes));
+        } else if let Some(name) = rel.strip_prefix("shader-replace/") {
+            if name.contains('/') || name.is_empty() {
+                return None;
+            }
+            new_shader_files.insert(PathBuf::from(name.to_ascii_lowercase()));
+            entries.push((PathBuf::from(&rel), bytes));
+        }
+    }
+
+    if !has_engine {
+        return None;
+    }
+    let launcher = launcher_bytes?;
+    Some((
+        ExtractedArchive {
+            entries,
+            launcher,
+            new_shader_files,
+        },
+        total_bytes,
+    ))
+}
+
+/// Restores the Classic Port release offline from `<base>/classic-backup/` when complete and
+/// SHA-256 verified, or falls back to downloading & Ed25519-verifying the tagged release online.
 pub fn rollback_to_classic_port(
     app: &AppHandle,
     base: &Path,
@@ -2136,6 +2367,85 @@ pub fn rollback_to_classic_port(
         "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before switching back."
     );
 
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+
+    // 100% offline path when classic-backup/ has complete, SHA-256 verified binaries.
+    if let Some((extracted, total_bytes)) = verified_offline_classic_files(base, &manifest) {
+        let rollback_space = assess_update_space_for_paths(
+            install_dir,
+            Path::new(""),
+            mirror.as_deref(),
+            has_saves,
+            Some(total_bytes),
+            false,
+        );
+        ensure!(
+            rollback_space.ok,
+            "{}",
+            format_space_error(&rollback_space, "switch back to Classic Port")
+        );
+
+        emit_progress(
+            app,
+            "backing_up_saves",
+            "Backing up your game saves before switching…",
+            0,
+            None,
+        );
+        crate::pcsetup::backup_saves_before_update(&manifest.classic_version, &save_candidates)
+            .context("Backing up your game saves before switching to Classic Port")?;
+
+        emit_progress(
+            app,
+            "installing",
+            format!("Restoring Classic Port v{} offline…", manifest.classic_version),
+            0,
+            None,
+        );
+        let _ = retire_legacy_shaders_on_boot(install_dir);
+        apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+            restore_classic_user_files(base, install_dir)?;
+            emit_progress(
+                app,
+                "restarting",
+                format!(
+                    "Restored Classic Port v{} — restarting…",
+                    manifest.classic_version
+                ),
+                0,
+                None,
+            );
+            let launch_target = target.unwrap_or(&current_exe);
+            process::command(launch_target)
+                .args(["--wait-ms", "350"])
+                .spawn()
+                .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+            Ok(())
+        })?;
+        let info = UpdateInfo {
+            signed_digest: None,
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: manifest.classic_version,
+            update_available: false,
+            release_name: format!("Classic Port {}", manifest.classic_tag),
+            release_url: String::new(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: Some(total_bytes),
+            checksums_url: None,
+            checksums_sig_url: None,
+            source: "Offline Backup".to_owned(),
+            space_check: Some(rollback_space),
+        };
+        app.exit(0);
+        return Ok(info);
+    }
+
+    // Online fallback when offline classic binaries are missing or fail integrity check.
     emit_progress(
         app,
         "checking",
@@ -2151,11 +2461,6 @@ pub fn rollback_to_classic_port(
         UPDATE_PUBLIC_KEY,
     )?;
 
-    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
-    let has_saves = save_candidates
-        .iter()
-        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
-    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
     let rollback_space = assess_update_space_for_paths(
         install_dir,
         Path::new(""),
@@ -3226,5 +3531,114 @@ mod tests {
             serde_json::from_slice(&fs::read(classic_manifest_path(base)).unwrap()).unwrap();
         assert_eq!(manifest.classic_version, "0.7.5-dukkangames.5");
         assert_eq!(manifest.classic_tag, "v0.7.5-dukkangames.5");
+    }
+
+    #[test]
+    fn offline_classic_snapshot_verifies_hashes_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        fs::create_dir_all(base.join("shader-replace")).unwrap();
+        fs::create_dir_all(&install).unwrap();
+
+        let classic_receipt =
+            br#"{"fingerprint":{"schemaVersion":1,"buildId":"2764303-classic","shaderAbiSig":""}}"#;
+        let classic_cfg = br#"{"paths":{"cacheDir":"cache"}}"#;
+        fs::write(base.join("shader-prep-receipt.json"), classic_receipt).unwrap();
+        fs::write(base.join("launcher-config.json"), classic_cfg).unwrap();
+        fs::write(base.join("DukkanGamesEngine.exe"), b"classic-engine").unwrap();
+        fs::write(base.join("DukkanGamesPort.exe"), b"classic-launcher").unwrap();
+        fs::write(
+            base.join("shader-replace").join("custom-classic.pixel"),
+            b"classic-shader",
+        )
+        .unwrap();
+
+        assert!(capture_classic_snapshot(&base).unwrap());
+        let manifest: ClassicBackupManifest =
+            serde_json::from_slice(&fs::read(classic_manifest_path(&base)).unwrap()).unwrap();
+        assert!(manifest.classic_exe_captured);
+        assert_eq!(manifest.files.len(), 3);
+
+        // Overwrite live files as if v0.8.0 replaced them, then verify v0.8.0 startup does NOT overwrite backup
+        fs::write(base.join("DukkanGamesEngine.exe"), b"v080-engine").unwrap();
+        fs::write(base.join("DukkanGamesPort.exe"), b"v080-launcher").unwrap();
+        fs::write(base.join("shader-prep-receipt.json"), b"v080-receipt").unwrap();
+        fs::write(base.join("launcher-config.json"), b"v080-config").unwrap();
+        assert!(!capture_classic_snapshot(&base).unwrap());
+        assert_eq!(
+            fs::read(classic_backup_dir(&base).join("DukkanGamesEngine.exe")).unwrap(),
+            b"classic-engine"
+        );
+
+        // Even if receipt looks classic again, verified backup binaries must never be overwritten
+        fs::write(base.join("shader-prep-receipt.json"), classic_receipt).unwrap();
+        assert!(!capture_classic_snapshot(&base).unwrap());
+        assert_eq!(
+            fs::read(classic_backup_dir(&base).join("DukkanGamesEngine.exe")).unwrap(),
+            b"classic-engine"
+        );
+
+        // Complete offline verification + restore into install dir
+        let (extracted, total_bytes) = verified_offline_classic_files(&base, &manifest).unwrap();
+        assert!(total_bytes > 0);
+        let target_port = install.join("DukkanGamesPort.exe");
+        fs::write(&target_port, b"v080-launcher").unwrap();
+        fs::write(install.join("DukkanGamesEngine.exe"), b"v080-engine").unwrap();
+        apply_transactional_update(&extracted, &install, Some(&target_port), |_| {
+            restore_classic_user_files(&base, &install)
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&target_port).unwrap(), b"classic-launcher");
+        assert_eq!(
+            fs::read(install.join("DukkanGamesEngine.exe")).unwrap(),
+            b"classic-engine"
+        );
+        assert_eq!(
+            fs::read(install.join("shader-replace").join("custom-classic.pixel")).unwrap(),
+            b"classic-shader"
+        );
+        assert_eq!(
+            fs::read(install.join("shader-prep-receipt.json")).unwrap(),
+            classic_receipt
+        );
+        assert_eq!(
+            fs::read(base.join("launcher-config.json")).unwrap(),
+            classic_cfg
+        );
+
+        // Tampering with a backed-up binary fails SHA-256 verification and triggers online fallback
+        fs::write(
+            classic_backup_dir(&base).join("DukkanGamesEngine.exe"),
+            b"tampered-engine",
+        )
+        .unwrap();
+        assert!(verified_offline_classic_files(&base, &manifest).is_none());
+    }
+
+    #[test]
+    fn retire_legacy_shaders_on_boot_removes_only_retired_vodka_shaders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let shader_dir = base.join("shader-replace");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&shader_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let retired = shader_dir.join(format!("{}.spv", LEGACY_RETIRED_VODKA_SHADERS[0]));
+        let custom = shader_dir.join("user_custom_shader.pixel");
+        let cache_file = cache_dir.join("classic.bin");
+        fs::write(&retired, b"stale-vodka").unwrap();
+        fs::write(&custom, b"keep-custom").unwrap();
+        fs::write(&cache_file, b"keep-cache").unwrap();
+
+        assert_eq!(retire_legacy_shaders_on_boot(base).unwrap(), 1);
+        assert!(!retired.exists());
+        assert_eq!(fs::read(&custom).unwrap(), b"keep-custom");
+        assert_eq!(fs::read(&cache_file).unwrap(), b"keep-cache");
+
+        // Idempotent second call
+        assert_eq!(retire_legacy_shaders_on_boot(base).unwrap(), 0);
     }
 }

@@ -11,6 +11,8 @@ pub struct Hardware {
     pub cpu: Option<String>,
     pub os: String,
     pub driver: Option<String>,
+    pub monitor_max_width: Option<u32>,
+    pub monitor_max_height: Option<u32>,
 }
 
 /// Reads the processor brand string via CPUID leaves `0x8000_0002..=0x8000_0004` without spawning processes.
@@ -182,6 +184,74 @@ pub fn detect_gpu_driver() -> GpuDriverInfo {
     GpuDriverInfo::default()
 }
 
+#[cfg(target_os = "windows")]
+fn detect_monitor_max_resolution() -> (Option<u32>, Option<u32>) {
+    use windows::{
+        core::{BOOL, PCWSTR},
+        Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::Gdi::{
+                EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+            },
+        },
+    };
+
+    unsafe extern "system" fn callback(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let best = unsafe { &mut *(data.0 as *mut Option<(u32, u32)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }
+            .as_bool()
+        {
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR(info.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut devmode,
+                )
+            }
+            .as_bool()
+            {
+                let w = devmode.dmPelsWidth;
+                let h = devmode.dmPelsHeight;
+                if w > 0 && h > 0 {
+                    let pixels = u64::from(w) * u64::from(h);
+                    let replace = best
+                        .map_or(true, |(bw, bh)| pixels > u64::from(bw) * u64::from(bh));
+                    if replace {
+                        *best = Some((w, h));
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut best: Option<(u32, u32)> = None;
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(callback),
+            LPARAM(&mut best as *mut Option<(u32, u32)> as isize),
+        );
+    }
+    match best {
+        Some((w, h)) => (Some(w), Some(h)),
+        None => (None, None),
+    }
+}
+
 #[cfg(windows)]
 pub fn detect() -> Hardware {
     use windows::{
@@ -211,6 +281,7 @@ pub fn detect() -> Hardware {
     };
     let gpu = (!gpu_info.gpu.is_empty()).then_some(gpu_info.gpu);
     let arch = architecture(gpu.as_deref());
+    let (monitor_max_width, monitor_max_height) = detect_monitor_max_resolution();
     Hardware {
         arch,
         gpu,
@@ -220,6 +291,8 @@ pub fn detect() -> Hardware {
         cpu: detect_cpu_brand(),
         os,
         driver: (!gpu_info.driver_id.is_empty()).then_some(gpu_info.driver_id),
+        monitor_max_width,
+        monitor_max_height,
     }
 }
 
@@ -237,6 +310,8 @@ pub fn detect() -> Hardware {
         cpu: detect_cpu_brand(),
         os: std::env::consts::OS.to_owned(),
         driver: (!gpu_info.driver_id.is_empty()).then_some(gpu_info.driver_id),
+        monitor_max_width: None,
+        monitor_max_height: None,
     }
 }
 
@@ -299,11 +374,32 @@ mod tests {
                 cpu: Some("AMD Ryzen 7 7800X3D".to_owned()),
                 os: "Windows".to_owned(),
                 driver: None,
+                monitor_max_width: None,
+                monitor_max_height: None,
             };
             let json = serde_json::to_value(hardware).unwrap();
             assert_eq!(json["gpu"].as_str(), name);
             assert_eq!(json["arch"], architecture(name));
             assert_eq!(json["vendorId"].as_u64(), vendor.map(u64::from));
         }
+    }
+
+    #[test]
+    fn hardware_serializes_monitor_max_resolution_camel_case() {
+        let hardware = Hardware {
+            arch: "ada".to_owned(),
+            gpu: Some("NVIDIA GeForce RTX 4070".to_owned()),
+            vendor_id: Some(0x10de),
+            vram_bytes: Some(12 * 1024 * 1024 * 1024),
+            logical_cores: 16,
+            cpu: Some("AMD Ryzen 7 7800X3D".to_owned()),
+            os: "Windows 11".to_owned(),
+            driver: Some("572.16".to_owned()),
+            monitor_max_width: Some(2560),
+            monitor_max_height: Some(1440),
+        };
+        let json = serde_json::to_value(hardware).unwrap();
+        assert_eq!(json["monitorMaxWidth"], 2560);
+        assert_eq!(json["monitorMaxHeight"], 1440);
     }
 }
