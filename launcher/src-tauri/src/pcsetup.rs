@@ -145,6 +145,7 @@ pub struct HardwareProfile {
     pub rain_fix: bool,
     pub upscaler_sharpening: &'static str,
     pub hdr: &'static str,
+    pub game_settings: std::collections::BTreeMap<&'static str, &'static str>,
 }
 
 /// Classifies GPU model names across consumer & workstation NVIDIA RTX families.
@@ -187,24 +188,21 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
     GpuTier::Fallback
 }
 
-/// Builds DukkanGames Port defaults across all 4 GPU tiers × 3 CPU tiers × 3 VRAM tiers × 3 tune modes
-/// (`smooth`, `balanced`, `quality`) aligned with LMB v0.6.1 native settings:
-/// - Shared baseline: `hdr = "off"`, `motion_blur = "off"`, `subrender_workers = 0` (Auto),
-///   `async_compute = true`, `allow_tearing = true`, `vsync = false`, `rain_fix = true`,
-///   `use_mfg_unlocker = false` (LMB native Ada/Blackwell MFG), Frame Generation ALWAYS ON (`dlss` 2x/3x
-///   on RTX 40/50, `xess` 2x on RTX 20/30 & Intel Arc, `fsr` 2x on AMD), and experimental FX untouched (`"default"`).
-/// - `smooth` (also accepts `dukkan-special` / `dukkan_special` aliases): `1920x1080` (`ultrawide = Some(false)`),
-///   DLSS Preset K (`"default"`, `dlss_int8 = "off"`), CPU-scaled draw/population (`70/65/65`, `80/75/75`, `90/85/85`),
-///   `frame_rate = "30"`, `1 level down` + `performance` on `< 7.5 GiB` (`balanced` / `quality` + Full on 8 GB+),
-///   protects `12 GB+` + `Low` CPU on `series-s`, `upscaler_sharpening = "0.2"`.
-/// - `balanced` (default; also accepts `auto` / `optimized` aliases): `resolution = "default"`,
-///   `ultrawide = None`, DLSS Preset M (`m-int8` on RTX 20/30, `off` on RTX 40/50), Full textures (`"default"`),
-///   `draw_scale = "100%"`, `crowd_density = "default"`, `traffic_density = "default"`, `frame_rate = "30"`,
-///   `upscaler_mode = performance / balanced / quality` by VRAM, `upscaler_sharpening = "0.2"`.
-/// - `quality`: `resolution = "default"`, `ultrawide = None`, DLSS Preset L (`l-int8` on RTX 20/30, `off` on RTX 40/50),
-///   Full textures (`"default"`), `upscaler_mode = balanced (< 7.5 GiB) / quality (8 GB+)`,
-///   `draw_scale = "125%"`, `crowd_density = "default"`, `traffic_density = "default"`,
-///   `frame_rate = "default"`, `upscaler_sharpening = "0.3"`.
+/// Normalizes canonical and legacy `auto_tune_mode` preset identifiers.
+pub fn normalize_tune_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "dukkan-enhanced" | "smooth" | "dukkan-special" | "dukkan_special" => "dukkan-enhanced",
+        "low-pc" | "low" | "low_pc" | "low-end" => "low-pc",
+        "series-s" | "balanced" | "auto" | "optimized" | "xss" | "xbox-s" => "series-s",
+        "series-x" | "xsx" | "xbox-x" => "series-x",
+        "ps5-pro" | "ps5pro" | "ps5_pro" => "ps5-pro",
+        "cinematic" | "quality" | "high-end" | "high_end" => "cinematic",
+        _ => "dukkan-enhanced",
+    }
+}
+
+/// Builds DukkanGames Port defaults across the 6 canonical presets:
+/// `dukkan-enhanced`, `low-pc`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
 pub fn recommend_hardware_profile(
     gpu: &str,
     vram_gb: f64,
@@ -212,186 +210,530 @@ pub fn recommend_hardware_profile(
     cpu_brand: &str,
     mode: &str,
 ) -> HardwareProfile {
+    use std::collections::BTreeMap;
+
     let tier = classify_gpu_tier(gpu);
     let cpu_tier = classify_cpu_tier(logical_cores, cpu_brand);
     let has_12gb = vram_gb >= SERIES_X_MIN_VRAM_GB;
     let is_6gb = vram_gb > 0.0 && vram_gb < LOW_VRAM_GB;
-
-    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
-        "smooth" | "dukkan-special" | "dukkan_special" => "smooth",
-        "quality" => "quality",
-        _ => "balanced",
-    };
-    let is_smooth = normalized_mode == "smooth";
-    let is_quality = normalized_mode == "quality";
-
-    let console = if is_smooth {
-        if has_12gb && cpu_tier != CpuTier::Low {
-            "series-x"
-        } else {
-            "series-s"
-        }
-    } else if has_12gb {
-        "series-x"
-    } else {
-        "series-s"
-    };
-
-    let resolution = if is_smooth { "1920x1080" } else { "default" };
-    let ultrawide = is_smooth.then_some(false);
-    let texture = if is_smooth && is_6gb {
-        "1 level down"
-    } else {
-        "default"
-    };
-
-    let (draw_scale, crowd_density, traffic_density) = if is_smooth {
-        match cpu_tier {
-            CpuTier::Low => ("70%", "65%", "65%"),
-            CpuTier::Mid if is_6gb => ("80%", "75%", "75%"),
-            CpuTier::Mid => ("90%", "75%", "75%"),
-            CpuTier::High => ("90%", "85%", "85%"),
-        }
-    } else if is_quality {
-        let ds = if has_12gb && cpu_tier != CpuTier::Low { "125%" } else { "100%" };
-        (ds, "default", "default")
-    } else if cpu_tier == CpuTier::Low {
-        ("90%", "85%", "85%")
-    } else {
-        ("100%", "default", "default")
-    };
-    let small_cull_threshold = if is_smooth || (!is_quality && (!has_12gb || cpu_tier == CpuTier::Low)) {
-        "2"
-    } else {
-        "default"
-    };
-    let frame_rate = if is_quality && !is_6gb { "default" } else { "30" };
-    let upscaler_sharpening = if is_quality { "0.3" } else { "0.2" };
-
-    let preset_upscaler_mode = if is_quality {
-        if is_6gb { "balanced" } else { "quality" }
-    } else if is_6gb {
-        "performance"
-    } else if has_12gb {
-        "quality"
-    } else {
-        "balanced"
-    };
-
-    let rtx_dlss_preset = if is_quality {
-        "L"
-    } else if is_smooth {
-        "default"
-    } else {
-        "M"
-    };
-
-    let rtx2030_dlss_int8 = if is_quality {
-        "l-int8"
-    } else if is_smooth {
-        "off"
-    } else {
-        "m-int8"
-    };
-
+    let is_rtx = matches!(tier, GpuTier::Rtx50 | GpuTier::Rtx40 | GpuTier::Rtx2030);
+    let supports_mfg_selector = matches!(tier, GpuTier::Rtx50 | GpuTier::Rtx40);
     let lower_gpu = gpu.to_ascii_lowercase();
-    let is_intel_arc = lower_gpu.contains("intel") || lower_gpu.contains("arc");
+    let is_amd = lower_gpu.contains("radeon") || lower_gpu.contains("amd");
 
-    let (
-        is_rtx,
-        supports_mfg_selector,
-        upscaler,
-        upscaler_mode,
-        dlss_preset,
-        dlss_int8,
-        frame_generation,
-        frame_generator,
-        use_mfg_unlocker,
-        reflex,
-    ) = match tier {
-        GpuTier::Rtx50 => (
-            true,
-            true,
-            "dlss",
-            preset_upscaler_mode,
-            rtx_dlss_preset,
-            "off",
-            if is_quality || (is_smooth && is_6gb) { "2x" } else { "3x" },
-            "dlss",
-            false,
-            "on",
-        ),
-        GpuTier::Rtx40 => (
-            true,
-            true,
-            "dlss",
-            preset_upscaler_mode,
-            rtx_dlss_preset,
-            "off",
-            "2x",
-            "dlss",
-            false,
-            "on",
-        ),
-        GpuTier::Rtx2030 => (
-            true,
-            false,
-            "dlss",
-            preset_upscaler_mode,
-            rtx_dlss_preset,
-            rtx2030_dlss_int8,
-            "2x",
-            "xess",
-            false,
-            "on",
-        ),
-        GpuTier::Fallback => {
-            let fg_upscaler = if is_intel_arc { "xess" } else { "fsr" };
-            (
-                false,
-                false,
-                fg_upscaler,
-                preset_upscaler_mode,
-                "default",
-                "off",
-                "2x",
-                fg_upscaler,
-                false,
-                "off",
-            )
-        }
+    let std_upscaler = if is_rtx { "dlss" } else { "fsr" };
+    let rr_upscaler = if is_rtx { "dlss-rr" } else { "fsr" };
+    let fg_gen = match tier {
+        GpuTier::Rtx50 | GpuTier::Rtx40 => "dlss",
+        GpuTier::Rtx2030 => "xess",
+        GpuTier::Fallback if is_amd => "fsr",
+        GpuTier::Fallback => "xess",
     };
 
-    HardwareProfile {
-        tier,
-        cpu_tier,
-        is_rtx,
-        supports_mfg_selector,
-        console,
-        resolution,
-        ultrawide,
-        texture,
-        upscaler,
-        upscaler_mode,
-        dlss_preset,
-        dlss_int8,
-        frame_generation,
-        frame_generator,
-        use_mfg_unlocker,
-        reflex,
-        draw_scale,
-        crowd_density,
-        traffic_density,
-        small_cull_threshold,
-        frame_rate,
-        motion_blur: "off",
-        subrender_workers: 0,
-        async_compute: true,
-        allow_tearing: true,
-        vsync: false,
-        rain_fix: true,
-        upscaler_sharpening,
-        hdr: "off",
+    let normalized_mode = normalize_tune_mode(mode);
+    let mut game_settings: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+
+    match normalized_mode {
+        "low-pc" => {
+            game_settings.insert("sync_interval", "default");
+            game_settings.insert("resolution", "1920x1080");
+            game_settings.insert("frame_rate", "30");
+            game_settings.insert("upscaler", std_upscaler);
+            game_settings.insert("upscaler_mode", "performance");
+            game_settings.insert("upscaler_sharpening", "0.2");
+            game_settings.insert("texture_bias", "auto");
+            game_settings.insert("frame_generation", "off");
+            game_settings.insert("frame_generator", fg_gen);
+            game_settings.insert("reflex", "on");
+            game_settings.insert("vram_limit", "off");
+            game_settings.insert("texture_detail", "default");
+            game_settings.insert("bvh_quality", "default");
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console: "series-s",
+                resolution: "1920x1080",
+                ultrawide: None,
+                texture: "default",
+                upscaler: std_upscaler,
+                upscaler_mode: "performance",
+                dlss_preset: "K",
+                dlss_int8: "off",
+                frame_generation: "off",
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex: "on",
+                draw_scale: "100%",
+                crowd_density: "default",
+                traffic_density: "default",
+                small_cull_threshold: "default",
+                frame_rate: "30",
+                motion_blur: "off",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "0.2",
+                hdr: "off",
+                game_settings,
+            }
+        }
+        "series-s" => {
+            game_settings.insert("sync_interval", "default");
+            game_settings.insert("resolution", "2560x1440");
+            game_settings.insert("frame_rate", "unlimited");
+            game_settings.insert("upscaler", std_upscaler);
+            game_settings.insert("upscaler_mode", "balanced");
+            game_settings.insert("upscaler_sharpening", "0.2");
+            game_settings.insert("texture_bias", "auto");
+            game_settings.insert("frame_generation", "2x");
+            game_settings.insert("frame_generator", fg_gen);
+            game_settings.insert("reflex", "on");
+            game_settings.insert("vram_limit", "off");
+            game_settings.insert("texture_detail", "default");
+            game_settings.insert("bvh_quality", "default");
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console: "series-s",
+                resolution: "2560x1440",
+                ultrawide: None,
+                texture: "default",
+                upscaler: std_upscaler,
+                upscaler_mode: "balanced",
+                dlss_preset: "K",
+                dlss_int8: "off",
+                frame_generation: "2x",
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex: "on",
+                draw_scale: "100%",
+                crowd_density: "default",
+                traffic_density: "default",
+                small_cull_threshold: "default",
+                frame_rate: "unlimited",
+                motion_blur: "off",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "0.2",
+                hdr: "off",
+                game_settings,
+            }
+        }
+        "series-x" => {
+            game_settings.insert("sync_interval", "default");
+            game_settings.insert("resolution", "2560x1440");
+            game_settings.insert("frame_rate", "unlimited");
+            game_settings.insert("upscaler", std_upscaler);
+            game_settings.insert("upscaler_mode", "quality");
+            game_settings.insert("upscaler_sharpening", "off");
+            game_settings.insert("texture_bias", "auto");
+            game_settings.insert("frame_generation", "2x");
+            game_settings.insert("frame_generator", fg_gen);
+            game_settings.insert("reflex", "boost");
+            game_settings.insert("vram_limit", "off");
+            game_settings.insert("texture_detail", "default");
+            game_settings.insert("bvh_quality", "default");
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console: "series-x",
+                resolution: "2560x1440",
+                ultrawide: None,
+                texture: "default",
+                upscaler: std_upscaler,
+                upscaler_mode: "quality",
+                dlss_preset: "K",
+                dlss_int8: "off",
+                frame_generation: "2x",
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex: "boost",
+                draw_scale: "100%",
+                crowd_density: "default",
+                traffic_density: "default",
+                small_cull_threshold: "default",
+                frame_rate: "unlimited",
+                motion_blur: "off",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "off",
+                hdr: "off",
+                game_settings,
+            }
+        }
+        "ps5-pro" => {
+            let rr_mode = if is_rtx { "balanced" } else { "default" };
+            for (k, v) in [
+                ("sync_interval", "default"),
+                ("resolution", "default"),
+                ("frame_rate", "unlimited"),
+                ("upscaler", rr_upscaler),
+                ("upscaler_mode", "quality"),
+                ("rr_mode", rr_mode),
+                ("rr_preset", "default"),
+                ("upscaler_sharpening", "off"),
+                ("texture_bias", "auto"),
+                ("exposure", "default"),
+                ("frame_generation", "2x"),
+                ("frame_generator", fg_gen),
+                ("reflex", "boost"),
+                ("vram_limit", "off"),
+                ("texture_detail", "default"),
+                ("first_person", "off"),
+                ("scaling_mode", "1/1"),
+                ("taa", "default"),
+                ("motion_blur", "on"),
+                ("motion_blur_limit", "default"),
+                ("motion_blur_scale", "default"),
+                ("gamma", "default"),
+                ("lighting_quality", "high"),
+                ("particle_quality", "high"),
+                ("subsurface_scatter_quality", "high"),
+                ("tessellation", "high"),
+                ("volumetrics_quality", "medium"),
+                ("water_quality", "high"),
+                ("async_compute_enabled", "off"),
+                ("alpha_transmission", "default"),
+                ("damage_models_enabled", "on"),
+                ("decal_quality", "high"),
+                ("decoration_resolution_shift", "0"),
+                ("deepsurface_quality", "high"),
+                ("fur_display_quality", "high"),
+                ("grass_lod", "default"),
+                ("hair_gpu_memory_budget", "high"),
+                ("hair_simulation_quality", "high"),
+                ("lod_scale", "default"),
+                ("tex_lod_scale_global", "default"),
+                ("tex_lod_scale_mat_high", "default"),
+                ("tex_lod_scale_mat_med", "default"),
+                ("tex_lod_scale_mat_low", "default"),
+                ("tex_lod_scale_buildings", "default"),
+                ("tex_lod_scale_objects", "default"),
+                ("tex_lod_scale_hd", "default"),
+                ("tex_lod_scale_orphan_hd", "default"),
+                ("tex_lod_scale_lod", "default"),
+                ("tex_lod_scale_slod1", "default"),
+                ("tex_lod_scale_slod2", "default"),
+                ("tex_lod_scale_slod3", "default"),
+                ("tex_lod_scale_slod4", "default"),
+                ("small_cull_threshold", "default"),
+                ("max_tex_upgrades_per_frame", "default"),
+                ("texture_streaming_quality", "medium"),
+                ("lens_flares_screen_res_div_exponent", "default"),
+                ("ped_max_texture_quality", "high"),
+                ("ped_prop_max_texture_quality", "high"),
+                ("pom_quality", "high"),
+                ("shadow_alpha_shadow_quality", "high"),
+                ("shadow_alpha_tinted_shadows", "on"),
+                ("shadow_grass_shadows", "high"),
+                ("shadow_long_shadows", "on"),
+                ("shadow_particle_shadows", "on"),
+                ("ssro_sample_count", "default"),
+                ("transfer_queues_enabled", "default"),
+                ("tree_quality", "default"),
+                ("tree_tessellation_enabled", "off"),
+                ("imposter_quality", "default"),
+                ("vehicle_lod_bias", "default"),
+                ("vehicle_max_texture_quality", "ultra"),
+                ("vehicle_hd_count", "2"),
+                ("volumetrics_lighting_quality", "medium"),
+                ("volumetrics_raymarch_resolution_unclamped", "on"),
+                ("water_lighting_quality", "high"),
+                ("water_reflection_res_x", "default"),
+                ("water_reflection_res_y", "default"),
+                ("water_reflection_ssr", "default"),
+                ("water_simulation_quality", "high"),
+                ("water_surface_wave_sim_quality", "high"),
+                ("water_tessellation_quality", "default"),
+                ("weapon_max_texture_quality", "medium"),
+                ("world_height_shadow_quality", "default"),
+                ("map_msaa", "on"),
+                ("vrs_enabled", "off"),
+                ("timecycle_quality", "medium"),
+                ("manual_mip_bias", "default"),
+                ("bvh_quality", "ultra"),
+                ("rt_directional_shadows", "low"),
+                ("rt_local_shadows", "default"),
+                ("rt_lod_light_shadows", "on"),
+                ("rt_dynamic_shadows", "on"),
+                ("global_illumination_quality", "high"),
+                ("reflection_quality", "high"),
+                ("mirror_quality", "high"),
+                ("directional_shadow_quality", "high"),
+                ("local_shadow_quality", "high"),
+                ("shadow_soft_shadows", "high"),
+                ("directional_screen_space_shadow_quality", "2"),
+            ] {
+                game_settings.insert(k, v);
+            }
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console: "series-x",
+                resolution: "default",
+                ultrawide: None,
+                texture: "default",
+                upscaler: rr_upscaler,
+                upscaler_mode: "quality",
+                dlss_preset: "K",
+                dlss_int8: "off",
+                frame_generation: "2x",
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex: "boost",
+                draw_scale: "100%",
+                crowd_density: "default",
+                traffic_density: "default",
+                small_cull_threshold: "default",
+                frame_rate: "unlimited",
+                motion_blur: "on",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "off",
+                hdr: "off",
+                game_settings,
+            }
+        }
+        "cinematic" => {
+            let rr_mode = if is_rtx { "balanced" } else { "default" };
+            for (k, v) in [
+                ("sync_interval", "2"),
+                ("resolution", "3840x2160"),
+                ("frame_rate", "unlimited"),
+                ("upscaler", rr_upscaler),
+                ("upscaler_mode", "balanced"),
+                ("rr_mode", rr_mode),
+                ("rr_preset", "default"),
+                ("upscaler_sharpening", "0.2"),
+                ("texture_bias", "auto"),
+                ("exposure", "default"),
+                ("frame_generation", "2x"),
+                ("frame_generator", fg_gen),
+                ("reflex", "boost"),
+                ("texture_detail", "default"),
+                ("vram_limit", "off"),
+                ("first_person", "off"),
+                ("scaling_mode", "1/1"),
+                ("taa", "default"),
+                ("motion_blur", "on"),
+                ("motion_blur_limit", "default"),
+                ("motion_blur_scale", "default"),
+                ("gamma", "default"),
+                ("lighting_quality", "default"),
+                ("particle_quality", "ultra"),
+                ("subsurface_scatter_quality", "ultra"),
+                ("tessellation", "ultra"),
+                ("volumetrics_quality", "ultra"),
+                ("water_quality", "high"),
+                ("async_compute_enabled", "off"),
+                ("alpha_transmission", "ultra"),
+                ("damage_models_enabled", "on"),
+                ("decal_quality", "ultra"),
+                ("decoration_resolution_shift", "default"),
+                ("deepsurface_quality", "ultra"),
+                ("fur_display_quality", "ultra"),
+                ("grass_lod", "default"),
+                ("hair_gpu_memory_budget", "ultra"),
+                ("hair_simulation_quality", "ultra"),
+                ("lod_scale", "default"),
+                ("tex_lod_scale_global", "4"),
+                ("tex_lod_scale_mat_high", "1"),
+                ("tex_lod_scale_mat_med", "2"),
+                ("tex_lod_scale_mat_low", "2"),
+                ("tex_lod_scale_buildings", "2"),
+                ("tex_lod_scale_objects", "2"),
+                ("tex_lod_scale_hd", "4"),
+                ("tex_lod_scale_orphan_hd", "4"),
+                ("tex_lod_scale_lod", "8"),
+                ("tex_lod_scale_slod1", "16"),
+                ("tex_lod_scale_slod2", "32"),
+                ("tex_lod_scale_slod3", "64"),
+                ("tex_lod_scale_slod4", "128"),
+                ("small_cull_threshold", "4"),
+                ("max_tex_upgrades_per_frame", "40"),
+                ("texture_streaming_quality", "ultra"),
+                ("lens_flares_screen_res_div_exponent", "default"),
+                ("ped_max_texture_quality", "ultra"),
+                ("ped_prop_max_texture_quality", "ultra"),
+                ("pom_quality", "ultra"),
+                ("shadow_alpha_shadow_quality", "ultra"),
+                ("shadow_alpha_tinted_shadows", "default"),
+                ("shadow_grass_shadows", "ultra"),
+                ("shadow_long_shadows", "on"),
+                ("shadow_particle_shadows", "on"),
+                ("ssro_sample_count", "8"),
+                ("transfer_queues_enabled", "default"),
+                ("tree_quality", "default"),
+                ("tree_tessellation_enabled", "off"),
+                ("imposter_quality", "default"),
+                ("vehicle_lod_bias", "-0.5"),
+                ("vehicle_max_texture_quality", "ultra"),
+                ("vehicle_hd_count", "8"),
+                ("volumetrics_lighting_quality", "ultra"),
+                ("volumetrics_raymarch_resolution_unclamped", "on"),
+                ("water_lighting_quality", "ultra"),
+                ("water_reflection_res_x", "default"),
+                ("water_reflection_res_y", "default"),
+                ("water_reflection_ssr", "default"),
+                ("water_simulation_quality", "ultra"),
+                ("water_surface_wave_sim_quality", "ultra"),
+                ("water_tessellation_quality", "ultra"),
+                ("weapon_max_texture_quality", "ultra"),
+                ("world_height_shadow_quality", "default"),
+                ("map_msaa", "default"),
+                ("vrs_enabled", "off"),
+                ("timecycle_quality", "ultra"),
+                ("manual_mip_bias", "0"),
+                ("bvh_quality", "ultra+"),
+                ("rt_directional_shadows", "default"),
+                ("rt_local_shadows", "default"),
+                ("rt_lod_light_shadows", "default"),
+                ("rt_dynamic_shadows", "default"),
+                ("global_illumination_quality", "default"),
+                ("reflection_quality", "default"),
+                ("mirror_quality", "default"),
+                ("directional_shadow_quality", "ultra"),
+                ("local_shadow_quality", "ultra"),
+                ("shadow_soft_shadows", "ultra"),
+                ("directional_screen_space_shadow_quality", "default"),
+            ] {
+                game_settings.insert(k, v);
+            }
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console: "series-x",
+                resolution: "3840x2160",
+                ultrawide: None,
+                texture: "default",
+                upscaler: rr_upscaler,
+                upscaler_mode: "balanced",
+                dlss_preset: "M",
+                dlss_int8: "off",
+                frame_generation: "2x",
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex: "boost",
+                draw_scale: "100%",
+                crowd_density: "default",
+                traffic_density: "default",
+                small_cull_threshold: "4",
+                frame_rate: "unlimited",
+                motion_blur: "on",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "0.2",
+                hdr: "off",
+                game_settings,
+            }
+        }
+        _ => {
+            // "dukkan-enhanced"
+            let console = if has_12gb && cpu_tier != CpuTier::Low {
+                "series-x"
+            } else {
+                "series-s"
+            };
+            let (draw_scale, crowd_density, traffic_density) = match cpu_tier {
+                CpuTier::Low => ("70%", "65%", "65%"),
+                CpuTier::Mid => ("80%", "75%", "75%"),
+                CpuTier::High => ("90%", "85%", "85%"),
+            };
+            let texture = if is_6gb { "1 level down" } else { "default" };
+            let upscaler_mode = if is_6gb {
+                "performance"
+            } else if cpu_tier == CpuTier::Low || !has_12gb {
+                "balanced"
+            } else {
+                "quality"
+            };
+            let frame_generation = if tier == GpuTier::Rtx50 && !is_6gb && vram_gb >= LOW_VRAM_GB {
+                "3x"
+            } else {
+                "2x"
+            };
+            let reflex = if is_rtx { "on" } else { "off" };
+
+            for (k, v) in [
+                ("frame_rate", "30"),
+                ("upscaler", std_upscaler),
+                ("upscaler_mode", upscaler_mode),
+                ("upscaler_sharpening", "0.2"),
+                ("frame_generation", frame_generation),
+                ("frame_generator", fg_gen),
+                ("reflex", reflex),
+                ("motion_blur", "off"),
+                ("texture_detail", texture),
+                ("draw_scale", draw_scale),
+                ("crowd_density", crowd_density),
+                ("traffic_density", traffic_density),
+                ("small_cull_threshold", "2"),
+            ] {
+                game_settings.insert(k, v);
+            }
+
+            HardwareProfile {
+                tier,
+                cpu_tier,
+                is_rtx,
+                supports_mfg_selector,
+                console,
+                resolution: "1920x1080",
+                ultrawide: Some(false),
+                texture,
+                upscaler: std_upscaler,
+                upscaler_mode,
+                dlss_preset: "default",
+                dlss_int8: "off",
+                frame_generation,
+                frame_generator: fg_gen,
+                use_mfg_unlocker: false,
+                reflex,
+                draw_scale,
+                crowd_density,
+                traffic_density,
+                small_cull_threshold: "2",
+                frame_rate: "30",
+                motion_blur: "off",
+                subrender_workers: 0,
+                async_compute: true,
+                allow_tearing: true,
+                vsync: false,
+                rain_fix: true,
+                upscaler_sharpening: "0.2",
+                hdr: "off",
+                game_settings,
+            }
+        }
     }
 }
 
@@ -743,21 +1085,29 @@ impl Default for CpuTier {
 }
 
 fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &str) -> Option<Check> {
-    let (want_console, want_texture) = if matches!(auto_tune_mode, "dukkan-special" | "smooth") {
-        if facts.vram_gb <= 0.0 {
-            return None;
-        }
+    if facts.vram_gb <= 0.0 {
+        return None;
+    }
+    let normalized = normalize_tune_mode(auto_tune_mode);
+    let is_low_vram = facts.vram_gb < LOW_VRAM_GB;
+    let (want_console, want_texture) = if normalized == "dukkan-enhanced" {
         let want_console = if facts.vram_gb >= SERIES_X_MIN_VRAM_GB && facts.cpu_tier != CpuTier::Low {
             "series-x"
         } else {
             "series-s"
         };
-        let want_texture = if facts.vram_gb < LOW_VRAM_GB {
-            "1 level down"
-        } else {
-            "default"
-        };
+        let want_texture = if is_low_vram { "1 level down" } else { "default" };
         (want_console, want_texture)
+    } else if matches!(normalized, "series-s" | "low-pc") {
+        ("series-s", "default")
+    } else if matches!(normalized, "series-x" | "ps5-pro" | "cinematic") && !is_low_vram {
+        // Explicit user-chosen higher console presets stay Ok when VRAM is >= LOW_VRAM_GB.
+        return Some(Check::new(
+            "preset",
+            "Settings for your VRAM",
+            Status::Ok,
+            format!("Using selected preset {normalized} on {:.0} GB VRAM.", facts.vram_gb),
+        ));
     } else {
         recommended_preset(facts.vram_gb)?
     };
@@ -1025,7 +1375,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Ok,
-            "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; no shader replacement pack required).",
+            "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; no shader replacement pack required).",
         );
     }
     let pack_required = config.launch.shader_replace_mode == "pack";
@@ -1042,7 +1392,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Ok,
-            "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; no shader-replace pack present).",
+            "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; no shader-replace pack present).",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -1089,7 +1439,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         "shaders",
         title,
         Status::Ok,
-        "Native LMB v0.6.1 shaders active (LARP_SHADER_REPLACE=0; shader-replace has no .dxil overrides).",
+        "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; shader-replace has no .dxil overrides).",
     )
 }
 
@@ -2035,253 +2385,207 @@ mod tests {
     }
 
     #[test]
-    fn hardware_profiles_optimize_each_rtx_tier_and_vram() {
-        // Default balanced mode (`balanced`, and legacy `auto` / `optimized` aliases):
-        // DLSS Preset M (`m-int8` on RTX 20/30, `off` on RTX 40/50), Frame Gen ALWAYS ON, 100% draw, HDR off
-        let p2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "auto");
-        assert_eq!(p2060.tier, GpuTier::Rtx2030);
-        assert_eq!(p2060.cpu_tier, CpuTier::Mid);
-        assert_eq!(p2060.console, "series-s");
-        assert_eq!(p2060.resolution, "default");
-        assert_eq!(p2060.ultrawide, None);
-        assert_eq!(p2060.texture, "default");
-        assert_eq!(p2060.upscaler, "dlss");
-        assert_eq!(p2060.upscaler_mode, "performance");
-        assert_eq!(p2060.dlss_preset, "M");
-        assert_eq!(p2060.dlss_int8, "m-int8");
-        assert_eq!(p2060.frame_generator, "xess");
-        assert_eq!(p2060.frame_generation, "2x");
-        assert!(!p2060.use_mfg_unlocker);
-        assert!(!p2060.supports_mfg_selector);
-        assert_eq!(p2060.draw_scale, "100%");
-        assert_eq!(p2060.crowd_density, "default");
-        assert_eq!(p2060.traffic_density, "default");
-        assert_eq!(p2060.small_cull_threshold, "2");
-        assert_eq!(p2060.frame_rate, "30");
-        assert_eq!(p2060.upscaler_sharpening, "0.2");
-        assert_eq!(p2060.hdr, "off");
-        assert_eq!(p2060.motion_blur, "off");
-        assert_eq!(p2060.subrender_workers, 0);
-        assert!(p2060.rain_fix);
-
-        let p3060 = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "optimized");
-        assert_eq!(p3060.tier, GpuTier::Rtx2030);
-        assert_eq!(p3060.console, "series-x");
-        assert_eq!(p3060.upscaler_mode, "quality");
-        assert_eq!(p3060.dlss_preset, "M");
-        assert_eq!(p3060.dlss_int8, "m-int8");
-        assert_eq!(p3060.frame_generator, "xess");
-        assert_eq!(p3060.frame_generation, "2x");
-
-        let p4060 = recommend_hardware_profile("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0, 16, "Intel Core i7-13700H", "balanced");
-        assert_eq!(p4060.tier, GpuTier::Rtx40);
-        assert_eq!(p4060.console, "series-s");
-        assert_eq!(p4060.upscaler_mode, "balanced");
-        assert_eq!(p4060.dlss_preset, "M");
-        assert_eq!(p4060.dlss_int8, "off");
-        assert_eq!(p4060.frame_generator, "dlss");
-        assert_eq!(p4060.frame_generation, "2x");
-        assert!(!p4060.use_mfg_unlocker);
-        assert!(p4060.supports_mfg_selector);
-
-        let p5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D", "balanced");
-        assert_eq!(p5080.tier, GpuTier::Rtx50);
-        assert_eq!(p5080.cpu_tier, CpuTier::High);
-        assert_eq!(p5080.console, "series-x");
-        assert_eq!(p5080.upscaler_mode, "quality");
-        assert_eq!(p5080.dlss_preset, "M");
-        assert_eq!(p5080.dlss_int8, "off");
-        assert_eq!(p5080.frame_generator, "dlss");
-        assert_eq!(p5080.frame_generation, "3x");
-        assert_eq!(p5080.small_cull_threshold, "default");
-        assert!(!p5080.use_mfg_unlocker);
-
-        let p_arc = recommend_hardware_profile("Intel(R) Arc(TM) B580 Graphics", 12.0, 16, "Intel Core i5-14600K", "balanced");
-        assert_eq!(p_arc.tier, GpuTier::Fallback);
-        assert_eq!(p_arc.upscaler, "xess");
-        assert_eq!(p_arc.frame_generator, "xess");
-        assert_eq!(p_arc.frame_generation, "2x");
-        assert_eq!(p_arc.reflex, "off");
-
-        let p_fallback = recommend_hardware_profile("AMD Radeon RX 6800", 16.0, 16, "AMD Ryzen 7 5800X", "balanced");
-        assert_eq!(p_fallback.tier, GpuTier::Fallback);
-        assert_eq!(p_fallback.console, "series-x");
-        assert_eq!(p_fallback.upscaler, "fsr");
-        assert_eq!(p_fallback.dlss_preset, "default");
-        assert_eq!(p_fallback.dlss_int8, "off");
-        assert_eq!(p_fallback.frame_generator, "fsr");
-        assert_eq!(p_fallback.frame_generation, "2x");
-        assert_eq!(p_fallback.reflex, "off");
-        assert_eq!(p_fallback.hdr, "off");
+    fn normalize_tune_mode_maps_all_canonical_and_legacy_ids() {
+        for (input, expected) in [
+            ("dukkan-enhanced", "dukkan-enhanced"),
+            ("smooth", "dukkan-enhanced"),
+            ("dukkan-special", "dukkan-enhanced"),
+            ("dukkan_special", "dukkan-enhanced"),
+            ("low-pc", "low-pc"),
+            ("low", "low-pc"),
+            ("low_pc", "low-pc"),
+            ("low-end", "low-pc"),
+            ("series-s", "series-s"),
+            ("balanced", "series-s"),
+            ("auto", "series-s"),
+            ("optimized", "series-s"),
+            ("xss", "series-s"),
+            ("xbox-s", "series-s"),
+            ("series-x", "series-x"),
+            ("xsx", "series-x"),
+            ("xbox-x", "series-x"),
+            ("ps5-pro", "ps5-pro"),
+            ("ps5pro", "ps5-pro"),
+            ("ps5_pro", "ps5-pro"),
+            ("cinematic", "cinematic"),
+            ("quality", "cinematic"),
+            ("high-end", "cinematic"),
+            ("high_end", "cinematic"),
+        ] {
+            assert_eq!(normalize_tune_mode(input), expected, "input={input}");
+        }
     }
 
     #[test]
-    fn recommend_hardware_profile_covers_smooth_balanced_and_quality_ladder() {
-        // Smooth + 6 GB RTX 2060 + Low CPU (8T) -> 1080p, DLSS K (`default`), INT8 off, 70/65/65%, 1 level down
-        let r2060_low = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "smooth");
-        assert_eq!(r2060_low.console, "series-s");
-        assert_eq!(r2060_low.resolution, "1920x1080");
-        assert_eq!(r2060_low.ultrawide, Some(false));
-        assert_eq!(r2060_low.texture, "1 level down");
-        assert_eq!(r2060_low.upscaler_mode, "performance");
-        assert_eq!(r2060_low.dlss_preset, "default");
-        assert_eq!(r2060_low.dlss_int8, "off");
-        assert_eq!(r2060_low.frame_generator, "xess");
-        assert_eq!(r2060_low.frame_generation, "2x");
-        assert_eq!(r2060_low.draw_scale, "70%");
-        assert_eq!(r2060_low.crowd_density, "65%");
-        assert_eq!(r2060_low.traffic_density, "65%");
-        assert_eq!(r2060_low.small_cull_threshold, "2");
-        assert_eq!(r2060_low.frame_rate, "30");
-        assert_eq!(r2060_low.upscaler_sharpening, "0.2");
-        assert_eq!(r2060_low.hdr, "off");
-
-        // Smooth + 8 GB RTX 3070 + Mid CPU (16T) -> 1080p, DLSS K (`default`), INT8 off, XeSS 2x, 90/75/75%, cull=2, 30 fps
-        let r3070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "smooth");
-        assert_eq!(r3070_mid.console, "series-s");
-        assert_eq!(r3070_mid.resolution, "1920x1080");
-        assert_eq!(r3070_mid.ultrawide, Some(false));
-        assert_eq!(r3070_mid.texture, "default");
-        assert_eq!(r3070_mid.upscaler_mode, "balanced");
-        assert_eq!(r3070_mid.dlss_preset, "default");
-        assert_eq!(r3070_mid.dlss_int8, "off");
-        assert_eq!(r3070_mid.frame_generator, "xess");
-        assert_eq!(r3070_mid.frame_generation, "2x");
-        assert_eq!(r3070_mid.draw_scale, "90%");
-        assert_eq!(r3070_mid.crowd_density, "75%");
-        assert_eq!(r3070_mid.traffic_density, "75%");
-        assert_eq!(r3070_mid.small_cull_threshold, "2");
-        assert_eq!(r3070_mid.frame_rate, "30");
-        assert_eq!(r3070_mid.upscaler_sharpening, "0.2");
-
-        // Smooth + 6 GB RTX 2060 + Mid CPU (12T) -> tighter 80% draw scale for 6 GB VRAM protection + cull=2
-        let r2060_mid = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "smooth");
-        assert_eq!(r2060_mid.draw_scale, "80%");
-        assert_eq!(r2060_mid.small_cull_threshold, "2");
-
-        // Legacy `dukkan-special` alias maps cleanly to `smooth`
+    fn recommend_hardware_profile_covers_all_six_presets_and_fallbacks() {
+        // Dukkan Enhanced: 6 GB RTX 2060 + Low CPU -> 1080p, 70/65/65%, 1 level down, performance, XeSS 2x
+        let de_2060_low = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "dukkan-enhanced");
+        assert_eq!(de_2060_low.console, "series-s");
+        assert_eq!(de_2060_low.resolution, "1920x1080");
+        assert_eq!(de_2060_low.ultrawide, Some(false));
+        assert_eq!(de_2060_low.texture, "1 level down");
+        assert_eq!(de_2060_low.upscaler, "dlss");
+        assert_eq!(de_2060_low.upscaler_mode, "performance");
+        assert_eq!(de_2060_low.dlss_preset, "default");
+        assert_eq!(de_2060_low.dlss_int8, "off");
+        assert_eq!(de_2060_low.frame_generator, "xess");
+        assert_eq!(de_2060_low.frame_generation, "2x");
+        assert_eq!(de_2060_low.draw_scale, "70%");
+        assert_eq!(de_2060_low.crowd_density, "65%");
+        assert_eq!(de_2060_low.traffic_density, "65%");
+        assert_eq!(de_2060_low.small_cull_threshold, "2");
+        assert_eq!(de_2060_low.frame_rate, "30");
+        assert_eq!(de_2060_low.motion_blur, "off");
+        assert_eq!(de_2060_low.upscaler_sharpening, "0.2");
+        assert_eq!(de_2060_low.game_settings.get("texture_detail"), Some(&"1 level down"));
+        assert_eq!(de_2060_low.game_settings.get("draw_scale"), Some(&"70%"));
         assert_eq!(
-            recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "dukkan-special"),
-            r3070_mid
+            recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "smooth"),
+            de_2060_low
         );
 
-        // Smooth + 12 GB + Low CPU (8T) -> stays on Series S (CPU protection)
-        let r4070_low = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 8, "AMD Ryzen 3 3300X", "smooth");
-        assert_eq!(r4070_low.console, "series-s");
-        assert_eq!(r4070_low.texture, "default");
-        assert_eq!(r4070_low.upscaler_mode, "quality");
-        assert_eq!(r4070_low.dlss_preset, "default");
-        assert_eq!(r4070_low.dlss_int8, "off");
-        assert_eq!(r4070_low.draw_scale, "70%");
+        // Dukkan Enhanced: 16 GB RTX 5080 + High X3D CPU -> Series X, quality, 90/85/85%, DLSS 3x
+        let de_5080 = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D", "dukkan-enhanced");
+        assert_eq!(de_5080.console, "series-x");
+        assert_eq!(de_5080.upscaler_mode, "quality");
+        assert_eq!(de_5080.frame_generator, "dlss");
+        assert_eq!(de_5080.frame_generation, "3x");
+        assert_eq!(de_5080.draw_scale, "90%");
+        assert_eq!(de_5080.crowd_density, "85%");
+        assert_eq!(de_5080.traffic_density, "85%");
 
-        // Smooth + 12 GB + Mid CPU (12T) -> Series X + DLSS K + DLSS 2x (LMB native RTX 40) + 90% + cull=2
-        let r4070_mid = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "smooth");
-        assert_eq!(r4070_mid.console, "series-x");
-        assert_eq!(r4070_mid.upscaler_mode, "quality");
-        assert_eq!(r4070_mid.dlss_preset, "default");
-        assert_eq!(r4070_mid.dlss_int8, "off");
-        assert_eq!(r4070_mid.frame_generator, "dlss");
-        assert_eq!(r4070_mid.frame_generation, "2x");
-        assert!(!r4070_mid.use_mfg_unlocker);
-        assert_eq!(r4070_mid.draw_scale, "90%");
-        assert_eq!(r4070_mid.small_cull_threshold, "2");
+        // Dukkan Enhanced: 12 GB + Low CPU stays on Series S
+        let de_low_cpu = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 8, "AMD Ryzen 3 3300X", "dukkan-enhanced");
+        assert_eq!(de_low_cpu.console, "series-s");
+        assert_eq!(de_low_cpu.upscaler_mode, "balanced");
 
-        // Smooth + 16 GB RTX 5080 + High X3D CPU -> Series X + 90%/85%/85% + DLSS 3x
-        let r5080_x3d = recommend_hardware_profile("NVIDIA GeForce RTX 5080", 16.0, 16, "AMD Ryzen 7 7800X3D 8-Core", "smooth");
-        assert_eq!(r5080_x3d.cpu_tier, CpuTier::High);
-        assert_eq!(r5080_x3d.console, "series-x");
-        assert_eq!(r5080_x3d.upscaler_mode, "quality");
-        assert_eq!(r5080_x3d.dlss_preset, "default");
-        assert_eq!(r5080_x3d.frame_generation, "3x");
-        assert_eq!(r5080_x3d.draw_scale, "90%");
-        assert_eq!(r5080_x3d.crowd_density, "85%");
-        assert_eq!(r5080_x3d.traffic_density, "85%");
+        // Low-End PC
+        let low_pc = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "low-pc");
+        assert_eq!(low_pc.console, "series-s");
+        assert_eq!(low_pc.resolution, "1920x1080");
+        assert_eq!(low_pc.dlss_preset, "K");
+        assert_eq!(low_pc.frame_rate, "30");
+        assert_eq!(low_pc.upscaler_mode, "performance");
+        assert_eq!(low_pc.frame_generation, "off");
+        assert_eq!(low_pc.frame_generator, "xess");
+        assert_eq!(low_pc.game_settings.get("bvh_quality"), Some(&"default"));
+        assert_eq!(low_pc.game_settings.get("texture_bias"), Some(&"auto"));
 
-        // Balanced + 8 GB RTX 3070 -> DLSS M + m-int8, 100% draw, cull=2, default density, 30 fps
-        let b3070 = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "balanced");
-        assert_eq!(b3070.console, "series-s");
-        assert_eq!(b3070.resolution, "default");
-        assert_eq!(b3070.ultrawide, None);
-        assert_eq!(b3070.upscaler_mode, "balanced");
-        assert_eq!(b3070.dlss_preset, "M");
-        assert_eq!(b3070.dlss_int8, "m-int8");
-        assert_eq!(b3070.frame_generator, "xess");
-        assert_eq!(b3070.frame_generation, "2x");
-        assert_eq!(b3070.draw_scale, "100%");
-        assert_eq!(b3070.crowd_density, "default");
-        assert_eq!(b3070.traffic_density, "default");
-        assert_eq!(b3070.small_cull_threshold, "2");
-        assert_eq!(b3070.frame_rate, "30");
-        assert_eq!(b3070.upscaler_sharpening, "0.2");
+        // Series S (legacy aliases: balanced, auto, optimized)
+        let ss = recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "series-s");
+        assert_eq!(ss.console, "series-s");
+        assert_eq!(ss.resolution, "2560x1440");
+        assert_eq!(ss.dlss_preset, "K");
+        assert_eq!(ss.frame_rate, "unlimited");
+        assert_eq!(ss.upscaler_mode, "balanced");
+        assert_eq!(ss.frame_generation, "2x");
+        assert_eq!(ss.frame_generator, "dlss");
+        assert_eq!(ss.reflex, "on");
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "balanced"),
+            ss
+        );
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "auto"),
+            ss
+        );
 
-        // Quality + 8 GB RTX 3070 -> DLSS L + l-int8, Quality upscaler, 100% draw (8 GB budget guard), sharpening 0.3, default frame_rate
-        let q3070 = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 7.83, 16, "Intel(R) Core(TM) i5-14400F", "quality");
-        assert_eq!(q3070.console, "series-s");
-        assert_eq!(q3070.resolution, "default");
-        assert_eq!(q3070.ultrawide, None);
-        assert_eq!(q3070.texture, "default");
-        assert_eq!(q3070.upscaler_mode, "quality");
-        assert_eq!(q3070.dlss_preset, "L");
-        assert_eq!(q3070.dlss_int8, "l-int8");
-        assert_eq!(q3070.frame_generator, "xess");
-        assert_eq!(q3070.frame_generation, "2x");
-        assert_eq!(q3070.draw_scale, "100%");
-        assert_eq!(q3070.crowd_density, "default");
-        assert_eq!(q3070.traffic_density, "default");
-        assert_eq!(q3070.small_cull_threshold, "default");
-        assert_eq!(q3070.frame_rate, "default");
-        assert_eq!(q3070.upscaler_sharpening, "0.3");
-        assert_eq!(q3070.hdr, "off");
+        // Series X
+        let sx = recommend_hardware_profile("AMD Radeon RX 7900 XT", 20.0, 24, "AMD Ryzen 9 7900X", "series-x");
+        assert_eq!(sx.console, "series-x");
+        assert_eq!(sx.resolution, "2560x1440");
+        assert_eq!(sx.upscaler, "fsr");
+        assert_eq!(sx.upscaler_mode, "quality");
+        assert_eq!(sx.upscaler_sharpening, "off");
+        assert_eq!(sx.frame_generator, "fsr");
+        assert_eq!(sx.frame_generation, "2x");
+        assert_eq!(sx.reflex, "boost");
 
-        // Quality + 6 GB RTX 2060 -> balanced upscaler + Full textures + L + l-int8 + 100% + 30 fps guard
-        let q2060 = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "Intel Core i5-10400", "quality");
-        assert_eq!(q2060.upscaler_mode, "balanced");
-        assert_eq!(q2060.texture, "default");
-        assert_eq!(q2060.dlss_preset, "L");
-        assert_eq!(q2060.dlss_int8, "l-int8");
-        assert_eq!(q2060.draw_scale, "100%");
-        assert_eq!(q2060.frame_rate, "30");
+        // PS5 Pro (RTX uses dlss-rr + rr_mode=balanced; non-RTX falls back to fsr + rr_mode=default)
+        let ps5_rtx = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", "ps5-pro");
+        assert_eq!(ps5_rtx.console, "series-x");
+        assert_eq!(ps5_rtx.resolution, "default");
+        assert_eq!(ps5_rtx.upscaler, "dlss-rr");
+        assert_eq!(ps5_rtx.motion_blur, "on");
+        assert_eq!(ps5_rtx.game_settings.get("rr_mode"), Some(&"balanced"));
+        assert_eq!(ps5_rtx.game_settings.get("bvh_quality"), Some(&"ultra"));
+        assert_eq!(ps5_rtx.game_settings.get("vehicle_hd_count"), Some(&"2"));
+        assert!(!ps5_rtx.game_settings.contains_key("texture_quality"));
 
-        // Quality + 12 GB RTX 4070 -> DLSS L, int8 off, DLSS 2x FG
-        let q4070 = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 11.7, 12, "AMD Ryzen 5 7600", "quality");
-        assert_eq!(q4070.dlss_preset, "L");
-        assert_eq!(q4070.dlss_int8, "off");
-        assert_eq!(q4070.frame_generator, "dlss");
-        assert_eq!(q4070.frame_generation, "2x");
-        assert_eq!(q4070.draw_scale, "125%");
+        let ps5_arc = recommend_hardware_profile("Intel(R) Arc(TM) B580 Graphics", 12.0, 16, "Intel Core i5-14600K", "ps5-pro");
+        assert_eq!(ps5_arc.upscaler, "fsr");
+        assert_eq!(ps5_arc.frame_generator, "xess");
+        assert_eq!(ps5_arc.game_settings.get("rr_mode"), Some(&"default"));
 
-        // AMD RX 7900 XT + Smooth -> Series X + FSR Quality + FSR 2x FG + 90%
-        let rx7900_smooth = recommend_hardware_profile("AMD Radeon RX 7900 XT", 20.0, 24, "AMD Ryzen 9 7900X", "smooth");
-        assert_eq!(rx7900_smooth.console, "series-x");
-        assert_eq!(rx7900_smooth.upscaler, "fsr");
-        assert_eq!(rx7900_smooth.upscaler_mode, "quality");
-        assert_eq!(rx7900_smooth.dlss_preset, "default");
-        assert_eq!(rx7900_smooth.dlss_int8, "off");
-        assert_eq!(rx7900_smooth.frame_generator, "fsr");
-        assert_eq!(rx7900_smooth.frame_generation, "2x");
-        assert_eq!(rx7900_smooth.draw_scale, "90%");
+        // Cinematic (legacy alias: quality)
+        let cin = recommend_hardware_profile("NVIDIA GeForce RTX 4090", 24.0, 24, "Intel Core i9-14900K", "cinematic");
+        assert_eq!(cin.console, "series-x");
+        assert_eq!(cin.resolution, "3840x2160");
+        assert_eq!(cin.dlss_preset, "M");
+        assert_eq!(cin.upscaler, "dlss-rr");
+        assert_eq!(cin.upscaler_mode, "balanced");
+        assert_eq!(cin.upscaler_sharpening, "0.2");
+        assert_eq!(cin.small_cull_threshold, "4");
+        assert_eq!(cin.motion_blur, "on");
+        assert_eq!(cin.game_settings.get("sync_interval"), Some(&"2"));
+        assert_eq!(cin.game_settings.get("bvh_quality"), Some(&"ultra+"));
+        assert_eq!(cin.game_settings.get("tex_lod_scale_slod4"), Some(&"128"));
+        assert!(!cin.game_settings.contains_key("texture_quality"));
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 4090", 24.0, 24, "Intel Core i9-14900K", "quality"),
+            cin
+        );
+
+        // Verify no invalid keys exist across all 6 presets
+        for mode in ["dukkan-enhanced", "low-pc", "series-s", "series-x", "ps5-pro", "cinematic"] {
+            let p = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", mode);
+            for bad in ["texture_quality", "graphics_quality_preset", "sharpen_intensity"] {
+                assert!(!p.game_settings.contains_key(bad), "mode={mode} emitted invalid key {bad}");
+            }
+        }
     }
 
     #[test]
-    fn check_preset_respects_smooth_6gb_and_low_cpu_12gb() {
+    fn check_preset_respects_all_canonical_presets() {
         let low_cpu_12gb = Facts {
             vram_gb: 11.8,
             cpu_tier: CpuTier::Low,
             ..Default::default()
         };
-        let chk_low_cpu = check_preset(&low_cpu_12gb, "series-s", "default", "smooth").unwrap();
-        assert_eq!(chk_low_cpu.status, Status::Ok);
+        assert_eq!(
+            check_preset(&low_cpu_12gb, "series-s", "default", "dukkan-enhanced").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_cpu_12gb, "series-s", "default", "smooth").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_cpu_12gb, "series-x", "default", "ps5-pro").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_cpu_12gb, "series-x", "default", "cinematic").unwrap().status,
+            Status::Ok
+        );
 
         let low_vram_6gb = Facts {
             vram_gb: 6.0,
             cpu_tier: CpuTier::Mid,
             ..Default::default()
         };
-        let chk_6gb = check_preset(&low_vram_6gb, "series-s", "1 level down", "smooth").unwrap();
-        assert_eq!(chk_6gb.status, Status::Ok);
-
-        let chk_6gb_balanced = check_preset(&low_vram_6gb, "series-s", "default", "balanced").unwrap();
-        assert_eq!(chk_6gb_balanced.status, Status::Ok);
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "1 level down", "dukkan-enhanced").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "default", "series-s").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-x", "default", "cinematic").unwrap().status,
+            Status::Warn
+        );
     }
 
     #[test]

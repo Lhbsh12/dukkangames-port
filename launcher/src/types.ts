@@ -2,7 +2,8 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
-export type TuneMode = 'smooth' | 'balanced' | 'quality' | 'custom'
+export type TunePresetId = 'dukkan-enhanced' | 'low-pc' | 'series-s' | 'series-x' | 'ps5-pro' | 'cinematic'
+export type TuneMode = TunePresetId | 'custom'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -127,7 +128,9 @@ export interface HardwareProfile {
   rainFix: boolean
   upscalerSharpening: string
   hdr: string
+  gameSettings?: Values
 }
+
 
 export interface Definition {
   key: string
@@ -177,6 +180,15 @@ export interface UpdateProgress {
   message: string
   bytes: number
   total: number | null
+}
+
+export interface ClassicRollbackStatus {
+  available: boolean
+  classicVersion: string
+  classicTag: string
+  confirmedUpgrade: boolean
+  hasClassicCache: boolean
+  capturedAtUnix: number | null
 }
 
 export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'

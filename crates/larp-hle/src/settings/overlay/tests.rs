@@ -287,6 +287,42 @@ fn sl_in_the_environment_reads_as_streamline_and_a_saved_sl_stays_custom() {
     }
 }
 
+fn pad_chord_with_env(value: &str) -> (larp_ingame_ui::Settings, bool, Result<Takes, HostError>) {
+    const VAR: &str = "LARP_OVERLAY_PAD_CHORD";
+    let mut s = fresh(scratch("pad-chord-env").join("settings.ini"));
+    unsafe { std::env::set_var(VAR, value) };
+    let seen = (boot_from(&s), fixed(&s, SettingId::PadChord), apply(&mut s, SettingId::PadChord, value::ON));
+    unsafe { std::env::remove_var(VAR) };
+    seen
+}
+
+#[test]
+fn the_pad_chord_starts_off_round_trips_live_and_the_environment_overrides_it() {
+    let path = scratch("pad-chord").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(boot_from(&s).known(SettingId::PadChord), Some(value::OFF), "Start and Select pass through by default");
+    assert!(!fixed(&s, SettingId::PadChord));
+
+    assert_eq!(change(&mut s, SettingId::PadChord, value::ON), Ok(Takes::Now), "the chord turns on without a restart");
+    let menu_file = kept(&path, "menu_style.ini");
+    assert!(menu_file.lines().any(|l| l.trim() == "overlay_pad_chord = 1"), "{menu_file}");
+    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::PadChord), Some(value::ON));
+
+    assert_eq!(change(&mut s, SettingId::PadChord, value::OFF), Ok(Takes::Now));
+    assert!(!kept(&path, "menu_style.ini").contains("overlay_pad_chord"), "off is the default and leaves no key");
+    assert_eq!(boot_from(&fresh(path)).known(SettingId::PadChord), Some(value::OFF));
+
+    for (env, shown) in [("1", Some(value::ON)), (" 1 ", Some(value::ON)), ("0", Some(value::OFF)), (" 0 ", Some(value::OFF))] {
+        let (boot, fixed, applied) = pad_chord_with_env(env);
+        assert_eq!(boot.known(SettingId::PadChord), shown, "LARP_OVERLAY_PAD_CHORD={env:?}");
+        assert!(fixed, "LARP_OVERLAY_PAD_CHORD={env:?} fixes the row");
+        assert_eq!(applied, Err(HostError::Rejected), "the sheet cannot override LARP_OVERLAY_PAD_CHORD={env:?}");
+    }
+    let (boot, _, _) = pad_chord_with_env("yes");
+    assert_eq!(boot.known(SettingId::PadChord), None, "an unknown value reads Custom");
+    assert!(!boot.is_on(SettingId::PadChord), "and leaves the chord off");
+}
+
 #[test]
 fn rows_the_environment_fixes_are_reported_fixed() {
     let mut s = fresh(scratch("fixed").join("settings.ini"));

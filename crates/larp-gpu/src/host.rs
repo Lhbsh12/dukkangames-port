@@ -18925,7 +18925,7 @@ impl Meter {
         let fg_state = if crate::slfg::live() {
             crate::slfg::flight_fg_state()
         } else if crate::xefg::presents() {
-            larp_core::flight::encode_fg_state(3, true, 1, true, 0)
+            crate::xefg::flight_fg_state()
         } else if crate::dlssfg::asked_count() > 0 {
             larp_core::flight::encode_fg_state(2, true, crate::dlssfg::asked_count().min(15) as u8, true, 0)
         } else {
@@ -20749,7 +20749,10 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            // Drop the swap chain COM handle BEFORE destroying Intel's XeSS FG / XeLL
+            // contexts so its internal swap chain refcount reaches 0 cleanly.
             *presenter = None;
+            crate::xefg::resizing();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -20898,6 +20901,18 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if xefg {
+                        // Windowed/letterboxed or exposure-toned presents draw the primary scene
+                        // into `back` instead of taking the `whole` fast path; tag `back` here
+                        // (still hudless: before `over` planes and before host overlays draw).
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                            copy.hold(Box::new(inputs));
+                        }
+                        if !over.is_empty() {
+                            to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        }
+                    }
                 }
                 for plane in over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -20906,7 +20921,9 @@ impl Host {
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
@@ -21031,9 +21048,9 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+        let (hwnd, from_title_window) = match title_window() {
+            Some(hwnd) => (hwnd, true),
+            None => (window(width, height)?, false),
         };
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
@@ -21165,6 +21182,24 @@ impl Host {
             let fg = GetForegroundWindow();
             let initially_focused = fg.0.is_null() || fg == hwnd;
             crate::frame::set_window_focused(initially_focused);
+            let mut client = RECT::default();
+            let (client_w, client_h) = if GetClientRect(hwnd, &mut client).is_ok() {
+                ((client.right - client.left).max(0), (client.bottom - client.top).max(0))
+            } else {
+                (0, 0)
+            };
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, &mut class_buf);
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len.max(0) as usize]);
+            tracing::info!(
+                hwnd = format_args!("{:p}", hwnd.0),
+                from_title_window,
+                client_w,
+                client_h,
+                foreground_match = fg == hwnd,
+                class = %class_name,
+                "swap chain: presenter window selected"
+            );
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -21273,8 +21308,14 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let owned = GetWindow(hwnd, GW_OWNER).ok().is_some_and(|owner| !owner.0.is_null());
+                let tool = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize) != 0;
+                let mut rc = RECT::default();
+                let sized = GetClientRect(hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top;
+                if !owned && !tool && sized {
+                    *(found.0 as *mut Option<HWND>) = Some(hwnd);
+                    return false.into();
+                }
             }
         }
         true.into()
@@ -22274,6 +22315,13 @@ extern "system" fn window_proc(
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
+/// Whether `message` is a non-input window-state message that [`alt_enter`]
+/// should still process when physical input is locked (`WM_APP_BORDERLESS`,
+/// `WM_APP_WINDOWED`, and `WM_ACTIVATE`).
+pub fn alt_enter_ignores_input_lock(message: u32) -> bool {
+    matches!(message, WM_APP_BORDERLESS | WM_APP_WINDOWED | WM_ACTIVATE)
+}
+
 /// What the layer does after Alt+Enter switched the shown window, given
 /// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
 /// menu's row shows it and the next start opens in it). Only the key calls
@@ -22519,7 +22567,10 @@ fn switch_borderless(hwnd: HWND) {
 mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{
+        WINDOWED, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP_BORDERLESS, WM_APP_WINDOWED, WM_SYSCHAR,
+        WM_SYSKEYDOWN, Windowed, alt_enter_ignores_input_lock, report_key_switch,
+    };
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -22563,6 +22614,16 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    #[test]
+    fn alt_enter_ignores_input_lock_only_for_window_state_messages() {
+        assert!(alt_enter_ignores_input_lock(WM_APP_BORDERLESS));
+        assert!(alt_enter_ignores_input_lock(WM_APP_WINDOWED));
+        assert!(alt_enter_ignores_input_lock(WM_ACTIVATE));
+        assert!(!alt_enter_ignores_input_lock(WM_SYSKEYDOWN));
+        assert!(!alt_enter_ignores_input_lock(WM_SYSCHAR));
+        assert!(!alt_enter_ignores_input_lock(0x0100)); // WM_KEYDOWN
     }
 }
 

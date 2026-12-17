@@ -9,11 +9,11 @@
   --font-mono: "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
   --ease: cubic-bezier(0.2, 0, 0, 1);
   --dur: 150ms;
-  --radius-xs: 3px;
-  --radius-sm: 5px;
-  --radius-md: 7px;
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
   --radius-pill: 999px;
-  --rail-width: 212px;
+  --rail-width: 236px;
   --topbar-height: 52px;
 }
 
@@ -563,10 +563,10 @@ dd {
 }
 
 .canvas-inner {
-  max-width: 1020px;
+  max-width: 1120px;
   width: 100%;
   margin: 0 auto;
-  padding: 24px 28px 44px;
+  padding: 24px 32px 44px;
 }
 
 .canvas.is-console .canvas-inner {
@@ -650,42 +650,59 @@ dd {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 12px;
+  min-block-size: 34px;
+  height: auto;
+  padding: 6px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--fg);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
-  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease), opacity var(--dur) var(--ease);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    background 170ms var(--ease),
+    border-color 170ms var(--ease),
+    color 170ms var(--ease),
+    box-shadow 170ms var(--ease),
+    transform 170ms var(--ease),
+    opacity 170ms var(--ease);
 }
 
 .btn:hover:not(:disabled) {
   background: var(--surface-hover);
   border-color: var(--border-strong);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 6px 16px rgba(0, 0, 0, 0.28);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: linear-gradient(135deg var(--in-oklab), #2f74ff 0%, var(--accent) 100%);
+  border-color: color-mix(in srgb, var(--accent-text) 48%, var(--accent));
   color: var(--accent-fg);
   font-weight: 650;
-  box-shadow: 0 1px 0 color-mix(in srgb, #ffffff 18%, transparent) inset;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 6px 18px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .btn.primary:hover:not(:disabled) {
-  filter: brightness(1.09);
-  background: var(--accent);
-  border-color: var(--accent);
+  background: linear-gradient(135deg var(--in-oklab), #3b82f6 0%, #2563eb 100%);
+  border-color: color-mix(in srgb, var(--accent-text) 72%, #ffffff);
   box-shadow:
-    0 1px 0 color-mix(in srgb, #ffffff 22%, transparent) inset,
-    0 4px 16px color-mix(in srgb, var(--accent) 26%, transparent);
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 10px 24px color-mix(in srgb, var(--accent) 42%, transparent);
 }
 
 .btn.primary:active:not(:disabled) {
-  transform: translateY(1px);
+  transform: scale(0.985);
   filter: brightness(0.97);
 }
 
@@ -693,23 +710,27 @@ dd {
   background: transparent;
   border-color: transparent;
   color: var(--fg-muted);
+  box-shadow: none;
 }
 
 .btn.ghost:hover:not(:disabled) {
   background: var(--surface);
   border-color: var(--border);
   color: var(--fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .btn.sm {
-  height: 28px;
-  padding: 0 9px;
+  min-block-size: 30px;
+  height: auto;
+  padding: 4px 11px;
   font-size: 12px;
 }
 
 .btn.icon-only {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  min-block-size: 30px;
+  height: 30px;
   padding: 0;
 }
 
@@ -871,17 +892,23 @@ dd {
 }
 
 .seg-btn {
-  height: 26px;
-  padding: 0 11px;
+  min-block-size: 28px;
+  height: auto;
+  padding: 4px 12px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--fg-muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 550;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+  transition:
+    background 160ms var(--ease),
+    color 160ms var(--ease),
+    border-color 160ms var(--ease),
+    box-shadow 160ms var(--ease),
+    transform 160ms var(--ease);
 }
 
 .seg-btn:hover:not(:disabled):not([aria-pressed="true"]) {
@@ -889,10 +916,15 @@ dd {
   background: var(--surface);
 }
 
+.seg-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
 .seg-btn[aria-pressed="true"] {
-  background: var(--accent);
+  background: linear-gradient(135deg var(--in-oklab), #2f74ff 0%, var(--accent) 100%);
   color: var(--accent-fg);
-  font-weight: 600;
+  font-weight: 650;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
 }
 
 /* Custom Monochrome Range Slider */
@@ -2635,15 +2667,24 @@ dd {
 @media (forced-colors: active) {
   .dukkan-hero-card,
   .quick-card,
+  .home-quick-card,
+  .tune-card,
+  .tune-preset-btn,
   .onboarding-card,
   .card,
   .btn,
+  .seg-btn,
+  .titlebar-brand,
+  .titlebar-audio,
+  .win-btn,
+  .canvas-scroll-nav,
   .nav-item[aria-selected="true"] {
     border: 1px solid ButtonText;
   }
 
   .nav-item[aria-selected="true"],
   .seg-btn[aria-pressed="true"],
+  .tune-preset-btn[aria-pressed="true"],
   .btn.primary {
     background: Highlight;
     color: HighlightText;

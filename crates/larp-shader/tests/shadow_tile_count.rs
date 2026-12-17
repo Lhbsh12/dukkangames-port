@@ -76,3 +76,125 @@ fn padded_pitch_groups_with_dead_thread0_have_live_tiles() {
     let (dead2_live0, dead2_live) = group_stats(12, width_160, edge_x_1920, edge_y_1080, count_160);
     assert!(!dead2_live0 && dead2_live == 0);
 }
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+fn halves(mask: u64) -> (u32, u32) {
+    (mask as u32, (mask >> 32) as u32)
+}
+
+fn first_bit(x: u32) -> i32 {
+    if x == 0 { -1 } else { x.trailing_zeros() as i32 }
+}
+
+fn host_first_lane(lo: u32, hi: u32) -> i32 {
+    if lo != 0 {
+        first_bit(lo)
+    } else if hi == 0 {
+        first_bit(hi)
+    } else {
+        first_bit(hi) + 32
+    }
+}
+
+fn host_lane(slot: u32) -> u32 {
+    let l = slot & 63;
+    l.min(32) + l.saturating_sub(32).min(32)
+}
+
+fn host_rank(slot: u32, lo: u32, hi: u32) -> u32 {
+    let l = slot & 63;
+    let lo_mask = if l >= 32 { u32::MAX } else { (1u32 << (slot & 31)) - 1 };
+    let hi_mask = (1u32 << if l < 32 { 0 } else { l - 32 }) - 1;
+    (lo & lo_mask).count_ones() + (hi & hi_mask).count_ones()
+}
+
+fn wave_masks() -> Vec<u64> {
+    let mut masks = vec![0, u64::MAX, u32::MAX as u64, !(u32::MAX as u64), 1, 1 << 31, 1 << 32, 1 << 63, 3 << 31];
+    masks.extend((0..64).map(|l| 1u64 << l));
+    masks.extend((0..64).map(|l| u64::MAX << l));
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    masks.extend((0..4096).map(|_| rng.next() & rng.next()));
+    masks
+}
+
+#[test]
+fn wave32_emulation_of_wave64_counts_matches_the_console_across_both_halves() {
+    let masks = wave_masks();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for &live in &masks {
+        let (live_lo, live_hi) = halves(live);
+        let first = host_first_lane(live_lo, live_hi);
+        let want_first = if live == 0 { -1 } else { live.trailing_zeros() as i32 };
+        assert_eq!(first, want_first, "live {live:016x}");
+        let class = live & rng.next();
+        let (class_lo, class_hi) = halves(class);
+        assert_eq!(class_lo.count_ones() + class_hi.count_ones(), class.count_ones(), "class {class:016x}");
+        for wave in 0..16u32 {
+            let writers: Vec<u32> = (0..64u32)
+                .filter(|&l| live >> l & 1 == 1 && host_lane(wave * 64 + l) as i32 == first)
+                .collect();
+            assert_eq!(writers.len(), usize::from(live != 0), "live {live:016x} wave {wave}");
+            for l in 0..64u32 {
+                let slot = wave * 64 + l;
+                assert_eq!(host_lane(slot), l);
+                let below = if l == 0 { 0 } else { class & (u64::MAX >> (64 - l)) };
+                assert_eq!(host_rank(slot, class_lo, class_hi), below.count_ones(), "class {class:016x} lane {l}");
+            }
+        }
+    }
+}
+
+fn padded_tile_live(gid: u32, width: u32, edge_x: f32, edge_y: f32, count: u32) -> bool {
+    let (x, y) = (gid % width, gid / width);
+    edge_x > ((x << 4) as f32) && edge_y > ((y << 4) as f32) && gid < count
+}
+
+#[test]
+fn group_counts_need_any_live_not_thread_zero_on_padded_pitches() {
+    let (width, edge_x, edge_y, count) = (240u32, 2224.0f32, 1248.0f32, 240u32 * 78);
+    let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+    let mut dropped_by_live0 = 0usize;
+    for group in 0..count.div_ceil(1024) {
+        let base = group << 10;
+        let live: Vec<bool> = (0..1024).map(|t| padded_tile_live(base + t, width, edge_x, edge_y, count)).collect();
+        let classes: Vec<u32> = (0..1024).map(|_| (rng.next() as u32) & ((1 << 25) - 1)).collect();
+        let reference: Vec<u32> = (0..25)
+            .map(|c| (0..1024).filter(|&t| live[t] && classes[t] >> c & 1 == 1).count() as u32)
+            .collect();
+        let mut lds = [0u32; 800];
+        let any_live = live.iter().any(|&l| l);
+        for wave in 0..16 {
+            let lanes = &live[wave * 64..wave * 64 + 64];
+            let mask = lanes.iter().enumerate().fold(0u64, |m, (l, &on)| m | u64::from(on) << l);
+            if mask == 0 {
+                continue;
+            }
+            let (lo, hi) = halves(mask);
+            for c in 0..25 {
+                let class = (0..64).fold(0u64, |m, l| m | u64::from(lanes[l] && classes[wave * 64 + l] >> c & 1 == 1) << l);
+                let (class_lo, class_hi) = halves(class);
+                let first = host_first_lane(lo, hi) as usize;
+                assert!(lanes[first]);
+                lds[c * 32 + wave] = class_lo.count_ones() + class_hi.count_ones();
+            }
+        }
+        let totals: Vec<u32> = (0..25).map(|c| (0..16).map(|w| lds[c * 32 + w]).sum()).collect();
+        let fixed = any_live.then_some(totals.clone());
+        let console_gate = live[0].then_some(totals);
+        assert_eq!(fixed, any_live.then_some(reference.clone()), "group {group}");
+        if any_live && console_gate.is_none() {
+            dropped_by_live0 += reference.iter().sum::<u32>() as usize;
+        }
+    }
+    assert!(dropped_by_live0 > 0);
+}

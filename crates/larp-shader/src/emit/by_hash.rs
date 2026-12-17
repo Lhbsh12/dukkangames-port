@@ -640,7 +640,10 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 | 0xeae3498e6553afa8 | 0xb8f3f7979d6bbc50
+        )
             .then_some((4, 480)),
         snapshots: SNAPSHOT_LANE_READS.contains(&h),
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
@@ -852,7 +855,16 @@ fn rule_for_host(h: u64, nvidia_pairs: bool) -> Option<Rule> {
     if tiled_shadow_pairs() && TILED_SHADOW_PAIRS.contains(&h) {
         return Some(Rule::LanePairs);
     }
+    if tiled_shadows_mode() == "stripped" && stripped_tiled_shadow(h) {
+        return None;
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
+
+fn stripped_tiled_shadow(h: u64) -> bool {
+    h == SHADOW_RENDER_TILED_CASCADES || TILED_SHADOW_PAIRS.contains(&h)
 }
 
 // CS_TemporalResolve2_Water. Adapted from upstream community
@@ -1494,29 +1506,49 @@ mod tests {
     }
 
     const TILED_SHADOW_RULES_CHILD: &str = "LARP_TILED_SHADOW_RULES_CHILD";
-    const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
+
+    fn stripped_tiled_shadows() -> impl Iterator<Item = u64> {
+        TILED_SHADOW_PAIRS
+            .iter()
+            .copied()
+            .chain([SHADOW_RENDER_TILED_CASCADES])
+    }
 
     #[test]
-    fn whole_leaves_tiled_shadow_programs_to_their_switches() {
-        assert!(TILED_SHADOW_PAIRS.contains(&SHADOW_RENDER_TILED_CASCADES));
-        for &h in TILED_SHADOW_PAIRS.iter().chain(HAIR_SHADOWS) {
-            assert!(WHOLE.iter().all(|e| e.0 != h), "{h:016x}");
+    fn stripped_tiled_shadows_keep_their_whole_lane_pairs_entries() {
+        assert_eq!(stripped_tiled_shadows().count(), 12);
+        assert!(!TILED_SHADOW_PAIRS.contains(&SHADOW_RENDER_TILED_CASCADES));
+        for h in stripped_tiled_shadows() {
+            assert!(stripped_tiled_shadow(h), "{h:016x}");
+            assert_eq!(
+                WHOLE.iter().find(|e| e.0 == h).map(|e| e.1),
+                Some(Rule::LanePairs),
+                "{h:016x}"
+            );
             assert!(STRIPPED_GONE.contains(&h), "{h:016x}");
             assert!(tune_table::tune_for(h).is_none(), "{h:016x}");
         }
+        assert!(HAIR_SHADOWS.iter().all(|&h| stripped_tiled_shadow(h)));
+        assert!(!stripped_tiled_shadow(CASCADES_ALPHA_CB));
     }
 
     fn check_tiled_shadow_rules(case: &str) {
         let parts: Vec<&str> = case.split(',').collect();
         let [host, tiled, hair] = <[&str; 3]>::try_from(parts).expect(case);
         set_host_nvidia_windows(host == "nvw");
-        for &h in TILED_SHADOW_PAIRS {
+        for h in stripped_tiled_shadows() {
             let hair_program = HAIR_SHADOWS.contains(&h);
             let pairs = if hair_program { hair } else { tiled } == "1";
-            let rule = pairs.then_some(Rule::LanePairs);
-            assert_eq!(rule_of(h), rule, "{case}: {h:016x}");
-            assert_eq!(stripped_gone_of(h), !pairs, "{case}: {h:016x}");
+            assert_eq!(
+                rule_of(h),
+                pairs.then_some(Rule::LanePairs),
+                "{case}: {h:016x}"
+            );
+            if !pairs {
+                assert!(stripped_gone_of(h), "{case}: {h:016x}");
+            }
         }
+        assert!(stripped_gone_of(SHADOW_RENDER_TILED_CASCADES), "{case}");
     }
 
     #[test]
@@ -1527,18 +1559,19 @@ mod tests {
         }
         let name = concat!(module_path!(), "::tiled_shadow_rules_follow_their_switches");
         let name = name.split_once("::").map_or(name, |(_, rest)| rest);
-        let cases: [(&str, Option<&str>, Option<&str>, &str); 11] = [
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 12] = [
             ("nvw", None, None, "1,1"),
             ("nvw", Some("default"), None, "1,1"),
             ("nvw", Some("pairs"), None, "1,1"),
             ("nvw", Some("stripped"), None, "0,0"),
             ("nvw", Some(" Stripped "), None, "0,0"),
-            ("other", None, None, "0,0"),
+            ("other", None, None, "1,1"),
+            ("other", Some("default"), None, "1,1"),
             ("other", Some("pairs"), None, "1,1"),
             ("other", Some("all"), None, "1,1"),
-            ("nvw", None, Some("stripped"), "1,0"),
-            ("nvw", None, Some("guarded"), "1,0"),
+            ("other", Some("stripped"), None, "0,0"),
             ("other", Some("stripped"), Some("pairs"), "0,1"),
+            ("nvw", Some("stripped"), Some("pairs"), "0,1"),
         ];
         for (host, tiled, hair, expect) in cases {
             let case = format!("{host},{expect}");
@@ -2101,6 +2134,128 @@ mod water_fallback_tests {
         for r in rules {
             assert_eq!(r.to - r.from, 4 * r.words.len());
             assert!(r.to <= 0x631c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_classifier_tests {
+    use super::*;
+
+    struct Classifier {
+        hash: u64,
+        len: usize,
+        fnv: u64,
+        endpgm: usize,
+        wave_end: usize,
+        clear_done: usize,
+        sums_skip: usize,
+        counts: bool,
+    }
+
+    const CLASSIFIERS: [Classifier; 4] = [
+        Classifier {
+            hash: 0xeae3498e6553afa8,
+            len: 4864,
+            fnv: 0x42c4_d6d2_d42c_eca5,
+            endpgm: 0x1240,
+            wave_end: 0x138,
+            clear_done: 0xf30,
+            sums_skip: 0x1240,
+            counts: true,
+        },
+        Classifier {
+            hash: 0x67353810417f6c19,
+            len: 4800,
+            fnv: 0xf674_d57a_15df_1e2c,
+            endpgm: 0x1230,
+            wave_end: 0x138,
+            clear_done: 0xf20,
+            sums_skip: 0x1230,
+            counts: true,
+        },
+        Classifier {
+            hash: 0xb8f3f7979d6bbc50,
+            len: 4544,
+            fnv: 0xd906_e19b_df67_973c,
+            endpgm: 0x1110,
+            wave_end: 0x134,
+            clear_done: 0xf2c,
+            sums_skip: 0x1054,
+            counts: false,
+        },
+        Classifier {
+            hash: 0x4e9b58cc637d9272,
+            len: 4544,
+            fnv: 0x4fdb_e2f0_c8d3_ea21,
+            endpgm: 0x1100,
+            wave_end: 0x134,
+            clear_done: 0xf1c,
+            sums_skip: 0x1044,
+            counts: false,
+        },
+    ];
+
+    fn patched_text(c: &Classifier) -> Vec<(usize, String)> {
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4).flatten().collect();
+        code[c.endpgm..c.endpgm + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+        assert!(!rules.is_empty(), "{:016x}", c.hash);
+        for rule in rules {
+            assert!(rule.every_host, "{:016x}", c.hash);
+            assert!(rule.to <= c.endpgm && 4 * rule.words.len() <= rule.to - rule.from);
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        crate::gfx10::decode(&code).unwrap().iter().map(|i| (i.offset, i.text(true))).collect()
+    }
+
+    fn has_run(text: &[(usize, String)], run: &[&str]) -> bool {
+        text.windows(run.len()).any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
+    }
+
+    #[test]
+    fn shadow_classifiers_read_tile_flags_through_u32_views() {
+        for c in &CLASSIFIERS {
+            assert_eq!(lowering_of(c.hash).uint_buffer, Some((4, 480)), "{:016x}", c.hash);
+        }
+        assert_eq!(lowering_of(0x6d7fe7745ab9c6d8).uint_buffer, None);
+    }
+
+    #[test]
+    fn shadow_classifier_thread_zero_is_chosen_from_every_lane_and_dead_waves_stay() {
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let at = |o: usize| text.iter().find(|(off, _)| *off == o).map(|(_, t)| t.as_str());
+            assert_eq!(at(c.wave_end), Some("s_nop 0x0000"), "{:016x}", c.hash);
+            let clear = format!("s_cbranch_execz label_{:04X}", c.clear_done);
+            let select = ["s_or_saveexec_b64 s[0:1], -1", "v_cmp_eq_u32 vcc, 0, v0", "s_mov_b64 exec, vcc", &clear];
+            assert!(has_run(&text, &select), "{:016x}", c.hash);
+            let sums = format!("s_cbranch_execz label_{:04X}", c.sums_skip);
+            let saved = if c.counts { "s_mov_b64 s[0:1], exec" } else { "s_mov_b64 s[4:5], exec" };
+            assert!(has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]), "{:016x}", c.hash);
+            let masks = text.iter().filter(|(_, t)| t.contains("_saveexec_b64")).count();
+            assert_eq!(masks, 1, "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn shadow_count_kernels_store_only_for_groups_with_a_live_lane() {
+        const FLAG: u32 = 784;
+        assert!((0..25u32).all(|c| (0..16u32).all(|w| c * 32 + w != FLAG)) && FLAG < 800);
+        assert_eq!((64 + 3072, 96 + 3040), (FLAG * 4, FLAG * 4));
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let end = format!("s_cbranch_execz label_{:04X}", c.endpgm);
+            let mark = text.iter().any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
+                && text.iter().any(|(_, t)| t == "v_mov_b32 v4, 64");
+            let gate = has_run(
+                &text,
+                &["ds_read_b32 v0, v1 offset:3040", "s_waitcnt lgkmcnt(0)", "v_cmpx_ne_u32 exec, 0, v0", &end],
+            );
+            assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
         }
     }
 }

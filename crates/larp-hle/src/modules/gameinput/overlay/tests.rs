@@ -1,8 +1,10 @@
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::showcase::{RecordingHost, display_4k};
+use larp_ingame_ui::input::PadButton;
+use larp_ingame_ui::settings::Tab;
 use larp_ingame_ui::{GamePauseState, InputEvent, OverlayShell, Replays, Routed, SettingId, Settings, SheetState};
 
-use super::super::{B, KeyState, MENU, PADS, PadState, VIEW, menu_held, menu_reads};
+use super::super::{A, B, DOWN, KeyState, MENU, PADS, PadState, RIGHT_SHOULDER, VIEW, menu_held, menu_reads};
 use super::{Bridge, Router, live};
 use crate::settings::MenuProbe;
 
@@ -10,7 +12,7 @@ struct Rig {
     shell: OverlayShell,
     host: RecordingHost,
     t: f64,
-    chord: bool,
+    bench: bool,
     taken: usize,
 }
 
@@ -28,7 +30,11 @@ impl Router for Rig {
     }
 
     fn chord_enabled(&self) -> bool {
-        self.chord
+        !self.bench && self.shell.settings().is_on(SettingId::PadChord)
+    }
+
+    fn sheet_open(&self) -> bool {
+        self.shell.sheet_state() == SheetState::Open
     }
 
     fn now(&self) -> f64 {
@@ -48,9 +54,35 @@ struct Game {
 
 impl Game {
     fn new(pause: GamePauseState, chord: bool) -> Self {
-        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF);
-        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, chord, taken: 0 };
+        Self::booted(pause, chord, false)
+    }
+
+    fn booted(pause: GamePauseState, chord: bool, bench: bool) -> Self {
+        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u8::from(chord));
+        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench, taken: 0 };
         Self { rig, bridge: Bridge::default(), pause }
+    }
+
+    fn tap(&mut self, t: f64, held: u32, button: u32) -> f64 {
+        self.game_buttons(t, held | button);
+        self.game_buttons(t + 0.05, held);
+        t + 0.1
+    }
+
+    fn flip_pad_chord(&mut self, mut t: f64, held: u32) -> f64 {
+        while self.rig.shell.tab() != Tab::Controls {
+            assert!(t < 50.0, "RB reaches Controls & HUD");
+            t = self.tap(t, held, RIGHT_SHOULDER);
+        }
+        while self.rig.shell.focused() != Some(SettingId::PadChord) {
+            assert!(t < 50.0, "Down reaches the chord row");
+            t = self.tap(t, held, DOWN);
+        }
+        self.tap(t, held, A)
+    }
+
+    fn chord_on(&self) -> bool {
+        self.rig.shell.settings().is_on(SettingId::PadChord)
     }
 
     fn poll(&mut self, t: f64, buttons: u32, vks: &[u8]) -> (u32, Vec<u8>) {
@@ -93,20 +125,107 @@ fn keys_of(vks: &[u8]) -> Vec<KeyState> {
 fn focus_sampling_is_idle_until_an_open_sheet_or_input_needs_it() {
     let mut g = Game::new(GamePauseState::Playing, true);
     let idle = pads_of(&[Some(0)]);
-    assert!(!g.bridge.needs_focus(false, &[], &idle));
-    assert!(g.bridge.needs_focus(true, &[], &idle));
-    assert!(g.bridge.needs_focus(false, &keys_of(&[0x41]), &idle));
-    assert!(g.bridge.needs_focus(false, &[], &pads_of(&[Some(MENU)])));
+    assert!(!g.bridge.needs_focus(false, true, &[], &idle));
+    assert!(g.bridge.needs_focus(true, true, &[], &idle));
+    assert!(g.bridge.needs_focus(false, true, &keys_of(&[0x41]), &idle));
+    assert!(g.bridge.needs_focus(false, true, &[], &pads_of(&[Some(MENU)])));
+    for chord_button in [MENU, VIEW, MENU | VIEW] {
+        assert!(!g.bridge.needs_focus(false, false, &[], &pads_of(&[Some(chord_button)])), "with the chord off Start and Select never ask for focus");
+    }
+    assert!(g.bridge.needs_focus(false, false, &[], &pads_of(&[Some(A)])));
 
     g.poll(1.0, 0, &[0x41]);
-    assert!(g.bridge.needs_focus(false, &[], &idle), "the last key release still needs routing");
+    assert!(g.bridge.needs_focus(false, true, &[], &idle), "the last key release still needs routing");
     g.poll(1.1, 0, &[]);
-    assert!(!g.bridge.needs_focus(false, &[], &idle));
+    assert!(!g.bridge.needs_focus(false, true, &[], &idle));
 
     g.game_buttons(2.0, MENU);
-    assert!(g.bridge.needs_focus(false, &[], &pads_of(&[None])), "the owner can disconnect");
+    assert!(g.bridge.needs_focus(false, true, &[], &pads_of(&[None])), "the owner can disconnect");
     g.game_buttons(2.1, 0);
-    assert!(!g.bridge.needs_focus(false, &[], &idle));
+    assert!(!g.bridge.needs_focus(false, true, &[], &idle));
+}
+
+#[test]
+fn with_the_chord_off_by_default_start_and_select_reach_the_game_in_the_same_poll() {
+    for pause in [GamePauseState::Playing, GamePauseState::NativePauseMenu, GamePauseState::Frontend] {
+        let mut g = Game::booted(pause, false, false);
+        assert!(!g.chord_on(), "the chord is off out of the box");
+        assert_eq!(g.game_buttons(1.00, MENU), MENU, "{pause:?}: Start is not held back");
+        assert_eq!(g.game_buttons(1.05, MENU | VIEW), MENU | VIEW, "{pause:?}: Start+Select is the game's");
+        assert!(!g.open(), "{pause:?}: and opens nothing");
+        assert_eq!(g.game_buttons(1.10, 0), 0, "{pause:?}: nothing is replayed");
+        assert_eq!(g.game_buttons(2.00, VIEW), VIEW, "{pause:?}: Select alone opens the map at once");
+        assert_eq!(g.game_buttons(2.05, 0), 0, "{pause:?}: and is not replayed after release");
+        assert_eq!(g.game_buttons(2.50, 0), 0);
+        assert!(g.bridge.owner.is_none() && g.bridge.masked == [0; PADS], "{pause:?}: nothing is claimed or masked");
+        let input = g.rig.shell.input();
+        assert!(input.pending_deadline().is_none(), "{pause:?}: nothing waits in the overlay");
+        assert!(input.pad_owner(PadButton::Start).is_none() && input.pad_owner(PadButton::Select).is_none(), "{pause:?}: the overlay never saw them");
+    }
+}
+
+#[test]
+fn with_the_chord_off_f10_opens_the_sheet_and_the_pad_still_drives_it() {
+    let mut g = Game::new(GamePauseState::Playing, false);
+    g.poll(1.0, 0, &[0x79]);
+    g.poll(1.05, 0, &[]);
+    assert!(g.open(), "F10 opens the sheet");
+    let tab = g.rig.shell.tab();
+    let t = g.tap(1.1, 0, RIGHT_SHOULDER);
+    assert_ne!(g.rig.shell.tab(), tab, "RB changes tab");
+    let focus = g.rig.shell.focused();
+    let t = g.tap(t, 0, DOWN);
+    assert_ne!(g.rig.shell.focused(), focus, "Down moves the focus");
+    assert_eq!(g.game_buttons(t, MENU), 0, "Start pressed into the open sheet is the overlay's");
+    assert_eq!(g.game_buttons(t + 0.05, 0), 0);
+    assert_eq!(g.game_buttons(t + 0.1, B), 0, "B closes the sheet");
+    assert_eq!(g.game_buttons(t + 0.15, 0), 0);
+    assert!(!g.open());
+    assert_eq!(g.game_buttons(t + 0.2, MENU), MENU, "after closing, Start is the game's at once");
+    assert_eq!(g.game_buttons(t + 0.25, 0), 0);
+}
+
+#[test]
+fn the_controls_toggle_turns_the_chord_on_and_off_live() {
+    let mut g = Game::new(GamePauseState::Playing, false);
+    g.poll(1.0, 0, &[0x79]);
+    g.poll(1.05, 0, &[]);
+    let t = g.flip_pad_chord(1.1, 0);
+    assert!(g.chord_on(), "A on the row turns the chord on");
+    assert_eq!(g.rig.host.persisted.last(), Some(&(SettingId::PadChord, value::ON)));
+    let t = g.tap(t, 0, B);
+    assert!(!g.open());
+
+    assert_eq!(g.game_buttons(t, MENU), 0, "with the chord on Start waits for a possible Select");
+    assert_eq!(g.game_buttons(t + 0.05, MENU | VIEW), 0);
+    assert!(g.open(), "Start+Select opens the sheet without a restart");
+    assert_eq!(g.game_buttons(t + 0.1, 0), 0);
+
+    let t = g.flip_pad_chord(t + 0.2, 0);
+    assert!(!g.chord_on(), "A again turns it off");
+    let t = g.tap(t, 0, B);
+    assert!(!g.open());
+    assert_eq!(g.game_buttons(t, MENU), MENU, "Start is the game's again at once");
+    assert_eq!(g.game_buttons(t + 0.05, MENU | VIEW), MENU | VIEW);
+    assert!(!g.open());
+    assert_eq!(g.game_buttons(t + 0.1, 0), 0);
+}
+
+#[test]
+fn start_held_while_the_chord_is_turned_off_is_released_and_never_sticks() {
+    let mut g = Game::new(GamePauseState::Playing, true);
+    g.poll(1.0, 0, &[0x79]);
+    g.poll(1.05, 0, &[]);
+    assert_eq!(g.game_buttons(1.1, MENU), 0, "Start pressed into the open sheet is the overlay's");
+    let t = g.flip_pad_chord(1.2, MENU);
+    assert!(!g.chord_on());
+    let t = g.tap(t, MENU, B);
+    assert!(!g.open());
+    assert_eq!(g.game_buttons(t, MENU), 0, "the held Start stays the overlay's until released");
+    assert_eq!(g.game_buttons(t + 0.05, 0), 0);
+    assert_eq!(g.game_buttons(t + 0.1, MENU), MENU, "the next Start reaches the game");
+    assert_eq!(g.game_buttons(t + 0.15, 0), 0);
+    assert!(g.bridge.owner.is_none() && g.bridge.masked == [0; PADS]);
 }
 
 #[test]
@@ -177,7 +296,8 @@ fn f10_toggles_the_sheet_and_keys_held_into_a_close_stay_masked_until_released()
 
 #[test]
 fn a_bench_run_passes_start_untouched() {
-    let mut g = Game::new(GamePauseState::Playing, false);
+    let mut g = Game::booted(GamePauseState::Playing, true, true);
+    assert!(g.chord_on(), "even with the chord saved on");
     assert_eq!(g.game_buttons(1.00, MENU), MENU, "no chord wait under a bench run");
     assert_eq!(g.game_buttons(1.05, MENU | VIEW), MENU | VIEW);
     assert!(!g.open());

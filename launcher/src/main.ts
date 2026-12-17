@@ -67,6 +67,7 @@ import type {
   Bindings,
   BindingsPayload,
   Bootstrap,
+  ClassicRollbackStatus,
   Config,
   Definition,
   GameUpdateStatus,
@@ -94,6 +95,7 @@ import type {
   StoredLogLine,
   Tab,
   TuneMode,
+  TunePresetId,
   UpdateInfo,
   UpdateProgress,
   Values,
@@ -202,6 +204,11 @@ let updateChecking = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let classicRollbackStatus: ClassicRollbackStatus | undefined
+let classicModalOpen = false
+let classicModalError = ''
+let classicRollbackBusy = false
+let releaseNotesModalOpen = false
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
 let audioMuted = false
@@ -2221,9 +2228,42 @@ function tuneSummaryLabelHtml(): string {
 }
 
 function normalizeTuneMode(raw?: string): TuneMode {
-  if (raw === 'smooth' || raw === 'dukkan-special' || raw === 'dukkan_special') return 'smooth'
-  if (raw === 'quality' || raw === 'custom') return raw
-  return 'balanced'
+  switch (raw) {
+    case 'smooth':
+    case 'dukkan-special':
+    case 'dukkan_special':
+    case 'dukkan-enhanced':
+      return 'dukkan-enhanced'
+    case 'low-pc':
+    case 'low_pc':
+    case 'low-end':
+    case 'low':
+      return 'low-pc'
+    case 'balanced':
+    case 'auto':
+    case 'optimized':
+    case 'series-s':
+    case 'xss':
+    case 'xbox-s':
+      return 'series-s'
+    case 'series-x':
+    case 'xsx':
+    case 'xbox-x':
+      return 'series-x'
+    case 'ps5-pro':
+    case 'ps5_pro':
+    case 'ps5pro':
+      return 'ps5-pro'
+    case 'quality':
+    case 'cinematic':
+    case 'high-end':
+    case 'high_end':
+      return 'cinematic'
+    case 'custom':
+      return 'custom'
+    default:
+      return 'dukkan-enhanced'
+  }
 }
 
 function renderSmartTuneCard(): string {
@@ -2240,33 +2280,46 @@ function renderSmartTuneCard(): string {
           <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
           <span class="tune-gpu-pill" id="tune-summary-pill" dir="auto">${tuneSummaryLabelHtml()}</span>
         </div>
-        <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
-          ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
+      </div>
+      <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
+        <button type="button" class="tune-preset-btn is-enhanced" data-tune-preset="dukkan-enhanced" aria-pressed="${mode === 'dukkan-enhanced'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tuneEnhanced'))}</strong>
+            <span class="tune-preset-badge">${esc(t('play.tuneEnhancedBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tuneEnhancedDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="low-pc" aria-pressed="${mode === 'low-pc'}">
+          <strong>${esc(t('play.tuneLowPc'))}</strong>
+          <span>${esc(t('play.tuneLowPcDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="series-s" aria-pressed="${mode === 'series-s'}">
+          <strong>${esc(t('play.tuneSeriesS'))}</strong>
+          <span>${esc(t('play.tuneSeriesSDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="series-x" aria-pressed="${mode === 'series-x'}">
+          <strong>${esc(t('play.tuneSeriesX'))}</strong>
+          <span>${esc(t('play.tuneSeriesXDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="ps5-pro" aria-pressed="${mode === 'ps5-pro'}">
+          <strong>${esc(t('play.tunePs5Pro'))}</strong>
+          <span>${esc(t('play.tunePs5ProDesc'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="cinematic" aria-pressed="${mode === 'cinematic'}">
+          <strong>${esc(t('play.tuneCinematic'))}</strong>
+          <span>${esc(t('play.tuneCinematicDesc'))}</span>
         </button>
       </div>
       <div class="tune-subrow">
         <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
-      </div>
-      <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
-        <button type="button" class="tune-preset-btn is-smooth" data-tune-preset="smooth" aria-pressed="${mode === 'smooth'}">
-          <div class="tune-preset-top">
-            <strong>${esc(t('play.tuneSmooth'))}</strong>
-            <span class="tune-preset-badge">${esc(t('play.tuneSmoothBadge'))}</span>
-          </div>
-          <span>${esc(t('play.tuneSmoothDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="balanced" aria-pressed="${mode === 'balanced'}">
-          <strong>${esc(t('play.tuneBalanced'))}</strong>
-          <span>${esc(t('play.tuneBalancedDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="quality" aria-pressed="${mode === 'quality'}">
-          <strong>${esc(t('play.tuneQuality'))}</strong>
-          <span>${esc(t('play.tuneQualityDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-action="open-quick-modal" aria-pressed="${mode === 'custom' || quickModalOpen}">
-          <strong>${esc(t('play.tuneCustom'))}</strong>
-          <span>${esc(t('play.tuneCustomDesc'))}</span>
-        </button>
+        <div class="tune-subrow-actions">
+          <button type="button" class="btn sm ghost tune-custom-btn" data-action="open-quick-modal" aria-pressed="${mode === 'custom' || quickModalOpen}" title="${esc(t('play.tuneCustomDesc'))}">
+            <span>${esc(t('play.tuneCustom'))}</span>
+          </button>
+          <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
+            ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
+          </button>
+        </div>
       </div>
       ${
         supportsMfg
@@ -2400,9 +2453,87 @@ function renderQuickSettingsModal(): string {
     </div>`
 }
 
+function renderClassicUpgradeModal(): string {
+  const classicVersion = classicRollbackStatus?.classicVersion ?? ''
+  const busy = classicRollbackBusy || isBusyProcess() || runtimeBusy
+  return `
+    <div class="quick-modal-backdrop" id="classic-modal-backdrop">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="classic-modal-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="classic-modal-title">${esc(t('updates.classicTitle'))}</h2>
+            <p class="quick-modal-sub">${esc(t('updates.classicSub'))}</p>
+          </div>
+        </header>
+        <ul class="port-modal-features">
+          <li>${esc(t('updates.classicFeatureEngine'))}</li>
+          <li>${esc(t('updates.classicFeatureUi'))}</li>
+          <li>${esc(t('updates.classicFeatureInput'))}</li>
+          <li>${esc(t('updates.classicFeatureMods'))}</li>
+        </ul>
+        <div class="port-caution-box" role="note">
+          <h3 class="port-caution-title">${esc(t('updates.classicCautionTitle'))}</h3>
+          <p class="port-caution-body">${esc(t('updates.classicCautionBody', { version: classicVersion }))}</p>
+        </div>
+        ${classicModalError ? `<p class="hero-activation-msg is-error" role="alert">${esc(classicModalError)}</p>` : ''}
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="classic-rollback"${busy ? ' disabled' : ''}>
+            ${esc(classicRollbackBusy ? t('updates.classicRollbackBusy', { version: classicVersion }) : t('updates.classicRollbackBtn'))}
+          </button>
+          <button type="button" class="btn primary" id="classic-continue-btn" data-action="classic-continue"${classicRollbackBusy ? ' disabled' : ''}>
+            ${esc(t('updates.classicContinueBtn'))}
+          </button>
+        </div>
+      </section>
+    </div>`
+}
+
+function renderReleaseNotesModal(): string {
+  if (!updateInfo) return ''
+  const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling
+  const notesText = updateInfo.notes?.trim() || t('updates.releaseNotesEmpty')
+  return `
+    <div class="quick-modal-backdrop" id="release-notes-backdrop">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="release-notes-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="release-notes-title">${esc(t('updates.releaseNotesTitle', { version: updateInfo.latestVersion }))}</h2>
+            <p class="quick-modal-sub">${esc(t('updates.releaseNotesSub', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' }))}</p>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="release-notes-close" data-action="close-release-notes" aria-label="${esc(t('updates.releaseNotesLater'))}">
+            ${icons.close}
+          </button>
+        </header>
+        <div class="port-release-notes-box">${esc(notesText)}</div>
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="close-release-notes">${esc(t('updates.releaseNotesLater'))}</button>
+          <button type="button" class="btn primary" id="release-notes-proceed-btn" data-action="confirm-install-update"${busy ? ' disabled' : ''}>
+            ${esc(t('updates.releaseNotesProceed'))}
+          </button>
+        </div>
+      </section>
+    </div>`
+}
+
 function syncQuickModal(preserveFocus = false): void {
   const root = el('modal-root')
   if (!root) return
+
+  if (classicModalOpen && classicRollbackStatus?.available && !classicRollbackStatus.confirmedUpgrade) {
+    root.hidden = false
+    root.innerHTML = renderClassicUpgradeModal()
+    if (!preserveFocus) el('classic-continue-btn')?.focus({ preventScroll: true })
+    return
+  }
+
+  if (releaseNotesModalOpen && updateInfo?.updateAvailable) {
+    root.hidden = false
+    root.innerHTML = renderReleaseNotesModal()
+    if (!preserveFocus) el('release-notes-proceed-btn')?.focus({ preventScroll: true })
+    return
+  }
+
   if (!quickModalOpen || tab !== 'Play') {
     root.hidden = true
     root.innerHTML = ''
@@ -3103,6 +3234,23 @@ function renderAppearanceSection(): string {
             </label>
           </div>
         </div>
+        ${
+          classicRollbackStatus?.available
+            ? `<div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-label-row">
+                    <span class="setting-label">${esc(t('updates.classicRollbackSettingsTitle'))}</span>
+                  </div>
+                  <p class="setting-desc">${esc(t('updates.classicRollbackSettingsDesc', { version: classicRollbackStatus.classicVersion }))}</p>
+                </div>
+                <div class="setting-control-cell">
+                  <button type="button" class="btn sm" data-action="classic-rollback"${classicRollbackBusy || isBusyProcess() || runtimeBusy ? ' disabled' : ''}>
+                    ${esc(classicRollbackBusy ? t('updates.classicRollbackBusy', { version: classicRollbackStatus.classicVersion }) : t('updates.classicRollbackSettingsBtn'))}
+                  </button>
+                </div>
+              </div>`
+            : ''
+        }
       </div>
       <details class="dukkan-legal-details">
         <summary>${esc(t('settings.legalTitle'))}</summary>
@@ -4367,11 +4515,621 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-const hardwareProfileCache = new Map<'smooth' | 'balanced' | 'quality', HardwareProfile>()
+const PRESET_MANAGED_KEYS: readonly string[] = [
+  'alpha_transmission',
+  'async_compute_enabled',
+  'bvh_quality',
+  'crowd_density',
+  'damage_models_enabled',
+  'decal_quality',
+  'decoration_resolution_shift',
+  'deepsurface_quality',
+  'directional_screen_space_shadow_quality',
+  'directional_shadow_quality',
+  'draw_scale',
+  'exposure',
+  'first_person',
+  'frame_generation',
+  'frame_generator',
+  'frame_rate',
+  'fur_display_quality',
+  'gamma',
+  'global_illumination_quality',
+  'grass_lod',
+  'hair_gpu_memory_budget',
+  'hair_simulation_quality',
+  'imposter_quality',
+  'lens_flares_screen_res_div_exponent',
+  'lighting_quality',
+  'local_shadow_quality',
+  'lod_scale',
+  'manual_mip_bias',
+  'map_msaa',
+  'max_tex_upgrades_per_frame',
+  'mirror_quality',
+  'motion_blur',
+  'motion_blur_limit',
+  'motion_blur_scale',
+  'particle_quality',
+  'ped_max_texture_quality',
+  'ped_prop_max_texture_quality',
+  'pom_quality',
+  'reflection_quality',
+  'reflex',
+  'resolution',
+  'rr_mode',
+  'rr_preset',
+  'rt_directional_shadows',
+  'rt_dynamic_shadows',
+  'rt_local_shadows',
+  'rt_lod_light_shadows',
+  'scaling_mode',
+  'shadow_alpha_shadow_quality',
+  'shadow_alpha_tinted_shadows',
+  'shadow_grass_shadows',
+  'shadow_long_shadows',
+  'shadow_particle_shadows',
+  'shadow_soft_shadows',
+  'small_cull_threshold',
+  'ssro_sample_count',
+  'subsurface_scatter_quality',
+  'sync_interval',
+  'taa',
+  'tessellation',
+  'tex_lod_scale_buildings',
+  'tex_lod_scale_global',
+  'tex_lod_scale_hd',
+  'tex_lod_scale_lod',
+  'tex_lod_scale_mat_high',
+  'tex_lod_scale_mat_low',
+  'tex_lod_scale_mat_med',
+  'tex_lod_scale_objects',
+  'tex_lod_scale_orphan_hd',
+  'tex_lod_scale_slod1',
+  'tex_lod_scale_slod2',
+  'tex_lod_scale_slod3',
+  'tex_lod_scale_slod4',
+  'texture_bias',
+  'texture_detail',
+  'texture_streaming_quality',
+  'timecycle_quality',
+  'traffic_density',
+  'transfer_queues_enabled',
+  'tree_quality',
+  'tree_tessellation_enabled',
+  'upscaler',
+  'upscaler_mode',
+  'upscaler_sharpening',
+  'vehicle_hd_count',
+  'vehicle_lod_bias',
+  'vehicle_max_texture_quality',
+  'volumetrics_lighting_quality',
+  'volumetrics_quality',
+  'volumetrics_raymarch_resolution_unclamped',
+  'vram_limit',
+  'vrs_enabled',
+  'water_lighting_quality',
+  'water_quality',
+  'water_reflection_res_x',
+  'water_reflection_res_y',
+  'water_reflection_ssr',
+  'water_simulation_quality',
+  'water_surface_wave_sim_quality',
+  'water_tessellation_quality',
+  'weapon_max_texture_quality',
+  'world_height_shadow_quality',
+]
 
-async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special' = 'balanced'): Promise<HardwareProfile> {
-  const normalizedMode: 'smooth' | 'balanced' | 'quality' =
-    mode === 'smooth' || mode === 'dukkan-special' ? 'smooth' : mode === 'quality' ? 'quality' : 'balanced'
+const PS5_PRO_GAME_SETTINGS: Values = {
+  sync_interval: 'default',
+  resolution: 'default',
+  frame_rate: 'unlimited',
+  upscaler: 'dlss-rr',
+  upscaler_mode: 'quality',
+  rr_mode: 'balanced',
+  rr_preset: 'default',
+  upscaler_sharpening: 'off',
+  texture_bias: 'auto',
+  exposure: 'default',
+  frame_generation: '2x',
+  frame_generator: 'dlss',
+  reflex: 'boost',
+  vram_limit: 'off',
+  texture_detail: 'default',
+  first_person: 'off',
+  scaling_mode: '1/1',
+  taa: 'default',
+  motion_blur: 'on',
+  motion_blur_limit: 'default',
+  motion_blur_scale: 'default',
+  gamma: 'default',
+  lighting_quality: 'high',
+  particle_quality: 'high',
+  subsurface_scatter_quality: 'high',
+  tessellation: 'high',
+  volumetrics_quality: 'medium',
+  water_quality: 'high',
+  async_compute_enabled: 'off',
+  alpha_transmission: 'default',
+  damage_models_enabled: 'on',
+  decal_quality: 'high',
+  decoration_resolution_shift: '0',
+  deepsurface_quality: 'high',
+  fur_display_quality: 'high',
+  grass_lod: 'default',
+  hair_gpu_memory_budget: 'high',
+  hair_simulation_quality: 'high',
+  lod_scale: 'default',
+  tex_lod_scale_global: 'default',
+  tex_lod_scale_mat_high: 'default',
+  tex_lod_scale_mat_med: 'default',
+  tex_lod_scale_mat_low: 'default',
+  tex_lod_scale_buildings: 'default',
+  tex_lod_scale_objects: 'default',
+  tex_lod_scale_hd: 'default',
+  tex_lod_scale_orphan_hd: 'default',
+  tex_lod_scale_lod: 'default',
+  tex_lod_scale_slod1: 'default',
+  tex_lod_scale_slod2: 'default',
+  tex_lod_scale_slod3: 'default',
+  tex_lod_scale_slod4: 'default',
+  small_cull_threshold: 'default',
+  max_tex_upgrades_per_frame: 'default',
+  texture_streaming_quality: 'medium',
+  lens_flares_screen_res_div_exponent: 'default',
+  ped_max_texture_quality: 'high',
+  ped_prop_max_texture_quality: 'high',
+  pom_quality: 'high',
+  shadow_alpha_shadow_quality: 'high',
+  shadow_alpha_tinted_shadows: 'on',
+  shadow_grass_shadows: 'high',
+  shadow_long_shadows: 'on',
+  shadow_particle_shadows: 'on',
+  ssro_sample_count: 'default',
+  transfer_queues_enabled: 'default',
+  tree_quality: 'default',
+  tree_tessellation_enabled: 'off',
+  imposter_quality: 'default',
+  vehicle_lod_bias: 'default',
+  vehicle_max_texture_quality: 'ultra',
+  vehicle_hd_count: '2',
+  volumetrics_lighting_quality: 'medium',
+  volumetrics_raymarch_resolution_unclamped: 'on',
+  water_lighting_quality: 'high',
+  water_reflection_res_x: 'default',
+  water_reflection_res_y: 'default',
+  water_reflection_ssr: 'default',
+  water_simulation_quality: 'high',
+  water_surface_wave_sim_quality: 'high',
+  water_tessellation_quality: 'default',
+  weapon_max_texture_quality: 'medium',
+  world_height_shadow_quality: 'default',
+  map_msaa: 'on',
+  vrs_enabled: 'off',
+  timecycle_quality: 'medium',
+  manual_mip_bias: 'default',
+  bvh_quality: 'ultra',
+  rt_directional_shadows: 'low',
+  rt_local_shadows: 'default',
+  rt_lod_light_shadows: 'on',
+  rt_dynamic_shadows: 'on',
+  global_illumination_quality: 'high',
+  reflection_quality: 'high',
+  mirror_quality: 'high',
+  directional_shadow_quality: 'high',
+  local_shadow_quality: 'high',
+  shadow_soft_shadows: 'high',
+  directional_screen_space_shadow_quality: '2',
+}
+
+const CINEMATIC_GAME_SETTINGS: Values = {
+  sync_interval: '2',
+  resolution: '3840x2160',
+  frame_rate: 'unlimited',
+  upscaler: 'dlss-rr',
+  upscaler_mode: 'balanced',
+  rr_mode: 'balanced',
+  rr_preset: 'default',
+  upscaler_sharpening: '0.2',
+  texture_bias: 'auto',
+  exposure: 'default',
+  frame_generation: '2x',
+  frame_generator: 'dlss',
+  reflex: 'boost',
+  texture_detail: 'default',
+  vram_limit: 'off',
+  first_person: 'off',
+  scaling_mode: '1/1',
+  taa: 'default',
+  motion_blur: 'on',
+  motion_blur_limit: 'default',
+  motion_blur_scale: 'default',
+  gamma: 'default',
+  lighting_quality: 'default',
+  particle_quality: 'ultra',
+  subsurface_scatter_quality: 'ultra',
+  tessellation: 'ultra',
+  volumetrics_quality: 'ultra',
+  water_quality: 'high',
+  async_compute_enabled: 'off',
+  alpha_transmission: 'ultra',
+  damage_models_enabled: 'on',
+  decal_quality: 'ultra',
+  decoration_resolution_shift: 'default',
+  deepsurface_quality: 'ultra',
+  fur_display_quality: 'ultra',
+  grass_lod: 'default',
+  hair_gpu_memory_budget: 'ultra',
+  hair_simulation_quality: 'ultra',
+  lod_scale: 'default',
+  tex_lod_scale_global: '4',
+  tex_lod_scale_mat_high: '1',
+  tex_lod_scale_mat_med: '2',
+  tex_lod_scale_mat_low: '2',
+  tex_lod_scale_buildings: '2',
+  tex_lod_scale_objects: '2',
+  tex_lod_scale_hd: '4',
+  tex_lod_scale_orphan_hd: '4',
+  tex_lod_scale_lod: '8',
+  tex_lod_scale_slod1: '16',
+  tex_lod_scale_slod2: '32',
+  tex_lod_scale_slod3: '64',
+  tex_lod_scale_slod4: '128',
+  small_cull_threshold: '4',
+  max_tex_upgrades_per_frame: '40',
+  texture_streaming_quality: 'ultra',
+  lens_flares_screen_res_div_exponent: 'default',
+  ped_max_texture_quality: 'ultra',
+  ped_prop_max_texture_quality: 'ultra',
+  pom_quality: 'ultra',
+  shadow_alpha_shadow_quality: 'ultra',
+  shadow_alpha_tinted_shadows: 'default',
+  shadow_grass_shadows: 'ultra',
+  shadow_long_shadows: 'on',
+  shadow_particle_shadows: 'on',
+  ssro_sample_count: '8',
+  transfer_queues_enabled: 'default',
+  tree_quality: 'default',
+  tree_tessellation_enabled: 'off',
+  imposter_quality: 'default',
+  vehicle_lod_bias: '-0.5',
+  vehicle_max_texture_quality: 'ultra',
+  vehicle_hd_count: '8',
+  volumetrics_lighting_quality: 'ultra',
+  volumetrics_raymarch_resolution_unclamped: 'on',
+  water_lighting_quality: 'ultra',
+  water_reflection_res_x: 'default',
+  water_reflection_res_y: 'default',
+  water_reflection_ssr: 'default',
+  water_simulation_quality: 'ultra',
+  water_surface_wave_sim_quality: 'ultra',
+  water_tessellation_quality: 'ultra',
+  weapon_max_texture_quality: 'ultra',
+  world_height_shadow_quality: 'default',
+  map_msaa: 'default',
+  vrs_enabled: 'off',
+  timecycle_quality: 'ultra',
+  manual_mip_bias: '0',
+  bvh_quality: 'ultra+',
+  rt_directional_shadows: 'default',
+  rt_local_shadows: 'default',
+  rt_lod_light_shadows: 'default',
+  rt_dynamic_shadows: 'default',
+  global_illumination_quality: 'default',
+  reflection_quality: 'default',
+  mirror_quality: 'default',
+  directional_shadow_quality: 'ultra',
+  local_shadow_quality: 'ultra',
+  shadow_soft_shadows: 'ultra',
+  directional_screen_space_shadow_quality: 'default',
+}
+
+const hardwareProfileCache = new Map<TunePresetId, HardwareProfile>()
+
+function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile {
+  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  const cores = hardware?.logicalCores ?? 12
+  const cpuLower = (hardware?.cpu ?? '').toLowerCase()
+  const cpuTier: HardwareProfile['cpuTier'] =
+    cores >= 20 || cpuLower.includes('x3d') ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
+  const has12Gb = vramGb >= 11.5
+  const is6Gb = vramGb > 0 && vramGb < 7.5
+  const gpuLower = (hardware?.gpu ?? '').toLowerCase()
+  const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
+  const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
+  const isRtx = is50 || is40 || gpuLower.includes('rtx')
+  const isIntelArc = /intel(?:\s*\(r\))?\s*arc|arc\s*[ab]\d|battlemage|alchemist/i.test(gpuLower)
+  const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
+  const baseUpscaler = isRtx ? 'dlss' : isIntelArc ? 'xess' : 'fsr'
+  const baseFgGen = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
+
+  if (normalizedMode === 'low-pc') {
+    return {
+      tier,
+      cpuTier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: 'series-s',
+      resolution: '1920x1080',
+      ultrawide: false,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: 'performance',
+      dlssPreset: isRtx ? 'K' : 'default',
+      dlssInt8: 'off',
+      frameGeneration: 'off',
+      frameGenerator: baseFgGen,
+      useMfgUnlocker: false,
+      reflex: isRtx ? 'on' : 'off',
+      drawScale: 'default',
+      crowdDensity: 'default',
+      trafficDensity: 'default',
+      smallCullThreshold: 'default',
+      frameRate: '30',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.2',
+      hdr: 'off',
+      gameSettings: {
+        sync_interval: 'default',
+        resolution: '1920x1080',
+        frame_rate: '30',
+        upscaler: baseUpscaler,
+        upscaler_mode: 'performance',
+        upscaler_sharpening: '0.2',
+        texture_bias: 'auto',
+        frame_generation: 'off',
+        frame_generator: baseFgGen,
+        reflex: isRtx ? 'on' : 'off',
+        vram_limit: 'off',
+        texture_detail: 'default',
+        bvh_quality: 'default',
+      },
+    }
+  }
+
+  if (normalizedMode === 'series-s') {
+    return {
+      tier,
+      cpuTier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: 'series-s',
+      resolution: '2560x1440',
+      ultrawide: null,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: 'balanced',
+      dlssPreset: isRtx ? 'K' : 'default',
+      dlssInt8: 'off',
+      frameGeneration: '2x',
+      frameGenerator: baseFgGen,
+      useMfgUnlocker: false,
+      reflex: isRtx ? 'on' : 'off',
+      drawScale: 'default',
+      crowdDensity: 'default',
+      trafficDensity: 'default',
+      smallCullThreshold: 'default',
+      frameRate: 'unlimited',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.2',
+      hdr: 'off',
+      gameSettings: {
+        sync_interval: 'default',
+        resolution: '2560x1440',
+        frame_rate: 'unlimited',
+        upscaler: baseUpscaler,
+        upscaler_mode: 'balanced',
+        upscaler_sharpening: '0.2',
+        texture_bias: 'auto',
+        frame_generation: '2x',
+        frame_generator: baseFgGen,
+        reflex: isRtx ? 'on' : 'off',
+        vram_limit: 'off',
+        texture_detail: 'default',
+        bvh_quality: 'default',
+      },
+    }
+  }
+
+  if (normalizedMode === 'series-x') {
+    return {
+      tier,
+      cpuTier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: 'series-x',
+      resolution: '2560x1440',
+      ultrawide: null,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: 'quality',
+      dlssPreset: isRtx ? 'K' : 'default',
+      dlssInt8: 'off',
+      frameGeneration: '2x',
+      frameGenerator: baseFgGen,
+      useMfgUnlocker: false,
+      reflex: isRtx ? 'boost' : 'off',
+      drawScale: 'default',
+      crowdDensity: 'default',
+      trafficDensity: 'default',
+      smallCullThreshold: 'default',
+      frameRate: 'unlimited',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: 'off',
+      hdr: 'off',
+      gameSettings: {
+        sync_interval: 'default',
+        resolution: '2560x1440',
+        frame_rate: 'unlimited',
+        upscaler: baseUpscaler,
+        upscaler_mode: 'quality',
+        upscaler_sharpening: 'off',
+        texture_bias: 'auto',
+        frame_generation: '2x',
+        frame_generator: baseFgGen,
+        reflex: isRtx ? 'boost' : 'off',
+        vram_limit: 'off',
+        texture_detail: 'default',
+        bvh_quality: 'default',
+      },
+    }
+  }
+
+  if (normalizedMode === 'ps5-pro') {
+    const up = isRtx ? 'dlss-rr' : baseUpscaler
+    return {
+      tier,
+      cpuTier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: 'series-x',
+      resolution: 'default',
+      ultrawide: null,
+      texture: 'default',
+      upscaler: up,
+      upscalerMode: 'quality',
+      dlssPreset: isRtx ? 'K' : 'default',
+      dlssInt8: 'off',
+      frameGeneration: '2x',
+      frameGenerator: baseFgGen,
+      useMfgUnlocker: false,
+      reflex: isRtx ? 'boost' : 'off',
+      drawScale: 'default',
+      crowdDensity: 'default',
+      trafficDensity: 'default',
+      smallCullThreshold: 'default',
+      frameRate: 'unlimited',
+      motionBlur: 'on',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: 'off',
+      hdr: 'off',
+      gameSettings: {
+        ...PS5_PRO_GAME_SETTINGS,
+        upscaler: up,
+        frame_generator: baseFgGen,
+        reflex: isRtx ? 'boost' : 'off',
+      },
+    }
+  }
+
+  if (normalizedMode === 'cinematic') {
+    const up = isRtx ? 'dlss-rr' : baseUpscaler
+    return {
+      tier,
+      cpuTier,
+      isRtx,
+      supportsMfgSelector: is50 || is40,
+      console: 'series-x',
+      resolution: '3840x2160',
+      ultrawide: null,
+      texture: 'default',
+      upscaler: up,
+      upscalerMode: 'balanced',
+      dlssPreset: isRtx ? 'M' : 'default',
+      dlssInt8: 'off',
+      frameGeneration: '2x',
+      frameGenerator: baseFgGen,
+      useMfgUnlocker: false,
+      reflex: isRtx ? 'boost' : 'off',
+      drawScale: 'default',
+      crowdDensity: 'default',
+      trafficDensity: 'default',
+      smallCullThreshold: '4',
+      frameRate: 'unlimited',
+      motionBlur: 'on',
+      subrenderWorkers: 0,
+      asyncCompute: true,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.2',
+      hdr: 'off',
+      gameSettings: {
+        ...CINEMATIC_GAME_SETTINGS,
+        upscaler: up,
+        frame_generator: baseFgGen,
+        reflex: isRtx ? 'boost' : 'off',
+      },
+    }
+  }
+
+  // dukkan-enhanced: CPU/VRAM-scaled anti-stutter tuning
+  const consoleProfile = has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s'
+  const upscalerMode = is6Gb ? 'performance' : has12Gb ? 'quality' : 'balanced'
+  const drawScale = cpuTier === 'low' ? '70%' : is6Gb ? '80%' : '90%'
+  const density = cpuTier === 'low' ? '65%' : is6Gb ? '75%' : cpuTier === 'high' ? '85%' : '75%'
+  const texture = is6Gb ? '1 level down' : 'default'
+  return {
+    tier,
+    cpuTier,
+    isRtx,
+    supportsMfgSelector: is50 || is40,
+    console: consoleProfile,
+    resolution: '1920x1080',
+    ultrawide: false,
+    texture,
+    upscaler: baseUpscaler,
+    upscalerMode,
+    dlssPreset: 'default',
+    dlssInt8: 'off',
+    frameGeneration: tier === 'rtx50' ? (is6Gb ? '2x' : '3x') : '2x',
+    frameGenerator: baseFgGen,
+    useMfgUnlocker: false,
+    reflex: isRtx ? 'on' : 'off',
+    drawScale,
+    crowdDensity: density,
+    trafficDensity: density,
+    smallCullThreshold: '2',
+    frameRate: '30',
+    motionBlur: 'off',
+    subrenderWorkers: 0,
+    asyncCompute: true,
+    allowTearing: true,
+    vsync: false,
+    rainFix: true,
+    upscalerSharpening: '0.2',
+    hdr: 'off',
+    gameSettings: {
+      resolution: '1920x1080',
+      upscaler: baseUpscaler,
+      upscaler_mode: upscalerMode,
+      upscaler_sharpening: '0.2',
+      frame_generation: tier === 'rtx50' ? (is6Gb ? '2x' : '3x') : '2x',
+      frame_generator: baseFgGen,
+      reflex: isRtx ? 'on' : 'off',
+      texture_detail: texture,
+      draw_scale: drawScale,
+      crowd_density: density,
+      traffic_density: density,
+      small_cull_threshold: '2',
+      frame_rate: '30',
+      motion_blur: 'off',
+    },
+  }
+}
+
+async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise<HardwareProfile> {
+  const normalized = normalizeTuneMode(mode)
+  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
   const cached = hardwareProfileCache.get(normalizedMode)
   if (cached) return cached
   try {
@@ -4383,81 +5141,22 @@ async function resolveHardwareProfile(mode: 'smooth' | 'balanced' | 'quality' | 
       mode: normalizedMode,
     })
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'balanced' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'dukkan-enhanced' || !hardwareProfile) hardwareProfile = profile
     return profile
   } catch {
-    const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
-    const cores = hardware?.logicalCores ?? 12
-    const cpuLower = (hardware?.cpu ?? '').toLowerCase()
-    const cpuTier: HardwareProfile['cpuTier'] =
-      cores >= 20 || cpuLower.includes('x3d') ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
-    const has12Gb = vramGb >= 11.5
-    const is6Gb = vramGb > 0 && vramGb < 7.5
-    const gpuLower = (hardware?.gpu ?? '').toLowerCase()
-    const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
-    const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
-    const isRtx = is50 || is40 || gpuLower.includes('rtx')
-    const isIntelArc = /intel\s*\(r\)\s*arc|arc\s*[ab]\d|battlemage|alchemist/i.test(gpuLower)
-    const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
-    const isSmooth = normalizedMode === 'smooth'
-    const isQuality = normalizedMode === 'quality'
-    const consoleProfile = isSmooth ? (has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s') : has12Gb ? 'series-x' : 'series-s'
-    const presetUpscalerMode = isQuality
-      ? (is6Gb ? 'balanced' : 'quality')
-      : is6Gb
-        ? 'performance'
-        : has12Gb
-          ? 'quality'
-          : 'balanced'
-    const rtxPreset = isQuality ? 'L' : isSmooth ? 'default' : 'M'
-    const rtx2030Int8 = isQuality ? 'l-int8' : isSmooth ? 'off' : 'm-int8'
-    const profile: HardwareProfile = {
-      tier,
-      cpuTier,
-      isRtx,
-      supportsMfgSelector: is50 || is40,
-      console: consoleProfile,
-      resolution: isSmooth ? '1920x1080' : 'default',
-      ultrawide: isSmooth ? false : null,
-      texture: isSmooth && is6Gb ? '1 level down' : 'default',
-      upscaler: isRtx ? 'dlss' : 'fsr',
-      upscalerMode: presetUpscalerMode,
-      dlssPreset: isRtx ? rtxPreset : 'default',
-      dlssInt8: tier === 'rtx2030' ? rtx2030Int8 : 'off',
-      frameGeneration: tier === 'rtx50' ? (isQuality || (isSmooth && is6Gb) ? '2x' : '3x') : '2x',
-      frameGenerator: is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr',
-      useMfgUnlocker: false,
-      reflex: isRtx ? 'on' : 'off',
-      drawScale: isSmooth
-        ? (cpuTier === 'low' ? '70%' : cpuTier === 'high' || !is6Gb ? '90%' : '80%')
-        : isQuality
-          ? (has12Gb && cpuTier !== 'low' ? '125%' : '100%')
-          : (cpuTier === 'low' ? '90%' : '100%'),
-      crowdDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : !isQuality && cpuTier === 'low' ? '85%' : 'default',
-      trafficDensity: isSmooth ? (cpuTier === 'low' ? '65%' : cpuTier === 'high' ? '85%' : '75%') : !isQuality && cpuTier === 'low' ? '85%' : 'default',
-      smallCullThreshold: isSmooth || (!isQuality && (!has12Gb || cpuTier === 'low')) ? '2' : 'default',
-      frameRate: isQuality && !is6Gb ? 'default' : '30',
-      motionBlur: 'off',
-      subrenderWorkers: 0,
-      asyncCompute: true,
-      allowTearing: true,
-      vsync: false,
-      rainFix: true,
-      upscalerSharpening: isQuality ? '0.3' : '0.2',
-      hdr: 'off',
-    }
+    const profile = fallbackHardwareProfile(normalizedMode)
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'balanced' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'dukkan-enhanced' || !hardwareProfile) hardwareProfile = profile
     return profile
   }
 }
 
 async function applyHardwareTune(
-  mode: 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special',
+  mode: TunePresetId | 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special',
   { silent = false, signature }: { silent?: boolean; signature?: string } = {},
 ): Promise<void> {
-  const normalizedMode: 'smooth' | 'balanced' | 'quality' =
-    mode === 'smooth' || mode === 'dukkan-special' ? 'smooth' : mode === 'quality' ? 'quality' : 'balanced'
+  const normalized = normalizeTuneMode(mode)
+  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
   const profile = await resolveHardwareProfile(normalizedMode)
 
   config.launch.console = profile.console
@@ -4478,7 +5177,7 @@ async function applyHardwareTune(
   config.launch.keptMipsMb = null
   config.launch.lazyPipelines = false
   config.launch.weatherFix = false
-  if (normalizedMode === 'smooth') {
+  if (normalizedMode === 'dukkan-enhanced') {
     config.launch.autoMinimize = true
   }
   config.autoTuneMode = normalizedMode
@@ -4491,9 +5190,12 @@ async function applyHardwareTune(
     pendingSettingWrites[k] = v
   }
 
-  // Strictly restore every [untested] feature back to pure VODKA v0.7.6 default.
+  // Strictly restore every preset-managed key back to 'default' first so switching down leaves zero stale ultra flags.
+  for (const key of PRESET_MANAGED_KEYS) {
+    applyVal(key, 'default')
+  }
   for (const def of definitions.values()) {
-    if (def.advanced && !def.launchOnly) {
+    if (def.advanced && !def.launchOnly && def.key !== 'texture_quality') {
       applyVal(def.key, 'default')
     }
   }
@@ -4543,6 +5245,11 @@ async function applyHardwareTune(
   applyVal('frame_rate', profile.frameRate)
   applyVal('motion_blur', profile.motionBlur)
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
+  if (profile.gameSettings) {
+    for (const [k, v] of Object.entries(profile.gameSettings)) {
+      if (k !== 'texture_quality') applyVal(k, v)
+    }
+  }
 
   await saveConfig()
   const summary = tuneSummaryLabel()
@@ -5059,7 +5766,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 async function applyBestPreset(): Promise<void> {
-  await applyHardwareTune('balanced')
+  await applyHardwareTune('dukkan-enhanced')
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -5526,7 +6233,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'reset-auto-tune':
-      await applyHardwareTune('balanced')
+      await applyHardwareTune('dukkan-enhanced')
       break
     case 'retry-auto-runtimes':
       autoRuntimeError = ''
@@ -5811,11 +6518,31 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'install-update':
+      if (updateInfo?.updateAvailable) {
+        releaseNotesModalOpen = true
+        syncQuickModal()
+      }
+      break
+    case 'confirm-install-update':
+      releaseNotesModalOpen = false
+      syncQuickModal()
       await installUpdate()
+      break
+    case 'close-release-notes':
+      releaseNotesModalOpen = false
+      updateDismissed = true
+      syncQuickModal()
+      drawUpdateUi()
       break
     case 'dismiss-update':
       updateDismissed = true
       drawUpdateUi()
+      break
+    case 'classic-continue':
+      await confirmNewPortUpgrade()
+      break
+    case 'classic-rollback':
+      await rollbackToClassicPort()
       break
     case 'open-quick-modal':
       quickModalOpen = true
@@ -5859,6 +6586,75 @@ function autoUpdateEnabled(): boolean {
     return localStorage.getItem(AUTO_UPDATE_KEY) === '1'
   } catch {
     return false
+  }
+}
+
+function isMinorOrMajorUpgrade(current: string, latest: string): boolean {
+  const parse = (v: string): [number, number] | null => {
+    const m = v.trim().replace(/^[vV]/, '').match(/^(\d+)\.(\d+)/)
+    return m ? [Number(m[1]), Number(m[2])] : null
+  }
+  const c = parse(current)
+  const l = parse(latest)
+  if (!c || !l) return true
+  return l[0] !== c[0] || l[1] !== c[1]
+}
+
+async function refreshClassicRollbackStatus(): Promise<void> {
+  try {
+    const status = await invoke<ClassicRollbackStatus>('classic_rollback_status')
+    classicRollbackStatus = status
+    if (status.available && !status.confirmedUpgrade) {
+      classicModalOpen = true
+    }
+    syncQuickModal()
+    if (tab === 'Settings') drawSettingsTabContent()
+  } catch {
+    // Classic rollback status is absent on fresh installs or non-Tauri previews
+  }
+}
+
+async function confirmNewPortUpgrade(): Promise<void> {
+  if (classicRollbackBusy) return
+  try {
+    await invoke('confirm_new_port_upgrade')
+    if (classicRollbackStatus) classicRollbackStatus.confirmedUpgrade = true
+    classicModalOpen = false
+    classicModalError = ''
+    syncQuickModal()
+  } catch (error) {
+    classicModalError = t('updates.classicConfirmFailed', { error: String(error) })
+    syncQuickModal()
+  }
+}
+
+async function rollbackToClassicPort(): Promise<void> {
+  if (classicRollbackBusy) return
+  if (isBusyProcess()) {
+    setNotice(t('updates.stopFirst'), true)
+    return
+  }
+  if (runtimeBusy) {
+    setNotice(t('updates.waitRuntimes'), true)
+    return
+  }
+  try {
+    localStorage.removeItem(AUTO_UPDATE_KEY)
+  } catch {}
+  classicRollbackBusy = true
+  classicModalError = ''
+  const classicVersion = classicRollbackStatus?.classicVersion ?? ''
+  setNotice(t('updates.classicRollbackBusy', { version: classicVersion }))
+  syncQuickModal()
+  if (tab === 'Settings') drawSettingsTabContent()
+  try {
+    await invoke('rollback_to_classic_port', { larpExe: config.paths.larpExe })
+  } catch (error) {
+    classicRollbackBusy = false
+    classicModalError = String(error)
+    setNotice(error, true)
+    syncQuickModal()
+    if (tab === 'Settings') drawSettingsTabContent()
   }
 }
 
@@ -5950,7 +6746,12 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
           !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
           tab === 'Play') {
-        await installUpdate()
+        if (isMinorOrMajorUpgrade(info.currentVersion, info.latestVersion)) {
+          releaseNotesModalOpen = true
+          syncQuickModal()
+        } else {
+          await installUpdate()
+        }
       }
     } else if (manual) {
       setNotice(t('updates.upToDate', { version: info.currentVersion }))
@@ -5994,6 +6795,14 @@ async function installUpdate(): Promise<void> {
 function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
+
+    if (target.id === 'release-notes-backdrop') {
+      releaseNotesModalOpen = false
+      updateDismissed = true
+      syncQuickModal()
+      drawUpdateUi()
+      return
+    }
 
     if (target.id === 'quick-modal-backdrop') {
       quickModalOpen = false
@@ -6084,7 +6893,7 @@ function wireEvents(): void {
         void persistBindings(t('keybinds.autoCenter'))
         return
       } else if (button.dataset.tunePreset) {
-        await applyHardwareTune(button.dataset.tunePreset as 'smooth' | 'balanced' | 'quality')
+        await applyHardwareTune(button.dataset.tunePreset as TunePresetId)
       } else if (button.dataset.frameBoost) {
         await setFrameBoost(button.dataset.frameBoost as '2x' | '3x' | '4x')
       } else if (button.dataset.jumpSettings) {
@@ -6261,6 +7070,16 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+
+      if (event.key === 'Escape' && releaseNotesModalOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        releaseNotesModalOpen = false
+        updateDismissed = true
+        syncQuickModal()
+        drawUpdateUi()
         return
       }
 
@@ -6544,8 +7363,8 @@ function mountShell(): void {
     <div id="modal-root" hidden></div>`
 }
 
-const STUDIO_DESIGN_W = 1140
-const STUDIO_DESIGN_H = 790
+const STUDIO_DESIGN_W = 1360
+const STUDIO_DESIGN_H = 880
 let appliedViewportZoom = 1
 let viewportZoomInFlight = false
 let viewportZoomPending = false
@@ -6694,6 +7513,7 @@ async function main(): Promise<void> {
 
   const readyPromise = refreshReady()
   void refreshActivationStatus()
+  void refreshClassicRollbackStatus()
   const settingsReady = refreshSettings().then(() => {
     settingsLoaded = true
   })
@@ -6739,11 +7559,10 @@ async function main(): Promise<void> {
       hardwarePending = false
       await settingsReady
       await resolveHardwareProfile()
-      const sig = `v5|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
+      const sig = `v6|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
       if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
         const normalized = normalizeTuneMode(config.autoTuneMode)
-        const targetMode: 'smooth' | 'balanced' | 'quality' =
-          normalized === 'custom' ? 'balanced' : normalized
+        const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
         await applyHardwareTune(targetMode, { silent: true, signature: sig })
       } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {
         config.autoTunedSignature = sig

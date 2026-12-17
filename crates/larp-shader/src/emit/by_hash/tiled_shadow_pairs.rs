@@ -12,5 +12,4 @@
     0xab54_55fc_6abb_804f,
     0xd7db_5773_1ada_919b,
     0x804b_342c_b4b9_d1e9,
-    0x191e_caed_66ee_a3b1,
 ]

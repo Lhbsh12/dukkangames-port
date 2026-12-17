@@ -63,6 +63,7 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+    let _ = updater::capture_classic_snapshot(&state.base);
     let dukkan_cfg = dukkan_config::load_default();
     let saved_language = dukkan_config::saved_language_default();
     let (mut config, notice) = match Config::load(&state.base) {
@@ -155,7 +156,7 @@ fn recommend_hardware_profile(
         vram_gb,
         cores,
         cpu.as_deref().unwrap_or(""),
-        mode.as_deref().unwrap_or("balanced"),
+        mode.as_deref().unwrap_or("dukkan-enhanced"),
     )
 }
 
@@ -430,6 +431,50 @@ async fn install_update(
                 }
             }
             updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn classic_rollback_status(state: State<'_, Launcher>) -> updater::ClassicRollbackStatus {
+    updater::classic_rollback_status(&state.base)
+}
+
+#[tauri::command]
+fn confirm_new_port_upgrade(state: State<'_, Launcher>) -> Reply<()> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(updater::confirm_new_port_upgrade(&state.base))
+}
+
+#[tauri::command]
+async fn rollback_to_classic_port(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop GTA VI before switching back to Classic Port so your saves finish cleanly."
+            );
+            let mut extra_data_dirs = vec![state.base.join("data")];
+            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
+                if !saved.paths.data_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.data_dir);
+                }
+                if !saved.paths.game_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
+                }
+            }
+            updater::rollback_to_classic_port(&app, &state.base, &larp_exe, &extra_data_dirs)
         })())
     })
     .await
@@ -717,6 +762,7 @@ fn main() {
             } else {
                 app.path().app_config_dir()?
             };
+            let _ = updater::capture_classic_snapshot(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -725,7 +771,7 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
             });
-            let (mut target_w, mut target_h) = (1140.0_f64, 790.0_f64);
+            let (mut target_w, mut target_h) = (1360.0_f64, 880.0_f64);
             if let Ok(Some(mon)) = app.primary_monitor() {
                 let scale = mon.scale_factor().max(1.0);
                 let logical_w = mon.size().width as f64 / scale;
@@ -789,6 +835,9 @@ fn main() {
             set_arabic_mod,
             check_update,
             install_update,
+            classic_rollback_status,
+            confirm_new_port_upgrade,
+            rollback_to_classic_port,
             check_game_update,
             launch_setup_updater,
             open_logs,

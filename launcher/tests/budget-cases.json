@@ -198,5 +198,53 @@
     "settings": {"upscaler": "off"},
     "estimate": 6.8, "budget": 6.6, "verdict": "over",
     "flagged": ["console", "resolution"], "trim": ["console"]
+  },
+  {
+    "name": "RTX 2060 6 GB Smooth 1080p 1 level down with FG 2x stays below budget",
+    "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "frame_generation": "2x", "texture_detail": "1 level down"},
+    "estimate": 5.15, "budget": 5.28, "verdict": "tight",
+    "flagged": ["frame_generation"], "trim": []
+  },
+  {
+    "name": "RTX 2060 6 GB 1080p -1 texture alias with FG 2x matches 1 level down",
+    "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "frame_generation": "2x", "texture_detail": "-1"},
+    "estimate": 5.15, "budget": 5.28, "verdict": "tight",
+    "flagged": ["frame_generation"], "trim": []
+  },
+  {
+    "name": "RTX 2060 6 GB 1080p 2 levels down with FG 2x fits",
+    "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "frame_generation": "2x", "texture_detail": "2 levels down"},
+    "estimate": 4.65, "budget": 5.28, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 2060 6 GB Quality 1 level down with FG off and preset L",
+    "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
+    "launch": {"console": "series-s", "dlssPreset": "L"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "balanced", "frame_generation": "off", "texture_detail": "1 level down"},
+    "estimate": 4.7, "budget": 5.28, "verdict": "tight",
+    "flagged": ["dlssPreset"], "trim": ["dlssPreset"]
+  },
+  {
+    "name": "RTX 2060 6 GB Dukkan Enhanced 1080p 1 level down with XeSS FG 2x stays below budget",
+    "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "frame_generation": "2x", "frame_generator": "xess", "texture_detail": "1 level down"},
+    "estimate": 5.15, "budget": 5.28, "verdict": "tight",
+    "flagged": ["frame_generation"], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Cinematic 4K with dlss-rr balanced and FG 2x exceeds budget",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-x", "resolution": "3840x2160", "dlssPreset": "M"},
+    "settings": {"upscaler": "dlss-rr", "upscaler_mode": "balanced", "frame_generation": "2x"},
+    "estimate": 8.15, "budget": 7.04, "verdict": "over",
+    "flagged": ["console", "resolution", "ray_reconstruction", "frame_generation"], "trim": ["ray_reconstruction", "dlssPreset", "frame_generation"]
   }
 ]

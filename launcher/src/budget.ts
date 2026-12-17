@@ -51,8 +51,8 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const output = outputSize(launch.console, launch.resolution)
   const nvidia = hw?.vendorId === 0x10de || ['turing', 'ampere', 'ada', 'blackwell'].includes(arch)
   const up = values.upscaler ?? 'default'
-  const dlss = nvidia && (up === 'dlss' || up === 'default')
-  const rr = dlss && values.ray_reconstruction === 'on'
+  const dlss = nvidia && (up === 'dlss' || up === 'dlss-rr' || up === 'default')
+  const rr = dlss && (up === 'dlss-rr' || values.ray_reconstruction === 'on')
   const mode = values.upscaler_mode ?? 'default'
   const effective =
     mode === 'default' || mode === 'auto'
@@ -65,7 +65,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   let estimate = 0
   function add(id: string, labelKey: string, cost: number, kind: FitSegment['kind']) {
     if (!cost) return
-    estimate += cost
+    estimate = Math.max(0, estimate + cost)
     segments.push({ id, labelKey, gb: cost / 100, kind })
   }
   add('console', x ? 'Series X' : 'Series S', x ? 570 : 540, 'base')
@@ -83,6 +83,14 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
       'feature',
     )
   }
+  const texDetail = values.texture_detail ?? 'default'
+  const texSaving =
+    texDetail === '1 level down' || texDetail === '-1'
+      ? -70
+      : texDetail === '2 levels down' || texDetail === '-2'
+        ? -120
+        : 0
+  add('texture_detail', 'Texture detail', texSaving, 'feature')
 
   const total = Math.round((hw?.vramBytes ?? 0) * 100 / 2 ** 30)
   const budget = Math.round(total * 88 / 100)
@@ -91,7 +99,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const flagged_controls: string[] = []
   const reasons: FitReason[] = []
   if (tight) {
-    flagged_controls.push(...segments.map(s => s.id).filter(id => id !== 'console' || x))
+    flagged_controls.push(...segments.filter(s => s.gb > 0).map(s => s.id).filter(id => id !== 'console' || x))
     reasons.push({
       key: over ? 'Estimated VRAM use meets or exceeds the usable budget of {0} GB.' : 'At most {0} GB of VRAM headroom.',
       params: [String((over ? budget : tightMargin) / 100)],
@@ -131,6 +139,9 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
     if (current.verdict === 'fits') break
     if (current.verdict !== 'over' && key !== 'dlssInt8' && key !== 'dlssPreset') continue
     if (!current.flagged_controls.includes(key)) continue
+    if (key === 'ray_reconstruction' && values.upscaler === 'dlss-rr') {
+      values.upscaler = 'dlss'
+    }
     if (isLaunchTrim(key)) launch[key] = value
     else values[key] = value
     fit.trim_actions.push({ key, value })
@@ -139,6 +150,7 @@ export function evaluateConfigFit(hw: Hardware | undefined, config: Config, sett
   return fit
 }
 
+
 export function fitSignature(hw: Hardware | undefined, config: Config, settings: Values): string {
   const launch = {
     console: config.launch.console,
@@ -146,7 +158,7 @@ export function fitSignature(hw: Hardware | undefined, config: Config, settings:
     dlssPreset: config.launch.dlssPreset,
     dlssInt8: config.launch.dlssInt8,
   }
-  const relevantSettings = ['upscaler', 'upscaler_mode', 'ray_reconstruction', 'frame_generation', 'frame_generator', 'frame_warp']
+  const relevantSettings = ['upscaler', 'upscaler_mode', 'ray_reconstruction', 'frame_generation', 'frame_generator', 'frame_warp', 'texture_detail']
   const picked = Object.fromEntries(relevantSettings.map(k => [k, settings[k] ?? 'default']))
   return JSON.stringify({ gpu: hw?.gpu ?? '', vram: hw?.vramBytes ?? 0, arch: hw?.arch ?? 'unknown', launch, picked })
 }
@@ -166,6 +178,10 @@ export function trimEdits(config: Config, settings: Values, trimActions: TrimAct
       undoLaunch[key] = config.launch[key]
       launch[key] = value
     } else {
+      if (key === 'ray_reconstruction' && settings.upscaler === 'dlss-rr') {
+        undoSettings.upscaler = 'dlss-rr'
+        nextSettings.upscaler = 'dlss'
+      }
       undoSettings[key] = settings[key] ?? 'default'
       nextSettings[key] = value
     }

@@ -346,9 +346,10 @@ try {
         $Index++
         $runDir = Join-Path $OutRootResolved $r.Name
         $dataDir = Join-Path $runDir 'data'
-        $savesDir = Join-Path (Join-Path $dataDir '7952987A') 'saves'
+        $titleDataDir = Join-Path $dataDir '7952987A'
+        $savesDir = Join-Path $titleDataDir 'saves'
         $captureDir = Join-Path $runDir 'captures'
-        $settingsPath = Join-Path $dataDir 'settings.ini'
+        $settingsPath = Join-Path $titleDataDir 'settings.ini'
         $frameTimesPath = Join-Path $runDir 'frame-times.csv'
         $stdoutLog = Join-Path $runDir 'stdout.log'
         $stderrLog = Join-Path $runDir 'stderr.log'

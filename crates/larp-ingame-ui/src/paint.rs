@@ -22,15 +22,9 @@ pub const HUD_EXPANDED_H: f32 = 340.0;
 pub const SPARK_MS_RANGE: f32 = 25.0;
 pub const VRAM_AMBER: f32 = 0.85;
 pub const VRAM_DANGER: f32 = 0.93;
-pub const HINT_SEGMENTS: [(&str, Tone); 5] = [
-    ("Graphics: ", Tone::Muted),
-    ("F10 / Start+Select", Tone::Strong),
-    ("  ·  ", Tone::Faint),
-    ("Perf HUD: ", Tone::Muted),
-    ("F9", Tone::Strong),
-];
 pub const BADGE_LABEL: &str = "DukkanGames Settings";
-pub const BADGE_KEYS: &str = "F10 / Start+Select";
+pub const MENU_KEYS: &str = "F10";
+pub const MENU_KEYS_WITH_CHORD: &str = "F10 / Start+Select";
 const PAD: f32 = 24.0;
 const FOOTER_H: f32 = 58.0;
 const BANNER_H: f32 = 76.0;
@@ -90,9 +84,27 @@ impl Tone {
     }
 }
 
-pub fn hint_text() -> Line<64> {
+pub fn menu_keys(settings: &Settings) -> &'static str {
+    if settings.is_on(SettingId::PadChord) {
+        MENU_KEYS_WITH_CHORD
+    } else {
+        MENU_KEYS
+    }
+}
+
+pub fn hint_segments(settings: &Settings) -> [(&'static str, Tone); 5] {
+    [
+        ("Graphics: ", Tone::Muted),
+        (menu_keys(settings), Tone::Strong),
+        ("  ·  ", Tone::Faint),
+        ("Perf HUD: ", Tone::Muted),
+        ("F9", Tone::Strong),
+    ]
+}
+
+pub fn hint_text(settings: &Settings) -> Line<64> {
     let mut l = Line::new();
-    for (s, _) in HINT_SEGMENTS {
+    for (s, _) in hint_segments(settings) {
         let _ = core::fmt::Write::write_str(&mut l, s);
     }
     l
@@ -1577,8 +1589,8 @@ fn toast_shell(p: &mut Painter, r: Rect, level: f32) {
     sheen_line(p, Rect::new(r.x + r.h * 0.5, r.y, r.w - r.h, 1.0), 0.40);
 }
 
-fn segments_width(p: &mut Painter, token: TypeToken) -> f32 {
-    HINT_SEGMENTS
+fn segments_width(p: &mut Painter, segments: &[(&str, Tone)], token: TypeToken) -> f32 {
+    segments
         .iter()
         .map(|(s, _)| p.measure(s, token, false))
         .sum()
@@ -1586,7 +1598,11 @@ fn segments_width(p: &mut Painter, token: TypeToken) -> f32 {
 
 fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
     if v.locale.is_rtl() {
-        let msg = "الإعدادات: F10 / Start+Select  ·  مؤشر الأداء: F9";
+        let msg = if v.settings.is_on(SettingId::PadChord) {
+            "الإعدادات: F10 / Start+Select  ·  مؤشر الأداء: F9"
+        } else {
+            "الإعدادات: F10  ·  مؤشر الأداء: F9"
+        };
         let tw = p.measure(msg, ty::LABEL, false);
         let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
         toast_shell(p, r, v.hint);
@@ -1598,7 +1614,8 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         );
         p.text_right(msg, r.right() - 42.0, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
     } else {
-        let tw = segments_width(p, ty::LABEL);
+        let segments = hint_segments(&v.settings);
+        let tw = segments_width(p, &segments, ty::LABEL);
         let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
         toast_shell(p, r, v.hint);
         p.gradient(
@@ -1608,7 +1625,7 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
             vd::RADIUS_PILL,
         );
         let mut x = r.x + 42.0;
-        for (s, tone) in HINT_SEGMENTS {
+        for (s, tone) in segments {
             x += p.text(s, x, r.y + 28.0, ty::LABEL, tone.color(), false);
         }
     }
@@ -1718,8 +1735,9 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
 fn pause_badge(p: &mut Painter, v: &View) {
     let fh = p.full_h();
     let badge_label = if v.locale.is_rtl() { "إعدادات دكّان جيمز" } else { BADGE_LABEL };
+    let keys = menu_keys(&v.settings);
     let lw = p.measure(badge_label, ty::LABEL, false);
-    let kw = caps_width(p, BADGE_KEYS);
+    let kw = caps_width(p, keys);
     let w = 22.0 + lw + 12.0 + kw + 14.0;
     let rise = (1.0 - v.badge) * 12.0 * v.motion();
     let x = HUD_MARGIN;
@@ -1734,7 +1752,7 @@ fn pause_badge(p: &mut Painter, v: &View) {
         vd::TEXT_PRIMARY,
         false,
     );
-    p.keycap(BADGE_KEYS, r.x + 22.0 + lw + 12.0, cy, vd::TEXT_PRIMARY);
+    p.keycap(keys, r.x + 22.0 + lw + 12.0, cy, vd::TEXT_PRIMARY);
     p.set_opacity(1.0);
 }
 
@@ -1758,10 +1776,17 @@ mod tests {
 
     #[test]
     fn the_hint_and_banner_copy_is_exact() {
+        let chord = Settings::defaults().with(SettingId::PadChord, crate::settings::value::ON);
         assert_eq!(
-            hint_text().as_str(),
+            hint_text(&chord).as_str(),
             "Graphics: F10 / Start+Select  ·  Perf HUD: F9"
         );
+        assert_eq!(
+            hint_text(&Settings::defaults()).as_str(),
+            "Graphics: F10  ·  Perf HUD: F9"
+        );
+        assert_eq!(menu_keys(&chord), "F10 / Start+Select");
+        assert_eq!(menu_keys(&Settings::defaults()), "F10");
         let (head, tail) = restart_banner_lines(2);
         assert_eq!(
             format!("{} — {tail}", head.as_str()),

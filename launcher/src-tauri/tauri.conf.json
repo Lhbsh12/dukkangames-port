@@ -17,9 +17,9 @@
       "decorations": false,
       "resizable": false,
       "maximizable": false,
-      "width": 1140,
-      "height": 790,
-      "backgroundColor": "#070b14"
+      "width": 1360,
+      "height": 880,
+      "backgroundColor": "#050811"
     }],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"

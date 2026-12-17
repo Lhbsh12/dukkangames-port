@@ -174,7 +174,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless};
+pub use host::{alt_enter, alt_enter_ignores_input_lock, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

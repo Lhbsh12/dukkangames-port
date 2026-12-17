@@ -687,6 +687,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: 'unlimited', label: 'Unlimited' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
@@ -697,6 +698,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
     { value: 'dlss', label: 'DLSS' },
+    { value: 'dlss-rr', label: 'DLSS + RR' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
     { value: 'dittosr', label: 'DittoSR' },
@@ -729,7 +731,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
-    { value: 'boost', label: 'Boost' },
+    { value: 'boost', label: 'On + Boost' },
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },

@@ -73,8 +73,8 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     };
     let nvidia = hw.vendor_id == Some(0x10de)
         || matches!(hw.arch.as_str(), "turing" | "ampere" | "ada" | "blackwell");
-    let dlss = nvidia && matches!(value("upscaler"), "dlss" | "default");
-    let rr = dlss && value("ray_reconstruction") == "on";
+    let dlss = nvidia && matches!(value("upscaler"), "dlss" | "dlss-rr" | "default");
+    let rr = dlss && (value("upscaler") == "dlss-rr" || value("ray_reconstruction") == "on");
     let mode = match value("upscaler_mode") {
         "default" | "auto" if !x => "quality",
         "native"
@@ -101,14 +101,14 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         _ => 0,
     };
     let mut segments = Vec::new();
-    let mut estimate = 0;
-    let mut add = |id, label_key, cost, kind| {
-        if cost > 0 {
-            estimate += cost;
+    let mut estimate: i64 = 0;
+    let mut add = |id, label_key, cost: i64, kind| {
+        if cost != 0 {
+            estimate = (estimate + cost).max(0);
             segments.push(Segment {
                 id,
                 label_key,
-                gb: gb(cost),
+                gb: cost as f32 / 100.0,
                 kind,
             });
         }
@@ -119,7 +119,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         if x { 570 } else { 540 },
         "base",
     );
-    add("resolution", "Resolution", output_cost(output), "base");
+    add("resolution", "Resolution", output_cost(output) as i64, "base");
     if rr {
         add(
             "ray_reconstruction",
@@ -149,7 +149,14 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
             "feature",
         );
     }
+    let tex_saving = match value("texture_detail") {
+        "1 level down" | "-1" => -70,
+        "2 levels down" | "-2" => -120,
+        _ => 0,
+    };
+    add("texture_detail", "Texture detail", tex_saving, "feature");
 
+    let estimate = estimate as u64;
     let total = (hw.vram_bytes.unwrap_or_default() as f64 * 100.0 / 1_073_741_824.0).round() as u64;
     let budget = (total * 88 + 50) / 100;
     let over = budget > 0 && estimate >= budget;
@@ -160,6 +167,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         flagged_controls.extend(
             segments
                 .iter()
+                .filter(|s| s.gb > 0.0)
                 .map(|s| s.id)
                 .filter(|&id| id != "console" || x),
         );
@@ -247,6 +255,12 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
             "console" => next.launch.console = value.into(),
             "dlssInt8" => next.launch.dlss_int8 = value.into(),
             "dlssPreset" => next.launch.dlss_preset = value.into(),
+            "ray_reconstruction" => {
+                if values.get("upscaler").map(String::as_str) == Some("dlss-rr") {
+                    values.insert("upscaler".into(), "dlss".into());
+                }
+                values.insert(key.into(), value.into());
+            }
             _ => {
                 values.insert(key.into(), value.into());
             }

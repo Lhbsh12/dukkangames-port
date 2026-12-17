@@ -110,10 +110,11 @@ pub enum SettingId {
     ReduceMotion,
     BootHint,
     MenuStyle,
+    PadChord,
     Language,
 }
 
-pub const SETTING_COUNT: usize = 21;
+pub const SETTING_COUNT: usize = 22;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -137,6 +138,7 @@ impl SettingId {
         SettingId::ReduceMotion,
         SettingId::BootHint,
         SettingId::MenuStyle,
+        SettingId::PadChord,
         SettingId::Language,
     ];
 
@@ -520,8 +522,23 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Quick side panel", "Classic full menu"],
         default: 0,
         blurb: [
-            "Picks which menu F10 and Start+Select open.",
+            "Picks which menu F10 and the controller chord open.",
             "Classic opens the full settings menu.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::PadChord,
+        label: "Controller Menu Chord",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Off: Start/Select act instantly; F10 opens menu.",
+            "On: Start+Select also opens it (slight delay).",
         ],
     },
     SettingSpec {
@@ -563,6 +580,7 @@ fn arabic_setting_label(id: SettingId) -> Option<&'static str> {
         SettingId::ReduceMotion => "تقليل الحركة",
         SettingId::BootHint => "تلميح البدء",
         SettingId::MenuStyle => "نمط القائمة",
+        SettingId::PadChord => "اختصار قائمة يد التحكم",
         SettingId::Language => "اللغة",
     })
 }
@@ -646,8 +664,12 @@ fn arabic_setting_blurb(id: SettingId) -> [&'static str; 2] {
             "يختفي تلقائياً بعد بضع ثوانٍ.",
         ],
         SettingId::MenuStyle => [
-            "يحدد قائمة F10 أو Start+Select.",
+            "يحدد القائمة عند الضغط على F10 أو اختصار اليد.",
             "الكلاسيكية تفتح قائمة الإعدادات الكاملة.",
+        ],
+        SettingId::PadChord => [
+            "إيقاف: Start وSelect يعملان فوراً؛ F10 للقائمة.",
+            "تشغيل: Start+Select يفتح القائمة بتأخير طفيف.",
         ],
         SettingId::Language => [
             "يبدّل واجهة الأداء بين العربية والإنجليزية.",
@@ -931,10 +953,21 @@ mod tests {
         assert_eq!(s.label(SettingId::FrameGen), "Off");
         assert_eq!(s.label(SettingId::UpscaleQuality), "Performance");
         assert_eq!(s.label(SettingId::MenuStyle), "Quick side panel");
+        assert_eq!(s.get(SettingId::PadChord), value::OFF, "Start and Select pass straight through");
         assert_eq!(s.label(SettingId::Language), "English");
         assert_eq!(s.with(SettingId::Language, value::LANG_AR).label(SettingId::Language), "العربية");
         assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_DITTO as usize], "DittoSR");
         assert_eq!(SettingId::Upscaler.spec().options[value::UPSCALER_OFF as usize], "Off");
+    }
+
+    #[test]
+    fn the_controller_chord_is_a_live_controls_toggle() {
+        let spec = SettingId::PadChord.spec();
+        assert_eq!(spec.label, "Controller Menu Chord");
+        assert_eq!((spec.home, spec.when, spec.control), (Tab::Controls, When::Now, Control::Toggle));
+        assert!(Rows::for_tab(Tab::Controls, false).as_slice().contains(&SettingId::PadChord));
+        assert!(!Rows::for_tab(Tab::Quick, true).as_slice().contains(&SettingId::PadChord));
+        assert!(spec.blurb[0].contains("F10") && spec.blurb[1].contains("Start+Select"));
     }
 
     #[test]

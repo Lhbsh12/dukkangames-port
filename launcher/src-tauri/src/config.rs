@@ -193,7 +193,7 @@ fn default_true() -> bool {
 }
 
 fn default_tune_mode() -> String {
-    "balanced".into()
+    "dukkan-enhanced".into()
 }
 
 fn default_arabic_mode() -> String {
@@ -364,18 +364,14 @@ impl Config {
                 if sanitize_launch_options(&mut config.launch) {
                     dirty = true;
                 }
-                if config.auto_tune_mode == "optimized" {
-                    config.auto_tune_mode = "auto".into();
-                    dirty = true;
-                } else if config.auto_tune_mode == "smooth" {
-                    config.auto_tune_mode = "dukkan-special".into();
-                    dirty = true;
-                }
-                if !matches!(
-                    config.auto_tune_mode.as_str(),
-                    "auto" | "dukkan-special" | "quality" | "custom"
-                ) {
-                    config.auto_tune_mode = default_tune_mode();
+                let normalized_tune_mode =
+                    if config.auto_tune_mode.trim().eq_ignore_ascii_case("custom") {
+                        "custom"
+                    } else {
+                        crate::pcsetup::normalize_tune_mode(&config.auto_tune_mode)
+                    };
+                if config.auto_tune_mode != normalized_tune_mode {
+                    config.auto_tune_mode = normalized_tune_mode.into();
                     dirty = true;
                 }
                 if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
@@ -992,19 +988,28 @@ mod tests {
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.auto_tune_mode, "auto");
+        assert_eq!(loaded.auto_tune_mode, "series-s");
         assert_eq!(loaded.launch.prepare_mode, "full");
         assert_eq!(loaded.launch.console, "series-x");
         assert!(loaded.launch.lazy_pipelines);
 
-        fs::write(
-            dir.path().join("launcher-config.json"),
-            "{\"autoTuneMode\":\"smooth\"}",
-        )
-        .unwrap();
-        let migrated = Config::load(dir.path()).unwrap();
-        assert_eq!(migrated.auto_tune_mode, "dukkan-special");
-        assert!(migrated.launch.auto_minimize);
+        for (legacy, expected) in [
+            ("smooth", "dukkan-enhanced"),
+            ("dukkan-special", "dukkan-enhanced"),
+            ("balanced", "series-s"),
+            ("auto", "series-s"),
+            ("quality", "cinematic"),
+            ("custom", "custom"),
+        ] {
+            fs::write(
+                dir.path().join("launcher-config.json"),
+                format!("{{\"autoTuneMode\":\"{legacy}\"}}"),
+            )
+            .unwrap();
+            let migrated = Config::load(dir.path()).unwrap();
+            assert_eq!(migrated.auto_tune_mode, expected, "legacy={legacy}");
+            assert!(migrated.launch.auto_minimize);
+        }
     }
 
     #[test]

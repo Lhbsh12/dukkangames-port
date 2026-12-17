@@ -389,7 +389,8 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
-    if !super::gameinput::script::physical_input_locked()
+    if (!super::gameinput::script::physical_input_locked()
+        || larp_gpu::alt_enter_ignores_input_lock(message))
         && larp_gpu::alt_enter(hwnd, message, wparam, lparam)
     {
         return 0;

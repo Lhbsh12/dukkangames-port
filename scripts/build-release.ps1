@@ -18,8 +18,9 @@ Packages existing builds. Executables must carry a build ID of the current commi
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (local test builds only).
 .PARAMETER NativeShadersOnly
-Skips DXC lookup and external shader-replace packaging (pure native LMB v0.6.1 build).
-This is also the default when shaders/replace contains no .hlsl files and -ShaderPackDir is omitted.
+Skips DXC lookup and external shader-replace packaging (pure native LMB v0.6.3 build; default).
+.PARAMETER IncludeSourceShaders
+Opt-in switch to compile and package legacy shaders/replace/*.hlsl overrides with DXC.
 .PARAMETER ShaderPackDir
 Packages verified precompiled .dxil replacement shaders from an external directory.
 Requires -CorrespondingSourceArchive (or -AllowDirty for local smoke tests) to satisfy GPL-3.0.
@@ -37,6 +38,7 @@ param(
     [switch]$SkipBuild,
     [switch]$AllowDirty,
     [switch]$NativeShadersOnly,
+    [switch]$IncludeSourceShaders,
     [string]$ShaderPackDir = '',
     [string]$CorrespondingSourceArchive = '',
     [switch]$IncludeZnver5,
@@ -346,10 +348,10 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
-# Determine shader packaging mode: native LMB (default when shaders/replace is empty), pack, or source HLSL.
+# Determine shader packaging mode: native LMB v0.6.3 (default), pack (-ShaderPackDir), or opt-in source HLSL (-IncludeSourceShaders).
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
-$hlslSources = if (Test-Path -LiteralPath $shaderSource -PathType Container) {
+$hlslSources = if ($IncludeSourceShaders -and (Test-Path -LiteralPath $shaderSource -PathType Container)) {
     @(Get-ChildItem -LiteralPath $shaderSource -File | Where-Object Extension -EQ '.hlsl')
 } else {
     @()
@@ -357,8 +359,9 @@ $hlslSources = if (Test-Path -LiteralPath $shaderSource -PathType Container) {
 $shaderFileRegex = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 $allowedShaderSubdirs = @('nvidia-od', '6_10', 'heap-2097152', '6_10/heap-2097152', 'nvidia-od/heap-2097152')
 
-if ($NativeShadersOnly -and $ShaderPackDir) {
-    throw 'Pass either -NativeShadersOnly or -ShaderPackDir, not both.'
+$shaderFlagCount = [int]$NativeShadersOnly.IsPresent + [int]([bool]$ShaderPackDir) + [int]$IncludeSourceShaders.IsPresent
+if ($shaderFlagCount -gt 1) {
+    throw 'Pass at most one of -NativeShadersOnly, -ShaderPackDir, or -IncludeSourceShaders.'
 }
 if ($NativeShadersOnly) {
     $shaderMode = 'native'
@@ -375,7 +378,10 @@ if ($NativeShadersOnly) {
     } elseif (-not (Test-Path -LiteralPath $CorrespondingSourceArchive -PathType Leaf)) {
         throw "CorrespondingSourceArchive not found: '$CorrespondingSourceArchive'."
     }
-} elseif ($hlslSources.Count -gt 0) {
+} elseif ($IncludeSourceShaders) {
+    if ($hlslSources.Count -eq 0) {
+        throw "IncludeSourceShaders was set, but no .hlsl files were found in '$shaderSource'."
+    }
     $shaderMode = 'source'
 } else {
     $shaderMode = 'native'

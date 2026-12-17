@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
-    BackBuffer, Queue, Sent, TICK_ACTIVE, WANTED, bench_mode, boot_settings, classic, classic_style, finish, frame_presented,
-    hint_disabled, install, is_open, lock, record, route, set_pause, set_style, tick, update_back_buffer, usable,
+    BackBuffer, Queue, Sent, TICK_ACTIVE, WANTED, bench_mode, boot_settings, chord_enabled, classic, classic_style,
+    finish, frame_presented, hint_disabled, install, is_open, lock, record, route, set_pause, set_style, tick,
+    update_back_buffer, usable,
 };
 use crate::host::Host;
 
@@ -247,6 +248,53 @@ fn an_idle_tick_skips_the_lock_and_a_deferred_start_wakes_it() {
     assert!(TICK_ACTIVE.load(Acquire), "release queues a replay while the sheet is closed");
     assert_eq!(tick().as_slice()[0].button, PadButton::Start);
     assert!(!TICK_ACTIVE.load(Acquire));
+}
+
+fn flip_pad_chord() {
+    use larp_ingame_ui::settings::Tab;
+    let shell = || lock().as_ref().map(|o| (o.shell.tab(), o.shell.focused())).expect("installed");
+    for _ in 0..8 {
+        if shell().0 == Tab::Controls {
+            break;
+        }
+        press(Key::Tab);
+    }
+    for _ in 0..24 {
+        if shell().1 == Some(SettingId::PadChord) {
+            break;
+        }
+        press(Key::Down);
+    }
+    assert_eq!(shell(), (Tab::Controls, Some(SettingId::PadChord)), "the chord row is reachable from the keyboard");
+    press(Key::Enter);
+}
+
+#[test]
+fn the_pad_chord_is_off_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench() {
+    if run_in_child("the_pad_chord_is_off_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench") {
+        return;
+    }
+    assert!(!chord_enabled(), "no chord before the overlay is installed");
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
+    set_pause(GamePauseState::Playing);
+    assert!(!chord_enabled(), "out of the box Start and Select are never held back");
+
+    press(Key::F10);
+    assert!(is_open());
+    flip_pad_chord();
+    assert!(chord_enabled(), "turning the row on enables the chord without a restart");
+    flip_pad_chord();
+    assert!(!chord_enabled(), "turning it off stops it at once");
+    press(Key::Escape);
+    assert!(!is_open());
+    assert!(!chord_enabled());
+
+    let saved_on = quiet_saved().with(SettingId::PadChord, value::ON);
+    assert!(install(Box::new(RecordingHost::default()), saved_on, false));
+    assert!(chord_enabled(), "a saved on enables the chord at boot");
+    assert!(install(Box::new(RecordingHost::default()), saved_on, true));
+    assert!(!chord_enabled(), "a bench run never holds back Start, whatever is saved");
 }
 
 struct Rig {

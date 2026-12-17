@@ -1,28 +1,31 @@
 /* ============================================================================
  * Dukkan Games Official Design Token System
  * ----------------------------------------------------------------------------
- * Modeled on C:\DUKKAN\Website\dukkan-theme.css & styles.css
- * Midnight navy surfaces (#070b14 / #0b1428 / #101a2a) + Electric blue (#1f65f2).
+ * Obsidian Studio surfaces (#050811 / #0a1020 / #10192d / #172440)
+ * Electric royal blue (#2563eb / #2f74ff) + Vice-City twilight accents.
  * ============================================================================ */
 
 :root,
 :root[data-theme="dukkan"] {
   color-scheme: dark;
-  --bg: #070b14;
-  --bg-elevated: #0b1428;
-  --surface: #101a2a;
-  --surface-hover: #162237;
-  --border: #28384f;
-  --border-strong: #3b5273;
-  --fg: #f3f6fc;
-  --fg-muted: #a8b7cc;
-  --fg-subtle: #7e93ae;
-  --accent: #1f65f2;
-  --accent-text: #83b6ff;
+  --bg: #050811;
+  --bg-elevated: #0a1020;
+  --surface: #10192d;
+  --surface-hover: #172440;
+  --border: #25344f;
+  --border-strong: #3d5682;
+  --fg: #f4f7fd;
+  --fg-muted: #b0bfd6;
+  --fg-subtle: #889cb8;
+  --accent: #2563eb;
+  --accent-text: #8ec5ff;
   --accent-fg: #ffffff;
-  --ok: #7addbb;
-  --warn: #f3c18a;
-  --danger: #ff647c;
+  --vice-rose: #f43f8e;
+  --vice-cyan: #38bdf8;
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --ok: #6ee7b7;
+  --warn: #fbbf77;
+  --danger: #ff6b81;
   --in-oklab: ;
 }
 

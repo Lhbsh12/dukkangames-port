@@ -18,6 +18,7 @@ const UPSCALERS: [&str; 5] = ["dlss", "fsr", "xess", "dittosr", "off"];
 const DLSS: &str = "dlss";
 const DLSS_RR: &str = "dlss-rr";
 const UPSCALER: &str = "upscaler";
+const PAD_CHORD: &str = "overlay_pad_chord";
 
 fn link(id: SettingId) -> Link {
     match id {
@@ -69,6 +70,12 @@ fn link(id: SettingId) -> Link {
         }
         SettingId::BootHint => Link::Kept { key: "overlay_hint", var: None, values: &["0", ""], takes: Takes::Now },
         SettingId::MenuStyle => Link::MenuStyle,
+        SettingId::PadChord => Link::Kept {
+            key: PAD_CHORD,
+            var: Some("LARP_OVERLAY_PAD_CHORD"),
+            values: &["", "1"],
+            takes: Takes::Now,
+        },
         SettingId::Language => Link::Language,
     }
 }
@@ -297,7 +304,11 @@ fn kept_text(key: &str, env: Option<Option<String>>, saved: Option<String>) -> O
 }
 
 fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
-    if key == "fg_backend" && kept.eq_ignore_ascii_case("sl") { "streamline" } else { kept }
+    match key {
+        "fg_backend" if kept.eq_ignore_ascii_case("sl") => "streamline",
+        PAD_CHORD if kept == "0" => "",
+        _ => kept,
+    }
 }
 
 fn fixed(s: &State, id: SettingId) -> bool {

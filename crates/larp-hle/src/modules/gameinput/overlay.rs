@@ -35,6 +35,7 @@ pub(super) trait Router {
     fn tick(&mut self) -> Replays;
     fn set_pause(&mut self, pause: GamePauseState);
     fn chord_enabled(&self) -> bool;
+    fn sheet_open(&self) -> bool;
     fn now(&self) -> f64;
     fn handing_off(&self) -> bool;
 }
@@ -56,6 +57,10 @@ impl Router for Live {
 
     fn chord_enabled(&self) -> bool {
         ingame::chord_enabled()
+    }
+
+    fn sheet_open(&self) -> bool {
+        ingame::is_open()
     }
 
     fn now(&self) -> f64 {
@@ -154,10 +159,10 @@ impl Bridge {
         bridge
     }
 
-    fn needs_focus(&self, open: bool, keys: &[KeyState], pads: &[Option<PadState>; PADS]) -> bool {
+    fn needs_focus(&self, open: bool, chord: bool, keys: &[KeyState], pads: &[Option<PadState>; PADS]) -> bool {
         open || self.any_key_down || !keys.is_empty() || self.owner.is_some()
             || pads.iter().flatten().any(|pad| {
-                pad.buttons & routed_bits(true) != 0 || stick_past((pad.left_x, pad.left_y), STICK_PRESS)
+                pad.buttons & routed_bits(chord) != 0 || stick_past((pad.left_x, pad.left_y), STICK_PRESS)
             })
     }
 
@@ -252,7 +257,7 @@ impl Bridge {
             return;
         };
         self.present[slot] = true;
-        let routed = routed_bits(router.chord_enabled());
+        let routed = routed_bits(router.chord_enabled() || router.sheet_open()) | (self.masked[slot] & CHORD);
         let was = self.pads[slot];
         let stick = (pad.left_x, pad.left_y);
         let claimed = self.owner.is_none() && (pad.buttons & !was & routed != 0 || stick_past(stick, STICK_PRESS));
@@ -328,7 +333,7 @@ pub(super) fn frame(
     }
     let host_pads = *pads;
     let bridge = held.get_or_insert_with(|| Bridge::seeded(pads, keys));
-    let focused = if bridge.needs_focus(ingame::is_open(), keys, pads) {
+    let focused = if bridge.needs_focus(ingame::is_open(), ingame::chord_enabled(), keys, pads) {
         focused()
     } else {
         bridge.focused

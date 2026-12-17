@@ -35,6 +35,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BENCH: AtomicBool = AtomicBool::new(false);
+static PAD_CHORD: AtomicBool = AtomicBool::new(false);
 static CLASSIC: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static DRAWABLE: AtomicU8 = AtomicU8::new(UNKNOWN);
@@ -193,7 +194,7 @@ pub fn release_input() {
 
 /// Whether the pad chord should run: never in bench mode.
 pub fn chord_enabled() -> bool {
-    INSTALLED.load(Acquire) && !BENCH.load(Relaxed)
+    INSTALLED.load(Acquire) && !BENCH.load(Relaxed) && PAD_CHORD.load(Relaxed)
 }
 
 /// Whether the Quick Sheet is open.
@@ -533,12 +534,13 @@ fn lock() -> MutexGuard<'static, Option<Ingame>> {
 
 fn publish(state: Option<&Ingame>) {
     let failed = FAILED.load(Relaxed);
-    let (wanted, open, tick_active) = state.map_or((false, false, false), |o| {
+    let (wanted, open, tick_active, pad_chord) = state.map_or((false, false, false, false), |o| {
         let wanted = !failed && !o.shell.is_idle();
         let open = !failed && o.shell.sheet_state() == SheetState::Open;
         let tick_active = (!failed && o.shell.needs_tick()) || !o.queued.is_empty();
-        (wanted, open, tick_active)
+        (wanted, open, tick_active, o.shell.settings().is_on(SettingId::PadChord))
     });
+    PAD_CHORD.store(pad_chord, Relaxed);
     TICK_ACTIVE.store(tick_active, Release);
     WANTED.store(wanted, Release);
     OPEN.store(open, Release);

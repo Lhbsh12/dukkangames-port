@@ -123,6 +123,35 @@ pub struct UpdateProgress {
     pub total: Option<u64>,
 }
 
+const DEFAULT_CLASSIC_VERSION: &str = "0.7.5-dukkangames.4";
+const DEFAULT_CLASSIC_TAG: &str = "v0.7.5-dukkangames.4";
+const CLASSIC_BACKUP_DIR: &str = "classic-backup";
+const CLASSIC_MANIFEST_NAME: &str = "manifest.json";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassicRollbackStatus {
+    pub available: bool,
+    pub classic_version: String,
+    pub classic_tag: String,
+    pub confirmed_upgrade: bool,
+    pub has_classic_cache: bool,
+    pub captured_at_unix: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClassicBackupManifest {
+    classic_version: String,
+    classic_tag: String,
+    confirmed_upgrade: bool,
+    captured_at_unix: u64,
+    #[serde(default)]
+    has_classic_receipt: bool,
+    #[serde(default)]
+    has_classic_config: bool,
+}
+
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -509,6 +538,17 @@ pub fn check_release_url(
     allow_local_http: bool,
     public_key: &[u8; 32],
 ) -> Result<UpdateInfo> {
+    check_release_url_inner(repo, current_version, latest_api_url, allow_local_http, public_key, false)
+}
+
+fn check_release_url_inner(
+    repo: &str,
+    current_version: &str,
+    latest_api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+    require_signed: bool,
+) -> Result<UpdateInfo> {
     let client = http_client(Duration::from_secs(20), allow_local_http)?;
     let response = client
         .get(latest_api_url)
@@ -545,7 +585,8 @@ pub fn check_release_url(
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
 
     let update_available = is_newer(current_version, &latest_version);
-    if update_available && !allow_local_http {
+    let verify_release = update_available || require_signed;
+    if verify_release && !allow_local_http {
         for (file, entry) in [
             (ASSET_NAME, asset),
             (CHECKSUMS_NAME, checksums),
@@ -558,7 +599,7 @@ pub fn check_release_url(
         }
     }
 
-    let signed_digest = if update_available {
+    let signed_digest = if verify_release {
         let sums = checksums.context("Missing SHA256SUMS.txt")?;
         let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig")?;
         Some(signed_checksum(
@@ -597,6 +638,71 @@ pub fn check_release_url(
         checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
         source: "GitHub".to_owned(),
     })
+}
+
+fn fetch_tagged_release_via_web(
+    repo: &str,
+    tag_name: &str,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(
+        !tag_name.is_empty() && tag_name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)),
+        "Invalid release tag"
+    );
+    let client = http_client(Duration::from_secs(20), false)?;
+    let latest_version = tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+    let base_dl = format!("https://github.com/{repo}/releases/download/{tag_name}");
+    let asset_url = format!("{base_dl}/{ASSET_NAME}");
+    let checksums_url = format!("{base_dl}/{CHECKSUMS_NAME}");
+    let checksums_sig_url = format!("{base_dl}/{CHECKSUMS_SIG_NAME}");
+    let signed_digest = Some(signed_checksum(
+        &client,
+        &checksums_url,
+        &checksums_sig_url,
+        repo,
+        tag_name,
+        public_key,
+    )?);
+
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version,
+        update_available: false,
+        release_name: format!("DukkanGames Port {tag_name}"),
+        release_url: format!("https://github.com/{repo}/releases/tag/{tag_name}"),
+        notes: String::new(),
+        asset_url: Some(asset_url),
+        asset_size: None,
+        checksums_url: Some(checksums_url),
+        checksums_sig_url: Some(checksums_sig_url),
+        source: "GitHub".to_owned(),
+    })
+}
+
+pub fn fetch_tagged_release(
+    repo: &str,
+    tag: &str,
+    api_url: Option<&str>,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(!repo.is_empty(), "This build has no DukkanGames Port update repository configured.");
+    let owned_url;
+    let target_url = match api_url {
+        Some(url) => url,
+        None => {
+            owned_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+            &owned_url
+        }
+    };
+    match check_release_url_inner(repo, CURRENT_VERSION, target_url, allow_local_http, public_key, true) {
+        Ok(info) => Ok(info),
+        Err(api_err) if api_url.is_none() && !allow_local_http => {
+            fetch_tagged_release_via_web(repo, tag, public_key).or(Err(api_err))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -748,6 +854,7 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         "data"
             | "saves"
             | "save-backups"
+            | "classic-backup"
             | "7952987a"
             | "cache"
             | "cache-v06"
@@ -1282,7 +1389,7 @@ impl<'a> Journal<'a> {
         incoming: &std::collections::HashSet<PathBuf>,
     ) -> Result<()> {
         let existing = root.join("shader-replace");
-        if incoming.is_empty() || checked_metadata(&existing)?.is_none() {
+        if checked_metadata(&existing)?.is_none() {
             return Ok(());
         }
         let mut obsolete = Vec::new();
@@ -1552,6 +1659,300 @@ pub fn install_and_restart_with_data_dirs(
             app,
             "restarting",
             format!("Updated to v{} — restarting DukkanGames Port…", info.latest_version),
+            0,
+            None,
+        );
+        let launch_target = target.unwrap_or(&current_exe);
+        process::command(launch_target)
+            .args(["--wait-ms", "350"])
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    })?;
+    app.exit(0);
+    Ok(info)
+}
+
+fn classic_backup_dir(base: &Path) -> PathBuf {
+    base.join(CLASSIC_BACKUP_DIR)
+}
+
+fn classic_manifest_path(base: &Path) -> PathBuf {
+    classic_backup_dir(base).join(CLASSIC_MANIFEST_NAME)
+}
+
+fn detect_classic_version_from_receipt(receipt: &serde_json::Value) -> (String, String) {
+    let build_id = receipt
+        .get("fingerprint")
+        .and_then(|fp| fp.get("buildId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if build_id.starts_with("2764303")
+        || build_id.starts_with("a29e3ad")
+        || build_id.starts_with("4cfcbbe")
+        || build_id.starts_with("a5db771")
+        || build_id.starts_with("LEG")
+    {
+        return (DEFAULT_CLASSIC_VERSION.to_owned(), DEFAULT_CLASSIC_TAG.to_owned());
+    }
+    (DEFAULT_CLASSIC_VERSION.to_owned(), DEFAULT_CLASSIC_TAG.to_owned())
+}
+
+fn is_classic_receipt_json(receipt: &serde_json::Value) -> bool {
+    let Some(fp) = receipt.get("fingerprint") else {
+        return false;
+    };
+    let schema_version = fp
+        .get("schemaVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let shader_abi_sig = fp
+        .get("shaderAbiSig")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    schema_version < 2 || !shader_abi_sig.contains("lmb-v061-packfile-v1:")
+}
+
+fn has_classic_shader_cache(base: &Path) -> bool {
+    let dir_non_empty = |dir: &Path| -> bool {
+        dir.is_dir()
+            && fs::read_dir(dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some())
+    };
+    if dir_non_empty(&base.join("cache")) || dir_non_empty(&base.join("cache-v06")) {
+        return true;
+    }
+    let cfg_path = classic_backup_dir(base).join("launcher-config.json");
+    if let Ok(bytes) = fs::read(&cfg_path)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(cache_raw) = val
+            .get("paths")
+            .and_then(|p| p.get("cacheDir"))
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return dir_non_empty(Path::new(cache_raw));
+    }
+    false
+}
+
+/// Captures a one-time snapshot of a pre-0.8.0 classic `shader-prep-receipt.json` and
+/// `launcher-config.json` into `<base>/classic-backup/` before v0.8.0 overwrites them.
+pub fn capture_classic_snapshot(base: &Path) -> Result<bool> {
+    let manifest_path = classic_manifest_path(base);
+    if manifest_path.is_file() {
+        return Ok(false);
+    }
+    let receipt_src = base.join("shader-prep-receipt.json");
+    if !receipt_src.is_file() {
+        return Ok(false);
+    }
+    let receipt_bytes = fs::read(&receipt_src)
+        .with_context(|| format!("Reading {}", receipt_src.display()))?;
+    let Ok(receipt_json) = serde_json::from_slice::<serde_json::Value>(&receipt_bytes) else {
+        return Ok(false);
+    };
+    if !is_classic_receipt_json(&receipt_json) {
+        return Ok(false);
+    }
+
+    let backup_dir = classic_backup_dir(base);
+    fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("Creating {}", backup_dir.display()))?;
+
+    crate::settings::atomic_write(&backup_dir.join("shader-prep-receipt.json"), &receipt_bytes)?;
+
+    let cfg_src = base.join("launcher-config.json");
+    let has_classic_config = if cfg_src.is_file() {
+        let cfg_bytes = fs::read(&cfg_src)
+            .with_context(|| format!("Reading {}", cfg_src.display()))?;
+        crate::settings::atomic_write(&backup_dir.join("launcher-config.json"), &cfg_bytes)?;
+        true
+    } else {
+        false
+    };
+
+    let (classic_version, classic_tag) = detect_classic_version_from_receipt(&receipt_json);
+    let captured_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let manifest = ClassicBackupManifest {
+        classic_version,
+        classic_tag,
+        confirmed_upgrade: false,
+        captured_at_unix,
+        has_classic_receipt: true,
+        has_classic_config,
+    };
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .context("Serializing classic backup manifest")?;
+    manifest_bytes.push(b'\n');
+    crate::settings::atomic_write(&manifest_path, &manifest_bytes)?;
+    Ok(true)
+}
+
+pub fn classic_rollback_status(base: &Path) -> ClassicRollbackStatus {
+    let manifest_path = classic_manifest_path(base);
+    let Ok(bytes) = fs::read(&manifest_path) else {
+        return ClassicRollbackStatus {
+            available: false,
+            classic_version: String::new(),
+            classic_tag: String::new(),
+            confirmed_upgrade: false,
+            has_classic_cache: false,
+            captured_at_unix: None,
+        };
+    };
+    let Ok(manifest) = serde_json::from_slice::<ClassicBackupManifest>(&bytes) else {
+        return ClassicRollbackStatus {
+            available: false,
+            classic_version: String::new(),
+            classic_tag: String::new(),
+            confirmed_upgrade: false,
+            has_classic_cache: false,
+            captured_at_unix: None,
+        };
+    };
+    let available = classic_backup_dir(base)
+        .join("shader-prep-receipt.json")
+        .is_file();
+    ClassicRollbackStatus {
+        available,
+        classic_version: manifest.classic_version,
+        classic_tag: manifest.classic_tag,
+        confirmed_upgrade: manifest.confirmed_upgrade,
+        has_classic_cache: has_classic_shader_cache(base),
+        captured_at_unix: Some(manifest.captured_at_unix),
+    }
+}
+
+pub fn confirm_new_port_upgrade(base: &Path) -> Result<()> {
+    let manifest_path = classic_manifest_path(base);
+    let bytes = fs::read(&manifest_path)
+        .with_context(|| format!("Reading {}", manifest_path.display()))?;
+    let mut manifest: ClassicBackupManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Parsing {}", manifest_path.display()))?;
+    manifest.confirmed_upgrade = true;
+    let mut out = serde_json::to_vec_pretty(&manifest)
+        .context("Serializing classic backup manifest")?;
+    out.push(b'\n');
+    crate::settings::atomic_write(&manifest_path, &out)?;
+    Ok(())
+}
+
+fn restore_classic_user_files(base: &Path, install_dir: &Path) -> Result<()> {
+    let backup_dir = classic_backup_dir(base);
+    let receipt_backup = backup_dir.join("shader-prep-receipt.json");
+    ensure!(
+        receipt_backup.is_file(),
+        "Classic shader receipt backup is missing"
+    );
+    let receipt_bytes = fs::read(&receipt_backup)
+        .with_context(|| format!("Reading {}", receipt_backup.display()))?;
+
+    crate::settings::atomic_write(&install_dir.join("shader-prep-receipt.json"), &receipt_bytes)?;
+    let same_dir = fs::canonicalize(base).ok() == fs::canonicalize(install_dir).ok()
+        || base == install_dir;
+    if !same_dir {
+        crate::settings::atomic_write(&base.join("shader-prep-receipt.json"), &receipt_bytes)?;
+    }
+
+    let cfg_backup = backup_dir.join("launcher-config.json");
+    if cfg_backup.is_file() {
+        let cfg_bytes = fs::read(&cfg_backup)
+            .with_context(|| format!("Reading {}", cfg_backup.display()))?;
+        crate::settings::atomic_write(&base.join("launcher-config.json"), &cfg_bytes)?;
+        if !same_dir && install_dir.join("launcher-config.json").is_file() {
+            crate::settings::atomic_write(&install_dir.join("launcher-config.json"), &cfg_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Download, Ed25519 + SHA-256 verify, back up saves, restore the classic Port release
+/// (`v0.7.5-dukkangames.4`) + classic receipt/config without touching `cache/` or `cache-v06/`,
+/// and relaunch the classic `DukkanGamesPort.exe`.
+pub fn rollback_to_classic_port(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+) -> Result<UpdateInfo> {
+    let manifest_bytes = fs::read(classic_manifest_path(base))
+        .context("Classic Port backup manifest not found")?;
+    let manifest: ClassicBackupManifest = serde_json::from_slice(&manifest_bytes)
+        .context("Invalid Classic Port backup manifest")?;
+    ensure!(
+        classic_backup_dir(base).join("shader-prep-receipt.json").is_file(),
+        "Classic Port shader receipt backup is missing"
+    );
+
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let install_dir = current_exe
+        .parent()
+        .context("Missing DukkanGames Port install directory")?;
+    let local_core = install_dir.join("DukkanGamesEngine.exe");
+    ensure!(
+        current_exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesPort.exe"))
+            && local_core.is_file()
+            && (core_exe.as_os_str().is_empty()
+                || (core_exe.canonicalize().ok() == local_core.canonicalize().ok()
+                    && local_core.exists())),
+        "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before switching back."
+    );
+
+    emit_progress(
+        app,
+        "checking",
+        format!("Verifying Classic Port v{} release…", manifest.classic_version),
+        0,
+        None,
+    );
+    let info = fetch_tagged_release(
+        REPO,
+        &manifest.classic_tag,
+        None,
+        false,
+        UPDATE_PUBLIC_KEY,
+    )?;
+
+    let client = http_client(Duration::from_secs(1800), false)?;
+    let temp = download_verified_zip(app, &client, &info, install_dir)?;
+
+    emit_progress(
+        app,
+        "backing_up_saves",
+        "Backing up your game saves before switching…",
+        0,
+        None,
+    );
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
+        .context("Backing up your game saves before switching to Classic Port")?;
+
+    emit_progress(
+        app,
+        "installing",
+        format!("Restoring Classic Port v{}…", info.latest_version),
+        0,
+        None,
+    );
+    let archive_file = temp
+        .reopen()
+        .context("Reopening downloaded Classic Port archive")?;
+    let extracted = read_release_archive(archive_file)?;
+    drop(temp);
+    apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+        restore_classic_user_files(base, install_dir)?;
+        emit_progress(
+            app,
+            "restarting",
+            format!("Restored Classic Port v{} — restarting…", info.latest_version),
             0,
             None,
         );
@@ -2071,6 +2472,53 @@ mod tests {
     }
 
     #[test]
+    fn native_release_zip_retires_legacy_and_shipped_shaders_keeping_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("DukkanGamesPort.exe");
+        let core = root.join("DukkanGamesEngine.exe");
+        let shader_dir = root.join("shader-replace");
+        let od_path = shader_dir.join(crate::pcsetup::SHADOW_OD);
+        fs::create_dir_all(od_path.parent().unwrap()).unwrap();
+        fs::write(&current, b"old-launcher").unwrap();
+        fs::write(&core, b"old-core").unwrap();
+
+        let retired = format!("{}.dxil", LEGACY_RETIRED_VODKA_SHADERS[0]);
+        let shipped = crate::pcsetup::SHIPPED_SHADERS
+            .iter()
+            .copied()
+            .find(|name| name.ends_with(".dxil"))
+            .expect("SHIPPED_SHADERS must include a .dxil entry");
+        let custom = "deadbeefdeadbeef.pixel.dxil";
+        fs::write(shader_dir.join(&retired), b"retired-bytes").unwrap();
+        fs::write(shader_dir.join(shipped), b"shipped-bytes").unwrap();
+        fs::write(&od_path, b"old-od-guard").unwrap();
+        fs::write(shader_dir.join(custom), b"custom-bytes").unwrap();
+
+        let zip_path = dir.path().join("native.zip");
+        let f = File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        for (name, data) in [
+            ("DukkanGamesPort.exe", b"new-launcher".as_slice()),
+            ("DukkanGamesEngine.exe", b"new-core".as_slice()),
+        ] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+
+        let extracted = read_release_archive(File::open(&zip_path).unwrap()).unwrap();
+        assert!(extracted.new_shader_files.is_empty());
+        apply_transactional_update(&extracted, root, Some(&current), |_| Ok(())).unwrap();
+
+        assert!(!shader_dir.join(&retired).exists());
+        assert!(!shader_dir.join(shipped).exists());
+        assert!(!od_path.exists());
+        assert_eq!(fs::read(shader_dir.join(custom)).unwrap(), b"custom-bytes");
+    }
+
+    #[test]
     fn update_never_overwrites_saves_configs_or_protected_folders_even_on_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2247,5 +2695,194 @@ mod tests {
         let not_pe = dir.path().join("txt.exe");
         fs::write(&not_pe, b"DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;").unwrap();
         assert_eq!(installed_build_id(&not_pe), None);
+    }
+
+    #[test]
+    fn classic_backup_folder_is_protected_and_blocked_from_archives() {
+        assert!(is_protected_user_path(Path::new("classic-backup")));
+        assert!(is_protected_user_path(Path::new("classic-backup/manifest.json")));
+        assert!(is_protected_user_path(Path::new("classic-backup/shader-prep-receipt.json")));
+        assert!(allowed_release_entry("classic-backup/manifest.json").is_none());
+        assert!(allowed_release_entry("classic-backup/shader-prep-receipt.json").is_none());
+    }
+
+    #[test]
+    fn capture_classic_snapshot_and_confirm_upgrade_preserve_legacy_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        // Modern v2 receipt with lmb-v061-packfile-v1 must NOT be captured
+        let modern_receipt = serde_json::json!({
+            "fingerprint": {
+                "schemaVersion": 2,
+                "buildId": "7ad29128b712-20261215201426",
+                "shaderAbiSig": "lmb-v061-packfile-v1:abc"
+            },
+            "completedAtUnix": 1700000000u64
+        });
+        fs::write(
+            base.join("shader-prep-receipt.json"),
+            serde_json::to_vec(&modern_receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(!capture_classic_snapshot(base).unwrap());
+        assert!(!classic_rollback_status(base).available);
+
+        // Legacy v1 receipt (e.g. buildId starting with a29e3ad) MUST be captured
+        let classic_receipt_bytes = br#"{"fingerprint":{"schemaVersion":1,"buildId":"a29e3ad-20261101","shaderAbiSig":"legacy"},"completedAtUnix":1690000000}"#;
+        fs::write(base.join("shader-prep-receipt.json"), classic_receipt_bytes).unwrap();
+        let classic_cfg_bytes = br#"{"paths":{"cacheDir":"C:\\Port\\cache"}}"#;
+        fs::write(base.join("launcher-config.json"), classic_cfg_bytes).unwrap();
+        fs::create_dir_all(base.join("cache").join("shaders")).unwrap();
+        fs::write(base.join("cache").join("shaders").join("blob.bin"), b"cached").unwrap();
+
+        assert!(capture_classic_snapshot(base).unwrap());
+        // Idempotent on subsequent calls
+        assert!(!capture_classic_snapshot(base).unwrap());
+
+        let status = classic_rollback_status(base);
+        assert!(status.available);
+        assert!(!status.confirmed_upgrade);
+        assert!(status.has_classic_cache);
+        assert_eq!(status.classic_version, DEFAULT_CLASSIC_VERSION);
+        assert_eq!(status.classic_tag, DEFAULT_CLASSIC_TAG);
+        assert_eq!(
+            fs::read(classic_backup_dir(base).join("shader-prep-receipt.json")).unwrap(),
+            classic_receipt_bytes
+        );
+        assert_eq!(
+            fs::read(classic_backup_dir(base).join("launcher-config.json")).unwrap(),
+            classic_cfg_bytes
+        );
+
+        confirm_new_port_upgrade(base).unwrap();
+        let confirmed = classic_rollback_status(base);
+        assert!(confirmed.available);
+        assert!(confirmed.confirmed_upgrade);
+    }
+
+    #[test]
+    fn mock_classic_rollback_restores_exes_and_receipt_without_touching_caches() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("install");
+        let base_dir = dir.path().join("appdata");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&base_dir).unwrap();
+
+        // Set up existing v0.8.0 EXEs and both classic & v0.6 caches
+        let current = install_dir.join("DukkanGamesPort.exe");
+        let core = install_dir.join("DukkanGamesEngine.exe");
+        fs::write(&current, b"v080-launcher").unwrap();
+        fs::write(&core, b"v080-engine").unwrap();
+
+        let classic_cache = install_dir.join("cache").join("shaders");
+        let v06_cache = install_dir.join("cache-v06").join("shaders");
+        fs::create_dir_all(&classic_cache).unwrap();
+        fs::create_dir_all(&v06_cache).unwrap();
+        fs::write(classic_cache.join("classic.bin"), b"classic-shader-data").unwrap();
+        fs::write(v06_cache.join("shaders.data"), b"v06-shader-data").unwrap();
+
+        let classic_receipt = br#"{"fingerprint":{"schemaVersion":1,"buildId":"2764303-classic","shaderAbiSig":""},"completedAtUnix":1680000000}"#;
+        let classic_cfg = br#"{"paths":{"cacheDir":"cache"}}"#;
+        fs::write(base_dir.join("shader-prep-receipt.json"), classic_receipt).unwrap();
+        fs::write(base_dir.join("launcher-config.json"), classic_cfg).unwrap();
+        assert!(capture_classic_snapshot(&base_dir).unwrap());
+
+        // Overwrite live receipt & config as if v0.8.0 modified them
+        fs::write(base_dir.join("shader-prep-receipt.json"), b"v080-receipt").unwrap();
+        fs::write(base_dir.join("launcher-config.json"), b"v080-config").unwrap();
+
+        // Build mock classic ZIP + signed SHA256SUMS.txt
+        let zip_path = dir.path().join("classic.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("DukkanGamesPort.exe", opts).unwrap();
+            zw.write_all(b"classic-launcher-exe").unwrap();
+            zw.start_file("DukkanGamesEngine.exe", opts).unwrap();
+            zw.write_all(b"classic-engine-exe").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let zip_hash = format!("{:x}", Sha256::digest(&zip_bytes));
+        let sums = format!(
+            "# DukkanGames Port Lhbsh12/dukkangames-port {DEFAULT_CLASSIC_TAG}\n{zip_hash}  {ASSET_NAME}\n"
+        );
+        let sig_hex: String = key
+            .sign(sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_base = format!("http://{addr}");
+        let release_json = serde_json::json!({
+            "tag_name": DEFAULT_CLASSIC_TAG,
+            "name": format!("DukkanGames Port {DEFAULT_CLASSIC_TAG}"),
+            "html_url": format!("https://github.com/Lhbsh12/dukkangames-port/releases/tag/{DEFAULT_CLASSIC_TAG}"),
+            "assets": [
+                { "name": ASSET_NAME, "browser_download_url": format!("{http_base}/win64.zip"), "size": zip_bytes.len() },
+                { "name": CHECKSUMS_NAME, "browser_download_url": format!("{http_base}/SHA256SUMS.txt"), "size": sums.len() },
+                { "name": CHECKSUMS_SIG_NAME, "browser_download_url": format!("{http_base}/SHA256SUMS.txt.sig"), "size": sig_hex.len() }
+            ]
+        })
+        .to_string();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ctype, body) = if req.starts_with("GET /tag ") {
+                    ("application/json", release_json.as_str())
+                } else if req.starts_with("GET /SHA256SUMS.txt ") {
+                    ("text/plain", sums.as_str())
+                } else {
+                    ("text/plain", sig_hex.as_str())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        // Verify fetch_tagged_release verifies Ed25519 even though version is older than CURRENT_VERSION
+        let info = fetch_tagged_release(
+            "Lhbsh12/dukkangames-port",
+            DEFAULT_CLASSIC_TAG,
+            Some(&format!("{http_base}/tag")),
+            true,
+            &pub_arr,
+        )
+        .unwrap();
+        assert!(!info.update_available);
+        assert_eq!(info.signed_digest.as_deref(), Some(zip_hash.as_str()));
+        handle.join().unwrap();
+
+        let extracted = read_release_archive(File::open(&zip_path).unwrap()).unwrap();
+        apply_transactional_update(&extracted, &install_dir, Some(&current), |_| {
+            restore_classic_user_files(&base_dir, &install_dir)
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&core).unwrap(), b"classic-engine-exe");
+        assert_eq!(fs::read(&current).unwrap(), b"classic-launcher-exe");
+        assert_eq!(fs::read(install_dir.join("shader-prep-receipt.json")).unwrap(), classic_receipt);
+        assert_eq!(fs::read(base_dir.join("shader-prep-receipt.json")).unwrap(), classic_receipt);
+        assert_eq!(fs::read(base_dir.join("launcher-config.json")).unwrap(), classic_cfg);
+        assert_eq!(fs::read(classic_cache.join("classic.bin")).unwrap(), b"classic-shader-data");
+        assert_eq!(fs::read(v06_cache.join("shaders.data")).unwrap(), b"v06-shader-data");
     }
 }

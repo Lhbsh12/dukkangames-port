@@ -36,6 +36,7 @@ const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+const LOG_INFO: u32 = 1;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -132,10 +133,12 @@ struct Api {
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -198,9 +201,26 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// capped multiplier (`> 0`) so the overlay and logs can explain why.
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
+static LAST_FLIGHT_FG_STATE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn shown_each() -> u32 {
     SHOWN_EACH.load(Relaxed)
+}
+
+/// Packed FG state for the flight recorder (`0` when XeSS FG is not presenting).
+pub(crate) fn flight_fg_state() -> u32 {
+    if !presents() {
+        return 0;
+    }
+    LAST_FLIGHT_FG_STATE.load(Relaxed)
+}
+
+/// Drops the running XeSS FG and XeLL contexts before swap chain teardown or recreation.
+pub(crate) fn resizing() {
+    *held() = None;
+    SHOWN_EACH.store(0, Relaxed);
+    PRESENTS.store(false, Release);
+    LAST_FLIGHT_FG_STATE.store(0, Relaxed);
 }
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -278,10 +298,12 @@ fn load() -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
     })
 }
 
@@ -319,9 +341,28 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
+    untagged_streak: u8,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Whether this swap chain instance has logged its frame-120 status sample.
+    sample_logged: bool,
     meter: Meter,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(api) = api() else { return };
+        // SAFETY: live handles owned by this `Running`; destroy `fg` before `xell`
+        // since `fg` holds a reference to the latency context.
+        unsafe {
+            if !self.fg.is_null() {
+                (api.destroy)(self.fg);
+            }
+            if !self.xell.is_null() {
+                (api.xell_destroy)(self.xell);
+            }
+        }
+    }
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -444,10 +485,17 @@ pub(crate) fn swap_chain(
         pipeline_library: null_mut(),
         ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
     };
+    let log_level = if std::env::var("LARP_XESS_LOG").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("info"))
+        || std::env::var("LARP_XESS_DEBUG").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    {
+        LOG_INFO
+    } else {
+        LOG_WARNING
+    };
     let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+        (api.set_logging)(fg, log_level, log, null_mut());
         (api.set_latency)(fg, xell);
         let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
@@ -492,8 +540,20 @@ pub(crate) fn swap_chain(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        untagged_streak: 0,
+        slept: None,
+        sample_logged: false,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
+    LAST_FLIGHT_FG_STATE.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
 }
@@ -538,6 +598,7 @@ pub(crate) fn tag(
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
+        r.untagged_streak = r.untagged_streak.saturating_add(1);
         set_enabled(api, r, false);
         return None;
     };
@@ -549,6 +610,7 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(made = r.flags, frame = want, "XeSS frame generation: the frame's motion vectors or depth are of another kind; presented as they are (said once)");
         }
+        r.untagged_streak = r.untagged_streak.saturating_add(1);
         set_enabled(api, r, false);
         return None;
     }
@@ -591,11 +653,13 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
         }
+        r.untagged_streak = r.untagged_streak.saturating_add(1);
         set_enabled(api, r, false);
         // Some may have been tagged (recorded into the list) before the failure.
         return Some([input.depth, input.vectors]);
     }
     r.tagged = true;
+    r.untagged_streak = 0;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
 }
@@ -639,6 +703,16 @@ pub(crate) fn before_present() {
     }
 }
 
+fn should_log_sample(id: u32, sample_logged: bool) -> bool {
+    id >= 120 && !sample_logged
+}
+
+fn pack_flight_state(enabled: bool, frames_presented: u32, tagged: bool, untagged_streak: u8) -> u32 {
+    let active = enabled && frames_presented > 1;
+    let generated = frames_presented.saturating_sub(1).min(15) as u8;
+    larp_core::flight::encode_fg_state(3, active, generated, tagged, untagged_streak)
+}
+
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
     let mut running = held();
@@ -650,6 +724,10 @@ pub(crate) fn after_present() {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
         (api.last_status)(r.fg, &mut status);
     }
+    LAST_FLIGHT_FG_STATE.store(
+        pack_flight_state(r.enabled, status.frames_presented, r.tagged, r.untagged_streak),
+        Relaxed,
+    );
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
@@ -664,6 +742,19 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
+    if should_log_sample(r.id, r.sample_logged) {
+        r.sample_logged = true;
+        tracing::info!(
+            id = r.id,
+            frames_presented = status.frames_presented,
+            frame_gen_result = status.frame_gen_result,
+            is_frame_gen_enabled = status.is_frame_gen_enabled,
+            enabled = r.enabled,
+            tagged = r.tagged,
+            untagged_streak = r.untagged_streak,
+            "XeSS frame generation: swap chain sample at frame 120"
+        );
+    }
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
@@ -674,7 +765,7 @@ pub(crate) fn after_present() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_asked;
+    use super::{pack_flight_state, resolve_asked, should_log_sample};
 
     #[test]
     fn resolve_asked_prefers_env_else_settings_with_xefg_bounds() {
@@ -687,5 +778,28 @@ mod tests {
         assert_eq!(resolve_asked(None, true, 3), 4);
         assert_eq!(resolve_asked(None, true, 5), 4);
         assert_eq!(resolve_asked(None, false, 2), 0);
+    }
+
+    #[test]
+    fn pack_flight_state_reflects_live_xefg_status() {
+        use larp_core::flight::format_fg_state;
+        assert_eq!(format_fg_state(pack_flight_state(false, 1, false, 0)), "xefg:off");
+        assert_eq!(format_fg_state(pack_flight_state(false, 1, false, 4)), "xefg:off:untag4");
+        assert_eq!(format_fg_state(pack_flight_state(true, 1, true, 0)), "xefg:off");
+        assert_eq!(format_fg_state(pack_flight_state(true, 2, true, 0)), "xefg:on:2x:tag");
+        assert_eq!(format_fg_state(pack_flight_state(true, 3, true, 0)), "xefg:on:3x:tag");
+        assert_eq!(format_fg_state(pack_flight_state(true, 4, true, 0)), "xefg:on:4x:tag");
+        assert_eq!(format_fg_state(pack_flight_state(true, 2, false, 3)), "xefg:on:2x:untag3");
+    }
+
+    #[test]
+    fn should_log_sample_fires_once_per_instance_at_frame_120() {
+        assert!(!should_log_sample(0, false));
+        assert!(!should_log_sample(119, false));
+        assert!(should_log_sample(120, false));
+        assert!(!should_log_sample(120, true));
+        assert!(!should_log_sample(240, true));
+        // A second Running instance starts with sample_logged = false.
+        assert!(should_log_sample(120, false));
     }
 }
