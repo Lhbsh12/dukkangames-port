@@ -2777,19 +2777,35 @@ pub fn auto_recover_saves_from_vault_with(
     extra_sources: &[PathBuf],
     vault_root: Option<&Path>,
 ) -> Result<usize> {
-    if active_data_dir.as_os_str().is_empty() {
-        return Ok(0);
-    }
-    let active_score = score_save_data_dir(active_data_dir);
-    let active_has_data = has_saved_game_data(active_data_dir);
     let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let candidates = discover_all_save_candidates_with_roots(
+    auto_recover_saves_from_vault_in(
         active_data_dir,
         extra_sources,
         vault_root,
         app_data.as_deref(),
         local.as_deref(),
+    )
+}
+
+fn auto_recover_saves_from_vault_in(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Result<usize> {
+    if active_data_dir.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    let active_score = score_save_data_dir(active_data_dir);
+    let active_has_data = has_saved_game_data(active_data_dir);
+    let candidates = discover_all_save_candidates_with_roots(
+        active_data_dir,
+        extra_sources,
+        vault_root,
+        app_data,
+        local,
     );
 
     let mut best: Option<(SaveProgressionScore, PathBuf)> = None;
@@ -3773,8 +3789,9 @@ mod tests {
     #[test]
     fn saves_vault_mirrors_and_auto_recovers_only_when_active_empty() {
         let temp = tempfile::tempdir().unwrap();
-        let active = temp.path().join("GamePort").join("data");
-        let vault = temp.path().join("LocalAppData").join("DukkanGames").join("Port").join("SavesVault").join("latest");
+        let root = temp.path().join("isolated").join("port");
+        let active = root.join("GamePort").join("data");
+        let vault = root.join("LocalAppData").join("DukkanGames").join("Port").join("SavesVault").join("latest");
         let active_slot = active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot");
         fs::create_dir_all(&active_slot).unwrap();
         fs::write(active_slot.join("story.sav"), b"chapter-3").unwrap();
@@ -3792,8 +3809,8 @@ mod tests {
         assert!(has_saved_game_data(&vault));
 
         // Fresh/reinstalled active dir automatically recovers saves from vault
-        let fresh_active = temp.path().join("NewInstall").join("data");
-        let recovered = auto_recover_saves_from_vault_with(&fresh_active, &[], Some(&vault)).unwrap();
+        let fresh_active = root.join("NewInstall").join("data");
+        let recovered = auto_recover_saves_from_vault_in(&fresh_active, &[], Some(&vault), None, None).unwrap();
         assert_eq!(recovered, 1);
         assert_eq!(
             fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
@@ -3802,7 +3819,7 @@ mod tests {
 
         // Once active saves exist, auto_recover refuses to touch or overwrite them
         fs::write(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav"), b"chapter-9-newer").unwrap();
-        assert_eq!(auto_recover_saves_from_vault_with(&fresh_active, &[], Some(&vault)).unwrap(), 0);
+        assert_eq!(auto_recover_saves_from_vault_in(&fresh_active, &[], Some(&vault), None, None).unwrap(), 0);
         assert_eq!(
             fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
             b"chapter-9-newer"

@@ -1034,15 +1034,20 @@ select:disabled {
   gap: 8px;
   height: 44px;
   border-bottom: 1px solid var(--line);
-  background: rgba(10, 16, 32, 0.94);
-  backdrop-filter: blur(10px);
+  background: #0a101f;
   padding-top: 2px;
+  padding-inline-end: 6px;
   margin-bottom: 6px;
 }
 
 .underline-tabs {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   gap: 2px;
   border: 0;
   margin: 0;
@@ -1067,7 +1072,13 @@ select:disabled {
 }
 
 .settings-header-right {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding-bottom: 6px;
+  padding-inline-end: 4px;
+  white-space: nowrap;
 }
 
 .sync-pill {

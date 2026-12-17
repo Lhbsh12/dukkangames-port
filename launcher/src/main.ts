@@ -1239,7 +1239,7 @@ function updateTopbarLiveChip(): void {
   } else if (runtimeBusy) {
     chip.hidden = false
     const label = el('topbar-live-label')
-    if (label) label.textContent = runtimeProgress?.message ? `${t('status.installing')} · ${runtimeProgress.message}` : t('status.installing')
+    if (label) label.textContent = runtimeProgress?.message ? `${t('status.installing')} · ${trExact(runtimeProgress.message)}` : t('status.installing')
   } else {
     chip.hidden = true
   }
@@ -4110,7 +4110,7 @@ function drawRuntimeProgress(): void {
         : update.bytes > 0
           ? formatBytes(update.bytes)
           : ''
-      if (labelEl) labelEl.textContent = sizeText ? `${update.message} · ${sizeText}` : update.message
+      if (labelEl) labelEl.textContent = sizeText ? `${trExact(update.message)} · ${sizeText}` : trExact(update.message)
 
       const hasTotal = update.total != null && update.total > 0
       const pct = hasTotal ? Math.min(100, Math.round((Math.min(update.bytes, update.total!) / update.total!) * 100)) : null
@@ -7507,11 +7507,6 @@ function mountShell(): void {
               <div id="pane" role="tabpanel"></div>
             </div>
           </main>
-          <div class="canvas-scroll-nav" id="canvas-scroll-nav" hidden>
-            <button type="button" class="btn sm ghost" id="scroll-nav-up" data-action="scroll-up" title="${esc(t('actions.scrollUp'))}">▲ ${esc(t('actions.scrollUp'))}</button>
-            <button type="button" class="btn sm ghost" id="scroll-nav-down" data-action="scroll-down" title="${esc(t('actions.scrollDown'))}">▼ ${esc(t('actions.scrollDown'))}</button>
-            <button type="button" class="btn sm" id="scroll-nav-top" data-action="scroll-top" title="${esc(t('actions.scrollTop'))}">⤒ ${esc(t('actions.scrollTop'))}</button>
-          </div>
           <footer class="actionbar">
             <button type="button" class="foot-status" data-action="rail-status" title="${esc(t('actions.showDetails'))}">
               <span class="dot" id="rail-status-dot"></span>
@@ -7521,6 +7516,11 @@ function mountShell(): void {
                 <span class="live-chip-label" id="topbar-live-label"></span>
               </span>
             </button>
+            <div class="canvas-scroll-nav" id="canvas-scroll-nav" hidden>
+              <button type="button" class="btn sm ghost" id="scroll-nav-up" data-action="scroll-up" title="${esc(t('actions.scrollUp'))}">▲ ${esc(t('actions.scrollUp'))}</button>
+              <button type="button" class="btn sm ghost" id="scroll-nav-down" data-action="scroll-down" title="${esc(t('actions.scrollDown'))}">▼ ${esc(t('actions.scrollDown'))}</button>
+              <button type="button" class="btn sm" id="scroll-nav-top" data-action="scroll-top" title="${esc(t('actions.scrollTop'))}">⤒ ${esc(t('actions.scrollTop'))}</button>
+            </div>
             <button type="button" class="btn text" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
               ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
             </button>
