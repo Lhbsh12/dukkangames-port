@@ -87,22 +87,7 @@ jobs:
               New-Item -ItemType Directory -Force $prevDir | Out-Null
               & gh release download $prevTag -R "${{ github.repository }}" -p dukkangames-port-win64.zip -p SHA256SUMS.txt -p SHA256SUMS.txt.sig -D $prevDir
               if ($LASTEXITCODE -eq 0) {
-                $verifyScript = @"
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const pubRaw = fs.readFileSync('launcher/src-tauri/dukkan-update-ed25519.pub');
-const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pubRaw]);
-const key = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
-const sums = fs.readFileSync(process.argv[1]);
-const sigHex = fs.readFileSync(process.argv[2], 'utf8').trim();
-if (!crypto.verify(null, sums, key, Buffer.from(sigHex, 'hex'))) throw new Error('Invalid SHA256SUMS.txt.sig');
-const zipBytes = fs.readFileSync(process.argv[3]);
-const actual = crypto.createHash('sha256').update(zipBytes).digest('hex');
-const line = sums.toString('utf8').split(/\r?\n/).find((l) => l.endsWith('  dukkangames-port-win64.zip'));
-if (!line || line.split(/\s+/)[0].toLowerCase() !== actual.toLowerCase()) throw new Error('SHA256 mismatch for dukkangames-port-win64.zip');
-console.log('Verified signed SHA-256 ' + actual);
-"@
-                node -e $verifyScript (Join-Path $prevDir 'SHA256SUMS.txt') (Join-Path $prevDir 'SHA256SUMS.txt.sig') (Join-Path $prevDir 'dukkangames-port-win64.zip')
+                node scripts/verify-ed25519.mjs --sums (Join-Path $prevDir 'SHA256SUMS.txt') --sig (Join-Path $prevDir 'SHA256SUMS.txt.sig') --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset (Join-Path $prevDir 'dukkangames-port-win64.zip') --name dukkangames-port-win64.zip
                 if ($LASTEXITCODE -ne 0) { throw "Failed Ed25519 verification of $prevTag release" }
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 $zipArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $prevDir 'dukkangames-port-win64.zip'))
