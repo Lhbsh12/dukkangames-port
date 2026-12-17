@@ -70,6 +70,7 @@ import type {
   SettingsTab,
   ShaderPrepStatus,
   ShaderStats,
+  SpacePreflight,
   SprintMode,
   StoredLogLine,
   Tab,
@@ -173,6 +174,9 @@ let updateChecking = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let updateSpaceCheck: SpacePreflight | null = null
+let upgradePreviewOpen = false
+let checkingUpdateSpace = false
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
 let audioMuted = false
@@ -2306,9 +2310,85 @@ function renderQuickSettingsModal(): string {
     </div>`
 }
 
+function renderUpgradePreviewModal(): string {
+  if (!updateInfo?.updateAvailable) return ''
+  const version = updateInfo.latestVersion
+  const check = updateSpaceCheck
+  const isBlocked = check?.ok === false
+  const isReady = check?.ok === true
+  const failing = check?.drives?.find(d => !d.ok)
+  const shortageText = failing ? formatBytes(failing.shortageBytes) : ''
+  const driveText = failing?.drive ?? ''
+  const spaceClass = isBlocked ? ' is-blocked' : isReady ? ' is-ready' : ''
+  const confirmDisabled = isBlocked || updateInstalling || checkingUpdateSpace
+
+  const spaceHtml = isBlocked
+    ? `<div class="newgen-space-box${spaceClass}">
+        <strong>${esc(t('updates.spaceBlockedTitle'))}</strong>
+        <p>${esc(t('updates.spaceBlockedLine', { drive: driveText, shortage: shortageText }))}</p>
+        <small>${esc(t('updates.spaceBlockedHint'))}</small>
+      </div>`
+    : isReady
+      ? `<div class="newgen-space-box${spaceClass}">
+          <strong>${esc(t('updates.spaceReadyTitle'))}</strong>
+          <p>${esc(t('updates.spaceReadyLine', { version }))}</p>
+        </div>`
+      : `<div class="newgen-space-box">
+          <strong>${esc(t('updates.spaceReadyTitle'))}</strong>
+          <p>${esc(checkingUpdateSpace ? t('actions.checking') : t('updates.spaceReadyLine', { version }))}</p>
+        </div>`
+
+  return `
+    <div class="quick-modal-backdrop" id="newgen-modal-backdrop">
+      <section class="quick-modal-dialog newgen-modal" role="dialog" aria-modal="true" aria-labelledby="newgen-modal-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="newgen-modal-title">${esc(t('updates.newGenModalTitle', { version }))}</h2>
+            <p class="quick-modal-sub">${esc(t('updates.newGenModalSub'))}</p>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" data-action="stay-classic-port" aria-label="${esc(t('actions.later'))}">
+            ${icons.close}
+          </button>
+        </header>
+        <div class="newgen-saves-pill">
+          ${icons.check}<span>${esc(t('updates.savesProtectedPill'))}</span>
+        </div>
+        <ul class="newgen-features">
+          <li>${esc(t('updates.newGenFeatureEngine'))}</li>
+          <li>${esc(t('updates.newGenFeatureUi'))}</li>
+          <li>${esc(t('updates.newGenFeatureInput'))}</li>
+          <li>${esc(t('updates.newGenFeatureMods'))}</li>
+        </ul>
+        <div class="newgen-caution">
+          <strong>${esc(t('updates.newGenCautionTitle'))}</strong>
+          <p>${esc(t('updates.newGenCautionBody'))}</p>
+        </div>
+        ${spaceHtml}
+        <footer class="quick-modal-foot newgen-space-actions">
+          <button type="button" class="btn sm ghost" data-action="recheck-update-space"${checkingUpdateSpace || updateInstalling ? ' disabled' : ''}>
+            ${icons.revert}<span>${esc(checkingUpdateSpace ? t('actions.checking') : t('updates.checkSpaceAgain'))}</span>
+          </button>
+          <div class="quick-modal-foot-right">
+            <button type="button" class="btn sm" data-action="stay-classic-port">
+              <span>${esc(t('updates.stayOnClassicBtn', { current: updateInfo.currentVersion }))}</span>
+            </button>
+            <button type="button" class="btn sm primary" id="upgrade-now-btn" data-action="confirm-newgen-upgrade"${confirmDisabled ? ' disabled' : ''}>
+              ${icons.check}<span>${esc(t('updates.upgradeNowBtn', { version }))}</span>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>`
+}
+
 function syncQuickModal(preserveFocus = false): void {
   const root = el('modal-root')
   if (!root) return
+  if (upgradePreviewOpen && updateInfo?.updateAvailable) {
+    root.hidden = false
+    root.innerHTML = renderUpgradePreviewModal()
+    return
+  }
   if (!quickModalOpen || tab !== 'Play') {
     root.hidden = true
     root.innerHTML = ''
@@ -5542,6 +5622,45 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'install-update':
+      if (updateInfo?.updateAvailable && isNewGenerationVersion(updateInfo.latestVersion)) {
+        upgradePreviewOpen = true
+        syncQuickModal()
+        break
+      }
+      await installUpdate()
+      break
+    case 'review-upgrade-space':
+      if (updateInfo?.updateAvailable) {
+        upgradePreviewOpen = true
+        syncQuickModal()
+      }
+      break
+    case 'recheck-update-space':
+      if (updateInfo?.updateAvailable && !checkingUpdateSpace && !updateInstalling) {
+        checkingUpdateSpace = true
+        syncQuickModal()
+        try {
+          updateSpaceCheck = await invoke<SpacePreflight>('check_update_space', {
+            assetSize: updateInfo.assetSize ?? null,
+            latestVersion: updateInfo.latestVersion,
+          })
+        } catch (error) {
+          setNotice(error, true)
+        } finally {
+          checkingUpdateSpace = false
+          syncQuickModal()
+          drawUpdateUi()
+        }
+      }
+      break
+    case 'stay-classic-port':
+      upgradePreviewOpen = false
+      syncQuickModal()
+      break
+    case 'confirm-newgen-upgrade':
+      if (updateSpaceCheck?.ok === false || updateInstalling || checkingUpdateSpace) break
+      upgradePreviewOpen = false
+      syncQuickModal()
       await installUpdate()
       break
     case 'dismiss-update':
@@ -5589,6 +5708,13 @@ function autoUpdateEnabled(): boolean {
   } catch {
     return false
   }
+}
+
+function isNewGenerationVersion(ver: string): boolean {
+  const parts = ver.replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10))
+  const major = Number.isFinite(parts[0]) ? parts[0] : 0
+  const minor = Number.isFinite(parts[1]) ? parts[1] : 0
+  return major > 0 || (major === 0 && minor >= 8)
 }
 
 function drawUpdateUi(): void {
@@ -5646,14 +5772,23 @@ function drawUpdateUi(): void {
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy
+    const isNewGen = isNewGenerationVersion(updateInfo.latestVersion)
+    const failing = updateSpaceCheck && !updateSpaceCheck.ok
+      ? updateSpaceCheck.drives?.find(d => !d.ok)
+      : undefined
+    const spaceWarn = isNewGen && failing
+      ? `<small class="update-banner-warn">${esc(t('updates.spaceBannerNeed', { drive: failing.drive, shortage: formatBytes(failing.shortageBytes) }))}</small>`
+      : ''
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>${esc(t('updates.availableTitle', { version: updateInfo.latestVersion }))}</strong>
           <small>${esc(t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' }))}</small>
+          ${spaceWarn}
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${esc(t('actions.later'))}</button>
+          ${isNewGen ? `<button type="button" class="btn sm" data-action="review-upgrade-space">${esc(t('updates.reviewSpaceBtn'))}</button>` : ''}
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>${esc(t('actions.updateAndRestart'))}</span>
           </button>
@@ -5674,9 +5809,23 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   try {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
+    updateSpaceCheck = info.spaceCheck ?? null
+    upgradePreviewOpen = false
     if (info.updateAvailable) {
       updateDismissed = false
-      if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
+      if (isNewGenerationVersion(info.latestVersion)) {
+        upgradePreviewOpen = true
+        syncQuickModal()
+      } else if (updateSpaceCheck && !updateSpaceCheck.ok) {
+        const failing = updateSpaceCheck.drives?.find(d => !d.ok)
+        setNotice(
+          t('updates.spaceBlockedLine', {
+            drive: failing?.drive ?? '',
+            shortage: failing ? formatBytes(failing.shortageBytes) : '',
+          }),
+          true,
+        )
+      } else if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
           !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
           tab === 'Play') {
         await installUpdate()
@@ -5723,6 +5872,12 @@ async function installUpdate(): Promise<void> {
 function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
+
+    if (target.id === 'newgen-modal-backdrop') {
+      upgradePreviewOpen = false
+      syncQuickModal()
+      return
+    }
 
     if (target.id === 'quick-modal-backdrop') {
       quickModalOpen = false
@@ -5987,6 +6142,14 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+
+      if (event.key === 'Escape' && upgradePreviewOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        upgradePreviewOpen = false
+        syncQuickModal()
         return
       }
 
@@ -6268,6 +6431,7 @@ function mountShell(): void {
       </div>
     </div>
     <div id="modal-root" hidden></div>`
+  syncQuickModal(true)
 }
 
 const STUDIO_DESIGN_W = 1140
@@ -6319,6 +6483,9 @@ async function main(): Promise<void> {
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   mountShell()
+  if (boot.savesRecovered && boot.savesRecovered > 0 && !boot.notice) {
+    setNotice(t('settings.savesAutoRecoveredNotice', { count: boot.savesRecovered }))
+  }
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {

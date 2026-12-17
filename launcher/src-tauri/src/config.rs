@@ -230,6 +230,24 @@ impl Default for Config {
     }
 }
 
+/// Resolves the default `data` directory: preserves portable `<base>/data` or `<game_dir>/data`
+/// only when they already contain saved game data, otherwise defaults to `appdata_data` (when set).
+pub fn default_data_dir_with_appdata(
+    base: &Path,
+    game_dir: &Path,
+    appdata_data: Option<PathBuf>,
+) -> PathBuf {
+    let portable = base.join("data");
+    if crate::pcsetup::has_saved_game_data(&portable) {
+        return portable;
+    }
+    let packaged = game_dir.join("data");
+    if packaged.is_absolute() && crate::pcsetup::has_saved_game_data(&packaged) {
+        return packaged;
+    }
+    appdata_data.unwrap_or(portable)
+}
+
 impl Config {
     pub fn initial(base: &Path) -> Self {
         let from_env = |key| {
@@ -256,6 +274,14 @@ impl Config {
                 .find(|dir| dir.join(GAME_EXE).is_file())
                 .map(Path::to_owned)
             })
+            .or_else(|| {
+                if cfg!(test) {
+                    return None;
+                }
+                let found = crate::pcsetup::auto_find_game_dir(Some(base))?;
+                let _ = crate::dukkan_config::sync_game_path_default(&found);
+                Some(found)
+            })
             .unwrap_or_default();
         let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
             .into_iter()
@@ -280,15 +306,12 @@ impl Config {
             }
         });
         let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
-            let portable = base.join("data");
-            let packaged = game_dir.join("data");
-            if crate::pcsetup::has_saved_game_data(&portable) {
-                portable
-            } else if packaged.is_absolute() && packaged.is_dir() {
-                packaged
+            let appdata = if cfg!(test) {
+                None
             } else {
-                portable
-            }
+                crate::pcsetup::persistent_appdata_data_dir()
+            };
+            default_data_dir_with_appdata(base, &game_dir, appdata)
         });
         Self {
             paths: Paths {

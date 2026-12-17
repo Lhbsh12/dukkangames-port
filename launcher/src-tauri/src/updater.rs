@@ -46,6 +46,7 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     pub checksums_sig_url: Option<String>,
     pub source: String,
+    pub space_check: Option<crate::pcsetup::SpacePreflight>,
     #[serde(skip)]
     signed_digest: Option<String>,
 }
@@ -177,6 +178,59 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
+}
+
+/// Returns true when `version` is from the v0.8+ generation (major/minor >= 0.8).
+pub fn is_new_generation(version: &str) -> bool {
+    parse_semver(version).is_some_and(|v| (v.major, v.minor) >= (0, 8))
+}
+
+/// Computes disk-space requirements for updating DukkanGames Port from `base`.
+pub fn check_space_for_update(
+    base: &Path,
+    asset_size: Option<u64>,
+    require_new_cache_headroom: bool,
+) -> crate::pcsetup::SpacePreflight {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const NEW_CACHE_TARGET_BYTES: u64 = 4_831_838_208;
+    const NEW_CACHE_MIN_HEADROOM: u64 = 1_610_612_736;
+    const SAVE_BACKUP_MIRROR_BYTES: u64 = 256 * 1024 * 1024;
+
+    let install_required = asset_size
+        .unwrap_or(160 * 1024 * 1024)
+        .saturating_mul(3)
+        .max(GIB);
+
+    let mut owned_entries: Vec<(PathBuf, u64)> = vec![(base.to_path_buf(), install_required)];
+
+    if require_new_cache_headroom {
+        let cache_dir = crate::config::Config::read_saved(base)
+            .ok()
+            .flatten()
+            .map(|cfg| cfg.paths.cache_dir)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| base.join("cache-v06"));
+        let existing = crate::pcsetup::dir_size_bytes_capped(&cache_dir, NEW_CACHE_TARGET_BYTES);
+        let cache_required = NEW_CACHE_TARGET_BYTES
+            .saturating_sub(existing)
+            .max(NEW_CACHE_MIN_HEADROOM);
+        owned_entries.push((cache_dir, cache_required));
+    }
+
+    let has_saves = collect_save_backup_candidates(base, &[])
+        .iter()
+        .any(|d| crate::pcsetup::has_saved_game_data(d));
+    if has_saves
+        && let Some(mirror_dir) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("DukkanGames").join("Port").join("save-backups"))
+    {
+        owned_entries.push((mirror_dir, SAVE_BACKUP_MIRROR_BYTES));
+    }
+
+    let refs: Vec<(&Path, u64)> = owned_entries.iter().map(|(p, b)| (p.as_path(), *b)).collect();
+    crate::pcsetup::assess_space_requirements(&refs)
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -418,6 +472,7 @@ fn check_via_web_redirect(repo: &str, current_version: &str, public_key: &[u8; 3
         checksums_url: Some(checksums_url),
         checksums_sig_url: Some(checksums_sig_url),
         source: "GitHub".to_owned(),
+        space_check: None,
     })
 }
 
@@ -432,6 +487,17 @@ pub fn check() -> Result<UpdateInfo> {
             check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))
         }
     }
+}
+
+/// Checks for updates and populates `space_check` against the launcher's `base` directory.
+pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
+    let mut info = check()?;
+    info.space_check = Some(check_space_for_update(
+        base,
+        info.asset_size,
+        is_new_generation(&info.latest_version),
+    ));
+    Ok(info)
 }
 
 pub fn check_release_url(
@@ -528,6 +594,7 @@ pub fn check_release_url(
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
         checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
         source: "GitHub".to_owned(),
+        space_check: None,
     })
 }
 
@@ -682,6 +749,8 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "save-backups"
             | "7952987a"
             | "cache"
+            | "cache-v06"
+            | "classic-backup"
             | "logs"
             | "mods"
             | "webview"
@@ -1225,21 +1294,69 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
     dirs
 }
 
+fn capture_classic_backup(base: &Path) {
+    let backup_dir = base.join("classic-backup");
+    let manifest_path = backup_dir.join("manifest.json");
+    if manifest_path.exists() {
+        return;
+    }
+    if fs::create_dir_all(&backup_dir).is_err() {
+        return;
+    }
+    for name in ["shader-prep-receipt.json", "launcher-config.json"] {
+        let src = base.join(name);
+        if src.is_file() {
+            let _ = fs::copy(&src, backup_dir.join(name));
+        }
+    }
+    let manifest = serde_json::json!({
+        "classicVersion": "0.7.5-dukkangames.5",
+        "classicTag": "v0.7.5-dukkangames.5",
+        "confirmedUpgrade": false,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+        let _ = fs::write(&manifest_path, bytes);
+    }
+}
+
 /// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
 pub fn install_and_restart_with_data_dirs(
     app: &AppHandle,
     core_exe: &Path,
     extra_data_dirs: &[PathBuf],
 ) -> Result<UpdateInfo> {
-    let info = check()?;
-    if !info.update_available {
-        bail!("DukkanGames Port v{} is already up to date", info.current_version);
-    }
-
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe
         .parent()
         .context("Missing DukkanGames Port install directory")?;
+    let info = check_for_base(install_dir)?;
+    if !info.update_available {
+        bail!("DukkanGames Port v{} is already up to date", info.current_version);
+    }
+    if let Some(space) = &info.space_check
+        && !space.ok
+    {
+        const GIB_F: f64 = (1024u64 * 1024 * 1024) as f64;
+        let details: Vec<String> = space
+            .drives
+            .iter()
+            .filter(|d| d.shortfall_bytes > 0)
+            .map(|d| {
+                let free_gb = d.free_bytes.unwrap_or(0) as f64 / GIB_F;
+                let req_gb = d.required_bytes as f64 / GIB_F;
+                let short_gb = d.shortfall_bytes as f64 / GIB_F;
+                format!(
+                    "{} ({free_gb:.2} GB free, {req_gb:.2} GB required, {short_gb:.2} GB short)",
+                    d.drive
+                )
+            })
+            .collect();
+        bail!(
+            "Not enough free disk space to update to v{}: {}",
+            info.latest_version,
+            details.join("; ")
+        );
+    }
     let local_core = install_dir.join("DukkanGamesEngine.exe");
     ensure!(
         current_exe
@@ -1263,8 +1380,29 @@ pub fn install_and_restart_with_data_dirs(
         None,
     );
     let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    for dir in &save_candidates {
+        if crate::pcsetup::has_saved_game_data(dir) {
+            let _ = crate::pcsetup::sync_saves_to_vault(dir);
+        }
+    }
     crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
         .context("Backing up your game saves before updating DukkanGames Port")?;
+    if is_new_generation(&info.latest_version) {
+        capture_classic_backup(install_dir);
+        if let Some(appdata_data_dir) = crate::pcsetup::persistent_appdata_data_dir() {
+            let portable_data = install_dir.join("data");
+            let portable_saves = portable_data.join("7952987A").join("saves");
+            if portable_data != appdata_data_dir
+                && crate::pcsetup::has_saved_game_data(&portable_data)
+                && portable_saves.is_dir()
+            {
+                let _ = crate::pcsetup::auto_recover_saves_from_vault_with(
+                    &appdata_data_dir,
+                    &portable_saves,
+                );
+            }
+        }
+    }
 
     emit_progress(
         app,
@@ -1875,5 +2013,26 @@ mod tests {
         };
         assert!(journal.save(&save_file, false).is_err());
         assert!(journal.retire(&cfg_file).is_err());
+    }
+
+    #[test]
+    fn new_generation_and_space_check_behave_as_expected() {
+        assert!(is_new_generation("0.8.0"));
+        assert!(is_new_generation("v0.8.0-dukkangames.1"));
+        assert!(is_new_generation("1.0.0"));
+        assert!(!is_new_generation("0.7.5-dukkangames.5"));
+        assert!(!is_new_generation("v0.7.5-dukkangames.5"));
+        assert!(!is_new_generation("not-a-version"));
+
+        assert!(is_protected_user_path(Path::new("classic-backup/manifest.json")));
+        assert!(is_protected_user_path(Path::new("cache-v06/shaders.bin")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let classic = check_space_for_update(dir.path(), Some(100 * 1024 * 1024), false);
+        assert!(!classic.drives.is_empty());
+        assert_eq!(classic.drives[0].required_bytes, 1024 * 1024 * 1024);
+
+        let next_gen = check_space_for_update(dir.path(), Some(100 * 1024 * 1024), true);
+        assert!(next_gen.drives.iter().map(|d| d.required_bytes).sum::<u64>() > classic.drives[0].required_bytes);
     }
 }

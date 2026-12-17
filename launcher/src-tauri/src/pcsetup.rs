@@ -1004,7 +1004,7 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
 }
 
 #[cfg(windows)]
-fn free_gb(path: &Path) -> Option<f64> {
+pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1034,12 +1034,120 @@ fn free_gb(path: &Path) -> Option<f64> {
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then(|| free_avail as f64 / (1u64 << 30) as f64)
+    (ok != 0).then_some(free_avail)
 }
 
 #[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
+pub fn free_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+fn free_gb(path: &Path) -> Option<f64> {
+    free_bytes(path).map(|bytes| bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Returns a short display label for the drive/root containing `path` (e.g. `C:`).
+pub fn drive_label(path: &Path) -> String {
+    let probe = path
+        .ancestors()
+        .find(|p| p.exists())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    let raw = probe.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    }
+    if let Some(root) = probe.components().next() {
+        let s = root.as_os_str().to_string_lossy();
+        if !s.is_empty() {
+            return s.into_owned();
+        }
+    }
+    "/".to_owned()
+}
+
+/// Sums file sizes under `dir` recursively, stopping once `total >= cap`.
+pub fn dir_size_bytes_capped(dir: &Path, cap: u64) -> u64 {
+    if cap == 0 || !dir.is_dir() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                    if total >= cap {
+                        return total;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSpaceRequirement {
+    pub drive: String,
+    pub required_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub shortfall_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacePreflight {
+    pub drives: Vec<DriveSpaceRequirement>,
+    pub ok: bool,
+}
+
+/// Aggregates required bytes per drive and reports any shortfalls against available free space.
+pub fn assess_space_requirements(entries: &[(&Path, u64)]) -> SpacePreflight {
+    let mut drives: Vec<DriveSpaceRequirement> = Vec::new();
+    for &(path, bytes) in entries {
+        if bytes == 0 || path.as_os_str().is_empty() {
+            continue;
+        }
+        let label = drive_label(path);
+        if let Some(existing) = drives.iter_mut().find(|d| d.drive == label) {
+            existing.required_bytes = existing.required_bytes.saturating_add(bytes);
+            if existing.free_bytes.is_none() {
+                existing.free_bytes = free_bytes(path);
+            }
+        } else {
+            drives.push(DriveSpaceRequirement {
+                drive: label,
+                required_bytes: bytes,
+                free_bytes: free_bytes(path),
+                shortfall_bytes: 0,
+            });
+        }
+    }
+    let mut ok = true;
+    for drive in &mut drives {
+        if let Some(free) = drive.free_bytes {
+            drive.shortfall_bytes = drive.required_bytes.saturating_sub(free);
+            if drive.shortfall_bytes > 0 {
+                ok = false;
+            }
+        }
+    }
+    SpacePreflight { drives, ok }
 }
 
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -1432,14 +1540,25 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 /// previous launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and `extra`.
 /// DukkanGames Port's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    find_saves_in(current, extra, app_data.as_deref(), local.as_deref())
+}
+
+fn find_saves_in(
+    current: &Path,
+    extra: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+    if let Some(app_data) = app_data {
         candidates.push((
             app_data.join("com.dukkangames.port").join("data"),
             "DukkanGames Port profile (Roaming)".into(),
         ));
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+    if let Some(local) = local {
         candidates.push((
             local.join("DukkanGames").join("Port").join("data"),
             "DukkanGames Port profile (Local)".into(),
@@ -1856,6 +1975,499 @@ pub fn restore_saves_zip(src_zip: &Path, data_dir: &Path) -> Result<String> {
     Ok(format!("Restored {restored_files} save files.{note}"))
 }
 
+/// Returns `%LOCALAPPDATA%\DukkanGames\Port\data` when `LOCALAPPDATA` is set.
+pub fn persistent_appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("data"))
+}
+
+/// Returns `%LOCALAPPDATA%\DukkanGames\Port\SavesVault\latest` when `LOCALAPPDATA` is set.
+pub fn default_saves_vault_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("DukkanGames")
+                .join("Port")
+                .join("SavesVault")
+                .join("latest")
+        })
+}
+
+fn saves_vault_disabled() -> bool {
+    std::env::var_os("LARP_DISABLE_SAVES_VAULT")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn parse_save_version(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix('v').or_else(|| name.strip_prefix('V'))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+fn is_sarc_slot_name(name: &str) -> bool {
+    name.starts_with("SARC")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SaveProgressionScore {
+    sarc_slots: usize,
+    max_version: u64,
+    total_files: usize,
+    total_bytes: u64,
+    has_xgamesave_manifest: bool,
+}
+
+fn is_xgamesave_manifest_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("xgamesave") && lower.ends_with(".manifest")
+        || lower == "xgamesave"
+        || lower == "manifest.xml"
+        || lower == "containers.index"
+}
+
+fn score_saves_tree(saves_dir: &Path) -> SaveProgressionScore {
+    if !saves_dir.is_dir() {
+        return SaveProgressionScore::default();
+    }
+    let mut score = SaveProgressionScore::default();
+    let mut sarc_names = std::collections::HashSet::new();
+    let mut stack = vec![saves_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if is_sarc_slot_name(&name) {
+                    sarc_names.insert(name);
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                score.total_files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    score.total_bytes = score.total_bytes.saturating_add(meta.len());
+                }
+                if is_xgamesave_manifest_name(&name) {
+                    score.has_xgamesave_manifest = true;
+                }
+                if let Some(ver) = parse_save_version(&name) {
+                    score.max_version = score.max_version.max(ver);
+                }
+                if let Some(parent_name) = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    if is_sarc_slot_name(parent_name) {
+                        sarc_names.insert(parent_name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    score.sarc_slots = sarc_names.len();
+    score
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut input = fs::File::open(src)?;
+    std::io::copy(&mut input, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dst)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Atomically updating {}", dst.display()))?;
+    Ok(())
+}
+
+fn highest_sarc_version_in_dir(dir: &Path) -> Option<u64> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            parse_save_version(&name)
+        })
+        .max()
+}
+
+fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_relative_files(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Additively and atomically syncs `<data_dir>/<TITLE>/saves` into `vault_dir`, never
+/// overwriting a higher-progression `SARC*` `v<N>` save already stored in `vault_dir`.
+pub fn sync_saves_to_vault_with(data_dir: &Path, vault_dir: &Path) -> Result<usize> {
+    let src_saves = data_dir.join(TITLE).join("saves");
+    if !src_saves.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(vault_dir)?;
+    let mut files = Vec::new();
+    collect_relative_files(&src_saves, &src_saves, &mut files)?;
+    let mut synced = 0usize;
+
+    for (rel, src_path) in files {
+        let dst_path = vault_dir.join(&rel);
+        let file_name = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let parent_is_sarc = rel
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(is_sarc_slot_name);
+
+        if parent_is_sarc {
+            if let Some(src_ver) = parse_save_version(file_name) {
+                if let Some(dst_parent) = dst_path.parent() {
+                    if let Some(vault_max_ver) = highest_sarc_version_in_dir(dst_parent) {
+                        if src_ver < vault_max_ver {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let should_copy = match (fs::metadata(&src_path), fs::metadata(&dst_path)) {
+            (Ok(src_meta), Ok(dst_meta)) => {
+                let src_bytes = fs::read(&src_path)?;
+                let dst_bytes = fs::read(&dst_path)?;
+                if src_bytes == dst_bytes {
+                    false
+                } else {
+                    let src_mtime = src_meta.modified().ok();
+                    let dst_mtime = dst_meta.modified().ok();
+                    match (src_mtime, dst_mtime) {
+                        (Some(sm), Some(dm)) if sm < dm && parent_is_sarc => false,
+                        _ => true,
+                    }
+                }
+            }
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+
+        if should_copy {
+            atomic_copy_file(&src_path, &dst_path)?;
+            synced += 1;
+        }
+    }
+    Ok(synced)
+}
+
+/// Recovers saves from `vault_dir` into `<data_dir>/<TITLE>/saves` when `vault_dir` holds a
+/// higher-progression save tree (or when `data_dir` has no saves), backing up displaced files
+/// to `saves-backup-<stamp>`.
+pub fn auto_recover_saves_from_vault_with(
+    data_dir: &Path,
+    vault_dir: &Path,
+) -> Result<Option<usize>> {
+    if !vault_dir.is_dir() {
+        return Ok(None);
+    }
+    let vault_score = score_saves_tree(vault_dir);
+    if vault_score.total_files == 0 {
+        return Ok(None);
+    }
+    let title = data_dir.join(TITLE);
+    let live_saves = title.join("saves");
+    let live_score = score_saves_tree(&live_saves);
+
+    let vault_is_better = live_score.total_files == 0
+        || (vault_score.sarc_slots, vault_score.max_version, vault_score.has_xgamesave_manifest, vault_score.total_files, vault_score.total_bytes)
+            > (live_score.sarc_slots, live_score.max_version, live_score.has_xgamesave_manifest, live_score.total_files, live_score.total_bytes);
+
+    if !vault_is_better {
+        return Ok(None);
+    }
+
+    fs::create_dir_all(&title)?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-staging-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    let copied = match copy_tree(vault_dir, &staged) {
+        Ok(n) => n as usize,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).context("Staging saves from vault");
+        }
+    };
+    let mut backup_path: Option<PathBuf> = None;
+    if live_saves.exists() {
+        let backup = unique_backup_dir(&title, stamp);
+        if let Err(err) = fs::rename(&live_saves, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", live_saves.display()));
+        }
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &live_saves) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            let _ = fs::rename(backup, &live_saves);
+        }
+        return Err(err).context("Installing recovered saves from vault");
+    }
+    Ok(Some(copied))
+}
+
+/// Syncs saves from `data_dir` (or `LARP_DATA_DIR` override) to the persistent LocalAppData vault.
+pub fn sync_saves_to_vault(data_dir: &Path) -> Result<usize> {
+    if saves_vault_disabled() {
+        return Ok(0);
+    }
+    let effective_data = std::env::var_os("LARP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let Some(vault_dir) = default_saves_vault_dir() else {
+        return Ok(0);
+    };
+    sync_saves_to_vault_with(&effective_data, &vault_dir)
+}
+
+/// Recovers higher-progression saves from the persistent LocalAppData vault into `data_dir`
+/// (or `LARP_DATA_DIR` override) when appropriate.
+pub fn auto_recover_saves_from_vault(data_dir: &Path) -> Result<Option<usize>> {
+    if saves_vault_disabled() {
+        return Ok(None);
+    }
+    let effective_data = std::env::var_os("LARP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let Some(vault_dir) = default_saves_vault_dir() else {
+        return Ok(None);
+    };
+    auto_recover_saves_from_vault_with(&effective_data, &vault_dir)
+}
+
+const GAME_SEARCH_DRIVE_SUBDIRS: &[&str] = &[
+    "GTA 6",
+    "GTA VI",
+    "Grand Theft Auto VI",
+    "Games",
+    "DukkanGames",
+    "Dukkan",
+    "Game Files",
+];
+
+const GAME_SEARCH_USER_SUBDIRS: &[&str] = &[
+    "Desktop",
+    "Downloads",
+    "Documents",
+    "Saved Games",
+    "Games",
+];
+
+const GAME_SEARCH_FIXED_USER_SUBDIRS: &[&str] = &["Desktop", "Downloads", "Documents"];
+
+fn check_game_dir_candidate(dir: &Path, fallback: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if !dir.join(crate::config::GAME_EXE).is_file() {
+        return None;
+    }
+    if dir.join("appdata0.rpf").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if fallback.is_none() {
+        *fallback = Some(dir.to_path_buf());
+    }
+    None
+}
+
+fn scan_dir_for_game(dir: &Path, depth: u8, fallback: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
+        return None;
+    }
+    if let Some(found) = check_game_dir_candidate(dir, fallback) {
+        return Some(found);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        if let Some(found) = scan_dir_for_game(&entry.path(), depth - 1, fallback) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn fixed_local_drives() -> Vec<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows::core::PCWSTR;
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    for idx in 0..26u8 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx) as char;
+        let root = format!("{letter}:\\");
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_FIXED {
+            drives.push(PathBuf::from(root));
+        }
+    }
+    drives
+}
+
+#[cfg(not(windows))]
+fn fixed_local_drives() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Automatically locates a directory containing `game_scarlett_master.exe` using
+/// explicit candidate roots, preferring folders that also contain `appdata0.rpf`.
+pub fn auto_find_game_dir_with_roots(
+    remembered: Option<&Path>,
+    base: Option<&Path>,
+    exe_dir: Option<&Path>,
+    user_profile: Option<&Path>,
+    fixed_drive_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+
+    if let Some(dir) = remembered.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_game_dir_candidate(dir, &mut fallback)
+    {
+        return Some(found);
+    }
+
+    for origin in [base, exe_dir].into_iter().flatten() {
+        let game_files = origin.join("Game Files");
+        let parent = origin.parent();
+        let parent_game_files = parent.map(|p| p.join("Game Files"));
+        for candidate in [
+            Some(origin),
+            Some(game_files.as_path()),
+            parent,
+            parent_game_files.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(found) = check_game_dir_candidate(candidate, &mut fallback) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(profile) = user_profile.filter(|p| !p.as_os_str().is_empty()) {
+        for sub in GAME_SEARCH_USER_SUBDIRS {
+            if let Some(found) = scan_dir_for_game(&profile.join(sub), 2, &mut fallback) {
+                return Some(found);
+            }
+        }
+    }
+
+    for drive in fixed_drive_roots {
+        if let Some(found) = check_game_dir_candidate(drive, &mut fallback) {
+            return Some(found);
+        }
+        for sub in GAME_SEARCH_DRIVE_SUBDIRS {
+            if let Some(found) = scan_dir_for_game(&drive.join(sub), 2, &mut fallback) {
+                return Some(found);
+            }
+        }
+        let users_dir = drive.join("Users");
+        if unlinked_metadata(&users_dir).is_some_and(|m| m.is_dir())
+            && let Ok(entries) = fs::read_dir(&users_dir)
+        {
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_dir() || file_type.is_symlink() {
+                    continue;
+                }
+                let user_root = entry.path();
+                for sub in GAME_SEARCH_FIXED_USER_SUBDIRS {
+                    if let Some(found) = scan_dir_for_game(&user_root.join(sub), 2, &mut fallback) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    fallback
+}
+
+/// Automatically locates the game files directory across remembered AppData config,
+/// relative launcher folders, `USERPROFILE` folders, and fixed local drives only.
+pub fn auto_find_game_dir(base: Option<&Path>) -> Option<PathBuf> {
+    let dukkan_cfg = crate::dukkan_config::load_default();
+    let remembered = (!dukkan_cfg.game_path.trim().is_empty())
+        .then(|| PathBuf::from(dukkan_cfg.game_path.trim()));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let drives = fixed_local_drives();
+    auto_find_game_dir_with_roots(
+        remembered.as_deref(),
+        base,
+        exe_dir.as_deref(),
+        user_profile.as_deref(),
+        &drives,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2035,11 +2647,11 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let port_dir = temp.path().join("port");
+        let port_dir = temp.path().join("isolated").join("port");
         let own = port_dir.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&port_dir, Some(&larp));
+        let found = find_saves_in(&port_dir, Some(&larp), None, None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
@@ -2257,5 +2869,161 @@ mod tests {
             found.iter().any(|s| s.data_dir == root.join("DukkanGames Port").join("data") && s.slots == 1),
             "Expected sibling old Port data folder in find_saves: {found:?}"
         );
+    }
+
+    #[test]
+    fn vault_sync_is_additive_and_never_downgrades_higher_sarc_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let vault_dir = temp.path().join("SavesVault").join("latest");
+        let live_slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("t")
+            .join("SARC0001~slot");
+        fs::create_dir_all(&live_slot).unwrap();
+        fs::write(live_slot.join("v5"), b"progress-v5").unwrap();
+
+        let first = sync_saves_to_vault_with(&data_dir, &vault_dir).unwrap();
+        assert_eq!(first, 1);
+
+        let vault_slot = vault_dir
+            .join("0009000000000001")
+            .join("t")
+            .join("SARC0001~slot");
+        assert_eq!(fs::read(vault_slot.join("v5")).unwrap(), b"progress-v5");
+
+        // Downgrading live saves to v2 must not overwrite or remove v5 in vault.
+        fs::remove_file(live_slot.join("v5")).unwrap();
+        fs::write(live_slot.join("v2"), b"old-v2").unwrap();
+        let second = sync_saves_to_vault_with(&data_dir, &vault_dir).unwrap();
+        assert_eq!(second, 0);
+        assert!(vault_slot.join("v5").is_file());
+        assert!(!vault_slot.join("v2").exists());
+    }
+
+    #[test]
+    fn auto_recover_picks_higher_progression_and_backs_up_displaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let vault_dir = temp.path().join("SavesVault").join("latest");
+
+        let live_slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("t")
+            .join("SARC0001~slot");
+        fs::create_dir_all(&live_slot).unwrap();
+        fs::write(live_slot.join("v1"), b"live-v1").unwrap();
+
+        let vault_slot = vault_dir
+            .join("0009000000000001")
+            .join("t")
+            .join("SARC0001~slot");
+        fs::create_dir_all(&vault_slot).unwrap();
+        fs::write(vault_slot.join("v4"), b"vault-v4").unwrap();
+        fs::write(vault_dir.join("xgamesave.manifest"), b"manifest").unwrap();
+
+        let recovered = auto_recover_saves_from_vault_with(&data_dir, &vault_dir).unwrap();
+        assert_eq!(recovered, Some(2));
+        assert_eq!(fs::read(live_slot.join("v4")).unwrap(), b"vault-v4");
+
+        let backups = fs::read_dir(data_dir.join(TITLE))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn space_helpers_compute_sizes_and_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("payload");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.bin"), vec![0u8; 64]).unwrap();
+        fs::write(dir.join("b.bin"), vec![0u8; 64]).unwrap();
+
+        assert_eq!(dir_size_bytes_capped(&dir, 1024), 128);
+        assert!(dir_size_bytes_capped(&dir, 32) >= 64);
+
+        let preflight = assess_space_requirements(&[(temp.path(), 0)]);
+        assert!(preflight.ok);
+        assert!(preflight.drives.is_empty());
+    }
+
+    #[test]
+    fn auto_find_game_dir_prefers_appdata_rpf_and_respects_priority_and_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let remembered = temp.path().join("remembered");
+        fs::create_dir_all(&remembered).unwrap();
+        fs::write(remembered.join(crate::config::GAME_EXE), b"exe").unwrap();
+
+        let drive = temp.path().join("drive");
+        let preferred = drive.join("GTA 6").join("Game Files");
+        fs::create_dir_all(&preferred).unwrap();
+        fs::write(preferred.join(crate::config::GAME_EXE), b"exe").unwrap();
+        fs::write(preferred.join("appdata0.rpf"), b"rpf").unwrap();
+
+        // Preferred folder with appdata0.rpf beats remembered exe-only folder.
+        let found = auto_find_game_dir_with_roots(
+            Some(&remembered),
+            None,
+            None,
+            None,
+            std::slice::from_ref(&drive),
+        );
+        assert_eq!(found.as_deref(), Some(preferred.as_path()));
+
+        // Without appdata0.rpf anywhere, remembered folder wins as fallback.
+        fs::remove_file(preferred.join("appdata0.rpf")).unwrap();
+        let fallback = auto_find_game_dir_with_roots(
+            Some(&remembered),
+            None,
+            None,
+            None,
+            std::slice::from_ref(&drive),
+        );
+        assert_eq!(fallback.as_deref(), Some(remembered.as_path()));
+
+        // Depth > 2 inside a drive subfolder is ignored; Users\*\Desktop works.
+        let too_deep = drive.join("Games").join("a").join("b").join("c");
+        fs::create_dir_all(&too_deep).unwrap();
+        fs::write(too_deep.join(crate::config::GAME_EXE), b"exe").unwrap();
+        fs::write(too_deep.join("appdata0.rpf"), b"rpf").unwrap();
+        assert_eq!(
+            auto_find_game_dir_with_roots(None, None, None, None, &[temp.path().join("empty")]),
+            None
+        );
+
+        let user_desktop = drive.join("Users").join("Alice").join("Desktop").join("GTA6");
+        fs::create_dir_all(&user_desktop).unwrap();
+        fs::write(user_desktop.join(crate::config::GAME_EXE), b"exe").unwrap();
+        fs::write(user_desktop.join("appdata0.rpf"), b"rpf").unwrap();
+        let from_user = auto_find_game_dir_with_roots(
+            None,
+            None,
+            None,
+            None,
+            std::slice::from_ref(&drive),
+        );
+        assert_eq!(from_user.as_deref(), Some(user_desktop.as_path()));
+
+        // Base relative `Game Files` with appdata0.rpf is found directly.
+        let base = temp.path().join("Port");
+        let base_game = base.join("Game Files");
+        fs::create_dir_all(&base_game).unwrap();
+        fs::write(base_game.join(crate::config::GAME_EXE), b"exe").unwrap();
+        fs::write(base_game.join("appdata0.rpf"), b"rpf").unwrap();
+        let from_base = auto_find_game_dir_with_roots(
+            None,
+            Some(&base),
+            None,
+            None,
+            std::slice::from_ref(&drive),
+        );
+        assert_eq!(from_base.as_deref(), Some(base_game.as_path()));
     }
 }

@@ -138,6 +138,20 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  savesRecovered?: number
+}
+
+export interface DriveSpaceRequirement {
+  drive: string
+  requiredBytes: number
+  freeBytes: number
+  shortageBytes: number
+  ok: boolean
+}
+
+export interface SpacePreflight {
+  ok: boolean
+  drives: DriveSpaceRequirement[]
 }
 
 export interface GameUpdateStatus {
@@ -159,6 +173,7 @@ export interface UpdateInfo {
   checksumsUrl: string | null
   checksumsSigUrl: string | null
   source?: string
+  spaceCheck?: SpacePreflight | null
 }
 
 export interface UpdateProgress {

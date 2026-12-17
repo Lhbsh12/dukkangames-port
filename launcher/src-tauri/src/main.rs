@@ -56,6 +56,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    saves_recovered: usize,
 }
 
 #[tauri::command]
@@ -66,39 +67,46 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
-    let beside_game = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().and_then(Path::parent).map(|p| p.join("Game Files")));
-    let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
-    let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
-        && dukkan_game_dir.join(config::GAME_EXE).is_file()
-    {
-        Some(dukkan_game_dir)
-    } else {
-        beside_game.filter(|d| d.join(config::GAME_EXE).is_file())
-    };
-    if let Some(found_game_dir) = fallback_game_dir {
-        let current_valid = !config.paths.game_dir.as_os_str().is_empty()
-            && config.paths.game_dir.join(config::GAME_EXE).is_file();
-        if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
+    let current_valid = !config.paths.game_dir.as_os_str().is_empty()
+        && config.paths.game_dir.join(config::GAME_EXE).is_file();
+    if !cfg!(test) && (config.paths.game_dir.as_os_str().is_empty() || !current_valid) {
+        let beside_game = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().and_then(Path::parent).map(|p| p.join("Game Files")));
+        let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
+        let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
+            && dukkan_game_dir.join(config::GAME_EXE).is_file()
+        {
+            Some(dukkan_game_dir)
+        } else {
+            beside_game
+                .filter(|d| d.join(config::GAME_EXE).is_file())
+                .or_else(|| pcsetup::auto_find_game_dir(Some(&state.base)))
+        };
+        if let Some(found_game_dir) = fallback_game_dir {
             config.paths.game_dir = found_game_dir.clone();
             let _ = dukkan_config::sync_game_path_default(&found_game_dir);
             let game_data = found_game_dir.join("data");
             let current_has_saves = pcsetup::has_saved_game_data(&config.paths.data_dir);
             let game_has_saves = pcsetup::has_saved_game_data(&game_data);
-            if !current_has_saves
-                && (config.paths.data_dir.as_os_str().is_empty()
-                    || (config.paths.data_dir == state.base.join("data")
-                        && (game_has_saves || (!config.paths.data_dir.is_dir() && game_data.is_dir()))))
-                && game_data.is_dir()
-            {
+            if !current_has_saves && game_has_saves {
                 config.paths.data_dir = game_data;
             }
             let game_bindings = found_game_dir.join("bindings.ini");
             if config.paths.bindings.as_os_str().is_empty() && game_bindings.is_file() {
                 config.paths.bindings = game_bindings;
             }
+            let _ = config.save(&state.base);
         }
+    }
+    let mut saves_recovered = 0usize;
+    if std::env::var_os("LARP_DATA_DIR").is_none()
+        && !config.paths.data_dir.as_os_str().is_empty()
+    {
+        if let Ok(Some(count)) = pcsetup::auto_recover_saves_from_vault(&config.paths.data_dir) {
+            saves_recovered = count;
+        }
+        let _ = pcsetup::sync_saves_to_vault(&config.paths.data_dir);
     }
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -110,6 +118,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        saves_recovered,
     }
 }
 
@@ -153,7 +162,16 @@ fn recommend_hardware_profile(
 
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+    let result = validate_path(&key, &path);
+    if result.is_ok() && key == "gameDir" && !cfg!(test) {
+        let _ = dukkan_config::sync_game_path_default(&path);
+    }
+    reply(result)
+}
+
+#[tauri::command]
+fn auto_find_game_dir(state: State<'_, Launcher>) -> Option<PathBuf> {
+    pcsetup::auto_find_game_dir(Some(&state.base))
 }
 
 #[tauri::command]
@@ -389,10 +407,23 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(updater::check_for_base(&base)))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn check_update_space(
+    state: State<'_, Launcher>,
+    asset_size: Option<u64>,
+    latest_version: Option<String>,
+) -> pcsetup::SpacePreflight {
+    let require_new_cache = latest_version
+        .as_deref()
+        .is_some_and(updater::is_new_generation);
+    updater::check_space_for_update(&state.base, asset_size, require_new_cache)
 }
 
 #[tauri::command]
@@ -743,6 +774,7 @@ fn main() {
             hardware_info,
             recommend_hardware_profile,
             check_path,
+            auto_find_game_dir,
             save_config,
             load_settings,
             save_settings,
@@ -758,6 +790,7 @@ fn main() {
             arabic_mod_status,
             set_arabic_mod,
             check_update,
+            check_update_space,
             install_update,
             check_game_update,
             launch_setup_updater,
