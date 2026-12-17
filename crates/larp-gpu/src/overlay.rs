@@ -1634,8 +1634,8 @@ mod tests {
     fn top_shader_pill_renders_slim_rounded_dukkan_pill_for_en_and_ar() {
         use super::{Band, Look, Panel, Row, Span, Tone, raster, raster_top_pill};
         for title in [
-            "Dukkan Engine · Optimizing Shaders",
-            "محرّك دكّان · تجهيز المظلّلات",
+            "Dukkan Engine · GPU Pipelines (1st Launch)",
+            "محرّك دكّان · مسارات الرسوميات (تشغيل أول)",
         ] {
             let panel = Panel {
                 columns: 40,

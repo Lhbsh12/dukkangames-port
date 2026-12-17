@@ -977,11 +977,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         if launch.overlay_legacy {
             child.env("LARP_OVERLAY_LEGACY", "1");
         }
-        if let Some(mode) = saved_settings.get("display_mode")
-            && matches!(mode.as_str(), "borderless" | "windowed")
-        {
-            child.env("LARP_DISPLAY_MODE", mode);
-        }
+        let display_mode = match saved_settings.get("display_mode").map(String::as_str) {
+            Some("windowed") => "windowed",
+            _ => "borderless",
+        };
+        child.env("LARP_DISPLAY_MODE", display_mode);
         if saved_settings.get("hdr").map(String::as_str) == Some("on") {
             child.env("LARP_HDR", "1");
         }
@@ -2196,6 +2196,44 @@ mod tests {
         }
         // subrender_workers == 0 clears LARP_SUBRENDER_WORKERS.
         assert!(!set.iter().any(|k| k == "LARP_SUBRENDER_WORKERS"));
+    }
+
+    #[test]
+    fn display_mode_defaults_to_borderless_and_respects_windowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let get_display_mode = || {
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(key, _)| *key == "LARP_DISPLAY_MODE")
+                .and_then(|(_, val)| val.map(|v| v.to_string_lossy().into_owned()))
+        };
+
+        assert_eq!(get_display_mode().as_deref(), Some("borderless"));
+
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([("display_mode".into(), "windowed".into())]),
+        )
+        .unwrap();
+        assert_eq!(get_display_mode().as_deref(), Some("windowed"));
     }
 
     #[test]
