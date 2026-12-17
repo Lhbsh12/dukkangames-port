@@ -302,7 +302,7 @@ $AllCases = @(
     # Stage A: Dukkan Enhanced & Smooth tier (low stutter / minimum hitching / 6 GB VRAM)
     (New-BenchCase -Name 'enhanced_6gb_k_70_tex1_xefg' -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '70%' -CrowdDensity '65%' -TrafficDensity '65%' -TextureDetail '1 level down' -SmallCullThreshold 2),
     (New-BenchCase -Name 'enhanced_8gb_k_80_xefg'      -Stage 'A' -UpscalerMode 'balanced'    -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '80%' -CrowdDensity '75%' -TrafficDensity '75%' -SmallCullThreshold 2),
-    (New-BenchCase -Name 'low_pc_1080p'                -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration 'off' -FrameGenerator 'xess' -XessFg $null -DrawScale '100%'),
+    (New-BenchCase -Name 'vram_6gb_1080p'              -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration 'off' -FrameGenerator 'xess' -XessFg $null -DrawScale '70%' -CrowdDensity '65%' -TrafficDensity '65%' -TextureDetail '1 level down' -SmallCullThreshold 2),
     (New-BenchCase -Name 'smooth_k_80_xefg'            -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '80%' -CrowdDensity '75%' -TrafficDensity '75%'),
     (New-BenchCase -Name 'smooth_k_90_cull2_xefg'      -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '90%' -CrowdDensity '75%' -TrafficDensity '75%' -SmallCullThreshold 2),
 
@@ -359,6 +359,9 @@ $FsrDir = Resolve-FirstExistingDir -BaseDir $EngineDir -Checks @(@{ RelDir = 'fs
 $XessDir = Resolve-FirstExistingDir -BaseDir $EngineDir -Checks @(@{ RelDir = 'xess'; MarkerFile = 'libxess.dll' }) -Fallback $OriginalEnv['LARP_XESS_PATH']
 
 Write-Host "[sweep] Cases: $($SelectedCases.Count) | Duration: ${DurationSeconds}s | OutRoot: $OutRootResolved"
+if ($DurationSeconds -lt 125) {
+    Write-Warning "[sweep] DurationSeconds=$DurationSeconds is shorter than the default walk script (125s)."
+}
 
 try {
     $Index = 0
@@ -429,9 +432,16 @@ try {
         if ($r.FrameGeneration -ne 'off') {
             Set-ProcessEnvVar -Name 'LARP_FRAME_GENERATOR'       -Value $r.FrameGenerator
             if ($r.FrameGenerator -eq 'xess' -and $r.XessFg) {
+                if (-not $XessDir) {
+                    Write-Warning "[run] Case $($r.Name) requested XeSS FG but libxess.dll was not found under $EngineDir\xess or LARP_XESS_PATH."
+                }
                 Set-ProcessEnvVar -Name 'LARP_XESS_FG'           -Value $r.XessFg
-            } elseif ($r.FrameGenerator -eq 'dlss' -and $StreamlineDir) {
-                Set-ProcessEnvVar -Name 'LARP_FG_BACKEND'        -Value 'streamline'
+            } elseif ($r.FrameGenerator -eq 'dlss') {
+                if ($StreamlineDir) {
+                    Set-ProcessEnvVar -Name 'LARP_FG_BACKEND'    -Value 'streamline'
+                } else {
+                    Write-Warning "[run] Case $($r.Name) requested DLSS FG but sl.interposer.dll was not found under $EngineDir\streamline."
+                }
             }
         }
         Set-ProcessEnvVar -Name 'LARP_INPUT_SCRIPT'              -Value $InputScriptResolved

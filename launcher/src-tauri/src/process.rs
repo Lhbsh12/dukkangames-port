@@ -184,9 +184,15 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 }
 
 pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
+    let exe_name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("DukkanGamesEngine.exe");
     format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe','DukkanGamesEngine.exe') -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{}) -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
         ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(exe_name),
         ps_single_quote(&root.to_string_lossy()),
     )
 }
@@ -1493,6 +1499,7 @@ impl Runner {
                 "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
             );
         }
+        let target_exe = PathBuf::from(first.get_program());
         match kind {
             Kind::Play => {
                 let bindings = &config.paths.bindings;
@@ -1504,7 +1511,7 @@ impl Runner {
                 }
                 warn_foreign_shaders(config, root, output);
                 if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, output);
+                    ensure_nvprofile(&target_exe, root, output);
                 }
             }
             Kind::Shaders => {
@@ -1515,7 +1522,13 @@ impl Runner {
                     .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Profile => {
-                first.args(["nv-profile", "--mb", "2048", "--exe", "DukkanGamesEngine.exe"]);
+                let exe_name = target_exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("DukkanGamesEngine.exe")
+                    .to_owned();
+                first.args(["nv-profile", "--mb", "2048", "--exe", &exe_name]);
             }
         };
         let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
@@ -1527,7 +1540,7 @@ impl Runner {
                 Some("nvprofile_uac"),
                 "Applying NVIDIA shader profile (UAC prompt)…",
             );
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+            if run_nvprofile_elevated(&target_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.args(["nv-profile", "--exe", "DukkanGamesEngine.exe"]);
                 return self.execute(recheck, output, false);
@@ -2701,6 +2714,16 @@ mod tests {
             Some(v) => unsafe { std::env::set_var(UNMANAGED_NO_MODS, v) },
             None => unsafe { std::env::remove_var(UNMANAGED_NO_MODS) },
         }
+    }
+
+    #[test]
+    fn nvprofile_elevated_script_targets_resolved_exe_filename() {
+        let script = nvprofile_elevated_ps_script(
+            Path::new(r"C:\Port\DukkanGamesEngine-znver5.exe"),
+            Path::new(r"C:\Port"),
+        );
+        assert!(script.contains(r"'C:\Port\DukkanGamesEngine-znver5.exe'"), "{script}");
+        assert!(script.contains("'--exe','DukkanGamesEngine-znver5.exe'"), "{script}");
     }
 }
 

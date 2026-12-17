@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk idle for [`idle_timeout_us`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -76,8 +76,45 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+const NORMAL_IDLE_US: u64 = 2_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn idle_timeout_for(over_budget: impl FnOnce() -> bool) -> u64 {
+    if over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(|| {
+        // Avoid taking the card figures lock on every calm submission.
+        // Like cardmem's frame sample, expire the hint even if frames stop.
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM
+            .try_with(|c| c.get().is_some_and(|(last, until)| frame == last && now < until))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let over = crate::cardmem::past_target_now() == Some(true)
+            || crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+        if !over {
+            let _ = CALM.try_with(|c| c.set(Some((frame, now + 50_000))));
+        }
+        over
+    })
+}
+
+/// Last idle start eligible this submission. Sample pressure only once
+/// the oldest chunk could expire, before taking the registry lock.
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -503,7 +540,7 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_timeout_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
@@ -536,8 +573,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let cutoff = idle.front().and_then(|&(oldest, _, _)| idle_cutoff(now, oldest, idle_timeout_us));
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if cutoff.is_none_or(|last| at > last) {
                 break;
             }
             idle.pop_front();
@@ -772,6 +810,30 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{idle_cutoff, idle_timeout_for};
+
+    #[test]
+    fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
+        assert_eq!(idle_timeout_for(|| false), 2_000_000);
+        assert_eq!(idle_timeout_for(|| true), 500_000);
+    }
+
+    #[test]
+    fn pending_idle_wake_tracks_pressure_without_requeueing() {
+        let at = 100;
+        assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
+        assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(|| over));
+        assert_eq!(cutoff(500_000, false), None);
+        assert_eq!(cutoff(500_000, true), Some(at));
+        assert_eq!(cutoff(1_999_999, false), None);
+        assert_eq!(cutoff(2_000_000, false), Some(at));
+        assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
     }
 }
 

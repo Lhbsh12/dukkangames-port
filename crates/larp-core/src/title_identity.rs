@@ -493,8 +493,16 @@ impl Default for TitleIdentity {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct CachedIcon {
+    handle: isize,
+    owned: bool,
+}
+
 static STATE: RwLock<(u64, TitleIdentity)> = RwLock::new((0, TitleIdentity::empty()));
-static HICON_CACHE: Mutex<Option<(u64, isize, isize)>> = Mutex::new(None);
+#[cfg(windows)]
+static HICON_CACHE: Mutex<Option<(u64, CachedIcon, CachedIcon)>> = Mutex::new(None);
 
 /// Publishes the resolved title identity for `apps/larp`, `larp-gpu`, and `larp-hle`.
 pub fn set(identity: TitleIdentity) {
@@ -567,11 +575,14 @@ pub fn hicons() -> (isize, isize) {
     if let Some((cached_gen, big, small)) = *cache
         && cached_gen == generation
     {
-        return (big, small);
+        return (big.handle, small.handle);
     }
     let (big, small) = win_imp::create_icons(bytes.as_deref());
-    *cache = Some((generation, big, small));
-    (big, small)
+    if let Some((_, old_big, old_small)) = cache.replace((generation, big, small)) {
+        win_imp::destroy_if_owned(old_big);
+        win_imp::destroy_if_owned(old_small);
+    }
+    (big.handle, small.handle)
 }
 
 #[cfg(not(windows))]
@@ -611,6 +622,16 @@ mod win_imp {
             flags: u32,
         ) -> *mut c_void;
         fn GetSystemMetrics(index: i32) -> i32;
+        fn DestroyIcon(hicon: *mut c_void) -> i32;
+    }
+
+    pub(super) fn destroy_if_owned(icon: super::CachedIcon) {
+        if icon.owned && icon.handle != 0 {
+            // SAFETY: `icon.handle` was created by `CreateIconFromResourceEx` (not `LR_SHARED`).
+            unsafe {
+                let _ = DestroyIcon(icon.handle as *mut c_void);
+            }
+        }
     }
 
     fn pick_png<'a>(entries: &'a [(u32, Vec<u8>)], preferred_order: &[u32]) -> Option<&'a [u8]> {
@@ -658,7 +679,7 @@ mod win_imp {
         }
     }
 
-    pub(super) fn create_icons(ico_bytes: Option<&[u8]>) -> (isize, isize) {
+    pub(super) fn create_icons(ico_bytes: Option<&[u8]>) -> (super::CachedIcon, super::CachedIcon) {
         // SAFETY: standard Win32 metric queries.
         let (big_px, small_px) = unsafe {
             (
@@ -681,11 +702,19 @@ mod win_imp {
 
         let big = pick_png(&entries, big_order)
             .map_or(0, |png| create_icon_from_png(png, big_px));
-        let big = if big != 0 { big } else { load_embedded_icon(big_px) };
+        let big = if big != 0 {
+            super::CachedIcon { handle: big, owned: true }
+        } else {
+            super::CachedIcon { handle: load_embedded_icon(big_px), owned: false }
+        };
 
         let small = pick_png(&entries, small_order)
             .map_or(0, |png| create_icon_from_png(png, small_px));
-        let small = if small != 0 { small } else { load_embedded_icon(small_px) };
+        let small = if small != 0 {
+            super::CachedIcon { handle: small, owned: true }
+        } else {
+            super::CachedIcon { handle: load_embedded_icon(small_px), owned: false }
+        };
 
         (big, small)
     }

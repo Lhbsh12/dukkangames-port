@@ -64,8 +64,6 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let _ = updater::capture_classic_snapshot(&state.base);
-    let _ = updater::retire_legacy_shaders_on_boot(&state.base);
     let dukkan_cfg = dukkan_config::load_default();
     let saved_language = dukkan_config::saved_language_default();
     let (mut config, notice) = match Config::load(&state.base) {

@@ -580,9 +580,12 @@ fn scan_reader(
     Ok(())
 }
 
+const MAX_MERGED_SPAN_BYTES: usize = 32 * 1024 * 1024;
+
 fn cover(spans: &mut Vec<Range<usize>>, range: Range<usize>) {
     if let Some(last) = spans.last_mut()
         && range.start <= last.end
+        && last.end.max(range.end).saturating_sub(last.start) <= MAX_MERGED_SPAN_BYTES
     {
         last.end = last.end.max(range.end);
         return;
@@ -721,5 +724,19 @@ mod tests {
         st.report_final(|line| lines.push(line));
         assert_eq!(lines, ["PROGRESS 64/129", "PROGRESS 128/129", "PROGRESS 129/129"]);
         assert_eq!(st.skipped.total, 65);
+    }
+
+    #[test]
+    fn cover_caps_merged_span_size() {
+        let mut spans = Vec::new();
+        cover(&mut spans, 0..20 * 1024 * 1024);
+        cover(&mut spans, 10 * 1024 * 1024..32 * 1024 * 1024);
+        assert_eq!(spans, [0..32 * 1024 * 1024]);
+
+        cover(&mut spans, 32 * 1024 * 1024..32 * 1024 * 1024 + 1);
+        assert_eq!(
+            spans,
+            [0..32 * 1024 * 1024, 32 * 1024 * 1024..32 * 1024 * 1024 + 1]
+        );
     }
 }

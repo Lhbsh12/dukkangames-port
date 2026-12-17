@@ -2364,7 +2364,10 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case 'low_pc':
     case 'low-end':
     case 'low':
-      return 'low-pc'
+    case '6gb':
+    case '6gb-vram':
+    case '6gb_vram':
+      return '6gb-vram'
     case 'balanced':
     case 'auto':
     case 'optimized':
@@ -2419,9 +2422,9 @@ function renderSmartTuneCard(): string {
           </div>
           <span>${esc(t('play.tuneEnhancedDesc'))}</span>
         </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="low-pc" aria-pressed="${mode === 'low-pc'}">
-          <strong>${esc(t('play.tuneLowPc'))}</strong>
-          <span>${esc(t('play.tuneLowPcDesc'))}</span>
+        <button type="button" class="tune-preset-btn" data-tune-preset="6gb-vram" aria-pressed="${mode === '6gb-vram'}">
+          <strong>${esc(t('play.tune6gbVram'))}</strong>
+          <span>${esc(t('play.tune6gbVramDesc'))}</span>
         </button>
         <button type="button" class="tune-preset-btn" data-tune-preset="series-s" aria-pressed="${mode === 'series-s'}">
           <strong>${esc(t('play.tuneSeriesS'))}</strong>
@@ -5030,7 +5033,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
   const baseUpscaler = isRtx ? 'dlss' : isIntelArc ? 'xess' : 'fsr'
   const baseFgGen = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
 
-  if (normalizedMode === 'low-pc') {
+  if (normalizedMode === '6gb-vram') {
     return {
       tier,
       cpuTier,
@@ -5038,20 +5041,20 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       supportsMfgSelector: is50 || is40,
       console: 'series-s',
       resolution: '1920x1080',
-      ultrawide: false,
-      texture: 'default',
+      ultrawide: null,
+      texture: '1 level down',
       upscaler: baseUpscaler,
       upscalerMode: 'performance',
       dlssPreset: isRtx ? 'K' : 'default',
       dlssInt8: 'off',
-      frameGeneration: '2x',
+      frameGeneration: 'off',
       frameGenerator: baseFgGen,
       useMfgUnlocker: false,
       reflex: isRtx ? 'on' : 'off',
-      drawScale: 'default',
-      crowdDensity: 'default',
-      trafficDensity: 'default',
-      smallCullThreshold: 'default',
+      drawScale: '70%',
+      crowdDensity: '65%',
+      trafficDensity: '65%',
+      smallCullThreshold: '2',
       frameRate: '30',
       motionBlur: 'off',
       subrenderWorkers: 0,
@@ -5068,12 +5071,18 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
         upscaler_mode: 'performance',
         upscaler_sharpening: '0.2',
         texture_bias: 'auto',
-        frame_generation: '2x',
+        frame_generation: 'off',
         frame_generator: baseFgGen,
         reflex: isRtx ? 'on' : 'off',
         vram_limit: 'off',
-        texture_detail: 'default',
+        texture_detail: '1 level down',
         bvh_quality: 'default',
+        draw_scale: '70%',
+        crowd_density: '65%',
+        traffic_density: '65%',
+        small_cull_threshold: '2',
+        motion_blur: 'off',
+        hdr: 'off',
       },
     }
   }

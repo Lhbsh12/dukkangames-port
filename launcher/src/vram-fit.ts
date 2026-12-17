@@ -119,7 +119,8 @@ export function renderFitBar(fit: ConfigFit): string {
   const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
   const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
   const parts = fit.segments
-    .map((part, index) => `<i style="width:${percent(part.gb)}%;${shade(index)}"></i>`)
+    .filter(part => part.gb > 0)
+    .map((part, index) => `<i style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}"></i>`)
     .join('')
   const legend = fit.segments
     .map((part, index) => `<span style="${shade(index)}">${esc(trExact(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
@@ -141,6 +142,7 @@ const COMPACT_SEGMENT_KEYS: Record<string, string> = {
   upscaler_mode: 'vramFit.segUpscalerMode',
   ray_reconstruction: 'vramFit.segRayRec',
   frame_warp: 'vramFit.segWarp',
+  texture_detail: 'vramFit.segTextureDetail',
 }
 
 function compactSegmentLabel(part: ConfigFit['segments'][number]): string {
@@ -154,7 +156,8 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
   const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
   const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
   const parts = fit.segments
-    .map((part, index) => `<i style="width:${percent(part.gb)}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
+    .filter(part => part.gb > 0)
+    .map((part, index) => `<i style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
     .join('')
   const legend = fit.segments
     .map((part, index) => `<span style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)

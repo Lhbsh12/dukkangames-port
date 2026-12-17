@@ -95,7 +95,10 @@ struct MappedCache {
     entries: [MappedRegion; 16],
     len: usize,
     next: usize,
+    checks: u32,
 }
+
+const MAX_CACHE_CHECKS: u32 = 4096;
 
 impl MappedCache {
     const fn new() -> Self {
@@ -103,18 +106,24 @@ impl MappedCache {
             entries: [MappedRegion::EMPTY; 16],
             len: 0,
             next: 0,
+            checks: 0,
         }
     }
 
     fn clear(&mut self) {
         self.len = 0;
         self.next = 0;
+        self.checks = 0;
     }
 
     fn record(&mut self, region: MappedRegion) {
         for slot in &mut self.entries[..self.len] {
             if slot.base == region.base && slot.end == region.end {
-                slot.writable |= region.writable;
+                slot.writable = region.writable;
+                return;
+            }
+            if slot.base < region.end && region.base < slot.end {
+                *slot = region;
                 return;
             }
         }
@@ -133,6 +142,10 @@ impl MappedCache {
         };
         if addr < 0x10000 || len == 0 {
             return false;
+        }
+        self.checks = self.checks.wrapping_add(1);
+        if self.checks > MAX_CACHE_CHECKS {
+            self.clear();
         }
         for entry in &self.entries[..self.len] {
             if entry.base <= addr && end <= entry.end && (!write || entry.writable) {
@@ -1279,5 +1292,25 @@ mod tests {
         cache.clear();
         assert!(cache.check(types.table, 8, true));
         assert_eq!(REGION_PROBES.get(), before_clear + 1);
+
+        // Replacing a writable entry with a read-only one downgrades permission rather than ORing it.
+        cache.record(MappedRegion {
+            base: types.table,
+            end: types.table + 0x1000,
+            writable: true,
+        });
+        cache.record(MappedRegion {
+            base: types.table,
+            end: types.table + 0x1000,
+            writable: false,
+        });
+        assert!(!cache.entries[..cache.len].iter().any(|e| e.base == types.table && e.writable));
+
+        // Cache automatically expires after MAX_CACHE_CHECKS checks even without clear().
+        let before_expiry = REGION_PROBES.get();
+        for _ in 0..=MAX_CACHE_CHECKS {
+            assert!(cache.check(types.table, 8, false));
+        }
+        assert!(REGION_PROBES.get() > before_expiry);
     }
 }

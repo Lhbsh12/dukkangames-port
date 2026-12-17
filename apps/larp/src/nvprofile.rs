@@ -555,15 +555,23 @@ pub fn running_heap_mb() -> Option<Option<u32>> {
     query_heap_mb(exe.file_name()?.to_str()?)
 }
 
-fn query_startup_heaps(exe: &str) -> (Option<Option<u32>>, Option<Option<u32>>) {
+fn query_startup_heaps(exe: &str) -> (Option<Option<u32>>, Option<(&'static str, Option<u32>)>) {
     let Ok(drs) = Drs::open() else {
         return (None, None);
     };
     let own = heap_mb_in(&drs, exe);
     let canonical = if !exe.eq_ignore_ascii_case(ENGINE_EXE) && own == Some(None) {
-        heap_mb_in(&drs, ENGINE_EXE).or_else(|| heap_mb_in(&drs, LEGACY_ENGINE_EXE))
+        match heap_mb_in(&drs, ENGINE_EXE) {
+            Some(Some(mb)) => Some((ENGINE_EXE, Some(mb))),
+            engine => match heap_mb_in(&drs, LEGACY_ENGINE_EXE) {
+                Some(Some(mb)) => Some((LEGACY_ENGINE_EXE, Some(mb))),
+                legacy => engine
+                    .map(|v| (ENGINE_EXE, v))
+                    .or_else(|| legacy.map(|v| (LEGACY_ENGINE_EXE, v))),
+            },
+        }
     } else {
-        own
+        own.map(|v| (ENGINE_EXE, v))
     };
     (own, canonical)
 }
@@ -593,7 +601,7 @@ pub fn startup_shader_heap() -> Option<Option<u32>> {
 pub fn shader_heap_report(
     exe: &str,
     own: Option<Option<u32>>,
-    canonical: Option<Option<u32>>,
+    canonical: Option<(&str, Option<u32>)>,
     agility_core: bool,
 ) -> (bool, String) {
     let renamed = !exe.eq_ignore_ascii_case(ENGINE_EXE);
@@ -603,9 +611,9 @@ pub fn shader_heap_report(
         Some(Some(mb)) => (true, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: {mb} MiB, under 2048 MiB")),
         Some(None) => (true, format!("NVIDIA shader heap (DRS 0x001ABC0F) for {exe}: not set, the driver default 512 MiB")),
     };
-    if renamed && let (Some(None), Some(Some(mb))) = (own, canonical) {
+    if renamed && let (Some(None), Some((matched_exe, Some(mb)))) = (own, canonical) {
         line.push_str(&format!(
-            "; {ENGINE_EXE} has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile` as admin"
+            "; {matched_exe} has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile` as admin"
         ));
     }
     if !agility_core {
@@ -690,12 +698,9 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
         match drs.profile_for_exe(exe)? {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) if name == LEGACY_PROFILE => {
-                // Migrate legacy profile attachment onto the canonical DukkanGames profile
-                // without deleting legacy entries unconditionally while removing its stale hook.
-                write(handle)?;
-                println!(
-                    "{exe}: updated legacy profile \"{name}\"; run `DukkanGamesEngine.exe nv-profile --remove` to clear legacy profile entries"
-                );
+                drs.delete_profile(handle)?;
+                drs.add_app(ours, exe)?;
+                println!("{exe}: migrated from \"{name}\" to \"{PROFILE}\"");
             }
             Some((handle, name)) => {
                 write(handle)?;
@@ -871,17 +876,17 @@ mod tests {
 
     #[test]
     fn engine_exe_at_2048_with_agility_is_quiet() {
-        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some(Some(2048)), true);
+        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some((ENGINE_EXE, Some(2048))), true);
         assert!(!warn, "{line}");
         assert!(line.contains("DukkanGamesEngine.exe: 2048 MiB"), "{line}");
     }
 
     #[test]
     fn missing_agility_or_default_heap_warns() {
-        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some(Some(2048)), false);
+        let (warn, line) = shader_heap_report("DukkanGamesEngine.exe", Some(Some(2048)), Some((ENGINE_EXE, Some(2048))), false);
         assert!(warn, "{line}");
         assert!(line.contains("D3D12Core.dll"), "{line}");
-        let (warn2, line2) = shader_heap_report("DukkanGamesEngine.exe", Some(None), Some(None), true);
+        let (warn2, line2) = shader_heap_report("DukkanGamesEngine.exe", Some(None), Some((ENGINE_EXE, None)), true);
         assert!(warn2, "{line2}");
         assert!(line2.contains("512 MiB"), "{line2}");
         assert_eq!(PROFILE, "DukkanGames (shader heap)");

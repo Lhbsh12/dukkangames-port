@@ -107,11 +107,22 @@ pub(crate) fn build_report(
         text.push_str("Current launch settings: incomplete paths\n");
     }
 
-    let saved_json = saved
+    let scrubbed_saved = saved
         .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok())
+        .map(|map| {
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        scrub_line(&config.paths, &config.launch, base, v),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .and_then(|v| serde_json::to_string(&v).ok())
         .unwrap_or_else(|| "{}".to_owned());
-    let _ = writeln!(text, "Saved settings.ini overrides: {saved_json}");
+    let scrubbed_saved = scrub_line(&config.paths, &config.launch, base, &scrubbed_saved);
+    let _ = writeln!(text, "Saved settings.ini overrides: {scrubbed_saved}");
 
     if !logs.is_empty() {
         let _ = writeln!(text, "\nRecent session logs ({} lines):", logs.len().min(80));
@@ -182,6 +193,47 @@ mod tests {
         assert!(report.contains("Config fit: tight (est. 6.2 / 7.04 GB usable on 8 GB ampere;"), "{report}");
         assert!(report.contains("dlss_preset=M"), "{report}");
         assert!(report.contains("Driver: 572.16"), "{report}");
+    }
+
+    #[test]
+    fn report_scrubs_paths_and_tokens_inside_saved_settings_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("SecretUserGame");
+        let root = temp.path().join("Port");
+        let data = root.join("data");
+        let cache = root.join("cache");
+        fs_setup(&game, &root, &data, &cache);
+        std::fs::write(
+            data.join("settings.ini"),
+            format!("pipeline_cache_dir = {}\n", cache.display()),
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.paths.game_dir = game.clone();
+        config.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        config.paths.data_dir = data;
+        config.paths.cache_dir = cache.clone();
+
+        let hw = hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 3070".into()),
+            arch: "ampere".into(),
+            vendor_id: Some(0x10de),
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            logical_cores: 12,
+            cpu: Some("AMD Ryzen 5 5600".into()),
+            os: "Windows 11".into(),
+            driver: Some("572.16".into()),
+            monitor_max_width: None,
+            monitor_max_height: None,
+        };
+
+        let report = build_report(&config, &root, &[], &hw);
+        let cache_str = cache.to_string_lossy().into_owned();
+        let cache_escaped = cache_str.replace('\\', "\\\\");
+        assert!(!report.contains(&cache_str), "raw path leaked: {report}");
+        assert!(!report.contains(&cache_escaped), "escaped path leaked: {report}");
+        assert!(report.contains("Saved settings.ini overrides:"), "{report}");
     }
 
     fn fs_setup(game: &Path, root: &Path, data: &Path, cache: &Path) {

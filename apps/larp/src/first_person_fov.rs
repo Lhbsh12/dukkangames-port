@@ -55,6 +55,58 @@ struct Selection {
     class: u32,
 }
 
+fn range_readable(base: usize, offset: usize, len: usize) -> Option<usize> {
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(
+            address: *const core::ffi::c_void,
+            buffer: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_GUARD: u32 = 0x100;
+    const READ: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+
+    let addr = base.checked_add(offset)?;
+    let end = addr.checked_add(len)?;
+    if addr < 0x10000 || len == 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
+    let size = size_of::<MemoryBasicInformation>();
+    // SAFETY: VirtualQuery probes the process address space into `info`.
+    if unsafe { VirtualQuery(addr as *const _, info.as_mut_ptr(), size) } != size {
+        return None;
+    }
+    // SAFETY: VirtualQuery initialized the struct when returning `size`.
+    let info = unsafe { info.assume_init() };
+    let limit = info.base_address.checked_add(info.region_size)?;
+    (info.state == MEM_COMMIT
+        && info.protect & PAGE_GUARD == 0
+        && info.protect & READ != 0
+        && info.base_address <= addr
+        && end <= limit)
+        .then_some(addr)
+}
+
+unsafe fn read_checked_unaligned<T: Copy>(base: usize, offset: usize) -> Option<T> {
+    let addr = range_readable(base, offset, size_of::<T>())?;
+    // SAFETY: `range_readable` verified committed non-guard readable memory covering `T`.
+    Some(unsafe { (addr as *const T).read_unaligned() })
+}
+
 impl Selection {
     // The title's exclusive gameplay check (0x34fbb0), plus the camera
     // list built at 0xc6c7d9. Only accept the two gameplay classes tested
@@ -72,30 +124,30 @@ impl Selection {
     /// A live gameplay selection with its director and a live or null view.
     unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
         let director = self.director;
-        // SAFETY: the live gameplay director's vtable, render state (0x5406d30),
-        // contributing camera (0x53af744) and current child (0x420d51a).
+        // SAFETY: validated mapped reads for the live gameplay director's vtable,
+        // render state (0x5406d30), contributing camera (0x53af744), current child (0x420d51a),
+        // and base FOV.
         unsafe {
-            if (director as *const usize).read() != base + GAMEPLAY_VTABLE
-                || ((director + 0x258) as *const u32).read() != 1
-                || ((director + 0x25e) as *const u8).read() != 0
-                || ((director + 0x238) as *const usize).read() != self.camera
-                || ((director + 0x910) as *const usize).read() != self.camera
+            if read_checked_unaligned::<usize>(director, 0)? != base + GAMEPLAY_VTABLE
+                || read_checked_unaligned::<u32>(director, 0x258)? != 1
+                || read_checked_unaligned::<u8>(director, 0x25e)? != 0
+                || read_checked_unaligned::<usize>(director, 0x238)? != self.camera
+                || read_checked_unaligned::<usize>(director, 0x910)? != self.camera
             {
                 return None;
             }
         }
 
         // Require actual mode 2, never the requested mode or its fallback.
-        // SAFETY: the accessor returns a live view component or null. The
-        // director's independent output frame was copied at 0x53af717.
+        // SAFETY: `view` is null or a live view component validated before reads.
         unsafe {
             if view == 0
-                || (view as *const usize).read() != base + VIEW_VTABLE
-                || ((view + VIEW_MODE) as *const u32).read() != 2
+                || read_checked_unaligned::<usize>(view, 0)? != base + VIEW_VTABLE
+                || read_checked_unaligned::<u32>(view, VIEW_MODE)? != 2
             {
                 return None;
             }
-            Some(((director + 0x180 + FOV) as *const f32).read())
+            read_checked_unaligned::<f32>(director, 0x180 + FOV)
         }
     }
 }
@@ -308,6 +360,27 @@ mod tests {
         }
         view[0] = 0;
         assert_eq!(read(&director, &view), None);
+
+        // Unmapped / null / low pointers are rejected safely before dereferencing.
+        for bad in [0usize, 0x1234, 0x1003] {
+            let sel = Selection {
+                director: bad,
+                gameplay: bad,
+                ..GAME
+            };
+            assert_eq!(unsafe { sel.lens(0, view.as_ptr() as usize) }, None);
+        }
+        assert_eq!(
+            unsafe {
+                Selection {
+                    director: director.as_ptr() as usize,
+                    gameplay: director.as_ptr() as usize,
+                    ..GAME
+                }
+                .lens(0, 0x1234)
+            },
+            None
+        );
     }
 
     #[test]

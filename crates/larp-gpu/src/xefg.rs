@@ -217,10 +217,11 @@ pub(crate) fn flight_fg_state() -> u32 {
 
 /// Drops the running XeSS FG and XeLL contexts before swap chain teardown or recreation.
 pub(crate) fn resizing() {
-    *held() = None;
-    SHOWN_EACH.store(0, Relaxed);
+    let mut guard = held();
     PRESENTS.store(false, Release);
+    SHOWN_EACH.store(0, Relaxed);
     LAST_FLIGHT_FG_STATE.store(0, Relaxed);
+    *guard = None;
 }
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -466,10 +467,23 @@ pub(crate) fn swap_chain(
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+        unsafe { (api.xell_destroy)(xell) };
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
-    let flags = INIT_INVERTED_DEPTH;
+    let running = Running {
+        fg,
+        xell,
+        id: 0,
+        flags: INIT_INVERTED_DEPTH,
+        enabled: false,
+        tagged: false,
+        untagged_streak: 0,
+        slept: None,
+        sample_logged: false,
+        meter: Meter::new(),
+    };
+    let flags = running.flags;
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
@@ -540,20 +554,10 @@ pub(crate) fn swap_chain(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running {
-        fg,
-        xell,
-        id: 0,
-        flags,
-        enabled: false,
-        tagged: false,
-        untagged_streak: 0,
-        slept: None,
-        sample_logged: false,
-        meter: Meter::new(),
-    });
+    let mut guard = held();
     SHOWN_EACH.store(0, Relaxed);
     LAST_FLIGHT_FG_STATE.store(0, Relaxed);
+    *guard = Some(running);
     PRESENTS.store(true, Release);
     Some(swap_chain)
 }

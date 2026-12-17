@@ -192,7 +192,7 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 pub fn normalize_tune_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "dukkan-enhanced" | "smooth" | "dukkan-special" | "dukkan_special" => "dukkan-enhanced",
-        "low-pc" | "low" | "low_pc" | "low-end" => "low-pc",
+        "low-pc" | "low" | "low_pc" | "low-end" | "6gb" | "6gb-vram" | "6gb_vram" => "6gb-vram",
         "series-s" | "balanced" | "auto" | "optimized" | "xss" | "xbox-s" => "series-s",
         "series-x" | "xsx" | "xbox-x" => "series-x",
         "ps5-pro" | "ps5pro" | "ps5_pro" => "ps5-pro",
@@ -202,7 +202,7 @@ pub fn normalize_tune_mode(mode: &str) -> &'static str {
 }
 
 /// Builds DukkanGames Port defaults across the 6 canonical presets:
-/// `dukkan-enhanced`, `low-pc`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
+/// `dukkan-enhanced`, `6gb-vram`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
 pub fn recommend_hardware_profile(
     gpu: &str,
     vram_gb: f64,
@@ -241,19 +241,26 @@ pub fn recommend_hardware_profile(
     let mut game_settings: BTreeMap<&'static str, &'static str> = BTreeMap::new();
 
     match normalized_mode {
-        "low-pc" => {
+        "6gb-vram" => {
+            let reflex = if is_rtx { "on" } else { "off" };
             game_settings.insert("sync_interval", "default");
             game_settings.insert("frame_rate", "30");
             game_settings.insert("upscaler", std_upscaler);
             game_settings.insert("upscaler_mode", "performance");
             game_settings.insert("upscaler_sharpening", "0.2");
             game_settings.insert("texture_bias", "auto");
-            game_settings.insert("frame_generation", "2x");
+            game_settings.insert("frame_generation", "off");
             game_settings.insert("frame_generator", fg_gen);
-            game_settings.insert("reflex", "on");
+            game_settings.insert("reflex", reflex);
             game_settings.insert("vram_limit", "off");
-            game_settings.insert("texture_detail", "default");
+            game_settings.insert("texture_detail", "1 level down");
             game_settings.insert("bvh_quality", "default");
+            game_settings.insert("draw_scale", "70%");
+            game_settings.insert("crowd_density", "65%");
+            game_settings.insert("traffic_density", "65%");
+            game_settings.insert("small_cull_threshold", "2");
+            game_settings.insert("motion_blur", "off");
+            game_settings.insert("hdr", "off");
 
             HardwareProfile {
                 tier,
@@ -263,19 +270,19 @@ pub fn recommend_hardware_profile(
                 console: "series-s",
                 resolution: "1920x1080",
                 ultrawide: None,
-                texture: "default",
+                texture: "1 level down",
                 upscaler: std_upscaler,
                 upscaler_mode: "performance",
                 dlss_preset: "K",
                 dlss_int8: "off",
-                frame_generation: "2x",
+                frame_generation: "off",
                 frame_generator: fg_gen,
                 use_mfg_unlocker: false,
-                reflex: "on",
-                draw_scale: "100%",
-                crowd_density: "default",
-                traffic_density: "default",
-                small_cull_threshold: "default",
+                reflex,
+                draw_scale: "70%",
+                crowd_density: "65%",
+                traffic_density: "65%",
+                small_cull_threshold: "2",
                 frame_rate: "30",
                 motion_blur: "off",
                 subrender_workers: 0,
@@ -740,11 +747,13 @@ pub fn recommend_hardware_profile(
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GiB: Series S below 11.5 GiB, Series X from 11.5 GiB upward,
-/// keeping Texture Detail at Full (`default`) unless in Smooth mode on 6 GB.
+/// `vram_gb` GiB: Series S with `1 level down` below `LOW_VRAM_GB`, Series S
+/// with `default` below 11.5 GiB, and Series X from 11.5 GiB upward.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
+    } else if vram_gb < LOW_VRAM_GB {
+        Some(("series-s", "1 level down"))
     } else if vram_gb < SERIES_X_MIN_VRAM_GB {
         Some(("series-s", "default"))
     } else {
@@ -1100,8 +1109,10 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         };
         let want_texture = if is_low_vram { "1 level down" } else { "default" };
         (want_console, want_texture)
-    } else if matches!(normalized, "series-s" | "low-pc") {
+    } else if normalized == "series-s" {
         ("series-s", "default")
+    } else if normalized == "6gb-vram" {
+        ("series-s", "1 level down")
     } else if matches!(normalized, "series-x" | "ps5-pro" | "cinematic") && !is_low_vram {
         // Explicit user-chosen higher console presets stay Ok when VRAM is >= LOW_VRAM_GB.
         return Some(Check::new(
@@ -1160,9 +1171,14 @@ pub(crate) fn parse_nvprofile_heap_mb(stdout: &str) -> Option<Option<u32>> {
 }
 
 pub(crate) fn query_nvprofile_heap_mb(exe: &Path, root: &Path) -> Option<Option<u32>> {
+    let exe_name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("DukkanGamesEngine.exe");
     let out = command(exe)
         .current_dir(root)
-        .args(["nv-profile", "--exe", "DukkanGamesEngine.exe"])
+        .args(["nv-profile", "--exe", exe_name])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -3287,7 +3303,7 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "default")));
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "1 level down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(11.4), Some(("series-s", "default")));
         assert_eq!(recommended_preset(11.5), Some(("series-x", "default")));
@@ -3313,10 +3329,13 @@ mod tests {
             ("smooth", "dukkan-enhanced"),
             ("dukkan-special", "dukkan-enhanced"),
             ("dukkan_special", "dukkan-enhanced"),
-            ("low-pc", "low-pc"),
-            ("low", "low-pc"),
-            ("low_pc", "low-pc"),
-            ("low-end", "low-pc"),
+            ("low-pc", "6gb-vram"),
+            ("low", "6gb-vram"),
+            ("low_pc", "6gb-vram"),
+            ("low-end", "6gb-vram"),
+            ("6gb", "6gb-vram"),
+            ("6gb-vram", "6gb-vram"),
+            ("6gb_vram", "6gb-vram"),
             ("series-s", "series-s"),
             ("balanced", "series-s"),
             ("auto", "series-s"),
@@ -3381,17 +3400,33 @@ mod tests {
         assert_eq!(de_low_cpu.console, "series-s");
         assert_eq!(de_low_cpu.upscaler_mode, "balanced");
 
-        // Low-End PC
-        let low_pc = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "low-pc");
-        assert_eq!(low_pc.console, "series-s");
-        assert_eq!(low_pc.resolution, "1920x1080");
-        assert_eq!(low_pc.dlss_preset, "K");
-        assert_eq!(low_pc.frame_rate, "30");
-        assert_eq!(low_pc.upscaler_mode, "performance");
-        assert_eq!(low_pc.frame_generation, "2x");
-        assert_eq!(low_pc.frame_generator, "xess");
-        assert_eq!(low_pc.game_settings.get("bvh_quality"), Some(&"default"));
-        assert_eq!(low_pc.game_settings.get("texture_bias"), Some(&"auto"));
+        // 6 GB VRAM (dedicated preset; legacy alias: low-pc)
+        let vram_6gb = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "6gb-vram");
+        assert_eq!(vram_6gb.console, "series-s");
+        assert_eq!(vram_6gb.resolution, "1920x1080");
+        assert_eq!(vram_6gb.texture, "1 level down");
+        assert_eq!(vram_6gb.dlss_preset, "K");
+        assert_eq!(vram_6gb.frame_rate, "30");
+        assert_eq!(vram_6gb.upscaler_mode, "performance");
+        assert_eq!(vram_6gb.frame_generation, "off");
+        assert_eq!(vram_6gb.frame_generator, "xess");
+        assert_eq!(vram_6gb.reflex, "on");
+        assert_eq!(vram_6gb.draw_scale, "70%");
+        assert_eq!(vram_6gb.crowd_density, "65%");
+        assert_eq!(vram_6gb.traffic_density, "65%");
+        assert_eq!(vram_6gb.small_cull_threshold, "2");
+        assert_eq!(vram_6gb.game_settings.get("texture_detail"), Some(&"1 level down"));
+        assert_eq!(vram_6gb.game_settings.get("frame_generation"), Some(&"off"));
+        assert_eq!(vram_6gb.game_settings.get("draw_scale"), Some(&"70%"));
+        assert_eq!(vram_6gb.game_settings.get("crowd_density"), Some(&"65%"));
+        assert_eq!(vram_6gb.game_settings.get("traffic_density"), Some(&"65%"));
+        assert_eq!(vram_6gb.game_settings.get("small_cull_threshold"), Some(&"2"));
+        assert_eq!(vram_6gb.game_settings.get("bvh_quality"), Some(&"default"));
+        assert_eq!(vram_6gb.game_settings.get("texture_bias"), Some(&"auto"));
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "low-pc"),
+            vram_6gb
+        );
 
         // Series S (legacy aliases: balanced, auto, optimized)
         let ss = recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "series-s");
@@ -3459,7 +3494,7 @@ mod tests {
         );
 
         // Verify no invalid keys exist across all 6 presets
-        for mode in ["dukkan-enhanced", "low-pc", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "6gb-vram", "series-s", "series-x", "ps5-pro", "cinematic"] {
             let p = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", mode);
             for bad in ["texture_quality", "graphics_quality_preset", "sharpen_intensity"] {
                 assert!(!p.game_settings.contains_key(bad), "mode={mode} emitted invalid key {bad}");
@@ -3498,6 +3533,10 @@ mod tests {
         };
         assert_eq!(
             check_preset(&low_vram_6gb, "series-s", "1 level down", "dukkan-enhanced").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "1 level down", "6gb-vram").unwrap().status,
             Status::Ok
         );
         assert_eq!(
@@ -3977,7 +4016,7 @@ mod tests {
     #[test]
     fn all_preset_game_settings_persist_cleanly_to_settings_ini() {
         let dir = tempfile::tempdir().unwrap();
-        for mode in ["dukkan-enhanced", "low-pc", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "6gb-vram", "series-s", "series-x", "ps5-pro", "cinematic"] {
             let profile = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 8.0, 12, "AMD Ryzen 5 5600", mode);
             let changes: crate::settings::Values = profile
                 .game_settings

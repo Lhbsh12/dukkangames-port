@@ -299,7 +299,68 @@ static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
+const MIN_AIM_SENS: f32 = 0.00005;
+const MAX_AIM_SENS: f32 = 0.05;
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_AIM_SENSITIVITY.to_bits());
+static HAS_AIM_SENS: AtomicBool = AtomicBool::new(false);
+static HAS_BINDINGS_FILE: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(test, allow(dead_code))]
+const VODKA_DEFAULT_BINDINGS_INI: &str = "\
+Enabled = 1
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+Prompts = auto
+AutoPadLayout = 1
+KeyboardDriving = 1
+VehicleAutoCenter = auto
+NativeActions = 1
+WheelWeaponSwitch = 1
+Headlights = H
+QuickThrow = G
+SwitchShoulder = X
+Dive = Ctrl
+VehicleAim = Mouse2
+Horn = N
+Handbrake = Space
+AircraftYawLeft = Q
+AircraftYawRight = E
+AircraftPitchForward = Shift
+AircraftPitchBack = Ctrl
+AircraftGear = G
+Focus = CapsLock, Mouse4
+RightStickMouse = Alt
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+Sprint = none
+SprintMode = tap
+RT = Mouse1
+LT = Mouse2
+A = Shift, Enter
+B = R, Backspace
+X = Space, X
+Y = F
+LB = Tab
+RB = Q, Mouse5
+LS = Ctrl
+RS = C, Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = E, Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L
+";
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
@@ -797,6 +858,14 @@ struct Bindings {
     partial_trigger_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Dedicated Right Stick look keys (LookUp/Down/Left/Right; defaults I/K/J/L).
+    look_up: Vec<u8>,
+    look_down: Vec<u8>,
+    look_left: Vec<u8>,
+    look_right: Vec<u8>,
+    /// True when Vodka aircraft keys (`AircraftPitchForward`/`Backward`, `AircraftYaw*`)
+    /// are loaded without `flight_throttle_*` so W/S act as throttle/brake in flight.
+    vodka_flight_throttle: bool,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -1084,10 +1153,12 @@ struct LiveStore {
     path: PathBuf,
     #[cfg_attr(test, allow(dead_code))]
     bindings_path: Option<PathBuf>,
+    bindings_raw_text: String,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
+    aim_sens: Option<f32>,
     invert_y: bool,
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
@@ -1169,30 +1240,50 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     // and extended bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+    let push_bind = |buttons: &mut Vec<(u8, u32)>, names: &[&str], default: u8, bit: u32| {
         for vk in key_for(names, default) {
             buttons.push((vk, bit));
         }
     };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    push_bind(&mut buttons, &["menu", "start"], 0x1B, MENU);
+    push_bind(&mut buttons, &["pause"], b'P', MENU);
+    push_bind(&mut buttons, &["view", "back", "select"], b'V', VIEW);
+    push_bind(&mut buttons, &["map"], b'M', MENU);
+    // In Vodka `bindings.ini`, `Sprint = none` with `A = Shift, Enter` means
+    // no extra dedicated auto-sprint key without clobbering `A`. Only fall back
+    // to `sprint_key` for `A` when `"a"` was omitted and `sprint_key` is a real bind.
+    let mut a_keys = key_for(&["a", "sprint"], 0x10);
+    if !custom.contains_key("a") && !custom.contains_key("sprint")
+        && let Some(raw_sprint) = custom.get("sprint_key")
+    {
+        let trimmed = raw_sprint.trim();
+        if !trimmed.eq_ignore_ascii_case("none") && !trimmed.eq_ignore_ascii_case("unbound") {
+            let parsed: Vec<u8> = trimmed
+                .split(',')
+                .filter_map(|part| parse_vk(part.trim()))
+                .collect();
+            if !parsed.is_empty() {
+                a_keys = parsed;
+            }
+        }
+    }
+    for vk in a_keys {
+        buttons.push((vk, A));
+    }
+    push_bind(&mut buttons, &["confirm"], 0x0D, A);
+    push_bind(&mut buttons, &["x", "jump"], 0x20, X);
+    push_bind(&mut buttons, &["b", "reload"], b'R', B);
+    push_bind(&mut buttons, &["cancel"], 0x08, B);
+    push_bind(&mut buttons, &["y", "enter_vehicle"], b'F', Y);
+    push_bind(&mut buttons, &["interact"], b'E', RIGHT);
+    push_bind(&mut buttons, &["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
+    push_bind(&mut buttons, &["rb", "cover"], b'Q', RIGHT_SHOULDER);
+    push_bind(&mut buttons, &["ls", "crouch"], 0x11, LEFT_STICK);
+    push_bind(&mut buttons, &["rs", "look_behind"], b'C', RIGHT_STICK);
+    push_bind(&mut buttons, &["dpadup", "dpad_up"], 0x26, UP);
+    push_bind(&mut buttons, &["dpaddown", "dpad_down"], 0x28, DOWN);
+    push_bind(&mut buttons, &["dpadleft", "dpad_left"], 0x25, LEFT);
+    push_bind(&mut buttons, &["dpadright", "dpad_right"], 0x27, RIGHT);
     // `melee`: more keys for X beside jump's, none by default.
     for vk in key_for(&["melee"], 0) {
         if vk != 0 {
@@ -1288,6 +1379,13 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        look_up: key_for(&["look_up", "lookup"], b'I'),
+        look_down: key_for(&["look_down", "lookdown"], b'K'),
+        look_left: key_for(&["look_left", "lookleft"], b'J'),
+        look_right: key_for(&["look_right", "lookright"], b'L'),
+        vodka_flight_throttle: custom.contains_key("_vodka_flight")
+            && !custom.contains_key("flight_throttle_up")
+            && !custom.contains_key("flight_throttle_down"),
     }
 }
 
@@ -1341,6 +1439,14 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    HAS_BINDINGS_FILE.store(s.bindings_path.is_some(), Ordering::Relaxed);
+    if let Some(aim) = s.aim_sens {
+        AIM_SENS_BITS.store(aim.to_bits(), Ordering::Relaxed);
+        HAS_AIM_SENS.store(true, Ordering::Relaxed);
+    } else {
+        AIM_SENS_BITS.store(DEFAULT_AIM_SENSITIVITY.to_bits(), Ordering::Relaxed);
+        HAS_AIM_SENS.store(false, Ordering::Relaxed);
+    }
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -1400,13 +1506,48 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             continue;
         }
         let key_lc = raw_key.to_ascii_lowercase();
+        let vodka_flight_key = matches!(
+            key_lc.as_str(),
+            "aircraftyawleft" | "aircraftyawright" | "aircraftpitchforward" | "aircraftpitchback"
+        );
         let mapped_key = match key_lc.as_str() {
             "inverty" => "invert_y",
+            "aimsensitivity" => "aim_sensitivity",
+            "nativeaim" => "native_aim",
+            "menumouse" => "menu_mouse",
+            "prompts" => "prompts",
+            "autopadlayout" => "auto_pad_layout",
+            "keyboarddriving" => "keyboard_driving",
+            "vehicleautocenter" => "vehicle_auto_center",
+            "nativeactions" => "native_actions",
+            "wheelweaponswitch" => "wheel_weapon_switch",
+            "sprintmode" => "sprint_mode",
+            "sprint" => "sprint_key",
+            "aircraftyawleft" => "flight_yaw_left",
+            "aircraftyawright" => "flight_yaw_right",
+            "aircraftpitchforward" => "flight_pitch_down",
+            "aircraftpitchback" => "flight_pitch_up",
+            "aircraftgear" => "flight_gear",
+            "lookup" => "look_up",
+            "lookdown" => "look_down",
+            "lookleft" => "look_left",
+            "lookright" => "look_right",
+            "quickthrow" => "quick_throw",
+            "switchshoulder" => "switch_shoulder",
+            "dive" => "dive",
+            "vehicleaim" => "vehicle_aim",
             "input_veh_handbrake" => "handbrake",
             "input_veh_headlight_next" => "headlights",
             "input_veh_horn" => "horn",
             "sensitivity"
             | "mouse_sensitivity"
+            | "aim_sensitivity"
+            | "native_aim"
+            | "menu_mouse"
+            | "auto_pad_layout"
+            | "native_actions"
+            | "wheel_weapon_switch"
+            | "sprint_mode"
             | "invert_y"
             | "wheel_invert"
             | "vehicle_auto_center"
@@ -1428,6 +1569,14 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             mapped_key,
             "sensitivity"
                 | "mouse_sensitivity"
+                | "aim_sensitivity"
+                | "native_aim"
+                | "menu_mouse"
+                | "prompts"
+                | "auto_pad_layout"
+                | "native_actions"
+                | "wheel_weapon_switch"
+                | "sprint_mode"
                 | "invert_y"
                 | "wheel_invert"
                 | "vehicle_auto_center"
@@ -1452,6 +1601,9 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             };
             cleaned
         };
+        if vodka_flight_key {
+            out.insert("_vodka_flight".to_owned(), "1".to_owned());
+        }
         out.insert(mapped_key.to_owned(), val);
     }
     out
@@ -1475,13 +1627,31 @@ fn merge_bindings_and_controls(
     let mut merged = bindings_entries.clone();
     if explicit_builtin_profile || !inherits_bindings {
         let names = binding_key_names();
-        merged.retain(|k, _| !names.contains(&k.as_str()));
+        merged.retain(|k, _| {
+            !names.contains(&k.as_str())
+                && !matches!(
+                    k.as_str(),
+                    "_vodka_flight"
+                        | "sprint_key"
+                        | "quick_throw"
+                        | "switch_shoulder"
+                        | "dive"
+                        | "vehicle_aim"
+                        | "look_up"
+                        | "look_down"
+                        | "look_left"
+                        | "look_right"
+                )
+        });
     } else if !bindings_entries.is_empty() {
         // Collect every VK explicitly bound by `bindings.ini` so secondary defaults
         // like `interact = E` or `map = M` do not double-fire alongside `Y = E` / `View = M`.
         let mut bound_vks: Vec<u8> = Vec::new();
         for (k, v) in bindings_entries {
-            if CONTROLS
+            if matches!(
+                k.as_str(),
+                "sprint_key" | "look_up" | "look_down" | "look_left" | "look_right" | "vehicle_aim"
+            ) || CONTROLS
                 .iter()
                 .chain(HIDDEN_BINDS)
                 .any(|m| m.key == k.as_str() || m.aliases.contains(&k.as_str()))
@@ -1704,6 +1874,15 @@ fn apply_scalar_options_from(
     }
 }
 
+fn parse_aim_sensitivity(custom: &HashMap<String, String>) -> Option<f32> {
+    custom
+        .get("aim_sensitivity")
+        .or_else(|| custom.get("aimsensitivity"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(MIN_AIM_SENS, MAX_AIM_SENS))
+}
+
 #[cfg_attr(test, allow(dead_code))]
 fn reload_from_disk_texts(
     s: &mut LiveStore,
@@ -1713,9 +1892,13 @@ fn reload_from_disk_texts(
     let b_entries = bindings_text.map(parse_bindings_ini_entries).unwrap_or_default();
     let c_entries = controls_text.map(parse_ini_text).unwrap_or_default();
     let mut merged = merge_bindings_and_controls(&b_entries, &c_entries);
+    if let Some(bt) = bindings_text {
+        s.bindings_raw_text = bt.to_owned();
+    }
     s.raw_text = controls_text.unwrap_or_default().to_owned();
     let was_enabled = s.enabled;
     s.enabled = controls_enabled(controls_mode(), &merged);
+    s.aim_sens = parse_aim_sensitivity(&merged);
     apply_scalar_options_from(
         &merged,
         &mut s.sens,
@@ -1809,10 +1992,12 @@ fn store() -> &'static Mutex<LiveStore> {
 
         let mut bindings_entries: HashMap<String, String> = HashMap::new();
         let mut bindings_path: Option<PathBuf> = None;
+        let mut bindings_raw_text = String::new();
         let b_candidates = bindings_ini_candidates();
         for path in &b_candidates {
             if let Some(text) = read_controls(path) {
                 bindings_entries = parse_bindings_ini_entries(&text);
+                bindings_raw_text = text;
                 bindings_path = Some(path.clone());
                 tracing::info!(
                     path = %path.display(),
@@ -1842,7 +2027,11 @@ fn store() -> &'static Mutex<LiveStore> {
                 break;
             }
         }
+        if bindings_path.is_none() && controls_entries.is_empty() && !cfg!(test) {
+            bindings_entries = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        }
         let mut custom = merge_bindings_and_controls(&bindings_entries, &controls_entries);
+        let aim_sens = parse_aim_sensitivity(&custom);
         if custom.is_empty() {
             tracing::warn!(
                 searched = %tried.join("; "),
@@ -1963,10 +2152,12 @@ fn store() -> &'static Mutex<LiveStore> {
         let live = LiveStore {
             path: save_path,
             bindings_path,
+            bindings_raw_text,
             raw_text,
             entries: custom,
             bindings,
             sens,
+            aim_sens,
             invert_y,
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
@@ -2072,6 +2263,38 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
     let _ = set_sensitivity(next);
     next
+}
+
+pub(crate) fn step_aim_sensitivity(factor: f32) -> Option<f32> {
+    if !HAS_AIM_SENS.load(Ordering::Relaxed) && !HAS_BINDINGS_FILE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (next, save_target) = {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        let current = guard.aim_sens.unwrap_or(DEFAULT_AIM_SENSITIVITY);
+        let next = (current.clamp(MIN_AIM_SENS, MAX_AIM_SENS) * factor).clamp(MIN_AIM_SENS, MAX_AIM_SENS);
+        let val = format!("{next:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned();
+        guard.aim_sens = Some(next);
+        guard.entries.insert("aim_sensitivity".to_owned(), val.clone());
+        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        sync_atomics(&guard);
+        let target = if let Some(b_path) = guard.bindings_path.clone() {
+            if guard.bindings_raw_text.is_empty() {
+                guard.bindings_raw_text = VODKA_DEFAULT_BINDINGS_INI.to_owned();
+            }
+            guard.bindings_raw_text = upsert_ini_key(&guard.bindings_raw_text, "AimSensitivity", &["MouseSensitivity"], &val);
+            (b_path, guard.bindings_raw_text.clone())
+        } else {
+            guard.raw_text = upsert_ini_key(&guard.raw_text, "aim_sensitivity", &["AimSensitivity"], &val);
+            (guard.path.clone(), guard.raw_text.clone())
+        };
+        (next, target)
+    };
+    let _ = save_atomic(&save_target.0, &save_target.1);
+    Some(next)
 }
 
 pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
@@ -2985,11 +3208,18 @@ pub fn look_sensitivity() -> f32 {
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
 }
 
-/// Runtime camera look: `look_sensitivity()` times `ads_sensitivity` while
-/// aiming a weapon. Used by `mnk_pad` and the direct mouse camera.
+/// Runtime camera look: scales `AimSensitivity / 0.0015` when Vodka's
+/// `AimSensitivity` is present (so `Sensitivity = 0.135` never throttles direct
+/// look), otherwise uses `look_sensitivity()`, multiplied by `ads_sensitivity`
+/// while aiming a weapon.
 pub fn camera_look_sensitivity() -> f32 {
+    let base = if HAS_AIM_SENS.load(Ordering::Relaxed) {
+        (f32::from_bits(AIM_SENS_BITS.load(Ordering::Relaxed)) / DEFAULT_AIM_SENSITIVITY).max(0.01)
+    } else {
+        look_sensitivity()
+    };
     effective_look_sensitivity(
-        look_sensitivity(),
+        base,
         ads_multiplier(),
         ARMED_AIMING.load(Ordering::Relaxed),
     )
@@ -3854,12 +4084,20 @@ fn window_message(
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
                     if wparam == 0xDB /* '[' */ {
-                        let next = adjust_sensitivity(1.0 / 1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        if let Some(next) = step_aim_sensitivity(1.0 / 1.15) {
+                            tracing::info!(aim_sensitivity = next, "AimSensitivity decreased");
+                        } else {
+                            let next = adjust_sensitivity(1.0 / 1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        }
                         return true;
                     } else if wparam == 0xDD /* ']' */ {
-                        let next = adjust_sensitivity(1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        if let Some(next) = step_aim_sensitivity(1.15) {
+                            tracing::info!(aim_sensitivity = next, "AimSensitivity increased");
+                        } else {
+                            let next = adjust_sensitivity(1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        }
                         return true;
                     }
                 }
@@ -4324,9 +4562,19 @@ fn apply_flight_overrides(
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
     *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&[cfg.move_right]) - free(&[cfg.move_left])).clamp(-1.0, 1.0);
-    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
-    *right_trigger = right_trigger.max(held(&f.throttle_up));
-    *left_trigger = left_trigger.max(held(&f.throttle_down));
+    if cfg.vodka_flight_throttle {
+        let on = |vk: u8| -> f32 { if key_held(keys, vk) { 1.0 } else { 0.0 } };
+        *left_y = (held(&f.pitch_down) - held(&f.pitch_up)).clamp(-1.0, 1.0);
+        *right_trigger = (*right_trigger).max(held(&f.throttle_up)).max(on(cfg.move_up));
+        *left_trigger = (*left_trigger).max(held(&f.throttle_down)).max(on(cfg.move_down));
+        if f.fire.is_empty() && (f.yaw_left.contains(&b'Q') || f.yaw_right.contains(&b'Q')) && key_held(keys, 0x20) {
+            *buttons |= RIGHT_SHOULDER;
+        }
+    } else {
+        *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
+        *right_trigger = right_trigger.max(held(&f.throttle_up));
+        *left_trigger = left_trigger.max(held(&f.throttle_down));
+    }
     // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
@@ -4529,10 +4777,14 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard arrow-style fallback for right stick (`LookUp/Down/Left/Right`, default I/K/J/L)
+    // normalized to unit circle so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        let look = |vks: &[u8]| -> f32 { if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 } };
+        (rx, ry) = normalize_unit_circle(
+            look(&cfg.look_right) - look(&cfg.look_left),
+            look(&cfg.look_up) - look(&cfg.look_down),
+        );
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -5348,6 +5600,11 @@ mod tests {
             right_drag_vks: Vec::new(),
             partial_trigger_vks: vec![b'N'],
             flight: FlightBinds::default(),
+            look_up: vec![b'I'],
+            look_down: vec![b'K'],
+            look_left: vec![b'J'],
+            look_right: vec![b'L'],
+            vodka_flight_throttle: false,
         }
     }
 
@@ -6076,8 +6333,9 @@ melee = Mouse4
         assert_eq!(space_at_the_wheel(&shipped), A);
 
         let space_for_dpad_right = SHIPPED_BINDINGS_INI
-            .replace("\nA = Space, Enter", "\nA = Enter")
-            .replace("\nDpadRight = Right", "\nDpadRight = Space");
+            .replace("\nHandbrake = Space", "")
+            .replace("\nX = Space, X", "\nX = X")
+            .replace("\nDpadRight = E, Right", "\nDpadRight = Space");
         let rebound = build_bindings(&loaded(&space_for_dpad_right, ""));
         assert_eq!(rebound.handbrake_vk, 0);
         assert_eq!(space_at_the_wheel(&rebound), RIGHT);
@@ -6111,7 +6369,8 @@ melee = Mouse4
     fn a_handbrake_off_space_keeps_its_key_over_dual_use_binds() {
         for (key, vk, foot_bit) in [
             ("C", b'C', RIGHT_STICK),
-            ("E", b'E', Y),
+            ("F", b'F', Y),
+            ("E", b'E', RIGHT),
             ("Q", b'Q', RIGHT_SHOULDER),
         ] {
             let cfg = build_bindings(&loaded(
@@ -6129,9 +6388,9 @@ melee = Mouse4
     #[test]
     fn rebinding_the_handbrake_off_space_in_f10_keeps_on_foot_binds() {
         for (vk, alias, kept) in [
-            (b'E', "y", "E"),
-            (0x11, "b", "Ctrl, Backspace"),
-            (b'Q', "rb", "Q"),
+            (b'F', "y", "F"),
+            (b'R', "b", "R, Backspace"),
+            (b'Q', "rb", "Q, Mouse5"),
             (0x09, "lb", "Tab"),
         ] {
             let mut entries = loaded(SHIPPED_BINDINGS_INI, "");
@@ -6152,7 +6411,7 @@ melee = Mouse4
         let mut raw = String::new();
         rebind_entries(&mut entries, &mut raw, control("interact"), 0x20);
         assert_eq!(entries.get("handbrake").map(String::as_str), Some("none"));
-        assert_eq!(entries.get("sprint").map(String::as_str), Some("Enter"));
+        assert_eq!(entries.get("a").map(String::as_str), Some("Shift, Enter"));
         assert_eq!(space_at_the_wheel(&build_bindings(&entries)), RIGHT);
 
         rebind_entries(&mut entries, &mut raw, control("handbrake"), 0x20);
@@ -6384,5 +6643,61 @@ melee = Mouse4
         assert_eq!(overlay_wheel_notches(true), 0, "the half notch from before the close is gone");
         assert!(window_message(hwnd, WM_MOUSEWHEEL, turn(60), 0, || true, || false));
         assert_eq!(overlay_wheel_notches(true), 1);
+    }
+
+    #[test]
+    fn vodka_default_bindings_ini_parses_all_keys_and_isolates_sprint_none() {
+        let parsed = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        let merged = merge_bindings_and_controls(&parsed, &HashMap::new());
+        let cfg = build_bindings(&merged);
+        // `Sprint = none` must never overwrite `A = Shift, Enter`.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x0D)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'R')], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x08)], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'X')], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'F')], 0, false, false, false), Y);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, false, false, false), RIGHT);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, false, false, false), RIGHT);
+        assert_eq!(cfg.left_trigger_vk, 0x02);
+        assert_eq!(cfg.right_trigger_vk, 0x01);
+        assert_eq!(cfg.headlights_vks, vec![b'H']);
+        assert_eq!(cfg.horn_vks, vec![b'N']);
+        assert_eq!(cfg.handbrake_vk, 0x20);
+        assert_eq!(cfg.look_up, vec![b'I']);
+        assert_eq!(cfg.look_down, vec![b'K']);
+        assert_eq!(cfg.look_left, vec![b'J']);
+        assert_eq!(cfg.look_right, vec![b'L']);
+        assert!(cfg.vodka_flight_throttle);
+        assert_eq!(cfg.flight.yaw_left, vec![b'Q']);
+        assert_eq!(cfg.flight.yaw_right, vec![b'E']);
+        assert_eq!(cfg.flight.pitch_down, vec![0x10]);
+        assert_eq!(cfg.flight.pitch_up, vec![0x11]);
+        assert_eq!(cfg.flight.gear, vec![b'G']);
+    }
+
+    #[test]
+    fn vodka_aim_sensitivity_scales_direct_camera_without_sensitivity_penalty() {
+        assert!((effective_look_sensitivity(0.0015 / DEFAULT_AIM_SENSITIVITY, 1.0, false) - 1.0).abs() < 1e-6);
+        assert!((effective_look_sensitivity((0.0015 * 1.15) / DEFAULT_AIM_SENSITIVITY, 1.0, false) - 1.15).abs() < 1e-5);
+        let parsed = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        assert_eq!(parse_aim_sensitivity(&parsed), Some(0.0015));
+    }
+
+    #[test]
+    fn vodka_look_keys_and_flight_controls_follow_bindings_ini() {
+        let mut parsed = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        parsed.insert("look_up".to_owned(), "O".to_owned());
+        let cfg = build_bindings(&parsed);
+        assert_eq!(cfg.look_up, vec![b'O']);
+
+        // Under Vodka flight mode: W/S act as throttle triggers, Shift/Ctrl pitch, Q/E yaw, Space fires RB.
+        let (mut buttons, mut lt, mut rt, mut lx, mut ly) = (0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        apply_flight_overrides(&cfg, &[ks(b'W'), ks(0x10), ks(b'Q'), ks(0x20)], 0, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        assert_eq!(rt, 1.0);
+        assert_eq!(ly, 1.0);
+        assert_ne!(buttons & X, 0);
+        assert_ne!(buttons & RIGHT_SHOULDER, 0);
     }
 }

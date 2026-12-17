@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.8.0-dukkangames.4 - Stabilization Update, Vodka Keyboard Map & 6 GB VRAM Setup
+
+- Replaced the `Low-End PC / Laptop` (`low-pc`) preset with a dedicated **`6 GB VRAM`** (`6gb-vram`) preset (automatic migration for existing configs, `1 level down` textures, `70%` draw scale, `65%` crowd/traffic, and FG `off` for clean `< 5.28 GB` headroom), and fixed the **`vram-fit.ts`** usage bar.
+- Aligned Vodka **`bindings.ini`** and HLE keymap/sensitivity handling for keyboard & mouse controls.
+- Applied GPU/engine stabilization fixes across **`xefg`**, **`dlss`**, **`pager`** bounded backoff, **`sparse`** 0.5s over-budget unmap, **`rain`** cache/permissions, **`first_person_fov`** pointer safety, **`nvprofile`** migration, **`prepare_shaders`** span cap, and **`title_identity`** `HICON` cleanup, plus launcher diagnostics, `nvprofile`, and boot cleanups.
+
 ## 0.8.0-dukkangames.3 - Smooth Pipeline Progress UI & Zero-Rebuild Launcher Updates
 
 - Fixed the shader preparation progress bar appearing stuck at `100%` during `precompile`: **ProcessRunner** now tracks Stage 2 (`Compiling graphics pipelines · done / 60,619`) and final cache merge (`Finalizing & saving pipeline cache…`) across the Hero dock, top live status chip, and sidebar in both **EN & AR RTL**, with a smooth animated progress fill and preserved Stage 1 shader totals.

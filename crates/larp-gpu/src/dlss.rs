@@ -2290,7 +2290,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         crate::barriers::flush(list);
-        if try_rr && prewarm_sr_enabled() && prewarm_room() {
+        if try_rr && keep_sr_enabled() && prewarm_sr_enabled() && prewarm_room() {
             prewarm_sr(
                 ngx,
                 ctx,
@@ -2623,8 +2623,9 @@ fn prewarm_sr(
     let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || no_exposure;
     let asked = (wanted_render, upscale, auto_exposure, preset);
     let raw = list.list.as_raw();
-    let (prewarmed, old) = {
-        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+    let mut retire_unused = None;
+    let prewarmed = {
+        let slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
         let fits = slot.feature.as_ref().is_some_and(|f| {
             f.output == upscale
                 && render[0] <= f.render[0]
@@ -2632,34 +2633,48 @@ fn prewarm_sr(
                 && (f.auto_exposure || !auto_exposure)
                 && f.preset == preset
         });
-        if !should_prewarm_sr(ctx.rr, fits, slot.refused == Some(asked), true, true) {
+        if !should_prewarm_sr(ctx.rr, fits, slot.refused == Some(asked), keep_sr_enabled(), true) {
             return false;
         }
+        drop(slot);
         crate::cardzones::own(list, CARD_UPSCALING);
         let made = {
             let _held = lock();
             list.foreign(|| make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, None))
         };
         state.after_foreign(list);
+        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
         slot.refused = made.is_err().then_some(asked);
         match made {
             Ok(feature) => {
+                let already_fits = slot.feature.as_ref().is_some_and(|f| {
+                    f.output == upscale
+                        && render[0] <= f.render[0]
+                        && render[1] <= f.render[1]
+                        && (f.auto_exposure || !auto_exposure)
+                        && f.preset == preset
+                });
                 let feature = Arc::new(feature);
-                let old = std::mem::replace(&mut slot.feature, Some(feature));
-                tracing::debug!(
-                    render = ?wanted_render,
-                    output = ?upscale,
-                    "DLSS: prewarmed standby Super Resolution feature alongside Ray Reconstruction"
-                );
-                (true, old)
+                if already_fits {
+                    retire_unused = Some(feature);
+                    false
+                } else {
+                    retire_unused = std::mem::replace(&mut slot.feature, Some(feature));
+                    tracing::debug!(
+                        render = ?wanted_render,
+                        output = ?upscale,
+                        "DLSS: prewarmed standby Super Resolution feature alongside Ray Reconstruction"
+                    );
+                    true
+                }
             }
             Err((why, result)) => {
                 once_failed(why, result);
-                (false, None)
+                false
             }
         }
     };
-    if let Some(old) = old {
+    if let Some(old) = retire_unused {
         retire_feature(old);
     }
     prewarmed
