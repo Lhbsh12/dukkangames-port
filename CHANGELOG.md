@@ -1,5 +1,9 @@
 # DukkanGames Port changelog
 
+## 0.8.0-dukkangames.2 - Arabic Localization Early-Load Hotfix (LMB v0.6.3)
+
+- Fixed **Arabic localization** (`Full Arabic` via `gta6_arabic_fr.dll` and `Arabic Subtitles-Only` via `gta6_arabic_subs.dll`) not activating on LMB **v0.6.3**: moved active Arabic DLLs into `plan.early` (`load_early`) so their `LdrRegisterDllNotification` hook attaches before `larp_loader::load` maps `larp-image-*.dll` and before `gfxfontlib_efigs` DStorage font chunks load, while still keeping Arabic active when `mods/all-off.txt` is present and skipping under `LARP_NO_MODS=1`.
+
 ## 0.8.0-dukkangames.1 - LMB v0.6.3 Engine Upgrade, 1080p Auto-Tune, Save Vault & Seamless Classic Revert
 
 - Upgraded `DukkanGamesEngine.exe` to LMB **v0.6.3** with native shader translation, borderless fullscreen default, and `Grand Theft Auto VI` identity + icon.

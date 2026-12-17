@@ -400,7 +400,7 @@ struct ModPlan {
 
 #[derive(Default)]
 pub(crate) struct DeferredMods {
-    arabic: Vec<PathBuf>,
+    arabic_kept: bool,
     off_marker: Option<PathBuf>,
     user: Vec<DeferredMod>,
     disabled: Vec<PathBuf>,
@@ -512,11 +512,14 @@ fn plan_mod_inputs(
             if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
                 && seen_arabic.insert(name)
             {
-                plan.late.arabic.push(path.clone());
+                // Arabic localization DLLs install LdrRegisterDllNotification in DllMain to
+                // hook larp-image-* before entry execution, so they must load before larp_loader::load.
+                plan.early.push(path.clone());
             }
         }
         folder_list.push(input);
     }
+    plan.late.arabic_kept = !seen_arabic.is_empty();
 
     if let Some(marker) = off_marker {
         plan.late.off_marker = Some(marker);
@@ -752,14 +755,10 @@ impl DeferredMods {
             }
         };
 
-        for arabic in &self.arabic {
-            try_load(arabic, &mut event);
-        }
-
         if let Some(marker) = &self.off_marker {
             event(ModEvent::AllOff {
                 marker: marker.clone(),
-                arabic_kept: !self.arabic.is_empty(),
+                arabic_kept: self.arabic_kept,
             });
             return;
         }
@@ -800,10 +799,9 @@ impl DeferredMods {
         }
     }
 
-    /// Load active Arabic localization and user mods after image writes, preserving host alias.
+    /// Load user mods after image writes, preserving host alias.
     pub(crate) fn load(self) {
         let has_work = self.env_off
-            || !self.arabic.is_empty()
             || self.off_marker.is_some()
             || !self.user.is_empty()
             || !self.disabled.is_empty();
@@ -1455,21 +1453,20 @@ mod mod_phase_tests {
         tree.write("mods/arabic_data/ignored.dll", "ignored");
         tree.write("mods/load-order.txt", "z.dll\n");
 
-        // 1. Normal run: early proxy in plan.early; Arabic FIRST, then vicehook.dll -> defer .asi -> z.dll -> a.dll -> disabled summary.
+        // 1. Normal run: Arabic FIRST and early proxy in plan.early; vicehook.dll -> defer .asi -> z.dll -> a.dll -> disabled summary in late.
         let plan = plan_from_dirs(&[mods.clone()], None, false, None, |_| false);
-        assert_eq!(plan.early, vec![proxy.clone()]);
+        assert_eq!(plan.early, vec![arabic.clone(), proxy.clone()]);
         let mut events = Vec::new();
         plan.late.load_with_events(|_| Ok(()), |e| events.push(e));
         assert_eq!(
             events,
             vec![
-                ModEvent::Loaded(arabic.clone()),
                 ModEvent::Loaded(host.clone()),
                 ModEvent::LeftToHost { asi: asi.clone(), host: host.clone() },
                 ModEvent::Loaded(zmod.clone()),
                 ModEvent::Loaded(amod.clone()),
                 ModEvent::Disabled(off_mod.clone()),
-                ModEvent::Summary { loaded: 4, failed: 0, disabled: 1 },
+                ModEvent::Summary { loaded: 3, failed: 0, disabled: 1 },
             ]
         );
 
@@ -1483,26 +1480,24 @@ mod mod_phase_tests {
         assert_eq!(
             failed_host_events,
             vec![
-                ModEvent::Loaded(arabic.clone()),
                 ModEvent::Failed(host.clone(), 126),
                 ModEvent::Loaded(asi.clone()),
                 ModEvent::Loaded(zmod.clone()),
                 ModEvent::Loaded(amod.clone()),
                 ModEvent::Disabled(off_mod.clone()),
-                ModEvent::Summary { loaded: 4, failed: 1, disabled: 1 },
+                ModEvent::Summary { loaded: 3, failed: 1, disabled: 1 },
             ]
         );
 
-        // 3. mods\all-off.txt: skips early proxy + vicehook.dll + user .dll/.asi, keeps Arabic active.
+        // 3. mods\all-off.txt: skips early proxy + vicehook.dll + user .dll/.asi, keeps Arabic active in plan.early.
         let marker = tree.write("mods/all-off.txt", "off");
         let plan = plan_from_dirs(&[mods.clone()], None, false, None, |_| false);
-        assert!(plan.early.is_empty());
+        assert_eq!(plan.early, vec![arabic.clone()]);
         let mut all_off_events = Vec::new();
         plan.late.load_with_events(|_| Ok(()), |e| all_off_events.push(e));
         assert_eq!(
             all_off_events,
             vec![
-                ModEvent::Loaded(arabic),
                 ModEvent::AllOff { marker, arabic_kept: true },
             ]
         );
