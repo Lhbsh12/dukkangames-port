@@ -137,7 +137,7 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
 }
 
 $exe = Join-Path $TargetDir "$targetTriple\release\DukkanGamesEngine.exe"
-$launcherExe = Join-Path $launcherTargetDir 'release\DukkanGamesPort.exe'
+$launcherExe = Join-Path $launcherTargetDir "$targetTriple\release\DukkanGamesPort.exe"
 
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
@@ -216,7 +216,7 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $launcherTargetDir
         DUKKAN_PORT_UPDATE_REPO = $updateRepo
         DUKKAN_PORT_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    } { cargo build --release --locked --target $targetTriple }
 }
 
 Assert-BuildId 'DukkanGamesEngine.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
