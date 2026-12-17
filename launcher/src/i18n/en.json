@@ -557,7 +557,7 @@
     "releaseNotesLater": "Later",
     "savesProtectedPill": "Your save game files are backed up automatically twice and are never modified or deleted.",
     "spaceReadyTitle": "Free space check passed — safe to update",
-    "spaceReadyLine": "Drive {drive}: {free} free ({required} needed for the update & shader cache)",
+    "spaceReadyLine": "Drive {drive} {free} free ({required} needed for the update & shader cache)",
     "spaceBlockedTitle": "Not enough free disk space — please free space before updating",
     "spaceBlockedLine": "Drive {drive} has {free} free, but {required} is needed (clear at least {shortage} first).",
     "spaceBlockedHint": "Delete unused files or empty your Recycle Bin on that drive, then click Check Space Again. Your save games will stay safe while waiting.",
