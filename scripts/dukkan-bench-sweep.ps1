@@ -18,7 +18,13 @@ param(
     [string]$ShaderReplaceDir = '',
 
     [ValidateRange(15, 3600)]
-    [int]$DurationSeconds = 95,
+    [int]$DurationSeconds = 110,
+
+    [ValidateRange(0, 65536)]
+    [int]$CardBudgetMb = 0,
+
+    [ValidateSet('borderless', 'windowed')]
+    [string]$DisplayMode = 'borderless',
 
     [string]$OutRoot = "$env:TEMP\dukkan-bench-v080",
 
@@ -52,6 +58,9 @@ $ManagedEnvVars = @(
     'LARP_XESS_FG',
     'LARP_RT',
     'LARP_HDR',
+    'LARP_DISPLAY_MODE',
+    'LARP_RAIN_FIX',
+    'LARP_XESS_LOG',
     'LARP_INPUT_SCRIPT',
     'LARP_BENCH_LOCK_PHYSICAL_INPUT',
     'LARP_FRAME_TIMES',
@@ -237,7 +246,7 @@ $WarmCacheResolved = Resolve-RequiredPath -Path $WarmCacheDir -PathType Containe
 $EngineDir = Split-Path -Parent $EngineExeResolved
 $GameDir = Split-Path -Parent $GameExeResolved
 
-$ShaderReplaceResolved = $null
+$ShaderReplaceResolved = '0'
 if (-not [string]::IsNullOrWhiteSpace($ShaderReplaceDir)) {
     $ShaderReplaceResolved = Resolve-RequiredPath -Path $ShaderReplaceDir -PathType Container -Label 'ShaderReplaceDir'
 }
@@ -250,19 +259,27 @@ $OutRootResolved = (Resolve-Path -LiteralPath $OutRoot).ProviderPath
 if ([string]::IsNullOrWhiteSpace($InputScript)) {
     $InputScriptResolved = Join-Path $OutRootResolved 'bench-walk.txt'
     $defaultWalk = @(
-        '14s press A 250',
+        '15s press A 250',
         '20s press A 250',
         '25s press A 250',
         '30s press A 250',
-        '38s press A 250',
-        '52s stick l 0 1',
-        '60s stick r 0.55 0',
-        '62s stick r 0 0',
-        '66s stick l -0.45 0.9',
-        '75s stick r -0.55 0',
-        '77s stick r 0 0',
-        '80s stick l 0.45 0.9',
-        '92s stick l 0 0'
+        '35s press A 250',
+        '40s press A 250',
+        '45s press A 250',
+        '50s press A 250',
+        '55s press A 250',
+        '60s press A 250',
+        '65s press A 250',
+        '70s press A 250',
+        '75s press A 250',
+        '80s press A 250',
+        '85s press A 250',
+        '90s press A 250',
+        '95s stick l 0 1',
+        '105s stick r 0.55 0',
+        '110s stick r 0 0',
+        '115s stick l -0.4 0.9',
+        '125s stick l 0 0'
     ) -join "`r`n"
     [System.IO.File]::WriteAllText($InputScriptResolved, $defaultWalk + "`r`n", $Utf8NoBom)
     Write-Host "[init] Created deterministic menu+walk input script: $InputScriptResolved"
@@ -280,11 +297,14 @@ if (-not $IsolateCachePerRun) {
     }
 }
 
-# Stage A-D hardware-tier matrix (9 deterministic cases on read-only snapshot + 1920x1080).
+# Stage A-D hardware-tier matrix (12 deterministic cases on read-only snapshot + 1920x1080).
 $AllCases = @(
-    # Stage A: Smooth tier (low stutter / minimum hitching)
-    (New-BenchCase -Name 'smooth_k_80_xefg'       -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off'    -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '80%'  -CrowdDensity '75%' -TrafficDensity '75%'),
-    (New-BenchCase -Name 'smooth_k_90_cull2_xefg' -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off'    -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '90%'  -CrowdDensity '75%' -TrafficDensity '75%' -SmallCullThreshold 2),
+    # Stage A: Dukkan Enhanced & Smooth tier (low stutter / minimum hitching / 6 GB VRAM)
+    (New-BenchCase -Name 'enhanced_6gb_k_70_tex1_xefg' -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '70%' -CrowdDensity '65%' -TrafficDensity '65%' -TextureDetail '1 level down' -SmallCullThreshold 2),
+    (New-BenchCase -Name 'enhanced_8gb_k_80_xefg'      -Stage 'A' -UpscalerMode 'balanced'    -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '80%' -CrowdDensity '75%' -TrafficDensity '75%' -SmallCullThreshold 2),
+    (New-BenchCase -Name 'low_pc_1080p'                -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration 'off' -FrameGenerator 'xess' -XessFg $null -DrawScale '100%'),
+    (New-BenchCase -Name 'smooth_k_80_xefg'            -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '80%' -CrowdDensity '75%' -TrafficDensity '75%'),
+    (New-BenchCase -Name 'smooth_k_90_cull2_xefg'      -Stage 'A' -UpscalerMode 'performance' -DlssPreset 'K' -DlssInt8 'off' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '90%' -CrowdDensity '75%' -TrafficDensity '75%' -SmallCullThreshold 2),
 
     # Stage B: Balanced tier (crisp visuals + smooth frame pacing)
     (New-BenchCase -Name 'bal_m_int8_100_xefg'    -Stage 'B' -UpscalerMode 'balanced'    -DlssPreset 'M' -DlssInt8 'm-int8' -FrameGeneration '2x'  -FrameGenerator 'xess' -XessFg '2' -DrawScale '100%'),
@@ -395,6 +415,8 @@ try {
         Set-ProcessEnvVar -Name 'LARP_RESOLUTION'                -Value '1920x1080'
         Set-ProcessEnvVar -Name 'LARP_RT'                        -Value 'hardware'
         Set-ProcessEnvVar -Name 'LARP_HDR'                       -Value '0'
+        Set-ProcessEnvVar -Name 'LARP_DISPLAY_MODE'              -Value $DisplayMode
+        Set-ProcessEnvVar -Name 'LARP_RAIN_FIX'                  -Value '1'
         Set-ProcessEnvVar -Name 'LARP_DLSS_PRESET'               -Value $r.DlssPreset
         if ($r.DlssInt8 -and $r.DlssInt8 -ne 'off' -and $DlssInt8Dir) {
             Set-ProcessEnvVar -Name 'LARP_DLSS_INT8'             -Value $r.DlssInt8
@@ -425,6 +447,9 @@ try {
             '--console',
             $r.Console
         )
+        if ($CardBudgetMb -gt 0) {
+            $argList += @('--card-budget', "$CardBudgetMb")
+        }
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $proc = $null
@@ -505,6 +530,8 @@ try {
             dlss_preset          = $r.DlssPreset
             dlss_int8            = $r.DlssInt8
             xess_fg              = $r.XessFg
+            card_budget_mb       = $CardBudgetMb
+            display_mode         = $DisplayMode
             ConfiguredDurationS  = $DurationSeconds
             DurationS            = $actualDurationS
             ExitedEarly          = $exitedEarly
