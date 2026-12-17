@@ -1353,12 +1353,18 @@ impl Runner {
         output.set_status(Some("starting"), format!("Starting {}", kind.label()));
         thread::spawn(move || {
             let _sleep_guard = (kind == Kind::Shaders).then(SleepLockGuard::acquire);
+            if kind == Kind::Play {
+                let _ = crate::pcsetup::sync_saves_to_vault(&config.paths.data_dir);
+            }
             output.note(format!(
                 "{} • {}",
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, nvidia, &mut output);
+            if kind == Kind::Play {
+                let _ = crate::pcsetup::sync_saves_to_vault(&config.paths.data_dir);
+            }
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")

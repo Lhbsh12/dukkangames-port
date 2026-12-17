@@ -152,6 +152,7 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  savesRecovered?: number
 }
 
 export interface GameUpdateStatus {

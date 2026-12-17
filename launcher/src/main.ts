@@ -7646,6 +7646,8 @@ async function main(): Promise<void> {
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
+  } else if (boot.savesRecovered && boot.savesRecovered > 0) {
+    setNotice(t('settings.savesAutoRecoveredNotice', { count: boot.savesRecovered }))
   }
 
   const readyPromise = refreshReady()

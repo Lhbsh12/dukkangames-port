@@ -2279,6 +2279,174 @@ pub(crate) fn default_pre_update_backup_mirror() -> Option<PathBuf> {
         .map(|base| base.join("DukkanGames").join("Port").join("save-backups"))
 }
 
+pub fn persistent_appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("data"))
+}
+
+pub fn default_saves_vault_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("SavesVault").join("latest"))
+}
+
+fn saves_vault_disabled() -> bool {
+    std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("LARP_DISABLE_SAVES_VAULT")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn sync_saves_tree_newer(from: &Path, to: &Path) -> Result<usize> {
+    fs::create_dir_all(to)?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            continue;
+        }
+        let src_path = entry.path();
+        let Some(src_meta) = unlinked_metadata(&src_path) else {
+            continue;
+        };
+        let target = to.join(&name);
+        if src_meta.is_dir() {
+            copied += sync_saves_tree_newer(&src_path, &target)?;
+        } else if src_meta.is_file() {
+            let needs_copy = match fs::metadata(&target) {
+                Ok(dst_meta) if dst_meta.is_file() => {
+                    if dst_meta.len() != src_meta.len() {
+                        true
+                    } else {
+                        match (src_meta.modified().ok(), dst_meta.modified().ok()) {
+                            (Some(s), Some(d)) => s > d,
+                            _ => false,
+                        }
+                    }
+                }
+                _ => true,
+            };
+            if needs_copy {
+                let mut staged = tempfile::NamedTempFile::new_in(to)?;
+                let mut src = fs::File::open(&src_path)?;
+                std::io::copy(&mut src, &mut staged)?;
+                staged.as_file().sync_all()?;
+                staged
+                    .persist(&target)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Syncing save file {}", target.display()))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Mirrors `<active_data_dir>/7952987A/saves` safely (additive & newer-only) into
+/// `vault_root` so customer progress survives game deletions, reinstalls, or folder moves.
+pub fn sync_saves_to_vault_with(active_data_dir: &Path, vault_root: Option<&Path>) -> Result<usize> {
+    if active_data_dir.as_os_str().is_empty() || !has_saved_game_data(active_data_dir) {
+        return Ok(0);
+    }
+    let Some(vault) = vault_root else {
+        return Ok(0);
+    };
+    let canon_src = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
+    let canon_vault = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+    if canon_src == canon_vault {
+        return Ok(0);
+    }
+    let src_saves = active_data_dir.join(TITLE).join("saves");
+    let dst_saves = vault.join(TITLE).join("saves");
+    sync_saves_tree_newer(&src_saves, &dst_saves)
+}
+
+pub fn sync_saves_to_vault(active_data_dir: &Path) -> Result<usize> {
+    if saves_vault_disabled() {
+        return Ok(0);
+    }
+    sync_saves_to_vault_with(active_data_dir, default_saves_vault_dir().as_deref())
+}
+
+/// If `active_data_dir` currently contains NO saves, automatically recovers saves from
+/// `vault_root` (first priority) or fallback persistent/previous locations without ever overwriting
+/// any existing active save files.
+pub fn auto_recover_saves_from_vault_with(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+) -> Result<usize> {
+    if active_data_dir.as_os_str().is_empty() || has_saved_game_data(active_data_dir) {
+        return Ok(0);
+    }
+    let active_canon = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(vault) = vault_root {
+        candidates.push(vault.to_path_buf());
+    }
+    candidates.extend(extra_sources.iter().cloned());
+
+    let Some(source_root) = candidates.into_iter().find(|cand| {
+        !cand.as_os_str().is_empty()
+            && fs::canonicalize(cand).unwrap_or_else(|_| cand.clone()) != active_canon
+            && has_saved_game_data(cand)
+    }) else {
+        return Ok(0);
+    };
+
+    let from = source_root.join(TITLE).join("saves");
+    let title = active_data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let to = title.join("saves");
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-recover-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    let copied = match copy_tree(&from, &staged) {
+        Ok(n) => n as usize,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).context("Recovering saves from Windows Save Vault");
+        }
+    };
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = unique_backup_dir(&title, stamp);
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            let _ = fs::rename(backup, &to);
+        }
+        return Err(err).context("Activating recovered saves");
+    }
+    Ok(copied)
+}
+
+pub fn auto_recover_saves_from_vault(active_data_dir: &Path, extra_sources: &[PathBuf]) -> Result<usize> {
+    if saves_vault_disabled() {
+        return Ok(0);
+    }
+    let mut all_sources = Vec::with_capacity(extra_sources.len() + 1);
+    if let Some(appdata) = persistent_appdata_data_dir() {
+        all_sources.push(appdata);
+    }
+    all_sources.extend(extra_sources.iter().cloned());
+    auto_recover_saves_from_vault_with(active_data_dir, &all_sources, default_saves_vault_dir().as_deref())
+}
+
 fn unique_auto_backup_zip_path(dir: &Path, version_tag: &str, stamp: u128) -> PathBuf {
     let clean_ver: String = version_tag
         .trim()
@@ -2984,6 +3152,45 @@ mod tests {
         assert!(
             found.iter().any(|s| s.data_dir == root.join("DukkanGames Port").join("data") && s.slots == 1),
             "Expected sibling old Port data folder in find_saves: {found:?}"
+        );
+    }
+
+    #[test]
+    fn saves_vault_mirrors_and_auto_recovers_only_when_active_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("GamePort").join("data");
+        let vault = temp.path().join("LocalAppData").join("DukkanGames").join("Port").join("SavesVault").join("latest");
+        let active_slot = active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot");
+        fs::create_dir_all(&active_slot).unwrap();
+        fs::write(active_slot.join("story.sav"), b"chapter-3").unwrap();
+
+        let synced = sync_saves_to_vault_with(&active, Some(&vault)).unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(
+            fs::read(vault.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-3"
+        );
+
+        // Simulate accidental deletion of active saves folder; vault must never be emptied
+        fs::remove_dir_all(&active).unwrap();
+        assert_eq!(sync_saves_to_vault_with(&active, Some(&vault)).unwrap(), 0);
+        assert!(has_saved_game_data(&vault));
+
+        // Fresh/reinstalled active dir automatically recovers saves from vault
+        let fresh_active = temp.path().join("NewInstall").join("data");
+        let recovered = auto_recover_saves_from_vault_with(&fresh_active, &[], Some(&vault)).unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-3"
+        );
+
+        // Once active saves exist, auto_recover refuses to touch or overwrite them
+        fs::write(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav"), b"chapter-9-newer").unwrap();
+        assert_eq!(auto_recover_saves_from_vault_with(&fresh_active, &[], Some(&vault)).unwrap(), 0);
+        assert_eq!(
+            fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-9-newer"
         );
     }
 }

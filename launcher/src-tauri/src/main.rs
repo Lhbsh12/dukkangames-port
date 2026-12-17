@@ -59,6 +59,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    saves_recovered: usize,
 }
 
 #[tauri::command]
@@ -91,9 +92,9 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             let current_has_saves = pcsetup::has_saved_game_data(&config.paths.data_dir);
             let game_has_saves = pcsetup::has_saved_game_data(&game_data);
             if !current_has_saves
+                && game_has_saves
                 && (config.paths.data_dir.as_os_str().is_empty()
-                    || (config.paths.data_dir == state.base.join("data")
-                        && (game_has_saves || (!config.paths.data_dir.is_dir() && game_data.is_dir()))))
+                    || config.paths.data_dir == state.base.join("data"))
                 && game_data.is_dir()
             {
                 config.paths.data_dir = game_data;
@@ -104,6 +105,18 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             }
         }
     }
+    let saves_recovered = if !config.paths.data_dir.as_os_str().is_empty() {
+        let recovery_sources = [
+            state.base.join("data"),
+            config.paths.game_dir.join("data"),
+        ];
+        let restored = pcsetup::auto_recover_saves_from_vault(&config.paths.data_dir, &recovery_sources)
+            .unwrap_or(0);
+        let _ = pcsetup::sync_saves_to_vault(&config.paths.data_dir);
+        restored
+    } else {
+        0
+    };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         updates_enabled: !updater::REPO.is_empty(),
@@ -114,6 +127,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        saves_recovered,
     }
 }
 

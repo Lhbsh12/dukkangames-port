@@ -292,15 +292,15 @@ impl Config {
             }
         });
         let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
-            let portable = base.join("data");
-            let packaged = game_dir.join("data");
-            if crate::pcsetup::has_saved_game_data(&portable) {
-                portable
-            } else if packaged.is_absolute() && packaged.is_dir() {
-                packaged
-            } else {
-                portable
-            }
+            Self::default_data_dir_with_appdata(
+                base,
+                &game_dir,
+                if cfg!(test) {
+                    None
+                } else {
+                    crate::pcsetup::persistent_appdata_data_dir()
+                },
+            )
         });
         Self {
             paths: Paths {
@@ -315,6 +315,29 @@ impl Config {
                 mods_dir: from_env("LARP_MODS_DIR").unwrap_or_default(),
             },
             ..Self::default()
+        }
+    }
+
+    pub fn default_data_dir_with_appdata(
+        base: &Path,
+        game_dir: &Path,
+        appdata_data: Option<PathBuf>,
+    ) -> PathBuf {
+        let portable = base.join("data");
+        let packaged = game_dir.join("data");
+        if crate::pcsetup::has_saved_game_data(&portable) {
+            portable
+        } else if packaged.is_absolute()
+            && packaged.is_dir()
+            && crate::pcsetup::has_saved_game_data(&packaged)
+        {
+            packaged
+        } else if let Some(vault_data) = appdata_data
+            && !vault_data.as_os_str().is_empty()
+        {
+            vault_data
+        } else {
+            portable
         }
     }
 
@@ -1025,6 +1048,16 @@ mod tests {
         // When no saves exist in game_dir/data but saves exist in base/data, keep base/data
         let cfg = Config::initial(dir.path());
         assert_eq!(cfg.paths.data_dir, dir.path().join("data"));
+
+        // When no portable or packaged saves exist yet, new installs store saves in persistent AppData
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_empty_game = fresh.path().join("Game Files");
+        fs::create_dir_all(fresh_empty_game.join("data")).unwrap();
+        let appdata = fresh.path().join("LocalAppData").join("DukkanGames").join("Port").join("data");
+        assert_eq!(
+            Config::default_data_dir_with_appdata(fresh.path(), &fresh_empty_game, Some(appdata.clone())),
+            appdata
+        );
     }
 
     #[test]
