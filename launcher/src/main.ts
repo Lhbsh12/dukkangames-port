@@ -2317,7 +2317,10 @@ function renderUpgradePreviewModal(): string {
   const isBlocked = check?.ok === false
   const isReady = check?.ok === true
   const failing = check?.drives?.find(d => !d.ok)
+  const first = check?.drives?.[0]
   const shortageText = failing ? formatBytes(failing.shortageBytes) : ''
+  const freeText = failing ? formatBytes(failing.freeBytes) : ''
+  const requiredText = failing ? formatBytes(failing.requiredBytes) : ''
   const driveText = failing?.drive ?? ''
   const spaceClass = isBlocked ? ' is-blocked' : isReady ? ' is-ready' : ''
   const confirmDisabled = isBlocked || updateInstalling || checkingUpdateSpace
@@ -2325,17 +2328,17 @@ function renderUpgradePreviewModal(): string {
   const spaceHtml = isBlocked
     ? `<div class="newgen-space-box${spaceClass}">
         <strong>${esc(t('updates.spaceBlockedTitle'))}</strong>
-        <p>${esc(t('updates.spaceBlockedLine', { drive: driveText, shortage: shortageText }))}</p>
-        <small>${esc(t('updates.spaceBlockedHint'))}</small>
+        <p>${esc(t('updates.spaceBlockedLine', { drive: driveText, free: freeText, required: requiredText, shortage: shortageText }))}</p>
+        <small>${esc(t('updates.spaceBlockedHint', { drive: driveText, shortage: shortageText }))}</small>
       </div>`
     : isReady
       ? `<div class="newgen-space-box${spaceClass}">
           <strong>${esc(t('updates.spaceReadyTitle'))}</strong>
-          <p>${esc(t('updates.spaceReadyLine', { version }))}</p>
+          <p>${esc(t('updates.spaceReadyLine', { drive: first?.drive ?? '', free: first ? formatBytes(first.freeBytes) : '', required: first ? formatBytes(first.requiredBytes) : '' }))}</p>
         </div>`
       : `<div class="newgen-space-box">
           <strong>${esc(t('updates.spaceReadyTitle'))}</strong>
-          <p>${esc(checkingUpdateSpace ? t('actions.checking') : t('updates.spaceReadyLine', { version }))}</p>
+          <p>${esc(checkingUpdateSpace ? t('actions.checking') : t('updates.savesProtectedPill'))}</p>
         </div>`
 
   return `
@@ -5821,6 +5824,8 @@ async function checkForUpdates(manual: boolean): Promise<void> {
         setNotice(
           t('updates.spaceBlockedLine', {
             drive: failing?.drive ?? '',
+            free: failing ? formatBytes(failing.freeBytes) : '',
+            required: failing ? formatBytes(failing.requiredBytes) : '',
             shortage: failing ? formatBytes(failing.shortageBytes) : '',
           }),
           true,
