@@ -1,12 +1,10 @@
 # DukkanGames Port changelog
 
-## 0.7.5
-
-### v0.7.5-dukkangames.5
+## 0.7.5-dukkangames.5
 
 - Added **automatic Windows AppData save protection & live `SavesVault`** (`%LOCALAPPDATA%\DukkanGames\Port\SavesVault\latest`) with additive, progression-preserving recovery that keeps higher-progress saves intact across launcher updates and reinstalls.
 - Added a **conservative pre-update & pre-cache disk space gate** (`check_update_space`) before downloading or staging updates and blocked silent auto-updates into next-gen `v0.8.0+` releases.
-- Added a **pre-upgrade EN/AR preview & confirmation modal** explaining the one-time shader rebuild required for next-gen upgrades alongside the zero-rebuild Classic rollback guarantee.
+- Added a **pre-upgrade EN/AR preview & confirmation modal** explaining the one-time shader rebuild required for next-gen upgrades alongside the zero-rebuild Classic rollback guarantee, backed by an offline binary+shader `classic-backup/` snapshot and a session-scoped Upgrade Caution guard.
 - Added a **zero-effort Auto-Find Game Files locator** across remembered AppData config, relative launcher folders, `USERPROFILE`, and fixed local drives only (`DRIVE_FIXED`), while keeping the Classic shader ABI 100% unchanged (zero shader rebuild when upgrading `.4 -> .5`).
 
 ### v0.7.5-dukkangames.4

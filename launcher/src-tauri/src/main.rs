@@ -431,6 +431,7 @@ async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    confirmed_upgrade: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -452,7 +453,12 @@ async fn install_update(
                     extra_data_dirs.push(saved.paths.game_dir.join("data"));
                 }
             }
-            updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
+            updater::install_and_restart_with_data_dirs(
+                &app,
+                &larp_exe,
+                &extra_data_dirs,
+                confirmed_upgrade,
+            )
         })())
     })
     .await

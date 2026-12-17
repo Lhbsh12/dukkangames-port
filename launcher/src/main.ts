@@ -176,6 +176,7 @@ let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
 let updateSpaceCheck: SpacePreflight | null = null
 let upgradePreviewOpen = false
+let newgenConfirmedInSession = false
 let checkingUpdateSpace = false
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
@@ -5625,12 +5626,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'install-update':
-      if (updateInfo?.updateAvailable && isNewGenerationVersion(updateInfo.latestVersion)) {
+      if (updateInfo?.updateAvailable && isNewGenerationVersion(updateInfo.latestVersion) && !newgenConfirmedInSession) {
         upgradePreviewOpen = true
         syncQuickModal()
         break
       }
-      await installUpdate()
+      await installUpdate(newgenConfirmedInSession)
       break
     case 'review-upgrade-space':
       if (updateInfo?.updateAvailable) {
@@ -5662,9 +5663,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'confirm-newgen-upgrade':
       if (updateSpaceCheck?.ok === false || updateInstalling || checkingUpdateSpace) break
+      newgenConfirmedInSession = true
       upgradePreviewOpen = false
       syncQuickModal()
-      await installUpdate()
+      await installUpdate(true)
       break
     case 'dismiss-update':
       updateDismissed = true
@@ -5811,6 +5813,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   drawUpdateUi()
   try {
     const info = await invoke<UpdateInfo>('check_update')
+    if (updateInfo?.latestVersion !== info.latestVersion) {
+      newgenConfirmedInSession = false
+    }
     updateInfo = info
     updateSpaceCheck = info.spaceCheck ?? null
     upgradePreviewOpen = false
@@ -5846,7 +5851,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   }
 }
 
-async function installUpdate(): Promise<void> {
+async function installUpdate(confirmedUpgrade = false): Promise<void> {
   if (updateInstalling) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
@@ -5861,7 +5866,7 @@ async function installUpdate(): Promise<void> {
   updateProgress = { stage: 'checking', message: t('updates.starting'), bytes: 0, total: null }
   updateChrome()
   try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, confirmedUpgrade })
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined

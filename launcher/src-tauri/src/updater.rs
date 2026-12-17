@@ -218,11 +218,13 @@ fn check_space_for_update_with_mirror_and_saves(
     const NEW_CACHE_TARGET_BYTES: u64 = 4_831_838_208;
     const NEW_CACHE_MIN_HEADROOM: u64 = 1_610_612_736;
     const SAVE_BACKUP_MIRROR_BYTES: u64 = 256 * 1024 * 1024;
+    const CLASSIC_BACKUP_HEADROOM_BYTES: u64 = 55 * 1024 * 1024;
 
     let install_required = asset_size
         .unwrap_or(160 * 1024 * 1024)
         .saturating_mul(3)
-        .max(GIB);
+        .max(GIB)
+        .saturating_add(CLASSIC_BACKUP_HEADROOM_BYTES);
 
     let mut owned_entries: Vec<(PathBuf, u64)> = vec![(base.to_path_buf(), install_required)];
 
@@ -1309,29 +1311,112 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
     dirs
 }
 
-fn capture_classic_backup(base: &Path) {
+fn capture_classic_backup(base: &Path, confirmed_upgrade: bool) -> std::result::Result<(), String> {
+    use sha2::Digest as _;
+
+    fn copy_and_hash(
+        src: &Path,
+        dst: &Path,
+        rel_path: &str,
+        files: &mut Vec<serde_json::Value>,
+    ) -> std::result::Result<(), String> {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+        let data = fs::read(src)
+            .map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
+        let bytes = data.len() as u64;
+        let digest = sha2::Sha256::digest(&data);
+        let mut sha256 = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(sha256, "{b:02x}");
+        }
+        fs::write(dst, &data)
+            .map_err(|e| format!("Failed to write {}: {e}", dst.display()))?;
+        files.push(serde_json::json!({
+            "relPath": rel_path,
+            "sha256": sha256,
+            "bytes": bytes,
+        }));
+        Ok(())
+    }
+
+    fn copy_dir_recursive(
+        src_dir: &Path,
+        dst_dir: &Path,
+        rel_prefix: &str,
+        files: &mut Vec<serde_json::Value>,
+    ) -> std::result::Result<(), String> {
+        let entries = fs::read_dir(src_dir)
+            .map_err(|e| format!("Failed to read directory {}: {e}", src_dir.display()))?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("Failed to read entry in {}: {e}", src_dir.display()))?;
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
+            let name = path
+                .file_name()
+                .ok_or_else(|| format!("Invalid path in {}", src_dir.display()))?
+                .to_string_lossy();
+            let rel_path = format!("{rel_prefix}/{name}");
+            let dst = dst_dir.join(name.as_ref());
+            if path.is_dir() {
+                copy_dir_recursive(&path, &dst, &rel_path, files)?;
+            } else if path.is_file() {
+                copy_and_hash(&path, &dst, &rel_path, files)?;
+            }
+        }
+        Ok(())
+    }
+
     let backup_dir = base.join("classic-backup");
     let manifest_path = backup_dir.join("manifest.json");
     if manifest_path.exists() {
-        return;
+        return Ok(());
     }
-    if fs::create_dir_all(&backup_dir).is_err() {
-        return;
-    }
-    for name in ["shader-prep-receipt.json", "launcher-config.json"] {
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", backup_dir.display()))?;
+
+    let mut files = Vec::new();
+    for name in [
+        "DukkanGamesEngine.exe",
+        "DukkanGamesPort.exe",
+        "shader-prep-receipt.json",
+        "launcher-config.json",
+    ] {
         let src = base.join(name);
         if src.is_file() {
-            let _ = fs::copy(&src, backup_dir.join(name));
+            copy_and_hash(&src, &backup_dir.join(name), name, &mut files)?;
         }
     }
+
+    let shader_src = base.join("shader-replace");
+    if shader_src.is_dir() {
+        copy_dir_recursive(
+            &shader_src,
+            &backup_dir.join("shader-replace"),
+            "shader-replace",
+            &mut files,
+        )?;
+    }
+
     let manifest = serde_json::json!({
         "classicVersion": "0.7.5-dukkangames.5",
         "classicTag": "v0.7.5-dukkangames.5",
-        "confirmedUpgrade": false,
+        "classicExeCaptured": true,
+        "confirmedUpgrade": confirmed_upgrade,
+        "files": files,
     });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-        let _ = fs::write(&manifest_path, bytes);
-    }
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize classic backup manifest: {e}"))?;
+    fs::write(&manifest_path, bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", manifest_path.display()))?;
+    Ok(())
 }
 
 /// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
@@ -1339,6 +1424,7 @@ pub fn install_and_restart_with_data_dirs(
     app: &AppHandle,
     core_exe: &Path,
     extra_data_dirs: &[PathBuf],
+    confirmed_upgrade: Option<bool>,
 ) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe
@@ -1403,7 +1489,8 @@ pub fn install_and_restart_with_data_dirs(
     crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
         .context("Backing up your game saves before updating DukkanGames Port")?;
     if is_new_generation(&info.latest_version) {
-        capture_classic_backup(install_dir);
+        capture_classic_backup(install_dir, confirmed_upgrade.unwrap_or(false))
+            .map_err(|e| anyhow::anyhow!(e))?;
         if let Some(appdata_data_dir) = crate::pcsetup::persistent_appdata_data_dir() {
             let portable_data = install_dir.join("data");
             let portable_saves = portable_data.join("7952987A").join("saves");
@@ -2052,7 +2139,10 @@ mod tests {
             Some(temp_mirror.clone()),
         );
         assert!(!classic.drives.is_empty());
-        assert_eq!(classic.drives[0].required_bytes, 1024 * 1024 * 1024);
+        assert_eq!(
+            classic.drives[0].required_bytes,
+            1024 * 1024 * 1024 + 55 * 1024 * 1024
+        );
 
         let classic_with_saves = check_space_for_update_with_mirror_and_saves(
             dir.path(),
@@ -2064,7 +2154,7 @@ mod tests {
         assert!(!classic_with_saves.drives.is_empty());
         assert_eq!(
             classic_with_saves.drives[0].required_bytes,
-            1024 * 1024 * 1024 + 256 * 1024 * 1024
+            1024 * 1024 * 1024 + 55 * 1024 * 1024 + 256 * 1024 * 1024
         );
 
         let next_gen = check_space_for_update_with_mirror_and_saves(
@@ -2082,5 +2172,50 @@ mod tests {
                 .sum::<u64>()
                 > classic.drives[0].required_bytes
         );
+    }
+
+    #[test]
+    fn capture_classic_backup_snapshots_binaries_shaders_and_hashes() {
+        use sha2::Digest as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        let expected: &[(&str, &[u8])] = &[
+            ("DukkanGamesEngine.exe", b"engine-binary-bytes"),
+            ("DukkanGamesPort.exe", b"port-launcher-bytes"),
+            ("shader-prep-receipt.json", b"{\"ok\":true}"),
+            ("launcher-config.json", b"{\"mode\":\"classic\"}"),
+            ("shader-replace/nested/pass.spv", b"spirv-shader-data"),
+        ];
+        for (rel, content) in expected {
+            let path = base.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+
+        capture_classic_backup(base, true).unwrap();
+
+        let backup = base.join("classic-backup");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(backup.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["classicVersion"], "0.7.5-dukkangames.5");
+        assert_eq!(manifest["classicTag"], "v0.7.5-dukkangames.5");
+        assert_eq!(manifest["classicExeCaptured"], true);
+        assert_eq!(manifest["confirmedUpgrade"], true);
+
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), expected.len());
+        for (rel, content) in expected {
+            assert_eq!(fs::read(backup.join(rel)).unwrap(), *content);
+            let digest = sha2::Sha256::digest(content);
+            let expected_hex = format!("{digest:x}");
+            let entry = files
+                .iter()
+                .find(|f| f["relPath"].as_str() == Some(*rel))
+                .expect("missing manifest entry");
+            assert_eq!(entry["sha256"].as_str(), Some(expected_hex.as_str()));
+            assert_eq!(entry["bytes"].as_u64(), Some(content.len() as u64));
+        }
     }
 }
