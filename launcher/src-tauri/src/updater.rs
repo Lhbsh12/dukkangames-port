@@ -110,6 +110,7 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     pub checksums_sig_url: Option<String>,
     pub source: String,
+    pub space_check: Option<crate::pcsetup::SpacePreflight>,
     #[serde(skip)]
     signed_digest: Option<String>,
 }
@@ -515,20 +516,127 @@ fn check_via_web_redirect(repo: &str, current_version: &str, public_key: &[u8; 3
         checksums_url: Some(checksums_url),
         checksums_sig_url: Some(checksums_sig_url),
         source: "GitHub".to_owned(),
+        space_check: None,
     })
 }
 
+pub const MIN_UPDATE_STAGING_BYTES: u64 = 1024 * 1024 * 1024;
+pub const NEW_SHADER_CACHE_TARGET_BYTES: u64 = 4_831_838_208;
+pub const MIN_UPDATE_CACHE_GROWTH_BYTES: u64 = 1_610_612_736;
+pub const SAVE_BACKUP_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn assess_update_space_for_paths(
+    install_dir: &Path,
+    cache_dir: &Path,
+    mirror_dir: Option<&Path>,
+    has_saves: bool,
+    asset_size: Option<u64>,
+    require_new_cache_headroom: bool,
+) -> crate::pcsetup::SpacePreflight {
+    let install_req = asset_size
+        .unwrap_or(160 * 1024 * 1024)
+        .saturating_mul(3)
+        .max(MIN_UPDATE_STAGING_BYTES);
+    let mut entries: Vec<(&Path, u64)> = Vec::new();
+    if !install_dir.as_os_str().is_empty() {
+        entries.push((install_dir, install_req));
+    }
+    if require_new_cache_headroom && !cache_dir.as_os_str().is_empty() {
+        let existing = crate::pcsetup::dir_size_bytes_capped(cache_dir, NEW_SHADER_CACHE_TARGET_BYTES);
+        let needed = NEW_SHADER_CACHE_TARGET_BYTES
+            .saturating_sub(existing)
+            .max(MIN_UPDATE_CACHE_GROWTH_BYTES);
+        entries.push((cache_dir, needed));
+    }
+    if has_saves
+        && let Some(mirror) = mirror_dir
+        && !mirror.as_os_str().is_empty()
+    {
+        entries.push((mirror, SAVE_BACKUP_HEADROOM_BYTES));
+    }
+    crate::pcsetup::assess_space_requirements(&entries)
+}
+
+pub fn check_space_for_update(
+    base: &Path,
+    asset_size: Option<u64>,
+    require_new_cache_headroom: bool,
+) -> crate::pcsetup::SpacePreflight {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| base.to_path_buf());
+    let cfg = crate::config::Config::read_saved(base)
+        .ok()
+        .flatten()
+        .or_else(|| crate::config::Config::read_saved(&install_dir).ok().flatten())
+        .unwrap_or_else(|| crate::config::Config::initial(base));
+    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let extra = [base.join("data")];
+    let save_candidates = collect_save_backup_candidates(&install_dir, &extra);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    assess_update_space_for_paths(
+        &install_dir,
+        &cache_dir,
+        mirror.as_deref(),
+        has_saves,
+        asset_size,
+        require_new_cache_headroom,
+    )
+}
+
+fn format_space_error(preflight: &crate::pcsetup::SpacePreflight, action_label: &str) -> String {
+    let fmt_gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64);
+    let details: Vec<String> = preflight
+        .drives
+        .iter()
+        .filter(|d| !d.ok)
+        .map(|d| {
+            format!(
+                "Drive {} has {} free, needs {} (clear at least {} more)",
+                d.drive,
+                fmt_gb(d.free_bytes),
+                fmt_gb(d.required_bytes),
+                fmt_gb(d.shortage_bytes)
+            )
+        })
+        .collect();
+    if details.is_empty() {
+        format!("Not enough free disk space to {action_label}.")
+    } else {
+        format!(
+            "Not enough free disk space to {action_label}: {}.",
+            details.join("; ")
+        )
+    }
+}
+
 /// Only the configured DukkanGames Port fork repository can supply an update.
-pub fn check() -> Result<UpdateInfo> {
+pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
-        Ok(info) => Ok(info),
+    let mut info = match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
+        Ok(info) => info,
         Err(api_err) => {
             // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
-            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))
+            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
         }
-    }
+    };
+    info.space_check = Some(check_space_for_update(base, info.asset_size, true));
+    Ok(info)
+}
+
+/// Only the configured DukkanGames Port fork repository can supply an update.
+#[allow(dead_code)]
+pub fn check() -> Result<UpdateInfo> {
+    let fallback_base = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    check_for_base(&fallback_base)
 }
 
 pub fn check_release_url(
@@ -637,6 +745,7 @@ fn check_release_url_inner(
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
         checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
         source: "GitHub".to_owned(),
+        space_check: None,
     })
 }
 
@@ -677,6 +786,7 @@ fn fetch_tagged_release_via_web(
         checksums_url: Some(checksums_url),
         checksums_sig_url: Some(checksums_sig_url),
         source: "GitHub".to_owned(),
+        space_check: None,
     })
 }
 
@@ -1588,6 +1698,7 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
         }
     }
     dirs.push(install_dir.join("data"));
+    dirs.push(install_dir.to_path_buf());
     if let Some(parent) = install_dir.parent() {
         dirs.push(parent.join("Game Files").join("data"));
     }
@@ -1607,7 +1718,18 @@ pub fn install_and_restart_with_data_dirs(
     core_exe: &Path,
     extra_data_dirs: &[PathBuf],
 ) -> Result<UpdateInfo> {
-    let info = check()?;
+    let base_hint = extra_data_dirs
+        .first()
+        .and_then(|d| d.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap_or_default()
+        });
+    let info = check_for_base(&base_hint)?;
     if !info.update_available {
         bail!("DukkanGames Port v{} is already up to date", info.current_version);
     }
@@ -1628,6 +1750,31 @@ pub fn install_and_restart_with_data_dirs(
         "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before updating."
     );
 
+    let cfg = crate::config::Config::read_saved(&base_hint)
+        .ok()
+        .flatten()
+        .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
+        .unwrap_or_else(|| crate::config::Config::initial(&base_hint));
+    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let space = assess_update_space_for_paths(
+        install_dir,
+        &cache_dir,
+        mirror.as_deref(),
+        has_saves,
+        info.asset_size,
+        true,
+    );
+    ensure!(
+        space.ok,
+        "{}",
+        format_space_error(&space, "update DukkanGames Port and prepare its shader cache")
+    );
+
     let client = http_client(Duration::from_secs(1800), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
 
@@ -1638,7 +1785,6 @@ pub fn install_and_restart_with_data_dirs(
         0,
         None,
     );
-    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
         .context("Backing up your game saves before updating DukkanGames Port")?;
 
@@ -1721,7 +1867,7 @@ fn has_classic_shader_cache(base: &Path) -> bool {
                 .ok()
                 .is_some_and(|mut it| it.next().is_some())
     };
-    if dir_non_empty(&base.join("cache")) || dir_non_empty(&base.join("cache-v06")) {
+    if dir_non_empty(&base.join("cache")) {
         return true;
     }
     let cfg_path = classic_backup_dir(base).join("launcher-config.json");
@@ -1734,7 +1880,14 @@ fn has_classic_shader_cache(base: &Path) -> bool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        return dir_non_empty(Path::new(cache_raw));
+        let p = Path::new(cache_raw);
+        let is_v06 = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cache-v06"));
+        if !is_v06 {
+            return dir_non_empty(p);
+        }
     }
     false
 }
@@ -1862,8 +2015,40 @@ fn restore_classic_user_files(base: &Path, install_dir: &Path) -> Result<()> {
 
     let cfg_backup = backup_dir.join("launcher-config.json");
     if cfg_backup.is_file() {
-        let cfg_bytes = fs::read(&cfg_backup)
+        let mut cfg_bytes = fs::read(&cfg_backup)
             .with_context(|| format!("Reading {}", cfg_backup.display()))?;
+        let active_data_dir = crate::config::Config::read_saved(base)
+            .ok()
+            .flatten()
+            .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
+            .map(|c| c.paths.data_dir)
+            .filter(|d| !d.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(d));
+        if let Some(active_data) = active_data_dir
+            && let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+        {
+            let classic_data = parsed
+                .get("paths")
+                .and_then(|p| p.get("dataDir"))
+                .and_then(|d| d.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let classic_has_saves = classic_data
+                .as_ref()
+                .is_some_and(|d| crate::pcsetup::has_saved_game_data(d));
+            if !classic_has_saves
+                && let Some(paths_obj) = parsed.get_mut("paths").and_then(|p| p.as_object_mut())
+            {
+                paths_obj.insert(
+                    "dataDir".to_owned(),
+                    serde_json::Value::String(active_data.to_string_lossy().into_owned()),
+                );
+                if let Ok(mut updated) = serde_json::to_vec_pretty(&parsed) {
+                    updated.push(b'\n');
+                    cfg_bytes = updated;
+                }
+            }
+        }
         crate::settings::atomic_write(&base.join("launcher-config.json"), &cfg_bytes)?;
         if !same_dir && install_dir.join("launcher-config.json").is_file() {
             crate::settings::atomic_write(&install_dir.join("launcher-config.json"), &cfg_bytes)?;
@@ -1921,6 +2106,25 @@ pub fn rollback_to_classic_port(
         UPDATE_PUBLIC_KEY,
     )?;
 
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let rollback_space = assess_update_space_for_paths(
+        install_dir,
+        Path::new(""),
+        mirror.as_deref(),
+        has_saves,
+        info.asset_size,
+        false,
+    );
+    ensure!(
+        rollback_space.ok,
+        "{}",
+        format_space_error(&rollback_space, "switch back to Classic Port")
+    );
+
     let client = http_client(Duration::from_secs(1800), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
 
@@ -1931,7 +2135,6 @@ pub fn rollback_to_classic_port(
         0,
         None,
     );
-    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
         .context("Backing up your game saves before switching to Classic Port")?;
 
@@ -2884,5 +3087,74 @@ mod tests {
         assert_eq!(fs::read(base_dir.join("launcher-config.json")).unwrap(), classic_cfg);
         assert_eq!(fs::read(classic_cache.join("classic.bin")).unwrap(), b"classic-shader-data");
         assert_eq!(fs::read(v06_cache.join("shaders.data")).unwrap(), b"v06-shader-data");
+    }
+
+    #[test]
+    fn has_classic_shader_cache_ignores_v06_cache_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let v06 = base.join("cache-v06");
+        fs::create_dir_all(&v06).unwrap();
+        fs::write(v06.join("shaders.data"), b"v06").unwrap();
+        assert!(!has_classic_shader_cache(base));
+
+        let classic = base.join("cache");
+        fs::create_dir_all(&classic).unwrap();
+        fs::write(classic.join("classic.bin"), b"classic").unwrap();
+        assert!(has_classic_shader_cache(base));
+    }
+
+    #[test]
+    fn assess_update_space_for_paths_aggregates_same_drive_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("port");
+        let cache = dir.path().join("cache-v06");
+        let mirror = dir.path().join("mirror");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&mirror).unwrap();
+
+        let cold = assess_update_space_for_paths(&install, &cache, Some(&mirror), true, Some(100_000_000), true);
+        let expected_cold = MIN_UPDATE_STAGING_BYTES + NEW_SHADER_CACHE_TARGET_BYTES + SAVE_BACKUP_HEADROOM_BYTES;
+        assert_eq!(cold.drives.len(), 1);
+        assert_eq!(cold.drives[0].required_bytes, expected_cold);
+
+        let rollback = assess_update_space_for_paths(&install, &cache, Some(&mirror), false, Some(100_000_000), false);
+        assert_eq!(rollback.drives.len(), 1);
+        assert_eq!(rollback.drives[0].required_bytes, MIN_UPDATE_STAGING_BYTES);
+    }
+
+    #[test]
+    fn restore_classic_user_files_preserves_active_saves_datadir_when_classic_had_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        let active_data = dir.path().join("active-data");
+        let active_saves = active_data.join("7952987A").join("saves");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&active_saves).unwrap();
+        fs::write(active_saves.join("slot1.dat"), b"keep-me").unwrap();
+
+        let classic_receipt = br#"{"fingerprint":{"schemaVersion":1,"buildId":"2764303-classic","shaderAbiSig":""}}"#;
+        let classic_cfg = serde_json::json!({"paths": {"cacheDir": "cache", "dataDir": dir.path().join("empty-data")}})
+            .to_string()
+            .into_bytes();
+        fs::write(base.join("shader-prep-receipt.json"), classic_receipt).unwrap();
+        fs::write(base.join("launcher-config.json"), &classic_cfg).unwrap();
+        assert!(capture_classic_snapshot(&base).unwrap());
+
+        let new_cfg = serde_json::json!({"paths": {"cacheDir": "cache-v06", "dataDir": active_data}})
+            .to_string()
+            .into_bytes();
+        fs::write(base.join("launcher-config.json"), &new_cfg).unwrap();
+        restore_classic_user_files(&base, &install).unwrap();
+
+        let restored: serde_json::Value =
+            serde_json::from_slice(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(
+            restored["paths"]["dataDir"].as_str(),
+            Some(active_data.to_string_lossy().as_ref())
+        );
     }
 }

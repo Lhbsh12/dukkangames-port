@@ -1497,8 +1497,25 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSpaceRequirement {
+    pub drive: String,
+    pub required_bytes: u64,
+    pub free_bytes: u64,
+    pub shortage_bytes: u64,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacePreflight {
+    pub ok: bool,
+    pub drives: Vec<DriveSpaceRequirement>,
+}
+
 #[cfg(windows)]
-fn free_gb(path: &Path) -> Option<f64> {
+pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1528,12 +1545,112 @@ fn free_gb(path: &Path) -> Option<f64> {
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then(|| free_avail as f64 / (1u64 << 30) as f64)
+    (ok != 0).then_some(free_avail)
 }
 
 #[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
+pub fn free_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+fn free_gb(path: &Path) -> Option<f64> {
+    free_bytes(path).map(|b| b as f64 / (1u64 << 30) as f64)
+}
+
+pub fn drive_label(path: &Path) -> String {
+    let resolved = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+    let raw = canonical.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if let Some(rest) = trimmed.strip_prefix(r"UNC\") {
+        let mut parts = rest.split('\\');
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{server}\{share}").to_ascii_lowercase();
+        }
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{}:", trimmed[..1].to_ascii_uppercase());
+    }
+    "/".to_owned()
+}
+
+pub fn dir_size_bytes_capped(dir: &Path, cap: u64) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen_entries = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen_entries += 1;
+            if seen_entries > 80_000 || total >= cap {
+                return total.min(cap);
+            }
+            let path = entry.path();
+            let Some(meta) = unlinked_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".tmp-") {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total.min(cap)
+}
+
+pub fn assess_space_requirements(entries: &[(&Path, u64)]) -> SpacePreflight {
+    use std::collections::BTreeMap;
+
+    let mut grouped: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for (raw_path, bytes) in entries {
+        if raw_path.as_os_str().is_empty() || *bytes == 0 {
+            continue;
+        }
+        let label = drive_label(raw_path);
+        grouped
+            .entry(label)
+            .and_modify(|(_, sum)| *sum = sum.saturating_add(*bytes))
+            .or_insert_with(|| ((*raw_path).to_path_buf(), *bytes));
+    }
+
+    let mut drives = Vec::with_capacity(grouped.len());
+    let mut all_ok = true;
+    for (drive, (probe, required_bytes)) in grouped {
+        let Some(free_bytes) = free_bytes(&probe) else {
+            continue;
+        };
+        let ok = free_bytes >= required_bytes;
+        if !ok {
+            all_ok = false;
+        }
+        drives.push(DriveSpaceRequirement {
+            drive,
+            required_bytes,
+            free_bytes,
+            shortage_bytes: required_bytes.saturating_sub(free_bytes),
+            ok,
+        });
+    }
+
+    SpacePreflight {
+        ok: all_ok,
+        drives,
+    }
 }
 
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -2155,7 +2272,7 @@ fn retain_recent_auto_backups(dir: &Path, keep: usize) {
     }
 }
 
-fn default_pre_update_backup_mirror() -> Option<PathBuf> {
+pub(crate) fn default_pre_update_backup_mirror() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

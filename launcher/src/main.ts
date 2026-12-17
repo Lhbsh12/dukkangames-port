@@ -91,6 +91,7 @@ import type {
   SettingsTab,
   ShaderPrepStatus,
   ShaderStats,
+  SpacePreflight,
   SprintMode,
   StoredLogLine,
   Tab,
@@ -191,6 +192,7 @@ let shaderPrep: ShaderPrepStatus = {
   reason: 'never_prepared',
   cacheHasEntries: false,
   completedAtUnix: null,
+  spaceOk: true,
 }
 let shaderPrepChecked = false
 let shaderPrepChecking = false
@@ -209,6 +211,8 @@ let classicModalOpen = false
 let classicModalError = ''
 let classicRollbackBusy = false
 let releaseNotesModalOpen = false
+let updateSpaceCheck: SpacePreflight | null = null
+let checkingUpdateSpace = false
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
 let audioMuted = false
@@ -1054,6 +1058,23 @@ function getPlayGateState(): {
     }
   }
   if (!shaderPrep.verified) {
+    if (shaderPrep.spaceOk === false) {
+      const drive = shaderPrep.spaceDrive ?? 'C:'
+      const free = formatGbShort(shaderPrep.spaceFreeBytes ?? 0)
+      const required = formatGbShort(shaderPrep.spaceRequiredBytes ?? 0)
+      const shortage = formatGbShort(shaderPrep.spaceShortageBytes ?? 0)
+      return {
+        canLaunchPlay: false,
+        canStopActive: false,
+        activeKind: null,
+        reason: 'shaders_low_space',
+        statusText: t('play.shaderGateLowSpaceTitle'),
+        buttonLabel: t('play.shaderCheckSpaceBtn'),
+        heroTitle: t('play.shaderGateLowSpaceTitle'),
+        heroSub: t('play.shaderGateLowSpaceDesc', { drive, free, required, shortage }),
+        dotClass: 'danger',
+      }
+    }
     const failedShaderRun =
       !!process &&
       !process.active &&
@@ -1578,20 +1599,23 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
   }
 
   const compiling = gate.reason === 'shaders_compiling'
+  const lowSpace = gate.reason === 'shaders_low_space'
   const canceled = gate.reason === 'shaders_canceled'
   const failed = gate.reason === 'shaders_failed'
   const checking = gate.reason === 'shaders_checking'
 
-  const dockClass = failed ? ' is-bad' : canceled ? ' is-warn' : ''
+  const dockClass = failed || lowSpace ? ' is-bad' : canceled ? ' is-warn' : ''
   const title = compiling
     ? t('play.shaderGateRunningTitle')
-    : canceled
-      ? t('play.shaderGateCanceledTitle')
-      : failed
-        ? t('play.shaderGateFailedTitle')
-        : checking
-          ? t('play.shaderGateCheckingTitle')
-          : t('play.shaderGateNeededTitle')
+    : lowSpace
+      ? t('play.shaderGateLowSpaceTitle')
+      : canceled
+        ? t('play.shaderGateCanceledTitle')
+        : failed
+          ? t('play.shaderGateFailedTitle')
+          : checking
+            ? t('play.shaderGateCheckingTitle')
+            : t('play.shaderGateNeededTitle')
 
   const done = process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated
   const total = process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total
@@ -1599,7 +1623,14 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
   const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
 
   let statusLine = shaderReasonSummary(shaderPrep.reason)
-  if (compiling) {
+  if (lowSpace) {
+    statusLine = t('play.shaderGateLowSpaceDesc', {
+      drive: shaderPrep.spaceDrive ?? 'C:',
+      free: formatGbShort(shaderPrep.spaceFreeBytes ?? 0),
+      required: formatGbShort(shaderPrep.spaceRequiredBytes ?? 0),
+      shortage: formatGbShort(shaderPrep.spaceShortageBytes ?? 0),
+    })
+  } else if (compiling) {
     if (hasDeterminate) {
       statusLine = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
     } else if (process?.code === 'shaders_compat_running') {
@@ -1617,11 +1648,13 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
 
   const actionHtml = compiling
     ? `<button type="button" class="btn sm" id="hero-shader-pause-btn" data-action="pause-shaders"${stopping || !process?.active ? ' disabled' : ''}>${icons.stop}<span>${esc(t('actions.pauseShaders'))}</span></button>`
-    : canceled
-      ? `<button type="button" class="btn sm primary" data-action="resume-shaders">${icons.play}<span>${esc(t('actions.resumeShaders'))}</span></button>`
-      : failed || gate.reason === 'shaders_needed'
-        ? `<button type="button" class="btn sm primary" data-action="retry-shaders">${icons.refresh}<span>${esc(failed ? t('actions.retryShaders') : t('actions.prepareShaders'))}</span></button>`
-        : ''
+    : lowSpace
+      ? `<button type="button" class="btn sm primary" data-action="recheck-shaders">${icons.refresh}<span>${esc(t('play.shaderCheckSpaceBtn'))}</span></button>`
+      : canceled
+        ? `<button type="button" class="btn sm primary" data-action="resume-shaders">${icons.play}<span>${esc(t('actions.resumeShaders'))}</span></button>`
+        : failed || gate.reason === 'shaders_needed'
+          ? `<button type="button" class="btn sm primary" data-action="retry-shaders">${icons.refresh}<span>${esc(failed ? t('actions.retryShaders') : t('actions.prepareShaders'))}</span></button>`
+          : ''
 
   const showCounters = compiling || shaderStats.translated != null || shaderStats.cached != null || shaderStats.pipelines != null
 
@@ -1664,7 +1697,8 @@ function updateHeroShaderDock(): void {
   const host = el('hero-shader-area')
   if (!host) return
   const gate = getPlayGateState()
-  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}`
+  const spaceSig = `${shaderPrep.spaceOk === false ? '0' : '1'}:${shaderPrep.spaceFreeBytes ?? ''}`
+  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}|${spaceSig}`
   if (host.dataset.stateSig !== stateSig || lastRenderedGateReason !== gate.reason) {
     lastRenderedGateReason = gate.reason
     host.dataset.stateSig = stateSig
@@ -2488,11 +2522,48 @@ function renderClassicUpgradeModal(): string {
     </div>`
 }
 
+function formatGbShort(bytes: number): string {
+  const gb = Math.max(0, bytes) / 1073741824
+  return `${gb.toFixed(1)} GB`
+}
+
+function activeUpdateSpace(): SpacePreflight | null {
+  return updateSpaceCheck ?? updateInfo?.spaceCheck ?? null
+}
+
 function renderReleaseNotesModal(): string {
   if (!updateInfo) return ''
   const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-  const busy = isBusyProcess() || runtimeBusy || updateInstalling
+  const space = activeUpdateSpace()
+  const spaceBlocked = Boolean(space && !space.ok)
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling || checkingUpdateSpace || spaceBlocked
   const notesText = updateInfo.notes?.trim() || t('updates.releaseNotesEmpty')
+  const spaceBoxHtml = space
+    ? `<div class="port-space-box${spaceBlocked ? ' is-blocked' : ''}" role="${spaceBlocked ? 'alert' : 'status'}">
+        <h3 class="port-space-title">${esc(spaceBlocked ? t('updates.spaceBlockedTitle') : t('updates.spaceReadyTitle'))}</h3>
+        <ul class="port-space-list">
+          ${space.drives
+            .map(d =>
+              `<li>${esc(
+                d.ok
+                  ? t('updates.spaceReadyLine', {
+                      drive: d.drive,
+                      free: formatGbShort(d.freeBytes),
+                      required: formatGbShort(d.requiredBytes),
+                    })
+                  : t('updates.spaceBlockedLine', {
+                      drive: d.drive,
+                      free: formatGbShort(d.freeBytes),
+                      required: formatGbShort(d.requiredBytes),
+                      shortage: formatGbShort(d.shortageBytes),
+                    }),
+              )}</li>`,
+            )
+            .join('')}
+        </ul>
+        ${spaceBlocked ? `<p class="port-space-hint">${esc(t('updates.spaceBlockedHint'))}</p>` : ''}
+      </div>`
+    : ''
   return `
     <div class="quick-modal-backdrop" id="release-notes-backdrop">
       <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="release-notes-title">
@@ -2505,9 +2576,14 @@ function renderReleaseNotesModal(): string {
             ${icons.close}
           </button>
         </header>
+        <div class="port-safe-pill" role="note">
+          ${icons.check}<span>${esc(t('updates.savesProtectedPill'))}</span>
+        </div>
+        ${spaceBoxHtml}
         <div class="port-release-notes-box">${esc(notesText)}</div>
         <div class="port-modal-actions">
           <button type="button" class="btn" data-action="close-release-notes">${esc(t('updates.releaseNotesLater'))}</button>
+          <button type="button" class="btn" data-action="recheck-update-space"${checkingUpdateSpace || updateInstalling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('updates.checkSpaceAgain'))}</span></button>
           <button type="button" class="btn primary" id="release-notes-proceed-btn" data-action="confirm-install-update"${busy ? ' disabled' : ''}>
             ${esc(t('updates.releaseNotesProceed'))}
           </button>
@@ -5361,6 +5437,9 @@ async function maybeAutoStartShaderPrep(): Promise<void> {
     !areRuntimesReady() ||
     !shaderPrepChecked ||
     shaderPrep.verified ||
+    shaderPrep.spaceOk === false ||
+    classicModalOpen ||
+    (classicRollbackStatus?.available && !classicRollbackStatus.confirmedUpgrade) ||
     shaderAutoAttempted ||
     shaderUserCanceled ||
     isBusyProcess() ||
@@ -5421,6 +5500,14 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     } else if (raw.includes('ACTIVATION_REQUIRED')) {
       void refreshActivationStatus()
       setNotice(t('play.activationNeededSub'), true)
+    } else if (raw.includes('SHADER_DISK_SPACE_LOW')) {
+      const parts = raw.split('|')
+      const drive = parts[1] || 'C:'
+      const free = formatGbShort(Number(parts[2] ?? 0))
+      const required = formatGbShort(Number(parts[3] ?? 0))
+      const shortage = formatGbShort(Number(parts[4] ?? 0))
+      void refreshShaderPrepStatus(false)
+      setNotice(t('play.shaderGateLowSpaceDesc', { drive, free, required, shortage }), true)
     } else if (raw.includes('SHADER_PREP_REQUIRED')) {
       shaderPrep.verified = false
       shaderPrepChecked = true
@@ -6517,17 +6604,32 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
+    case 'recheck-shaders':
+      shaderUserCanceled = false
+      await refreshShaderPrepStatus(true)
+      break
     case 'install-update':
       if (updateInfo?.updateAvailable) {
         releaseNotesModalOpen = true
         syncQuickModal()
+        void refreshUpdateSpaceCheck()
       }
       break
-    case 'confirm-install-update':
+    case 'recheck-update-space':
+      await refreshUpdateSpaceCheck()
+      break
+    case 'confirm-install-update': {
+      await refreshUpdateSpaceCheck()
+      const space = activeUpdateSpace()
+      if (space && !space.ok) {
+        syncQuickModal()
+        break
+      }
       releaseNotesModalOpen = false
       syncQuickModal()
       await installUpdate()
       break
+    }
     case 'close-release-notes':
       releaseNotesModalOpen = false
       updateDismissed = true
@@ -6622,6 +6724,9 @@ async function confirmNewPortUpgrade(): Promise<void> {
     classicModalOpen = false
     classicModalError = ''
     syncQuickModal()
+    if (ready && areRuntimesReady()) {
+      void refreshShaderPrepStatus(true)
+    }
   } catch (error) {
     classicModalError = t('updates.classicConfirmFailed', { error: String(error) })
     syncQuickModal()
@@ -6713,19 +6818,45 @@ function drawUpdateUi(): void {
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy
+    const space = activeUpdateSpace()
+    const badDrive = space && !space.ok ? space.drives.find(d => !d.ok) : undefined
+    const metaText = badDrive
+      ? t('updates.spaceBannerNeed', {
+          drive: badDrive.drive,
+          shortage: formatGbShort(badDrive.shortageBytes),
+        })
+      : t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' })
+    const btnLabel = badDrive ? t('updates.reviewSpaceBtn') : t('actions.updateAndRestart')
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>${esc(t('updates.availableTitle', { version: updateInfo.latestVersion }))}</strong>
-          <small>${esc(t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' }))}</small>
+          <small>${esc(metaText)}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">${esc(t('actions.later'))}</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
-            <span>${esc(t('actions.updateAndRestart'))}</span>
+            <span>${esc(btnLabel)}</span>
           </button>
         </div>
       </div>`
+  }
+}
+
+async function refreshUpdateSpaceCheck(): Promise<void> {
+  if (!updateInfo?.updateAvailable || checkingUpdateSpace) return
+  checkingUpdateSpace = true
+  if (releaseNotesModalOpen) syncQuickModal(true)
+  try {
+    updateSpaceCheck = await invoke<SpacePreflight>('check_update_space', {
+      assetSize: updateInfo.assetSize ?? null,
+    })
+    drawUpdateUi()
+  } catch {
+    // Keep last known space check if invocation is unavailable in browser preview
+  } finally {
+    checkingUpdateSpace = false
+    if (releaseNotesModalOpen) syncQuickModal(true)
   }
 }
 
@@ -6734,6 +6865,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   if (manual && updateInfo?.updateAvailable && updateDismissed) {
     updateDismissed = false
     drawUpdateUi()
+    void refreshUpdateSpaceCheck()
     return
   }
   updateChecking = true
@@ -6741,9 +6873,14 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   try {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
+    updateSpaceCheck = info.spaceCheck ?? null
     if (info.updateAvailable) {
       updateDismissed = false
-      if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
+      const spaceOk = info.spaceCheck ? info.spaceCheck.ok : true
+      if (!spaceOk) {
+        releaseNotesModalOpen = true
+        syncQuickModal()
+      } else if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
           !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
           tab === 'Play') {
         if (isMinorOrMajorUpgrade(info.currentVersion, info.latestVersion)) {

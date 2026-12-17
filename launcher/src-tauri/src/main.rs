@@ -260,6 +260,18 @@ fn start_process(
             let root = process::runtime_dir(&config.paths.larp_exe)?;
             let shader_status = shader_prep::check(&state.base, &config, &root);
             ensure!(shader_status.verified, "SHADER_PREP_REQUIRED");
+        } else if kind == process::Kind::Shaders {
+            let root = process::runtime_dir(&config.paths.larp_exe)?;
+            let shader_status = shader_prep::check(&state.base, &config, &root);
+            if !shader_status.verified && !shader_status.space_ok {
+                anyhow::bail!(
+                    "SHADER_DISK_SPACE_LOW|{}|{}|{}|{}",
+                    shader_status.space_drive.unwrap_or_default(),
+                    shader_status.space_free_bytes.unwrap_or(0),
+                    shader_status.space_required_bytes.unwrap_or(0),
+                    shader_status.space_shortage_bytes.unwrap_or(0),
+                );
+            }
         }
         state.runner.start(
             app,
@@ -398,10 +410,16 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(updater::check_for_base(&base)))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn check_update_space(state: State<'_, Launcher>, asset_size: Option<u64>) -> pcsetup::SpacePreflight {
+    updater::check_space_for_update(&state.base, asset_size, true)
 }
 
 #[tauri::command]
@@ -834,6 +852,7 @@ fn main() {
             arabic_mod_status,
             set_arabic_mod,
             check_update,
+            check_update_space,
             install_update,
             classic_rollback_status,
             confirm_new_port_upgrade,

@@ -62,6 +62,11 @@ pub struct ShaderPrepStatus {
     pub reason: &'static str,
     pub cache_has_entries: bool,
     pub completed_at_unix: Option<u64>,
+    pub space_ok: bool,
+    pub space_drive: Option<String>,
+    pub space_free_bytes: Option<u64>,
+    pub space_required_bytes: Option<u64>,
+    pub space_shortage_bytes: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -325,6 +330,35 @@ fn paths_ready(config: &Config) -> bool {
         && config::validate_path("shaderReplace", &config.paths.shader_replace).is_ok()
 }
 
+fn unverified_status(
+    cache_dir: &Path,
+    reason: &'static str,
+    cache_has_entries: bool,
+    completed_at_unix: Option<u64>,
+) -> ShaderPrepStatus {
+    let resolved_cache = config::resolve_v06_cache_dir(cache_dir);
+    let existing = pcsetup::dir_size_bytes_capped(
+        &resolved_cache,
+        crate::updater::NEW_SHADER_CACHE_TARGET_BYTES,
+    );
+    let needed = crate::updater::NEW_SHADER_CACHE_TARGET_BYTES
+        .saturating_sub(existing)
+        .max(crate::updater::MIN_UPDATE_CACHE_GROWTH_BYTES);
+    let preflight = pcsetup::assess_space_requirements(&[(resolved_cache.as_path(), needed)]);
+    let drive = preflight.drives.first();
+    ShaderPrepStatus {
+        verified: false,
+        reason,
+        cache_has_entries,
+        completed_at_unix,
+        space_ok: preflight.ok,
+        space_drive: drive.map(|d| d.drive.clone()),
+        space_free_bytes: drive.map(|d| d.free_bytes),
+        space_required_bytes: drive.map(|d| d.required_bytes),
+        space_shortage_bytes: drive.map(|d| d.shortage_bytes),
+    }
+}
+
 pub fn check_with_hardware(
     base: &Path,
     config: &Config,
@@ -338,25 +372,20 @@ pub fn check_with_hardware(
             reason: "missing_paths",
             cache_has_entries,
             completed_at_unix: None,
+            space_ok: true,
+            space_drive: None,
+            space_free_bytes: None,
+            space_required_bytes: None,
+            space_shortage_bytes: None,
         };
     }
 
     let Some(receipt) = load_receipt(base) else {
-        return ShaderPrepStatus {
-            verified: false,
-            reason: "never_prepared",
-            cache_has_entries,
-            completed_at_unix: None,
-        };
+        return unverified_status(&config.paths.cache_dir, "never_prepared", cache_has_entries, None);
     };
 
     if receipt.fingerprint.schema_version != RECEIPT_SCHEMA_VERSION {
-        return ShaderPrepStatus {
-            verified: false,
-            reason: "never_prepared",
-            cache_has_entries,
-            completed_at_unix: None,
-        };
+        return unverified_status(&config.paths.cache_dir, "never_prepared", cache_has_entries, None);
     }
 
     let expected = compute_fingerprint_with_hardware(config, root, hw);
@@ -383,12 +412,12 @@ pub fn check_with_hardware(
     };
 
     if let Some(reason) = reason {
-        return ShaderPrepStatus {
-            verified: false,
+        return unverified_status(
+            &config.paths.cache_dir,
             reason,
             cache_has_entries,
-            completed_at_unix: Some(receipt.completed_at_unix),
-        };
+            Some(receipt.completed_at_unix),
+        );
     }
 
     ShaderPrepStatus {
@@ -396,6 +425,11 @@ pub fn check_with_hardware(
         reason: "verified",
         cache_has_entries: true,
         completed_at_unix: Some(receipt.completed_at_unix),
+        space_ok: true,
+        space_drive: None,
+        space_free_bytes: None,
+        space_required_bytes: None,
+        space_shortage_bytes: None,
     }
 }
 
@@ -661,5 +695,14 @@ mod tests {
         let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
         assert!(!status.verified);
         assert_eq!(status.reason, "engine_updated");
+    }
+
+    #[test]
+    fn unverified_status_reports_cache_drive_space_metadata() {
+        let fix = TestFixture::new();
+        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(!status.verified);
+        assert!(status.space_required_bytes.is_some_and(|b| b >= crate::updater::MIN_UPDATE_CACHE_GROWTH_BYTES));
+        assert!(status.space_drive.is_some());
     }
 }

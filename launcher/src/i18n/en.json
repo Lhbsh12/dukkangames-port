@@ -314,6 +314,9 @@
     "shaderGateCanceledTitle": "Shader Prep Paused — Resume to Unlock Play",
     "shaderGateFailedTitle": "Shader Prep Needed — Retry to Unlock Play",
     "shaderGateNeededTitle": "One-Time Shader Prep Waiting…",
+    "shaderGateLowSpaceTitle": "Free Disk Space Needed Before Preparing Shaders",
+    "shaderGateLowSpaceDesc": "Drive {drive} has {free} free, but {required} is needed to prepare the shader cache cleanly. Please free at least {shortage} on {drive}, then click Check Space Again.",
+    "shaderCheckSpaceBtn": "Check Space Again",
     "shaderGateCheckingTitle": "Verifying Shader Cache…",
     "shaderGateStartingStatus": "Starting shader preparation for your GPU…",
     "shaderGateExplainTitle": "Why wait now?",
@@ -546,7 +549,16 @@
     "releaseNotesSub": "Installed v{current}{size} · Verified with Ed25519 + SHA-256 from {source}",
     "releaseNotesEmpty": "Includes stability, performance, and compatibility improvements for DukkanGames Port.",
     "releaseNotesProceed": "Update & Restart",
-    "releaseNotesLater": "Later"
+    "releaseNotesLater": "Later",
+    "savesProtectedPill": "Your save game files are backed up automatically twice and are never modified or deleted.",
+    "spaceReadyTitle": "Free space check passed — safe to update",
+    "spaceReadyLine": "Drive {drive}: {free} free ({required} needed for the update & shader cache)",
+    "spaceBlockedTitle": "Not enough free disk space — please free space before updating",
+    "spaceBlockedLine": "Drive {drive} has {free} free, but {required} is needed (clear at least {shortage} first).",
+    "spaceBlockedHint": "Delete unused files or empty your Recycle Bin on that drive, then click Check Space Again. Your save games will stay safe while waiting.",
+    "checkSpaceAgain": "Check Space Again",
+    "spaceBannerNeed": "Need {shortage} more free on {drive} before updating",
+    "reviewSpaceBtn": "Review Space"
   },
   "errors": {
     "applyFixes": "Apply missing fixes ({count})",

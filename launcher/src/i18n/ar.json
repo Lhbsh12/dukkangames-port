@@ -314,6 +314,9 @@
     "shaderGateCanceledTitle": "توقف تجهيز المظللات — استأنف لتفعيل اللعب",
     "shaderGateFailedTitle": "تعذر إكمال تجهيز المظللات — أعد المحاولة",
     "shaderGateNeededTitle": "بانتظار تجهيز المظللات (مرة واحدة)…",
+    "shaderGateLowSpaceTitle": "يجب توفير مساحة فارغة قبل تجهيز المظللات",
+    "shaderGateLowSpaceDesc": "القرص {drive} يحتوي على {free} فارغة فقط، والمطلوب {required} لتجهيز المظللات بأمان. الرجاء تفريغ {shortage} على الأقل من القرص {drive} ثم الضغط على فحص المساحة مجدداً.",
+    "shaderCheckSpaceBtn": "فحص المساحة مجدداً",
     "shaderGateCheckingTitle": "جارٍ التحقق من ذاكرة المظللات…",
     "shaderGateStartingStatus": "جارٍ بدء تجهيز المظللات لبطاقتك الرسومية…",
     "shaderGateExplainTitle": "ليش الانتظار الآن؟",
@@ -545,7 +548,16 @@
     "releaseNotesSub": "المثبّت v{current}{size} · موثق بـ Ed25519 + SHA-256 من {source}",
     "releaseNotesEmpty": "يتضمن تحسينات في الأداء والاستقرار والتوافق لمشغّل دكّان الألعاب بورت.",
     "releaseNotesProceed": "تحديث وإعادة التشغيل",
-    "releaseNotesLater": "لاحقاً"
+    "releaseNotesLater": "لاحقاً",
+    "savesProtectedPill": "ملفات حفظ اللعبة محمية ويتم نسخها احتياطياً مرتين تلقائياً ولن تُحذف أو تتضرر أبداً.",
+    "spaceReadyTitle": "المساحة الفارغة كافية — التحديث آمن تماماً",
+    "spaceReadyLine": "القرص {drive}: متاح {free} (المطلوب {required} للتحديث وملفات المظللات الجديدة)",
+    "spaceBlockedTitle": "المساحة غير كافية — يرجى تفريغ مساحة قبل التحديث",
+    "spaceBlockedLine": "القرص {drive} متاح فيه {free} فقط، والمطلوب {required} (أفرغ {shortage} على الأقل أولاً).",
+    "spaceBlockedHint": "احذف ملفات غير مهمة أو أفرغ سلة المحذوفات من القرص المحدد ثم اضغط فحص المساحة مجدداً. ملفات حفظك بأمان تام ولن تتأثر.",
+    "checkSpaceAgain": "فحص المساحة مجدداً",
+    "spaceBannerNeed": "يلزم تفريغ {shortage} إضافية في {drive} قبل التحديث",
+    "reviewSpaceBtn": "تفاصيل المساحة"
   },
   "errors": {
     "applyFixes": "تطبيق الإصلاحات المفقودة ({count})",

@@ -1818,6 +1818,66 @@
   justify-content: center;
 }
 
+.port-safe-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(52, 211, 153, 0.36);
+  background: rgba(16, 185, 129, 0.11);
+  color: #a7f3d0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 600;
+}
+
+.port-space-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  border-inline-start: 3px solid #34d399;
+  background: rgba(6, 78, 59, 0.22);
+}
+
+.port-space-box.is-blocked {
+  border-color: rgba(248, 113, 113, 0.56);
+  border-inline-start-color: #f87171;
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.16), rgba(69, 10, 10, 0.24));
+}
+
+.port-space-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  color: #6ee7b7;
+}
+
+.port-space-box.is-blocked .port-space-title {
+  color: #fecaca;
+}
+
+.port-space-list {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.port-space-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 /* Zero-overhead idle mode while GTA VI is running: halt infinite CSS animations
    and glass backdrop-filter passes so WebView2's GPU process drops to 0% CPU/GPU. */
 body.game-playing *,

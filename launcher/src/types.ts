@@ -161,6 +161,19 @@ export interface GameUpdateStatus {
   setupExeFound: boolean
 }
 
+export interface DriveSpaceRequirement {
+  drive: string
+  requiredBytes: number
+  freeBytes: number
+  shortageBytes: number
+  ok: boolean
+}
+
+export interface SpacePreflight {
+  ok: boolean
+  drives: DriveSpaceRequirement[]
+}
+
 export interface UpdateInfo {
   currentVersion: string
   latestVersion: string
@@ -173,6 +186,7 @@ export interface UpdateInfo {
   checksumsUrl: string | null
   checksumsSigUrl: string | null
   source?: string
+  spaceCheck?: SpacePreflight | null
 }
 
 export interface UpdateProgress {
@@ -232,6 +246,11 @@ export interface ShaderPrepStatus {
   reason: ShaderPrepReason
   cacheHasEntries: boolean
   completedAtUnix: number | null
+  spaceOk?: boolean
+  spaceDrive?: string | null
+  spaceFreeBytes?: number | null
+  spaceRequiredBytes?: number | null
+  spaceShortageBytes?: number | null
 }
 
 export type PlayGateReason =
@@ -245,6 +264,7 @@ export type PlayGateReason =
   | 'profile_running'
   | 'shaders_compiling'
   | 'shaders_checking'
+  | 'shaders_low_space'
   | 'shaders_canceled'
   | 'shaders_failed'
   | 'shaders_needed'
