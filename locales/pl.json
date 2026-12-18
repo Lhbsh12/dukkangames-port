@@ -354,6 +354,7 @@
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
         "setting.start_reason.skodar": "Skodar podłącza się do Streamline przed utworzeniem urządzenia hosta",
+        "setting.start_reason.xess": "Intel XeSS Frame Generation selects the swap chain before the host device is made",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",
         "setting.subsurface_scatter_quality.label": "Rozpraszanie podpowierzchniowe",
         "setting.sync_interval.about": "Liczba odświeżeń ekranu na klatkę; ustala liczbę klatek tylko wtedy, gdy limit klatek wynosi 0.",

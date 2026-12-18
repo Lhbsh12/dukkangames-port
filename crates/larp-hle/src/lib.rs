@@ -44,6 +44,7 @@ pub mod scriptevents;
 pub mod mapmouse;
 pub mod native_pause;
 pub mod native_settings;
+pub mod population;
 pub mod settings;
 pub mod spin_floor;
 pub mod ui_text;

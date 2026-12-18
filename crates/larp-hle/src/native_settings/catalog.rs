@@ -175,8 +175,8 @@ rows! {
     }
 }
 
-pub const OVERLAY_ONLY: [SettingId; 4] =
-    [SettingId::ReduceMotion, SettingId::PadChord, SettingId::BootHint, SettingId::MenuStyle];
+pub const OVERLAY_ONLY: [SettingId; 5] =
+    [SettingId::ReduceMotion, SettingId::PadChord, SettingId::BootHint, SettingId::MenuStyle, SettingId::Language];
 
 const DLSS_PRESET_CHOICES: [u8; 5] = [0, 2, 4, 3, 1];
 const PROMPT_CHOICES: [u8; 5] = [0, 1, 2, 4, 3];

@@ -57,7 +57,7 @@ fn var(key: &str) -> Option<String> {
 }
 
 fn corner_of(value: &str) -> u8 {
-    match value.trim() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "top-right" | "right" => 1,
         "bottom-left" => 2,
         "bottom-right" => 3,

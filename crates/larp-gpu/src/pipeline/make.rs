@@ -4933,8 +4933,13 @@ mod tests {
                     .env_remove("LARP_CULL_FIRST");
                 if mode == "off" {
                     cmd.env("LARP_KEEP_LASTING_PIPELINES", "0");
-                } else if mode == "no-shadow-or-cull" {
-                    cmd.env("LARP_SHADOW_WAIT", "0").env("LARP_CULL_FIRST", "0");
+                } else {
+                    if matches!(mode, "default" | "no-shadow-or-cull") {
+                        cmd.env("LARP_KEEP_LASTING_PIPELINES", "1");
+                    }
+                    if mode == "no-shadow-or-cull" {
+                        cmd.env("LARP_SHADOW_WAIT", "0").env("LARP_CULL_FIRST", "0");
+                    }
                 }
                 let out = cmd.output().unwrap();
                 let stdout = String::from_utf8_lossy(&out.stdout);

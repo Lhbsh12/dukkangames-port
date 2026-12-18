@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.9.0-dukkangames.0 - LMB v0.7.0-hotfix2 Engine Upgrade, Arabic/RTL F10 Sheet & Stability
+
+- Upgraded `DukkanGamesEngine.exe` onto the LMB **`v0.7.0`** (`862f596`) + `hotfix1`/`hotfix2` engine baseline: added isolated `cache-v07` shader cache resolution (`lmb-v070-packfile-v4:`) preserving existing customer saves and `SavesVault`, updated F9 performance overlay modes (`off`, `mini`, `detail`) and HUD corner placement (`panel_corner` / `LARP_PANEL_CORNER`), and synced `lmb.toml` (`[ui]`, `[graphics]` `streamline = "auto"`).
+- Restored full **Dukkan Bilingual (EN/AR RTL)** support inside the native `F10` quick sheet (`larp-ingame-ui`), `Shift+F10` full settings menu (`larp-hle`), and `DukkanGames Port` startup shell (`larp-ui`) with `IBMPlexSansArabic` shaping, live `Language` switching, Dukkan Midnight Navy / Electric Blue theming, and crisp compact blurb sizing.
+- Preserved Dukkan's **VODKA** `bindings.ini` keymap parity, **`6 GB VRAM`** (`6gb-vram`) hardware preset, **`fullscreen`** `display_mode` forwarding + `dark_edges -> vignette` settings migration, and **`xess`** startup frame-generator restart handling.
+
 ## 0.8.0-dukkangames.4 - Stabilization Update, Vodka Keyboard Map & 6 GB VRAM Setup
 
 - Replaced the `Low-End PC / Laptop` (`low-pc`) preset with a dedicated **`6 GB VRAM`** (`6gb-vram`) preset (automatic migration for existing configs, `1 level down` textures, `70%` draw scale, `65%` crowd/traffic, and FG `off` for clean `< 5.28 GB` headroom), and fixed the **`vram-fit.ts`** usage bar.

@@ -1,4 +1,4 @@
-//! Startup hardware & driver health advisor for `larp`.
+//! Startup hardware & driver health advisor for DukkanGames Engine.
 //!
 //! Checks (read-only, sub-millisecond, no admin required):
 //! 1. Detected GPU name + NVIDIA driver version check (`< 621.01`, exposed to F9 specs strip).
@@ -115,7 +115,7 @@ pub fn check() {
     let own = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
+        .unwrap_or_else(|| "DukkanGamesEngine.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));

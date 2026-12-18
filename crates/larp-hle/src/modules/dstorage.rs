@@ -2694,8 +2694,14 @@ mod queue_tests {
         assert!(!probe());
     }
 
+    fn lock_global_scheduler_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let _guard = lock_global_scheduler_test();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -3031,6 +3037,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _guard = lock_global_scheduler_test();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = RawRequest {
@@ -3062,6 +3069,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _guard = lock_global_scheduler_test();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -3117,6 +3125,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _guard = lock_global_scheduler_test();
         let q = queue_for_test();
         close(q);
 

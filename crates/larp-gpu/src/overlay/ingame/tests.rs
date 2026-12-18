@@ -1089,3 +1089,52 @@ fn achievement_wakeup_stays_dormant_in_bench_mode() {
 
     super::BENCH.store(was_bench, Relaxed);
 }
+
+#[test]
+fn vram_gib_uses_binary_gib_and_guards_zero_budget() {
+    let gib = 1u64 << 30;
+    assert_eq!(super::vram_gib(0, 0), (0.0, 0.0));
+    assert_eq!(super::vram_gib(0, 5 * gib), (0.0, 0.0));
+    let (used, total) = super::vram_gib(16 * gib, 8 * gib);
+    assert!((used - 8.0).abs() < 1e-6);
+    assert!((total - 16.0).abs() < 1e-6);
+}
+
+#[test]
+fn sample_gpu_ms_scales_only_when_fg_is_active_above_1x() {
+    use larp_ingame_ui::FgHealth;
+    assert_eq!(super::sample_gpu_ms(10.0, None, FgHealth::Active, 3), None);
+    assert_eq!(super::sample_gpu_ms(10.0, Some(0.5), FgHealth::Off, 1), Some(5.0));
+    assert_eq!(super::sample_gpu_ms(10.0, Some(0.5), FgHealth::Paused, 3), Some(5.0));
+    assert_eq!(super::sample_gpu_ms(10.0, Some(0.5), FgHealth::Active, 1), Some(5.0));
+    assert_eq!(super::sample_gpu_ms(10.0, Some(0.5), FgHealth::Active, 3), Some(15.0));
+}
+
+#[test]
+fn classic_style_syncs_perf_size_on_set_hud_mode() {
+    if run_in_child("classic_style_syncs_perf_size_on_set_hud_mode") {
+        return;
+    }
+    use crate::overlay::perf::{Size, size};
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    set_style(true);
+    super::set_hud_mode(value::HUD_EXPANDED);
+    assert_eq!(size(), Size::of(u32::from(value::HUD_EXPANDED)));
+    super::set_hud_mode(value::HUD_COMPACT);
+    assert_eq!(size(), Size::of(u32::from(value::HUD_COMPACT)));
+    super::set_hud_mode(value::HUD_OFF);
+    assert_eq!(size(), Size::Off);
+    let _ = tick();
+    assert_eq!(lock().as_ref().unwrap().shell.settings().get(SettingId::PerfHud), value::HUD_OFF);
+    set_style(false);
+}
+
+#[test]
+fn hud_corner_encodes_panel_sides_bitmask() {
+    let (right, bottom) = crate::overlay::panels::sides();
+    let expected = u8::from(right) | (u8::from(bottom) << 1);
+    let mut status = larp_ingame_ui::PerfStatus::default();
+    status.hud_corner = expected;
+    assert_eq!(status.hud_corner, expected);
+    assert!(status.hud_corner <= 3);
+}

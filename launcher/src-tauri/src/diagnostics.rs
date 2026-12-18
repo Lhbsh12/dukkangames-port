@@ -92,7 +92,7 @@ pub(crate) fn build_report(
         }
         let _ = writeln!(
             text,
-            "Auto-tune: {} | Console: {} | Resolution: {} | DLSS preset: {} | INT8: {} | RT: {} | AsyncCompute: {} | MFG-Unlocker: {} | RainFix: {}",
+            "Auto-tune: {} | Console: {} | Resolution: {} | DLSS preset: {} | INT8: {} | RT: {} | AsyncCompute: {} | MFG-Unlocker: {} | RainFix: {} | PerfOverlay: {} | OverlayCorner: {}",
             config.auto_tune_mode,
             opt.console,
             opt.resolution,
@@ -102,6 +102,8 @@ pub(crate) fn build_report(
             opt.async_compute,
             opt.use_mfg_unlocker,
             opt.rain_fix,
+            opt.perf_overlay,
+            opt.panel_corner,
         );
     } else {
         text.push_str("Current launch settings: incomplete paths\n");
@@ -193,6 +195,10 @@ mod tests {
         assert!(report.contains("Config fit: tight (est. 6.2 / 7.04 GB usable on 8 GB ampere;"), "{report}");
         assert!(report.contains("dlss_preset=M"), "{report}");
         assert!(report.contains("Driver: 572.16"), "{report}");
+        assert!(
+            report.contains("PerfOverlay: off | OverlayCorner: top-left"),
+            "{report}"
+        );
     }
 
     #[test]

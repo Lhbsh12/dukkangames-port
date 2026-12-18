@@ -28,6 +28,7 @@ pub use input::{
 };
 pub use prewarm::{PrewarmLook, PrewarmReport};
 pub use restart::{PendingSet, RestartTracker};
-pub use settings::{SettingId, Settings, Tab, When};
+pub use settings::{SettingId, Settings, Tab, UiLocale, When};
+
 pub use shell::{HudMode, OverlayShell, SheetState, ToastState, ViewMode};
 pub use telemetry::{FgHealth, FrameSample, PerfStats, PerfStatus, Telemetry};

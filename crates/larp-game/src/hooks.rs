@@ -1332,6 +1332,8 @@ pub struct Hooks {
     pub veh_free_list: Option<VehFreeList>,
     pub spin_fixes: Option<SpinFixes>,
     pub frame_ring: Option<FrameRing>,
+    pub aim_vignette: Option<AimVignette>,
+    pub population: Option<Population>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2373,6 +2375,46 @@ const HOOKS: &[Hooks] = &[Hooks {
         page_size: 0xA94_3910,
         page_count: 0xA94_3914,
     }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming's block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast's block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning density multiplier in xmm0).
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning scenario density multiplier in xmm0).
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning road vehicle density multiplier in xmm0).
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning parked vehicle density multiplier in xmm0).
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
 
 /// Cutscene letterbox bar removal (`apps/larp` `letterbox.rs`, ported from
@@ -2405,6 +2447,40 @@ pub struct Weather {
     pub calls: WeatherCalls,
     pub globals: WeatherGlobals,
     pub story_stages: [(u32, u32, u32); 5],
+}
+
+/// Two guards in `frame_postfx_update_q` that turn on the darker vignette
+/// when aiming (`SPOTMETER_aiming`) or moving fast (`SPOTMETER_fast`),
+/// build 1.0.2.1 (`apps/larp` `hooks::aim_vignette`).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// Offsets in the image of the two blocks' guards, with their bytes, each ending in the
+    /// `jne rel8` (`75 xx`) that skips its block when not taken.
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    /// Offsets in the image of the two guards' `jne rel8`.
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
+}
+
+/// Population density getter functions in the title executable (`larp_hle::population`),
+/// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation` desired active ped count fraction (`0..=1.0` returned in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation` ambient/zone ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_density: Function,
+    /// `CPedPopulation` scenario cluster ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation` road vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
 }
 
 /// Title functions called by `apps/larp/src/weather.rs`, by offset in the image.

@@ -2993,6 +2993,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if active_rr {
             rr_fell_back(rr_why);
         }
+        if try_rr && keep_sr_enabled() && prewarm_sr_enabled() && prewarm_room() {
+            prewarm_sr(
+                ngx,
+                ctx,
+                list,
+                state,
+                render,
+                wanted_render,
+                upscale,
+                exposure.is_none(),
+            );
+        }
         let evaluated = evaluate_with_sr_fallback(try_rr, |rr| {
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old, recreate) = {
@@ -3249,6 +3261,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             healthy
         });
+        if let Some((rr, _)) = evaluated
+            && rr
+            && !keep_sr_enabled()
+        {
+            let retired = ctx
+                .feature
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feature
+                .take();
+            if let Some(old) = retired {
+                retire_feature(old);
+            }
+        }
         // Restore the reactive mask to the title's state before sharpening/FG.
         drop(restore_mask);
         crate::flicker::upscaled(active_rr, evaluated.map(|(rr, _)| rr), rr_why);
@@ -3521,6 +3547,119 @@ fn rr_inputs(
     Ok((guides, camera))
 }
 
+const PREWARM_MIN_BUDGET: u64 = 10 << 30;
+const PREWARM_MIN_AVAILABLE: u64 = 2 << 30;
+
+fn prewarm_room_from(budget: u64, usage: u64) -> bool {
+    budget >= PREWARM_MIN_BUDGET && budget.saturating_sub(usage) >= PREWARM_MIN_AVAILABLE
+}
+
+fn prewarm_room() -> bool {
+    crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, usage, ..]| prewarm_room_from(budget, usage))
+}
+
+fn parse_env_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn prewarm_sr_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_env_default_on(std::env::var("LARP_RR_PREWARM_SR").ok().as_deref())
+    });
+    *ON
+}
+
+fn keep_sr_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_env_default_on(std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref())
+    });
+    *ON
+}
+
+fn should_prewarm_sr(
+    rr: bool,
+    sr_fits: bool,
+    sr_refused: bool,
+    enabled: bool,
+    room: bool,
+) -> bool {
+    rr && !sr_fits && !sr_refused && enabled && room
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prewarm_sr(
+    ngx: &Ngx,
+    ctx: &Context,
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    render: [u32; 2],
+    wanted_render: [u32; 2],
+    upscale: [u32; 2],
+    no_exposure: bool,
+) -> bool {
+    let preset = current_preset(ngx, false);
+    let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || no_exposure;
+    let asked = (wanted_render, upscale, auto_exposure, preset);
+    let raw = list.list.as_raw();
+    let mut retire_unused = None;
+    let prewarmed = {
+        let slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+        let fits = slot.feature.as_ref().is_some_and(|f| {
+            f.output == upscale
+                && render[0] <= f.render[0]
+                && render[1] <= f.render[1]
+                && (f.auto_exposure || !auto_exposure)
+                && f.preset == preset
+        });
+        if !should_prewarm_sr(ctx.rr, fits, slot.refused == Some(asked), keep_sr_enabled(), true) {
+            return false;
+        }
+        drop(slot);
+        crate::cardzones::own(list, CARD_UPSCALING);
+        let made = {
+            let _held = lock();
+            list.foreign(|| make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, None))
+        };
+        state.after_foreign(list);
+        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+        slot.refused = made.is_err().then_some(asked);
+        match made {
+            Ok(feature) => {
+                let already_fits = slot.feature.as_ref().is_some_and(|f| {
+                    f.output == upscale
+                        && render[0] <= f.render[0]
+                        && render[1] <= f.render[1]
+                        && (f.auto_exposure || !auto_exposure)
+                        && f.preset == preset
+                });
+                let feature = Arc::new(feature);
+                if already_fits {
+                    retire_unused = Some(feature);
+                    false
+                } else {
+                    retire_unused = std::mem::replace(&mut slot.feature, Some(feature));
+                    tracing::debug!(
+                        render = ?wanted_render,
+                        output = ?upscale,
+                        "DLSS: prewarmed standby Super Resolution feature alongside Ray Reconstruction"
+                    );
+                    true
+                }
+            }
+            Err((why, result)) => {
+                once_failed(why, result);
+                false
+            }
+        }
+    };
+    if let Some(old) = retire_unused {
+        retire_feature(old);
+    }
+    prewarmed
+}
+
 fn evaluate_with_sr_fallback<T>(
     rr: bool,
     mut attempt: impl FnMut(bool) -> Option<T>,
@@ -3569,6 +3708,28 @@ mod tests {
         parse_negate_jitter, scaled_size,
     };
 
+    #[test]
+    fn standby_sr_prewarm_requires_10gib_budget_and_2gib_headroom() {
+        use super::{parse_env_default_on, prewarm_room_from, should_prewarm_sr};
+
+        assert!(!prewarm_room_from(8 << 30, 0));
+        assert!(!prewarm_room_from((10 << 30) - 1, 0));
+        assert!(!prewarm_room_from(10 << 30, (8 << 30) + 1));
+        assert!(prewarm_room_from(10 << 30, 8 << 30));
+        assert!(prewarm_room_from(16 << 30, 12 << 30));
+
+        assert!(parse_env_default_on(None));
+        assert!(parse_env_default_on(Some("1")));
+        assert!(!parse_env_default_on(Some("0")));
+        assert!(!parse_env_default_on(Some("off")));
+
+        assert!(should_prewarm_sr(true, false, false, true, true));
+        assert!(!should_prewarm_sr(false, false, false, true, true));
+        assert!(!should_prewarm_sr(true, true, false, true, true));
+        assert!(!should_prewarm_sr(true, false, true, true, true));
+        assert!(!should_prewarm_sr(true, false, false, false, true));
+        assert!(!should_prewarm_sr(true, false, false, true, false));
+    }
     #[test]
     fn jitter_phases_follow_the_area_ratio_unless_the_32_phase_floor_is_asked() {
         for (render, phases) in [(7680, 8), (3840, 8), (2960, 13), (2560, 18), (2224, 23), (1920, 32), (1280, 72)] {

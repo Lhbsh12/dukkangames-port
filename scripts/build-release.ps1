@@ -602,11 +602,13 @@ $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
 $rootFiles = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles += 'shader_tune_table.json'
 if ($IncludeZnver5) { $rootFiles += 'DukkanGamesEngine-znver5.exe' }
 
 $subfolders = [ordered]@{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$'
+    'presets' = '^(classic|default|vodka)\.ini$|^series-s-own\.txt$'
 }
 if ($shaderMode -ne 'native') {
     $subfolders['shader-replace'] = $shaderFileRegex
@@ -618,7 +620,13 @@ $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
+    'shader_tune_table.json' = 'packaging\shader_tune_table.json'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
+    'presets/classic.ini' = 'packaging\frontier-launcher\bin\presets\classic.ini'
+    'presets/default.ini' = 'packaging\frontier-launcher\bin\presets\default.ini'
+    'presets/vodka.ini' = 'packaging\frontier-launcher\bin\presets\vodka.ini'
+    'presets/series-s-own.txt' = 'packaging\frontier-launcher\bin\presets\series-s-own.txt'
+
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'

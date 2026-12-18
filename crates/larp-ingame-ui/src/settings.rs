@@ -1,3 +1,34 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiLocale {
+    #[default]
+    En,
+    Ar,
+}
+
+impl UiLocale {
+    pub fn is_rtl(self) -> bool {
+        matches!(self, UiLocale::Ar)
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            UiLocale::En => UiLocale::Ar,
+            UiLocale::Ar => UiLocale::En,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            UiLocale::En => "en",
+            UiLocale::Ar => "ar",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        self.code()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum When {
     Now,
@@ -7,10 +38,17 @@ pub enum When {
 
 impl When {
     pub fn badge(self) -> &'static str {
-        match self {
-            When::Now => "Live",
-            When::Reset => "Resets frame",
-            When::Start => "Restart needed",
+        self.badge_for(UiLocale::En)
+    }
+
+    pub fn badge_for(self, locale: UiLocale) -> &'static str {
+        match (locale, self) {
+            (UiLocale::En, When::Now) => "Live",
+            (UiLocale::En, When::Reset) => "Resets frame",
+            (UiLocale::En, When::Start) => "Restart needed",
+            (UiLocale::Ar, When::Now) => "فوري",
+            (UiLocale::Ar, When::Reset) => "إعادة ضبط الإطار",
+            (UiLocale::Ar, When::Start) => "يتطلب إعادة التشغيل",
         }
     }
 }
@@ -36,24 +74,44 @@ impl Tab {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Tab::Quick => "Quick",
-            Tab::Upscaling => "Graphics & Upscaling",
-            Tab::Display => "Display & HDR",
-            Tab::Controls => "Controls & Audio",
-            Tab::Visuals => "Visuals & Post-FX",
-            Tab::Achievements => "Achievements",
+        self.label_for(UiLocale::En)
+    }
+
+    pub fn label_for(self, locale: UiLocale) -> &'static str {
+        match (locale, self) {
+            (UiLocale::En, Tab::Quick) => "Quick",
+            (UiLocale::En, Tab::Upscaling) => "Graphics & Upscaling",
+            (UiLocale::En, Tab::Display) => "Display & HDR",
+            (UiLocale::En, Tab::Controls) => "Controls & Audio",
+            (UiLocale::En, Tab::Visuals) => "Visuals & Post-FX",
+            (UiLocale::En, Tab::Achievements) => "Achievements",
+            (UiLocale::Ar, Tab::Quick) => "سريع",
+            (UiLocale::Ar, Tab::Upscaling) => "الرسوميات ورفع الدقة",
+            (UiLocale::Ar, Tab::Display) => "العرض وHDR",
+            (UiLocale::Ar, Tab::Controls) => "التحكم والصوت",
+            (UiLocale::Ar, Tab::Visuals) => "المؤثرات البصرية",
+            (UiLocale::Ar, Tab::Achievements) => "الإنجازات",
         }
     }
 
     pub(crate) fn short_label(self) -> &'static str {
-        match self {
-            Tab::Quick => "Quick",
-            Tab::Upscaling => "Graphics",
-            Tab::Display => "Display",
-            Tab::Controls => "Controls",
-            Tab::Visuals => "Visuals",
-            Tab::Achievements => "Achievements",
+        self.short_label_for(UiLocale::En)
+    }
+
+    pub fn short_label_for(self, locale: UiLocale) -> &'static str {
+        match (locale, self) {
+            (UiLocale::En, Tab::Quick) => "Quick",
+            (UiLocale::En, Tab::Upscaling) => "Graphics",
+            (UiLocale::En, Tab::Display) => "Display",
+            (UiLocale::En, Tab::Controls) => "Controls",
+            (UiLocale::En, Tab::Visuals) => "Visuals",
+            (UiLocale::En, Tab::Achievements) => "Achievements",
+            (UiLocale::Ar, Tab::Quick) => "سريع",
+            (UiLocale::Ar, Tab::Upscaling) => "الرسوميات",
+            (UiLocale::Ar, Tab::Display) => "العرض",
+            (UiLocale::Ar, Tab::Controls) => "التحكم",
+            (UiLocale::Ar, Tab::Visuals) => "المؤثرات",
+            (UiLocale::Ar, Tab::Achievements) => "الإنجازات",
         }
     }
 
@@ -111,9 +169,10 @@ pub enum SettingId {
     SharpenMode,
     DsTriggers,
     DsHaptics,
+    Language,
 }
 
-pub const SETTING_COUNT: usize = 41;
+pub const SETTING_COUNT: usize = 42;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -158,6 +217,7 @@ impl SettingId {
         SettingId::SharpenMode,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
+        SettingId::Language,
     ];
 
     pub const fn index(self) -> usize {
@@ -196,6 +256,22 @@ pub struct SettingSpec {
     pub blurb: [&'static str; 2],
 }
 
+impl SettingSpec {
+    pub fn label_for(&self, locale: UiLocale) -> &'static str {
+        match locale {
+            UiLocale::En => self.label,
+            UiLocale::Ar => arabic_setting_label(self.id).unwrap_or(self.label),
+        }
+    }
+
+    pub fn blurb_for(&self, locale: UiLocale) -> [&'static str; 2] {
+        match locale {
+            UiLocale::En => self.blurb,
+            UiLocale::Ar => arabic_setting_blurb(self.id),
+        }
+    }
+}
+
 pub mod value {
     pub const OFF: u8 = 0;
     pub const ON: u8 = 1;
@@ -226,6 +302,8 @@ pub mod value {
     pub const STYLE_QUICK: u8 = 0;
     pub const STYLE_CLASSIC: u8 = 1;
     pub const STYLE_FULL: u8 = 1;
+    pub const LANG_EN: u8 = 0;
+    pub const LANG_AR: u8 = 1;
     pub const WINDOW_BORDERLESS: u8 = 0;
     pub const WINDOW_FULLSCREEN: u8 = 1;
     pub const WINDOW_WINDOWED: u8 = 2;
@@ -252,8 +330,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["DLSS", "FSR", "XeSS", "Off", "DLSS RR"],
         default: 0,
         blurb: [
-            "Draws fewer pixels, then rebuilds a sharp full-size image.",
-            "Off keeps the game's own scaler; DLSS suits NVIDIA.",
+            "Renders lower and rebuilds a sharp image.",
+            "Off uses the game scaler; DLSS suits NVIDIA.",
         ],
     },
     SettingSpec {
@@ -267,8 +345,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Performance", "Balanced", "Quality", "Native"],
         default: 0,
         blurb: [
-            "How far below your screen's resolution the game is drawn.",
-            "Performance gives the most frames; Native keeps every pixel.",
+            "Sets internal render scale below screen size.",
+            "Performance boosts FPS; Native keeps every pixel.",
         ],
     },
     SettingSpec {
@@ -282,8 +360,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Auto", "Preset J", "Preset K", "Preset L", "Preset M"],
         default: 0,
         blurb: [
-            "Picks which NVIDIA image model cleans up the picture.",
-            "Auto chooses a preset based on the DLSS quality mode.",
+            "Selects which NVIDIA AI model cleans the frame.",
+            "Most players can leave this alone.",
         ],
     },
     SettingSpec {
@@ -297,7 +375,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Uses NVIDIA's AI to clean up ray-traced light and reflections.",
+            "Uses NVIDIA AI to denoise ray-traced lighting.",
             "Needs DLSS as the upscaler.",
         ],
     },
@@ -312,7 +390,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Auto", "Native", "Quality", "Balanced", "Performance", "Ultra Perf"],
         default: 0,
         blurb: [
-            "How sharp the picture is while Ray Reconstruction runs.",
+            "Sets render scale while Ray Reconstruction runs.",
             "Auto follows Upscale Quality.",
         ],
     },
@@ -327,8 +405,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "2×", "3×", "4×", "5×", "6×"],
         default: 0,
         blurb: [
-            "Adds extra frames between real ones so motion looks smoother.",
-            "Adds a little input delay, so it works best above 60 FPS.",
+            "Generates extra frames for smoother motion.",
+            "Best above 60 FPS; adds slight input delay.",
         ],
     },
     SettingSpec {
@@ -357,8 +435,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "On", "On + Boost"],
         default: 1,
         blurb: [
-            "Cuts the delay between pressing a button and seeing it happen.",
-            "Boost goes a bit further at the cost of a little more power.",
+            "Cuts input lag between action and display.",
+            "Boost pushes clocks higher for extra power use.",
         ],
     },
     SettingSpec {
@@ -372,8 +450,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Default (stock)", "Crisp", "Max", "Auto"],
         default: 0,
         blurb: [
-            "Fine-tunes how ray-traced lighting is cleaned up each frame.",
-            "Default keeps the stock look; Crisp and Max look sharper.",
+            "Tunes ray-traced lighting cleanup per frame.",
+            "Crisp and Max sharpen fine details.",
         ],
     },
     SettingSpec {
@@ -387,7 +465,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Unlimited", "30 FPS", "60 FPS", "120 FPS", "240 FPS"],
         default: 0,
         blurb: [
-            "Caps how many frames the game draws each second.",
+            "Caps maximum frames rendered per second.",
             "A cap keeps motion steady and fans quieter.",
         ],
     },
@@ -402,7 +480,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Brighter highlights and richer colour on an HDR screen.",
+            "Unlocks brighter highlights and HDR colour.",
             "Turn it on only if your display supports HDR.",
         ],
     },
@@ -432,7 +510,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 6,
         blurb: [
             "Tells the game how bright your screen can get.",
-            "Match your display so highlights neither clip nor look dull.",
+            "Match your screen to avoid clipped highlights.",
         ],
     },
     SettingSpec {
@@ -461,7 +539,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Full", "1 level down", "2 levels down"],
         default: 0,
         blurb: [
-            "Lower detail frees video memory and steadies the frame rate.",
+            "Lower detail saves VRAM and steadies pacing.",
             "Full keeps the highest texture detail.",
         ],
     },
@@ -491,7 +569,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "Compact", "Detailed"],
         default: value::HUD_COMPACT,
         blurb: [
-            "Shows frame rate and frame time on screen while you play.",
+            "Shows live frame rate and latency on screen.",
             "Press F9 to cycle it at any time.",
         ],
     },
@@ -507,7 +585,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: [
             "Chooses which button icons the game shows.",
-            "Auto follows the controller or keyboard you used last.",
+            "Auto tracks your active gamepad or keyboard.",
         ],
     },
     SettingSpec {
@@ -521,7 +599,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Turns off the sliding and fading animations in this menu.",
+            "Disables slide and fade animations here.",
             "Changes apply straight away.",
         ],
     },
@@ -536,7 +614,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Shows a short reminder of the menu keys when the game starts.",
+            "Shows a brief hotkey hint at game startup.",
             "It hides itself after a few seconds.",
         ],
     },
@@ -566,8 +644,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Off: Start and Select act instantly; F10 opens this menu.",
-            "On: Start+Select also opens it, with a short wait on each press.",
+            "Off: Start/Select act instantly; F10 opens menu.",
+            "On: Start+Select also opens it (slight delay).",
         ],
     },
     SettingSpec {
@@ -581,8 +659,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Experimental: warps the view with late input before display.",
-            "Uses native presenter (no Streamline/XeSS FG). Restart needed.",
+            "Warps frames with late input before display.",
+            "Uses native presenter only; restart needed.",
         ],
     },
     SettingSpec {
@@ -596,8 +674,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Experimental: relights upscaled frames with NVIDIA DLSS 5.",
-            "Needs DLSS or RR and a supported driver; falls back if absent.",
+            "Experimental: relights frames with DLSS 5.",
+            "Needs DLSS or RR and a supported GPU driver.",
         ],
     },
     SettingSpec {
@@ -615,7 +693,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 5,
         blurb: [
             "Controls midtone and non-peak brightness in HDR.",
-            "200 nits is reference; adjust live to match room lighting.",
+            "200 nits is reference; adjusts brightness live.",
         ],
     },
     SettingSpec {
@@ -629,7 +707,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Enables PC mouse and keyboard input alongside controllers.",
+            "Enables mouse and keyboard alongside gamepads.",
             "Changes apply live without restarting the game.",
         ],
     },
@@ -644,7 +722,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Uses W/S for gas/brake and Space for handbrake while driving.",
+            "Uses W/S to drive and Space for handbrake.",
             "Changes apply live without restarting the game.",
         ],
     },
@@ -658,7 +736,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Enables the heat distortion effect.", "Applies to heat shimmer around vehicles and scenery."],
+        blurb: ["Enables the heat distortion effect.", "Controls heat shimmer on cars and scenery."],
     },
     SettingSpec {
         id: SettingId::DepthOfField,
@@ -670,7 +748,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Enables scene depth-of-field blur.", "May change focus effects in cutscenes and gameplay."],
+        blurb: ["Enables scene depth-of-field blur.", "Affects focus blur in scenes and cutscenes."],
     },
     SettingSpec {
         id: SettingId::Vignette,
@@ -766,7 +844,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Choice,
         options: &["Off", "L3 + R3", "Steam Right Grip"],
         default: value::PAD_FIRST_PERSON_STICKS,
-        blurb: ["Switches between first and third person on a controller.", "Changes apply straight away."],
+        blurb: ["Toggles 1st and 3rd person on a controller.", "Changes apply straight away."],
     },
     SettingSpec {
         id: SettingId::WindowMode,
@@ -833,9 +911,283 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Plays game audio through the DualSense haptic motors.", "Changes apply immediately."],
+        blurb: ["Plays game audio via DualSense haptics.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::Language,
+        label: "Language",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["English", "العربية"],
+        default: 0,
+        blurb: [
+            "Switches the overlay between English and Arabic.",
+            "Applies live without restarting the game.",
+        ],
     },
 ];
+
+fn arabic_setting_label(id: SettingId) -> Option<&'static str> {
+    Some(match id {
+        SettingId::Upscaler => "رافع الدقة",
+        SettingId::UpscaleQuality => "جودة رفع الدقة",
+        SettingId::DlssPreset => "إعداد DLSS المسبق",
+        SettingId::RayReconstruction => "إعادة بناء الأشعة",
+        SettingId::RrMode => "وضع إعادة بناء الأشعة",
+        SettingId::FrameGen => "توليد الإطارات",
+        SettingId::StreamlineFg => "محرك توليد الإطارات",
+        SettingId::Reflex => "NVIDIA Reflex",
+        SettingId::RtQuality => "جودة تتبع الأشعة",
+        SettingId::Refresh => "حد معدل الإطارات",
+        SettingId::Hdr => "إخراج HDR",
+        SettingId::HdrPeak => "ذروة سطوع HDR",
+        SettingId::Sharpening => "الحدّة",
+        SettingId::TextureDetail => "تفاصيل الخامات",
+        SettingId::MotionBlur => "ضبابية الحركة",
+        SettingId::PerfHud => "شاشة الأداء (F9)",
+        SettingId::Prompts => "أيقونات الأزرار",
+        SettingId::ReduceMotion => "تقليل الحركة",
+        SettingId::BootHint => "تلميح البدء",
+        SettingId::MenuStyle => "نمط القائمة",
+        SettingId::PadChord => "اختصار قائمة يد التحكم",
+        SettingId::FrameWarp => "Reflex 2 Frame Warp (تجريبي)",
+        SettingId::DlssNr => "DLSS 5 Neural Rendering (تجريبي)",
+        SettingId::HdrPaperWhite => "بياض الورق لـ HDR",
+        SettingId::KbmEnabled => "لوحة المفاتيح والفأرة",
+        SettingId::KeyboardDriving => "القيادة بلوحة المفاتيح",
+        SettingId::HeatHaze => "تموّج الحرارة",
+        SettingId::DepthOfField => "عمق المجال",
+        SettingId::Vignette => "تعتيم الحواف",
+        SettingId::Resolution => "الدقة",
+        SettingId::Vsync => "المزامنة العمودية",
+        SettingId::RtGiUltra => "RT GI Ultra",
+        SettingId::ControlPreset => "تخطيط المفاتيح والفأرة",
+        SettingId::FirstPerson => "منظور الشخص الأول",
+        SettingId::TouchpadMap => "إيماءات لوحة اللمس للخريطة",
+        SettingId::PadFirstPerson => "اختصار منظور الشخص الأول",
+        SettingId::WindowMode => "وضع النافذة",
+        SettingId::HdrBrightness => "سطوع HDR",
+        SettingId::SharpenMode => "نمط الحدّة",
+        SettingId::DsTriggers => "الأزرار التكيفية DualSense",
+        SettingId::DsHaptics => "الاهتزاز اللمسي DualSense",
+        SettingId::Language => "اللغة",
+    })
+}
+
+fn arabic_setting_blurb(id: SettingId) -> [&'static str; 2] {
+    match id {
+        SettingId::Upscaler => [
+            "يرفع دقة الصورة بوضوح عالٍ وأداء أعلى.",
+            "إيقاف يُبقي رافع اللعبة؛ DLSS لبطاقات NVIDIA.",
+        ],
+        SettingId::UpscaleQuality => [
+            "يضبط دقة التصيير مقارنة بحجم الشاشة.",
+            "أداء لأعلى إطارات؛ أصلي يحفظ كل بكسل.",
+        ],
+        SettingId::DlssPreset => [
+            "يختار نموذج الذكاء لتحسين صورة DLSS.",
+            "تلقائي يختار الإعداد الأنسب حسب الجودة.",
+        ],
+        SettingId::RayReconstruction => [
+            "ينقّي إضاءة وانعكاس الأشعة بالذكاء.",
+            "يتطلب تفعيل DLSS كرافع دقة.",
+        ],
+        SettingId::RrMode => [
+            "يحدد دقة الصورة مع إعادة بناء الأشعة.",
+            "تلقائي يتبع جودة رفع الدقة تلقائياً.",
+        ],
+        SettingId::FrameGen => [
+            "يولّد إطارات إضافية لحركة أكثر سلاسة.",
+            "يفضّل فوق 60 إطاراً لتقليل التأخير.",
+        ],
+        SettingId::StreamlineFg => [
+            "يختار المحرك المسؤول عن توليد الإطارات.",
+            "يُطبّق في المرة القادمة عند تشغيل اللعبة.",
+        ],
+        SettingId::Reflex => [
+            "يقلّل زمن الاستجابة بين الزر والشاشة.",
+            "وضع المعزّز يرفع التردد لطاقة أعلى.",
+        ],
+        SettingId::RtQuality => [
+            "يضبط جودة تنقية إضاءة تتبع الأشعة.",
+            "الوضع الحاد والأقصى يمنحان تفاصيل أوضح.",
+        ],
+        SettingId::Refresh => [
+            "يحدّد سقف الإطارات بالثانية للاستقرار.",
+            "تثبيت المعدل يقلّل تقلب الأداء وحرارة المراوح.",
+        ],
+        SettingId::Hdr => [
+            "سطوع أقوى وألوان أغنى لشاشات HDR.",
+            "فعّله فقط إذا كانت شاشتك تدعم HDR.",
+        ],
+        SettingId::HdrPeak => [
+            "يحدد ذروة سطوع شاشتك بوحدة nit.",
+            "طابقه مع مواصفات الشاشة لمنع قص السطوع.",
+        ],
+        SettingId::Sharpening => [
+            "يبرز التفاصيل الدقيقة في الصورة المرفوعة.",
+            "القيم المرتفعة جداً قد تجعل الحواف حادة.",
+        ],
+        SettingId::TextureDetail => [
+            "خفض التفاصيل يوفّر VRAM ويثبّت الإطارات.",
+            "خفّضه عند امتلاء الذاكرة؛ كامل أوضح جودة.",
+        ],
+        SettingId::MotionBlur => [
+            "يضبط شدة التمويه أثناء الحركة السريعة.",
+            "100% هي الشدة القياسية للعبة.",
+        ],
+        SettingId::PerfHud => [
+            "يعرض الإطارات وVRAM وزمن الإطار.",
+            "اضغط F9 في أي وقت للتبديل بين الأوضاع.",
+        ],
+        SettingId::Prompts => [
+            "يختار شكل أيقونات الأزرار الظاهرة داخل اللعبة.",
+            "تلقائي يتبع يد التحكم أو لوحة المفاتيح.",
+        ],
+        SettingId::ReduceMotion => [
+            "يعطّل حركات الانزلاق والتلاشي بالقائمة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::BootHint => [
+            "يعرض تذكير مفاتيح القائمة عند البدء.",
+            "يختفي تلقائياً بعد بضع ثوانٍ.",
+        ],
+        SettingId::MenuStyle => [
+            "يحدد القائمة عند الضغط على F10 أو اختصار اليد.",
+            "القائمة الكاملة تعرض جميع إعدادات اللعبة والطبقة.",
+        ],
+        SettingId::PadChord => [
+            "إيقاف: Start وSelect يعملان فوراً؛ F10 للقائمة.",
+            "تشغيل: Start+Select يفتح القائمة بتأخير طفيف.",
+        ],
+        SettingId::FrameWarp => [
+            "تجريبي: يعدّل المشهد بآخر إدخال قبل العرض.",
+            "يتطلب إعادة التشغيل ولا يدعم Streamline/XeSS FG.",
+        ],
+        SettingId::DlssNr => [
+            "تجريبي: يعيد إضاءة الإطارات عبر DLSS 5.",
+            "يتطلب DLSS أو RR وتحديث تعريف داعم.",
+        ],
+        SettingId::HdrPaperWhite => [
+            "يضبط سطوع الدرجات المتوسطة في وضع HDR.",
+            "200 nits قيمة مرجعية؛ عدّلها حسب إضاءة الغرفة.",
+        ],
+        SettingId::KbmEnabled => [
+            "يفعّل لوحة المفاتيح والفأرة مع يد التحكم.",
+            "يُطبّق فوراً دون إعادة تشغيل اللعبة.",
+        ],
+        SettingId::KeyboardDriving => [
+            "يستخدم W/S للقيادة وSpace لفرامل اليد.",
+            "يُطبّق فوراً دون إعادة تشغيل اللعبة.",
+        ],
+        SettingId::HeatHaze => [
+            "يفعّل تأثير تموّج الحرارة في المشهد.",
+            "يظهر حول المركبات والمناطق الحارة.",
+        ],
+        SettingId::DepthOfField => [
+            "يفعّل ضبابية عمق المجال في المشهد.",
+            "قد يؤثر على تركيز الكاميرا بالمشاهد واللعب.",
+        ],
+        SettingId::Vignette => [
+            "يفعّل تعتيم حواف الشاشة لإبراز الوسط.",
+            "أوقفه لتفتيح زوايا الصورة.",
+        ],
+        SettingId::Resolution => [
+            "يحدد دقة عرض اللعبة عند البدء.",
+            "مطابقة الشاشة تستخدم حجم شاشة المشغّل.",
+        ],
+        SettingId::Vsync => [
+            "يزامن عرض الإطارات مع تحديث الشاشة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::RtGiUltra => [
+            "يفعّل المستوى الأعلى للإضاءة الشاملة RT GI.",
+            "يُطبّق في المرة القادمة عند تشغيل اللعبة.",
+        ],
+        SettingId::ControlPreset => [
+            "يختار تخطيط أزرار لوحة المفاتيح والفأرة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::FirstPerson => [
+            "يبدّل كاميرا اللعب للمنظور الأول (أو F7).",
+            "يُطبّق سيراً على الأقدام وأثناء القيادة.",
+        ],
+        SettingId::TouchpadMap => [
+            "اسحب للتحريك وقرّب بالإصبعين على الخريطة.",
+            "تبقى نقرات لوحة اللمس على وظيفتها المعتادة.",
+        ],
+        SettingId::PadFirstPerson => [
+            "يبدّل بين المنظور الأول والثالث عبر يد التحكم.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::WindowMode => [
+            "يحدد طريقة ملء نافذة اللعبة للشاشة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::HdrBrightness => [
+            "يعدّل مقياس سطوع HDR دون ذروة الإضاءة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::SharpenMode => [
+            "يختار المرشّح المستخدم لزيادة حدّة الصورة.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::DsTriggers => [
+            "يفعّل مقاومة الأزرار التكيفية في DualSense.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::DsHaptics => [
+            "يبث تأثيرات الصوت عبر الاهتزاز اللمسي في DualSense.",
+            "يُطبّق فوراً عند التغيير.",
+        ],
+        SettingId::Language => [
+            "يبدّل لغة الواجهة بين الإنجليزية والعربية.",
+            "يُطبّق فوراً دون إعادة تشغيل اللعبة.",
+        ],
+    }
+}
+
+fn arabic_option_label(_id: SettingId, _value_idx: u8, fallback: &'static str) -> &'static str {
+    match fallback {
+        "Off" => "إيقاف",
+        "On" => "تشغيل",
+        "On + Boost" => "تشغيل + معزّز",
+        "Performance" => "أداء",
+        "Balanced" => "متوازن",
+        "Quality" => "جودة",
+        "Native" => "أصلي",
+        "Auto" => "تلقائي",
+        "Ultra Perf" => "أداء فائق",
+        "Preset J" => "نموذج J",
+        "Preset K" => "نموذج K",
+        "Preset L" => "نموذج L",
+        "Preset M" => "نموذج M",
+        "Default (stock)" => "الافتراضي",
+        "Crisp" => "حاد",
+        "Max" => "أقصى",
+        "Unlimited" => "بلا حد",
+        "Full" => "كامل",
+        "1 level down" => "أقل بمستوى 1",
+        "2 levels down" => "أقل بمستويين",
+        "Compact" => "مختصر",
+        "Expanded" => "موسّع",
+        "Detailed" => "مفصّل",
+        "Keyboard" => "لوحة المفاتيح",
+        "Quick Panel" => "اللوحة السريعة",
+        "Full Menu" => "القائمة الكاملة",
+        "Match monitor" => "مطابقة الشاشة",
+        "Stock" => "قياسي",
+        "Classic" => "كلاسيكي",
+        "Borderless" => "بلا حدود",
+        "Fullscreen" => "ملء الشاشة",
+        "Windowed" => "نافذة",
+        "Steam Right Grip" => "مقبض Steam الأيمن",
+        _ => fallback,
+    }
+}
 
 /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
 /// (e.g. normal DLSS-only controls under DLSS RR, or `RrMode` when DLSS RR is off).
@@ -923,11 +1275,22 @@ impl Settings {
         self
     }
 
-    pub fn label(&self, id: SettingId) -> &'static str {
+    pub fn label_for(&self, id: SettingId, locale: UiLocale) -> &'static str {
         if !self.is_known(id) {
-            return CUSTOM;
+            return match locale {
+                UiLocale::En => CUSTOM,
+                UiLocale::Ar => "مخصّص",
+            };
         }
-        id.spec().options[self.get(id) as usize]
+        let fallback = id.spec().options[self.get(id) as usize];
+        match locale {
+            UiLocale::En => fallback,
+            UiLocale::Ar => arabic_option_label(id, self.get(id), fallback),
+        }
+    }
+
+    pub fn label(&self, id: SettingId) -> &'static str {
+        self.label_for(id, UiLocale::En)
     }
 
     pub fn stepped(&self, id: SettingId, delta: i32, wrap: bool) -> u8 {

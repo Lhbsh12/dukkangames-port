@@ -36,6 +36,8 @@ pub mod node {
     pub const SHEET: u32 = 2;
     pub const MODE_SIMPLE: u32 = 3;
     pub const MODE_ADVANCED: u32 = 4;
+    pub const LANG_EN: u32 = 5;
+    pub const LANG_AR: u32 = 6;
     pub const TAB_BASE: u32 = 10;
     pub const ROW_BASE: u32 = 20;
     pub const FIX: u32 = 100;
@@ -1352,6 +1354,8 @@ impl OverlayShell {
             node::SCRIM => self.close_sheet(t),
             node::MODE_SIMPLE => self.set_view_mode(ViewMode::Simple, t),
             node::MODE_ADVANCED => self.set_view_mode(ViewMode::Advanced, t),
+            node::LANG_EN => self.edit(SettingId::Language, value::LANG_EN, t, host),
+            node::LANG_AR => self.edit(SettingId::Language, value::LANG_AR, t, host),
             node::FIX if !self.conflicts().is_empty() => self.auto_fix(t, host),
             node::LATER if self.restart_banner_visible() => self.later(t),
             node::UNDO if self.undo_available() => self.undo_fix(t, host),
@@ -1496,8 +1500,14 @@ impl OverlayShell {
     pub fn view(&self) -> View {
         let t = self.now;
         let pending = self.pending_restart();
+        let locale = if self.settings.get(SettingId::Language) == value::LANG_AR {
+            crate::settings::UiLocale::Ar
+        } else {
+            crate::settings::UiLocale::En
+        };
         View {
             t,
+            locale,
             reduce_motion: self.reduce_motion(),
             settings: self.settings,
             effective: self.effective,
@@ -2441,7 +2451,7 @@ mod tests {
     fn clicking_the_dimmed_game_closes_the_sheet() {
         let mut r = Rig::quiet();
         let stamp = r.open_settled();
-        r.click((40.0, 500.0), stamp);
+        r.click((1400.0, 500.0), stamp);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
     }
 
@@ -2759,6 +2769,20 @@ mod tests {
     }
 
     #[test]
+    fn quick_language_pills_toggle_locale_live() {
+        let mut r = Rig::quiet();
+        let stamp = r.open_settled();
+        let id = SettingId::Language;
+        r.click(r.hit_center(node::LANG_AR, Some(Part::Button)), stamp);
+        assert_eq!(r.shell.settings().get(id), value::LANG_AR);
+        assert_eq!(r.shell.view().locale, crate::settings::UiLocale::Ar);
+        let _ = r.build();
+        r.click(r.hit_center(node::LANG_EN, Some(Part::Button)), r.packet.stamp());
+        assert_eq!(r.shell.settings().get(id), value::LANG_EN);
+        assert_eq!(r.shell.view().locale, crate::settings::UiLocale::En);
+    }
+
+    #[test]
     fn a_row_fixed_at_launch_is_drawn_locked_and_never_changes() {
         let id = SettingId::StreamlineFg;
         let actionable = |r: &Rig| {
@@ -2869,12 +2893,28 @@ mod tests {
     fn the_open_settings_leave_most_of_the_game_undimmed() {
         let mut r = Rig::quiet();
         r.open_settled();
-        let left = SPEC.width as f32 * 0.68;
+        let max_right = paint::box_width(SPEC.width as f32) + paint::BOX_MARGIN + 2.0;
         for q in r.packet.quads() {
-            assert!(q.rect[0] >= left, "a quad reaches into the game at {:?}", q.rect);
+            assert!(q.rect[2] <= max_right, "LTR deck reaches past dock at {:?}", q.rect);
         }
         for g in r.packet.glass() {
-            assert!(g.rect[0] as f32 >= left, "glass reaches into the game at {:?}", g.rect);
+            assert!(g.rect[2] as f32 <= max_right, "LTR deck glass reaches past dock at {:?}", g.rect);
+        }
+
+        r.shell.close(r.t);
+        r.advance(1.0);
+        r.shell = OverlayShell::new(
+            Rig::quiet_boot().with(SettingId::Language, value::LANG_AR),
+            display_4k(),
+            0.0,
+        );
+        r.open_settled();
+        let min_left = SPEC.width as f32 - paint::box_width(SPEC.width as f32) - paint::BOX_MARGIN - 2.0;
+        for q in r.packet.quads() {
+            assert!(q.rect[0] >= min_left, "RTL deck reaches past right dock at {:?}", q.rect);
+        }
+        for g in r.packet.glass() {
+            assert!(g.rect[0] as f32 >= min_left, "RTL deck glass reaches past right dock at {:?}", g.rect);
         }
     }
 
@@ -2965,7 +3005,7 @@ mod tests {
         r.advance(1.0);
         assert_eq!(r.shell.view().notice_kind, ToastKind::BundleCapturing);
 
-        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
+        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -2991,7 +3031,7 @@ mod tests {
         r.advance(FAILED_SECONDS + 2.0);
         assert_eq!(r.shell.view().notice, 0.0);
         assert!(!r.shell.is_idle(), "the bundle is still waited on");
-        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
+        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -3147,6 +3187,11 @@ mod tests {
             .with(SettingId::Upscaler, 1);
         let mut r = Rig::new(boot);
         r.open_settled();
+        r.shell.set_tab(Tab::Upscaling, r.t);
+        r.key(Key::M);
+        r.focus(SettingId::StreamlineFg);
+        r.key(Key::Right);
+        assert!(r.shell.restart_banner_visible());
         assert!(!r.shell.conflicts().is_empty());
         let rows = r.shell.rows().as_slice().to_vec();
         let (first, last) = (rows[0], rows[rows.len() - 1]);
@@ -3156,7 +3201,7 @@ mod tests {
         assert!(row_label(&r, last).is_some_and(|h| shows_whole(&h)));
         assert!(
             row_label(&r, first).is_none_or(|h| !shows_whole(&h)),
-            "ten rows, the blurb and the conflict card overflow at 1080p"
+            "advanced upscaling rows, the blurb, the conflict card and the restart banner overflow at 1080p"
         );
         let (cut, h) = rows
             .iter()

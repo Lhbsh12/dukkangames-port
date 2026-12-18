@@ -27,7 +27,7 @@ use crate::{
 
 pub const RECEIPT_SCHEMA_VERSION: u32 = 2;
 const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
-const SHADER_ABI_SIG: &str = concat!("lmb-v061-packfile-v1:", env!("DUKKAN_SHADER_ABI_SIG"));
+const SHADER_ABI_SIG: &str = concat!("lmb-v070-packfile-v4:", env!("DUKKAN_SHADER_ABI_SIG"));
 const PACKFILE_HEADER_BYTES: u64 = 52;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,7 +205,7 @@ pub fn compute_fingerprint_with_hardware(
 ) -> ShaderPrepFingerprint {
     let exe_key = normalize_path_key(&config.paths.larp_exe);
     let (exe_len, exe_mtime) = file_stamp(&config.paths.larp_exe);
-    let resolved_cache = config::resolve_v06_cache_dir(&config.paths.cache_dir);
+    let resolved_cache = config::resolve_v07_cache_dir(&config.paths.cache_dir);
     let cache_abs = config::absolute(&resolved_cache).unwrap_or(resolved_cache);
     ShaderPrepFingerprint {
         schema_version: RECEIPT_SCHEMA_VERSION,
@@ -226,12 +226,12 @@ pub fn compute_fingerprint(config: &Config, root: &Path) -> ShaderPrepFingerprin
     compute_fingerprint_with_hardware(config, root, &hw)
 }
 
-/// Checks whether `<cache-v06>/shaders` contains either a non-empty LMB v0.6.1
+/// Checks whether `<cache-v07>/shaders` contains either a non-empty LMB v0.7.0
 /// packfile (`shaders.data` + `shaders.index` strictly larger than the 52-byte header)
-/// or committed 2-level fanout entries (`<cache-v06>/shaders/<2-hex>/<62-hex>` when
+/// or committed 2-level fanout entries (`<cache-v07>/shaders/<2-hex>/<62-hex>` when
 /// `LARP_PACKFILE_CACHE=0`), ignoring temporary `.tmp-*` files, lock files, and stubs.
 pub fn shader_cache_has_entries(cache_dir: &Path) -> bool {
-    let resolved = config::resolve_v06_cache_dir(cache_dir);
+    let resolved = config::resolve_v07_cache_dir(cache_dir);
     let shaders_dir = resolved.join("shaders");
     let data = shaders_dir.join("shaders.data");
     let index = shaders_dir.join("shaders.index");
@@ -336,7 +336,7 @@ fn unverified_status(
     cache_has_entries: bool,
     completed_at_unix: Option<u64>,
 ) -> ShaderPrepStatus {
-    let resolved_cache = config::resolve_v06_cache_dir(cache_dir);
+    let resolved_cache = config::resolve_v07_cache_dir(cache_dir);
     let existing = pcsetup::dir_size_bytes_capped(
         &resolved_cache,
         crate::updater::NEW_SHADER_CACHE_TARGET_BYTES,
@@ -477,7 +477,7 @@ mod tests {
             let base = temp.path().join("base");
             let root = temp.path().join("port");
             let game = temp.path().join("game");
-            let cache = temp.path().join("cache-v06");
+            let cache = temp.path().join("cache-v07");
             let data = temp.path().join("data");
             let shaders_replace = root.join("shader-replace");
             fs::create_dir_all(&base).unwrap();
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn shader_cache_has_entries_handles_packfiles_two_level_fanout_and_stubs() {
         let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache-v06");
+        let cache = temp.path().join("cache-v07");
         let shaders = cache.join("shaders");
         fs::create_dir_all(&shaders).unwrap();
         assert!(!shader_cache_has_entries(&cache));
@@ -534,7 +534,7 @@ mod tests {
         assert!(!shader_cache_has_entries(&cache), "52-byte header-only packfiles must return false");
 
         // Writing >52 bytes to both shaders.data and shaders.index counts as populated,
-        // and legacy `<root>/cache` paths resolve idempotently to `cache-v06`.
+        // and legacy `<root>/cache` paths resolve idempotently to `cache-v07`.
         fs::write(shaders.join("shaders.data"), [1u8; 64]).unwrap();
         fs::write(shaders.join("shaders.index"), [2u8; 104]).unwrap();
         assert!(shader_cache_has_entries(&cache));
@@ -669,7 +669,7 @@ mod tests {
     fn v07x_schema_v1_receipt_requires_fresh_v080_prepare() {
         let fix = TestFixture::new();
         assert_eq!(RECEIPT_SCHEMA_VERSION, 2);
-        assert!(SHADER_ABI_SIG.starts_with("lmb-v061-packfile-v1:"));
+        assert!(SHADER_ABI_SIG.starts_with("lmb-v070-packfile-v4:"));
         let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
         let v076 = ShaderPrepReceipt {
             fingerprint: ShaderPrepFingerprint {

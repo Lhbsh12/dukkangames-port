@@ -67,6 +67,9 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    if execute {
+        crate::shell_identity::init(exe, &cfg.cache_dir);
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -278,6 +281,9 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
+    if larp_core::NATIVE_OUTPUT.get().is_none() {
+        crate::mods::start_ultrawide(exe.parent());
+    }
     drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -364,9 +370,17 @@ pub fn run(
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -886,8 +900,8 @@ pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 14]
     }),
     ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
     ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-        "mini" => Some("mini"),
-        "1" | "medium" => Some("medium"),
+        "mini" | "small" | "compact" => Some("mini"),
+        "1" | "medium" | "detail" | "detailed" | "full" | "2" => Some("medium"),
         _ => None,
     }),
     ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -1166,6 +1180,19 @@ mod menu_choice_tests {
             assert!(!menu_sets(key, true, true));
         }
         assert!(menu_sets("fg_backend", false, true));
+    }
+
+    #[test]
+    fn perf_overlay_menu_choice_aliases_map_to_mini_or_medium() {
+        let (_, var, to) = super::MENU_VARS.into_iter().find(|(key, ..)| *key == "perf_overlay").unwrap();
+        assert_eq!(var, "LARP_PERF_OVERLAY");
+        for mini in ["mini", "small", "compact"] {
+            assert_eq!(to(mini), Some("mini"), "{mini}");
+        }
+        for medium in ["1", "medium", "detail", "detailed", "full", "2"] {
+            assert_eq!(to(medium), Some("medium"), "{medium}");
+        }
+        assert_eq!(to("off"), None);
     }
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends

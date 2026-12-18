@@ -584,7 +584,7 @@ pub fn check_space_for_update(
         .flatten()
         .or_else(|| crate::config::Config::read_saved(&install_dir).ok().flatten())
         .unwrap_or_else(|| crate::config::Config::initial(base));
-    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let cache_dir = crate::config::resolve_v07_cache_dir(&cfg.paths.cache_dir);
     let extra = [base.join("data")];
     let save_candidates = collect_save_backup_candidates(&install_dir, &extra);
     let has_saves = save_candidates
@@ -986,11 +986,13 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         top.as_str(),
         "data"
             | "saves"
+            | "savesvault"
             | "save-backups"
             | "classic-backup"
             | "7952987a"
             | "cache"
             | "cache-v06"
+            | "cache-v07"
             | "pipelines"
             | "shaders"
             | "logs"
@@ -1000,6 +1002,8 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "webview"
             | "dlss"
             | "dlss-int8"
+            | "dlssnr"
+            | "dlss-nr-compat"
             | "fsr"
             | "xess"
             | "mfg"
@@ -1017,6 +1021,7 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
                 | "shader-prep-receipt.json"
                 | "config.json"
                 | "activation-receipt.json"
+                | "lmb.toml"
                 | "settings.ini"
                 | "bindings.ini"
                 | "options.ini"
@@ -1066,13 +1071,14 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
                 | "DukkanGamesEngine-alderlake.exe"
                 | "DukkanGamesPort.exe"
                 | "DukkanGamesMods.exe"
+                | "shader_tune_table.json"
                 | "LICENSE"
                 | "README.md"
                 | "CHANGELOG.md"
                 | "THIRD-PARTY.txt",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "presets", Some(_)) => Some(clean),
         ("shader-replace", Some(part)) => {
             let name = part.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -1789,7 +1795,7 @@ pub fn install_and_restart_with_data_dirs(
         .flatten()
         .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
         .unwrap_or_else(|| crate::config::Config::initial(&base_hint));
-    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let cache_dir = crate::config::resolve_v07_cache_dir(&cfg.paths.cache_dir);
     let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     let has_saves = save_candidates
         .iter()
@@ -1923,7 +1929,7 @@ fn is_classic_receipt_json(receipt: &serde_json::Value) -> bool {
         .get("shaderAbiSig")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    schema_version < 2 || !shader_abi_sig.contains("lmb-v061-packfile-v1:")
+    schema_version < 2 || !shader_abi_sig.contains("lmb-v070-packfile-v4:")
 }
 
 fn has_classic_shader_cache(base: &Path) -> bool {
@@ -1947,11 +1953,10 @@ fn has_classic_shader_cache(base: &Path) -> bool {
             .filter(|s| !s.is_empty())
     {
         let p = Path::new(cache_raw);
-        let is_v06 = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("cache-v06"));
-        if !is_v06 {
+        let is_modern = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.eq_ignore_ascii_case("cache-v06") || n.eq_ignore_ascii_case("cache-v07")
+        });
+        if !is_modern {
             return dir_non_empty(p);
         }
     }
@@ -2659,6 +2664,9 @@ mod tests {
         assert!(is_newer("0.2.0-dukkangames.2", "0.2.0-dukkangames.10"));
         assert!(!is_newer("0.2.0-dukkangames.2", "0.2.0-dukkangames.1"));
         assert!(!is_newer("0.2.0-dukkangames.1", "0.1.1-dukkan.9"));
+        assert!(is_newer("0.8.0-dukkangames.4", "0.9.0-dukkangames.0"));
+        assert!(is_newer("0.9.0-dukkangames.0", "0.9.0-dukkangames.1"));
+        assert!(!is_newer("0.9.0-dukkangames.0", "0.8.0-dukkangames.4"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!is_newer("0.1.1-dukkan.2", "0.1.1-dukkan.2"));
         assert!(!is_newer("0.1.1-dukkan.2", "0.1.1-dukkan.1"));
@@ -2920,6 +2928,14 @@ mod tests {
             Some(PathBuf::from("THIRD-PARTY.txt"))
         );
         assert_eq!(
+            allowed_release_entry("shader_tune_table.json"),
+            Some(PathBuf::from("shader_tune_table.json"))
+        );
+        assert_eq!(
+            allowed_release_entry("presets/balanced.ini"),
+            Some(PathBuf::from("presets/balanced.ini"))
+        );
+        assert_eq!(
             allowed_release_entry("shader-replace/6_10/0123456789abcdef.pixel.dxil"),
             Some(PathBuf::from("shader-replace/6_10/0123456789abcdef.pixel.dxil"))
         );
@@ -3102,11 +3118,17 @@ mod tests {
             "data/7952987A/saves/0009000000000001/SARC0001~slot/save.dat",
             "DATA/settings.ini",
             "saves/slot1.sav",
+            "SavesVault/0009000000000001/save.dat",
+            "save-backups/slot1.zip",
             "launcher-config.json",
+            "lmb.toml",
             "mods/GTA6_Arabic_Subs.asi",
             "dlss/nvngx_dlss.dll",
+            "dlssnr/nvngx_dlss.dll",
+            "dlss-nr-compat/nvngx_dlss.dll",
             "activation-receipt.json",
             "cache-v06/shaders/shaders.data",
+            "cache-v07/shaders/shaders.data",
             "pipelines/blobs.index",
             "shaders/shaders.data",
             "dstorage/dstorage.dll",
@@ -3264,12 +3286,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
 
-        // Modern v2 receipt with lmb-v061-packfile-v1 must NOT be captured
+        // Modern v2 receipt with lmb-v070-packfile-v4 must NOT be captured
         let modern_receipt = serde_json::json!({
             "fingerprint": {
                 "schemaVersion": 2,
                 "buildId": "7ad29128b712-20261215201426",
-                "shaderAbiSig": "lmb-v061-packfile-v1:abc"
+                "shaderAbiSig": "lmb-v070-packfile-v4:abc"
             },
             "completedAtUnix": 1700000000u64
         });
@@ -3440,12 +3462,17 @@ mod tests {
     }
 
     #[test]
-    fn has_classic_shader_cache_ignores_v06_cache_directory() {
+    fn has_classic_shader_cache_ignores_v06_and_v07_cache_directories() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         let v06 = base.join("cache-v06");
         fs::create_dir_all(&v06).unwrap();
         fs::write(v06.join("shaders.data"), b"v06").unwrap();
+        assert!(!has_classic_shader_cache(base));
+
+        let v07 = base.join("cache-v07");
+        fs::create_dir_all(&v07).unwrap();
+        fs::write(v07.join("shaders.data"), b"v07").unwrap();
         assert!(!has_classic_shader_cache(base));
 
         let classic = base.join("cache");

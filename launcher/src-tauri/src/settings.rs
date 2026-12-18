@@ -40,8 +40,8 @@ const VIRTUAL_SETTINGS: &[VirtualSetting] = &[
     VirtualSetting {
         key: "display_mode",
         label: "Window mode",
-        description: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
-        choices: &[vc("borderless", 1.0), vc("windowed", 0.0)],
+        description: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Fullscreen: exclusive fullscreen output. Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
+        choices: &[vc("borderless", 1.0), vc("fullscreen", 2.0), vc("windowed", 0.0)],
         default_detail: Some("borderless"),
     },
     VirtualSetting {
@@ -290,7 +290,11 @@ pub fn definitions() -> Vec<Definition> {
                 label: def.label(),
                 description: def.description(),
                 choices,
-                default_detail: def.default_detail(),
+                default_detail: if def.key() == "motion_blur" {
+                    Some("off")
+                } else {
+                    def.default_detail()
+                },
                 advanced: def.page() == Page::Untested,
                 launch_only: def.launch_only(),
             }
@@ -302,6 +306,8 @@ fn parse(text: &str) -> Values {
     let mut values = Values::new();
     let mut raw_upscaler: Option<&'static str> = None;
     let mut raw_rr: Option<&'static str> = None;
+    let mut raw_dark_edges: Option<&'static str> = None;
+    let mut raw_vignette: Option<&'static str> = None;
     for (key, value) in text
         .trim_start_matches('\u{feff}')
         .lines()
@@ -315,6 +321,10 @@ fn parse(text: &str) -> Values {
                 raw_upscaler = Some(parsed);
             } else if key == "ray_reconstruction" {
                 raw_rr = Some(parsed);
+            } else if key == "dark_edges" {
+                raw_dark_edges = Some(parsed);
+            } else if key == "vignette" {
+                raw_vignette = Some(parsed);
             }
             if parsed == DEFAULT {
                 values.remove(key);
@@ -328,6 +338,9 @@ fn parse(text: &str) -> Values {
         if raw_rr != Some("off") {
             values.insert("ray_reconstruction".into(), "on".into());
         }
+    }
+    if raw_vignette.is_none() && raw_dark_edges == Some("off") {
+        values.insert("vignette".into(), "off".into());
     }
     values
 }
@@ -806,5 +819,34 @@ mod tests {
         assert_eq!(loaded.get("frame_generation").map(String::as_str), Some("2x"));
         let raw = fs::read_to_string(path(temp.path())).unwrap();
         assert!(raw.contains("frame_generator = xess"), "{raw}");
+    }
+
+    #[test]
+    fn legacy_dark_edges_migrates_to_vignette_and_display_mode_supports_fullscreen() {
+        let migrated = parse("[picture]\ndark_edges = off\n");
+        assert_eq!(migrated.get("vignette").map(String::as_str), Some("off"));
+
+        let preserved = parse("[picture]\ndark_edges = off\nvignette = on\n");
+        assert_eq!(preserved.get("vignette").map(String::as_str), Some("on"));
+
+        let explicit_default = parse("[picture]\nvignette = default\ndark_edges = off\n");
+        assert!(!explicit_default.contains_key("vignette"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let edits = Values::from([("display_mode".into(), "fullscreen".into())]);
+        let loaded = save(temp.path(), &edits).unwrap();
+        assert_eq!(
+            loaded.get("display_mode").map(String::as_str),
+            Some("fullscreen")
+        );
+
+        let defs = definitions();
+        let display_def = defs.iter().find(|d| d.key == "display_mode").unwrap();
+        assert_eq!(
+            display_def.choices,
+            vec!["borderless", "fullscreen", "windowed"]
+        );
+        let motion_blur_def = defs.iter().find(|d| d.key == "motion_blur").unwrap();
+        assert_eq!(motion_blur_def.default_detail, Some("off"));
     }
 }

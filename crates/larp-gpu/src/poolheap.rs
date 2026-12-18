@@ -88,6 +88,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 
 const PAGE: usize = 64 << 10;
@@ -357,12 +358,27 @@ pub(crate) fn gone(object: usize, address: usize) {
     s.unregister(address, object);
 }
 
+/// Whether `desc` matches a Ray Reconstruction G-buffer guide render target
+/// (2D `RGBA8_UNORM` or `RGBA8_UNORM_SRGB` with `ALLOW_RENDER_TARGET` at or above
+/// 960x540). Keeping these on dedicated memory preserves `keeps_guide_layout`
+/// so DLSS-RR does not flap back to SR when transient pool members reuse the heap.
+fn rr_guide_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        && desc.Width >= 960
+        && desc.Height >= 540
+}
+
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
 pub(crate) fn texture(
     object: usize, address: usize, desc: &D3D12_RESOURCE_DESC,
 ) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
+    if crate::gbuffer::watching() && rr_guide_candidate(desc) {
+        return None;
+    }
     let found = place(address, Some(object), desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -2147,6 +2163,35 @@ mod tiled_tests {
 
     fn texture(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Format: format, Flags: flags, ..Default::default() }
+    }
+
+    #[test]
+    fn rr_guide_candidates_are_exempted_from_pooling() {
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1280,
+            Height: 720,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(rr_guide_candidate(&desc));
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(rr_guide_candidate(&desc));
+        desc.Width = 960;
+        desc.Height = 540;
+        assert!(rr_guide_candidate(&desc));
+        desc.Height = 539;
+        assert!(!rr_guide_candidate(&desc));
+        desc.Height = 720;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(!rr_guide_candidate(&desc));
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert!(!rr_guide_candidate(&desc));
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!rr_guide_candidate(&desc));
     }
 
     #[test]

@@ -832,8 +832,7 @@ mod tests {
             let mut ptr = null_mut();
             let pitch = footprint.Footprint.RowPitch as usize;
             let rows = footprint.Footprint.Height as usize;
-            let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * rows };
-            unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.expect("map read back");
+            unsafe { buffer.Map(0, None, Some(&mut ptr)) }.expect("map read back");
             let mut words = Vec::new();
             for y in 0..rows {
                 for x in 0..footprint.Footprint.Width as usize {

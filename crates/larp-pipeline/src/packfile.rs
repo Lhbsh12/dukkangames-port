@@ -3092,6 +3092,37 @@ mod tests {
         let dir = TempDir::new("sparse-index");
         let path = dir.0.join("blobs.index");
         let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+            unsafe extern "system" {
+                fn DeviceIoControl(
+                    hdevice: *mut core::ffi::c_void,
+                    dwiocontrolcode: u32,
+                    lpinbuffer: *const core::ffi::c_void,
+                    ninbuffersize: u32,
+                    lpoutbuffer: *mut core::ffi::c_void,
+                    noutbuffersize: u32,
+                    lpbytesreturned: *mut u32,
+                    lpoverlapped: *mut core::ffi::c_void,
+                ) -> i32;
+            }
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "FSCTL_SET_SPARSE: {}", std::io::Error::last_os_error());
+        }
         let claimed = 256u64 << 30;
         file.set_len(claimed).unwrap();
         assert!(try_load_index(&file, claimed, claimed).unwrap().is_none());

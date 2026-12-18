@@ -29,8 +29,8 @@ impl Size {
     pub fn from_setting(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" => Self::Off,
-            "mini" | "small" => Self::Small,
-            _ => Self::Medium,
+            "mini" | "small" | "compact" => Self::Small,
+            "1" | "medium" | "detail" | "detailed" | "full" | "2" | _ => Self::Medium,
         }
     }
 
@@ -608,17 +608,8 @@ mod sampler {
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !copied.is_nan() {
-                let busy = if busy.is_nan() {
-                    "-".to_owned()
-                } else {
-                    format!("{busy:.0}%")
-                };
-                rows.push(line(
-                    "GPU",
-                    format!("{busy}  {copied:.0} MB/frame"),
-                    Tone::Value,
-                ));
+            if let Some(text) = gpu_text(busy, copied) {
+                rows.push(line("GPU", text, Tone::Value));
             }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
@@ -630,7 +621,7 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) && g[0][0] > 0 {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
@@ -658,5 +649,47 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    pub(super) fn gpu_text(busy: f32, copied: f32) -> Option<String> {
+        let has_busy = !busy.is_nan();
+        let has_copied = !copied.is_nan() && copied > 0.0;
+        match (has_busy, has_copied) {
+            (true, true) => Some(format!("{busy:.0}%  {copied:.0} MB/frame")),
+            (true, false) if !copied.is_nan() => Some(format!("{busy:.0}%  {copied:.0} MB/frame")),
+            (true, false) => Some(format!("{busy:.0}%")),
+            (false, true) => Some(format!("{copied:.0} MB/frame")),
+            (false, false) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Size;
+    use super::sampler::gpu_text;
+
+    #[test]
+    fn size_from_setting_handles_compact_and_detail_aliases() {
+        for v in ["", "0", "off", " OFF "] {
+            assert_eq!(Size::from_setting(v), Size::Off, "{v:?}");
+        }
+        for v in ["mini", "small", "compact", " COMPACT "] {
+            assert_eq!(Size::from_setting(v), Size::Small, "{v:?}");
+        }
+        for v in ["1", "medium", "detail", "detailed", "full", "2", "other"] {
+            assert_eq!(Size::from_setting(v), Size::Medium, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn gpu_text_omits_dead_dash_row() {
+        assert_eq!(gpu_text(f32::NAN, 0.0), None);
+        assert_eq!(gpu_text(f32::NAN, -1.0), None);
+        assert_eq!(gpu_text(f32::NAN, f32::NAN), None);
+        assert_eq!(gpu_text(f32::NAN, 42.0).as_deref(), Some("42 MB/frame"));
+        assert_eq!(gpu_text(67.4, 42.0).as_deref(), Some("67%  42 MB/frame"));
+        assert_eq!(gpu_text(67.4, 0.0).as_deref(), Some("67%  0 MB/frame"));
+        assert_eq!(gpu_text(67.4, f32::NAN).as_deref(), Some("67%"));
     }
 }

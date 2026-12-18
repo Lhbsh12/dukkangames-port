@@ -103,6 +103,56 @@ fn steady_state_frames_never_allocate_in_any_showcase_state() {
         });
         assert_eq!(n, 0, "{name}");
     }
+
+    // Verify zero heap allocations in Arabic RTL mode as well (F10 open + Expanded F9 + Toast).
+    let mut ar_shell = OverlayShell::new(
+        Settings::defaults()
+            .with(SettingId::Language, value::LANG_AR)
+            .with(SettingId::PerfHud, value::HUD_EXPANDED)
+            .with(SettingId::BootHint, value::ON),
+        display_4k(),
+        0.0,
+    );
+    ar_shell.set_perf_status(perf_status());
+    let mut t = 1.0;
+    ar_shell.handle(
+        InputEvent {
+            t,
+            kind: InputKind::Key {
+                key: Key::F10,
+                down: true,
+            },
+        },
+        &mut host,
+    );
+    ar_shell.handle(
+        InputEvent {
+            t: t + 0.05,
+            kind: InputKind::Key {
+                key: Key::F10,
+                down: false,
+            },
+        },
+        &mut host,
+    );
+    t += 1.0;
+    for rev in 0..8u64 {
+        t += 1.0 / 120.0;
+        ar_shell.tick(t, &mut host);
+        ar_shell.build(&mut packet, &mut text, spec, 500 + rev).unwrap();
+    }
+    let samples = gameplay_samples();
+    let ar_allocs = allocations(|| {
+        for (rev, s) in samples.iter().take(240).enumerate() {
+            t += 1.0 / 120.0;
+            ar_shell.push_frame_sample(*s);
+            ar_shell.tick(t, &mut host);
+            ar_shell
+                .build(&mut packet, &mut text, spec, 600 + rev as u64)
+                .unwrap();
+        }
+    });
+    assert_eq!(ar_allocs, 0, "Arabic RTL HUD/deck steady state must not allocate");
 }
 
 #[test]

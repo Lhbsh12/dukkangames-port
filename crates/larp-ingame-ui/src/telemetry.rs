@@ -31,6 +31,7 @@ pub struct PerfStatus {
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
     pub ram_used_gb: f32,
+    pub hud_corner: u8,
     pub specs: Line<128>,
 }
 
@@ -47,10 +48,12 @@ impl Default for PerfStatus {
             vram_used_gb: 0.0,
             vram_total_gb: 0.0,
             ram_used_gb: 0.0,
+            hud_corner: 0,
             specs: Line::new(),
         }
     }
 }
+
 
 /// Returns `Some((base_fps, output_fps))` when frame generation is actively multiplying frames.
 pub fn base_and_output_fps(stats: &PerfStats, status: &PerfStatus) -> Option<(f32, f32)> {

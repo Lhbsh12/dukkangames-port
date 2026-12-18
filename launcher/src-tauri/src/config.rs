@@ -94,7 +94,10 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
-    pub perf_overlay: bool,
+    #[serde(default = "default_perf_overlay", deserialize_with = "deserialize_perf_overlay")]
+    pub perf_overlay: String,
+    #[serde(default = "default_panel_corner")]
+    pub panel_corner: String,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
@@ -142,7 +145,8 @@ impl Default for LaunchOptions {
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
-            perf_overlay: false,
+            perf_overlay: default_perf_overlay(),
+            panel_corner: default_panel_corner(),
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
@@ -202,6 +206,52 @@ fn default_arabic_mode() -> String {
 
 fn default_arabic_font() -> String {
     "ibm_plex".into()
+}
+
+fn default_perf_overlay() -> String {
+    "off".into()
+}
+
+pub fn normalize_perf_overlay(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mini" | "compact" | "small" => "mini",
+        "1" | "medium" | "detail" | "detailed" | "full" | "2" | "true" | "on" => "detail",
+        _ => "off",
+    }
+}
+
+fn deserialize_perf_overlay<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PerfOverlayInput {
+        Bool(bool),
+        Int(i64),
+        Str(String),
+    }
+
+    match Option::<PerfOverlayInput>::deserialize(deserializer)? {
+        Some(PerfOverlayInput::Bool(true)) => Ok("detail".into()),
+        Some(PerfOverlayInput::Bool(false)) | None => Ok("off".into()),
+        Some(PerfOverlayInput::Int(1 | 2)) => Ok("detail".into()),
+        Some(PerfOverlayInput::Int(_)) => Ok("off".into()),
+        Some(PerfOverlayInput::Str(s)) => Ok(normalize_perf_overlay(&s).into()),
+    }
+}
+
+fn default_panel_corner() -> String {
+    "top-left".into()
+}
+
+pub fn normalize_panel_corner(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "top-right" | "topright" | "tr" => "top-right",
+        "bottom-left" | "bottomleft" | "bl" => "bottom-left",
+        "bottom-right" | "bottomright" | "br" => "bottom-right",
+        _ => "top-left",
+    }
 }
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
@@ -318,8 +368,8 @@ impl Config {
                 data_dir,
                 bindings,
                 cache_dir: from_env("LARP_CACHE_DIR")
-                    .map(|p| resolve_v06_cache_dir(&p))
-                    .unwrap_or_else(|| base.join("cache-v06")),
+                    .map(|p| resolve_v07_cache_dir(&p))
+                    .unwrap_or_else(|| base.join("cache-v07")),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
                 mods_dir: from_env("LARP_MODS_DIR").unwrap_or_default(),
             },
@@ -374,7 +424,7 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let resolved_cache = resolve_v06_cache_dir(&config.paths.cache_dir);
+                let resolved_cache = resolve_v07_cache_dir(&config.paths.cache_dir);
                 if resolved_cache != config.paths.cache_dir {
                     config.paths.cache_dir = resolved_cache;
                     dirty = true;
@@ -504,6 +554,17 @@ impl Config {
             "Choose a supported shader preparation mode"
         );
         ensure!(
+            matches!(options.perf_overlay.as_str(), "off" | "mini" | "detail"),
+            "Choose a supported performance overlay mode"
+        );
+        ensure!(
+            matches!(
+                options.panel_corner.as_str(),
+                "top-left" | "top-right" | "bottom-left" | "bottom-right"
+            ),
+            "Choose a supported performance overlay corner"
+        );
+        ensure!(
             matches!(
                 options.shader_replace_mode.as_str(),
                 "auto" | "native" | "pack"
@@ -565,29 +626,34 @@ impl Config {
     }
 }
 
-/// Resolves the v0.6.1+ shader & pipeline cache folder idempotently:
+/// Resolves the v0.7.0+ shader & pipeline cache folder idempotently:
 /// - empty stays empty
-/// - `<dir>\cache` maps to `<dir>\cache-v06`
-/// - `<dir>\cache-v06` stays `<dir>\cache-v06` verbatim (zero double-nesting)
-/// - any other non-empty path `<dir>` maps to `<dir>\cache-v06`
-pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
+/// - `<dir>\cache` and `<dir>\cache-v06` map to `<dir>\cache-v07`
+/// - `<dir>\cache-v07` stays `<dir>\cache-v07` verbatim (zero double-nesting)
+/// - any other non-empty path `<dir>` maps to `<dir>\cache-v07`
+pub fn resolve_v07_cache_dir(raw: &Path) -> PathBuf {
     if raw.as_os_str().is_empty() {
         return PathBuf::new();
     }
     if let Some(name) = raw.file_name().and_then(|n| n.to_str()) {
-        if name.eq_ignore_ascii_case("cache-v06") {
+        if name.eq_ignore_ascii_case("cache-v07") {
             return raw.to_path_buf();
         }
-        if name.eq_ignore_ascii_case("cache") {
+        if name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case("cache-v06") {
             if let Some(parent) = raw.parent()
                 && !parent.as_os_str().is_empty()
             {
-                return parent.join("cache-v06");
+                return parent.join("cache-v07");
             }
-            return PathBuf::from("cache-v06");
+            return PathBuf::from("cache-v07");
         }
     }
-    raw.join("cache-v06")
+    raw.join("cache-v07")
+}
+
+/// Compatibility alias until remaining callers switch to `resolve_v07_cache_dir`.
+pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
+    resolve_v07_cache_dir(raw)
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -816,6 +882,16 @@ fn sanitize_launch_options(options: &mut LaunchOptions) -> bool {
     }
     if !matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast") {
         options.prepare_mode = defaults.prepare_mode;
+        changed = true;
+    }
+    let normalized_perf = normalize_perf_overlay(&options.perf_overlay);
+    if options.perf_overlay != normalized_perf {
+        options.perf_overlay = normalized_perf.into();
+        changed = true;
+    }
+    let normalized_corner = normalize_panel_corner(&options.panel_corner);
+    if options.panel_corner != normalized_corner {
+        options.panel_corner = normalized_corner.into();
         changed = true;
     }
     if !matches!(
@@ -1070,46 +1146,107 @@ mod tests {
     }
 
     #[test]
-    fn resolve_v06_cache_dir_maps_legacy_custom_and_preserves_idempotency() {
-        assert_eq!(resolve_v06_cache_dir(Path::new("")), PathBuf::new());
+    fn resolve_v07_cache_dir_maps_legacy_custom_and_preserves_idempotency() {
+        assert_eq!(resolve_v07_cache_dir(Path::new("")), PathBuf::new());
         assert_eq!(
-            resolve_v06_cache_dir(Path::new("cache")),
-            PathBuf::from("cache-v06")
+            resolve_v07_cache_dir(Path::new("cache")),
+            PathBuf::from("cache-v07")
+        );
+        assert_eq!(
+            resolve_v07_cache_dir(Path::new("cache-v06")),
+            PathBuf::from("cache-v07")
         );
         let legacy = Path::new(r"C:\DukkanGames\cache");
-        let resolved_legacy = resolve_v06_cache_dir(legacy);
-        assert_eq!(resolved_legacy, PathBuf::from(r"C:\DukkanGames\cache-v06"));
-        assert_eq!(resolve_v06_cache_dir(&resolved_legacy), resolved_legacy);
+        let resolved_legacy = resolve_v07_cache_dir(legacy);
+        assert_eq!(resolved_legacy, PathBuf::from(r"C:\DukkanGames\cache-v07"));
+        assert_eq!(resolve_v07_cache_dir(&resolved_legacy), resolved_legacy);
 
-        let already = Path::new(r"C:\DukkanGames\cache-v06");
-        assert_eq!(resolve_v06_cache_dir(already), already.to_path_buf());
+        let legacy_v06 = Path::new(r"C:\DukkanGames\cache-v06");
+        assert_eq!(
+            resolve_v07_cache_dir(legacy_v06),
+            PathBuf::from(r"C:\DukkanGames\cache-v07")
+        );
+
+        let already = Path::new(r"C:\DukkanGames\cache-v07");
+        assert_eq!(resolve_v07_cache_dir(already), already.to_path_buf());
 
         let custom = Path::new(r"D:\MyCache");
-        let resolved_custom = resolve_v06_cache_dir(custom);
-        assert_eq!(resolved_custom, PathBuf::from(r"D:\MyCache\cache-v06"));
-        assert_eq!(resolve_v06_cache_dir(&resolved_custom), resolved_custom);
+        let resolved_custom = resolve_v07_cache_dir(custom);
+        assert_eq!(resolved_custom, PathBuf::from(r"D:\MyCache\cache-v07"));
+        assert_eq!(resolve_v07_cache_dir(&resolved_custom), resolved_custom);
 
         let dir = tempfile::tempdir().unwrap();
-        let legacy_dir = dir.path().join("cache");
-        let raw_json = serde_json::json!({
-            "paths": { "cacheDir": legacy_dir },
-            "launch": { "disableNativeMods": true }
-        });
+        for legacy_name in ["cache", "cache-v06"] {
+            let legacy_dir = dir.path().join(legacy_name);
+            let raw_json = serde_json::json!({
+                "paths": { "cacheDir": legacy_dir },
+                "launch": { "disableNativeMods": true }
+            });
+            fs::write(
+                dir.path().join("launcher-config.json"),
+                serde_json::to_vec(&raw_json).unwrap(),
+            )
+            .unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            assert_eq!(loaded.paths.cache_dir, dir.path().join("cache-v07"));
+            assert_eq!(loaded.launch.shader_replace_mode, "auto");
+            assert_eq!(loaded.launch.cpu_cores_policy, "fast");
+            assert!(!loaded.launch.nvapi_cvv);
+            assert_eq!(loaded.launch.memory_mode, "auto");
+            assert_eq!(loaded.launch.frame_generator, "auto");
+            assert!(!loaded.launch.dualsense_speaker);
+            assert!(!loaded.launch.overlay_legacy);
+            assert!(!loaded.launch.use_mfg_unlocker);
+        }
+    }
+
+    #[test]
+    fn perf_overlay_and_panel_corner_migrate_and_normalize() {
+        let def = Config::default();
+        assert_eq!(def.launch.perf_overlay, "off");
+        assert_eq!(def.launch.panel_corner, "top-left");
+
+        for (raw, expected) in [
+            (r#"{"launch":{"perfOverlay":false}}"#, "off"),
+            (r#"{"launch":{"perfOverlay":true}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"compact"}}"#, "mini"),
+            (r#"{"launch":{"perfOverlay":"small"}}"#, "mini"),
+            (r#"{"launch":{"perfOverlay":"mini"}}"#, "mini"),
+            (r#"{"launch":{"perfOverlay":"1"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"medium"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"detail"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"detailed"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"full"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"2"}}"#, "detail"),
+            (r#"{"launch":{"perfOverlay":"off"}}"#, "off"),
+        ] {
+            let cfg: Config = serde_json::from_str(raw).unwrap();
+            assert_eq!(cfg.launch.perf_overlay, expected, "raw={raw}");
+            cfg.validate().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("launcher-config.json"),
-            serde_json::to_vec(&raw_json).unwrap(),
+            r#"{"launch":{"perfOverlay":"COMPACT","panelCorner":"bottom_right"}}"#,
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.paths.cache_dir, dir.path().join("cache-v06"));
-        assert_eq!(loaded.launch.shader_replace_mode, "auto");
-        assert_eq!(loaded.launch.cpu_cores_policy, "fast");
-        assert!(!loaded.launch.nvapi_cvv);
-        assert_eq!(loaded.launch.memory_mode, "auto");
-        assert_eq!(loaded.launch.frame_generator, "auto");
-        assert!(!loaded.launch.dualsense_speaker);
-        assert!(!loaded.launch.overlay_legacy);
-        assert!(!loaded.launch.use_mfg_unlocker);
+        assert_eq!(loaded.launch.perf_overlay, "mini");
+        assert_eq!(loaded.launch.panel_corner, "bottom-right");
+        loaded.validate().unwrap();
+
+        for corner in ["top-left", "top-right", "bottom-left", "bottom-right"] {
+            let mut cfg = Config::default();
+            cfg.launch.panel_corner = corner.into();
+            cfg.validate().unwrap();
+        }
+        let mut invalid = Config::default();
+        invalid.launch.panel_corner = "center".into();
+        assert_eq!(
+            invalid.validate().unwrap_err().to_string(),
+            "Choose a supported performance overlay corner"
+        );
     }
 
     #[test]

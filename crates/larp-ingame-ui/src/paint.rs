@@ -14,13 +14,13 @@ use crate::input::Device;
 use crate::line::Line;
 use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason};
+use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, UiLocale, When, row_disabled_reason};
 use crate::shell::{UndoRecord, ViewMode, node};
 use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps};
 
 pub const ROW_H: f32 = 64.0;
 pub const ACH_ROW_H: f32 = 64.0;
-pub const ROWS_TOP: f32 = 192.0;
+pub const ROWS_TOP: f32 = 176.0;
 pub const HUD_MARGIN: f32 = 4.0;
 pub const HUD_COMPACT_H: f32 = 25.0;
 const HUD_DETAIL_ROW_H: f32 = 19.0;
@@ -28,8 +28,8 @@ const HUD_RADIUS: f32 = 3.0;
 const HUD_PLATE: Rgba = Rgba::hex(0x101318).with_alpha(252);
 pub const MENU_KEYS: &str = "F10";
 pub const MENU_KEYS_WITH_CHORD: &str = "F10 / Start+Select";
-const PAD: f32 = 40.0;
-const FOOTER_H: f32 = 64.0;
+const PAD: f32 = 24.0;
+const FOOTER_H: f32 = 58.0;
 const BANNER_H: f32 = 76.0;
 const CARD_H: f32 = 100.0;
 const GAP: f32 = 12.0;
@@ -37,16 +37,20 @@ const WHITE: Rgba = Rgba::hex(0xFFFFFF);
 const VISIBLE: f32 = 0.002;
 const BLURB_H: f32 = 92.0;
 const FULL_MENU_H: f32 = 34.0;
-pub const FULL_MENU_LABEL: &str = "Full Menu";
+pub const FULL_MENU_LABEL: &str = "Full Controls (Shift+F10)";
+pub const FULL_MENU_LABEL_AR: &str = "كامل الخيارات (Shift+F10)";
+pub const BUNDLE_LABEL_AR: &str = "تصدير تقرير (Ctrl+F12)";
+pub const BUNDLE_LABEL_EN: &str = "Export Report (Ctrl+F12)";
 pub const EXIT_GAME_LABEL: &str = "Exit Game";
+pub const EXIT_GAME_LABEL_AR: &str = "خروج من اللعبة";
 const FOOTER_TYPE: TypeToken = TypeToken {
-    size: 15.0,
-    line: 20.0,
+    size: 14.0,
+    line: 18.0,
     semibold: true,
 };
 const PILL_PLATE: f32 = 0.9;
 const PILL_TINT: f32 = 0.063;
-pub const BOX_FRACTION: f32 = 0.30;
+pub const BOX_FRACTION: f32 = 680.0 / 1920.0;
 pub const BOX_MARGIN: f32 = 24.0;
 pub const OBSIDIAN: Rgba = vd::SURFACE_VOID.with_alpha(224);
 
@@ -62,7 +66,7 @@ pub fn delta_label(delta: f32) -> Option<(Line<16>, Rgba)> {
     if n >= 1.0 {
         Some((Line::format(format_args!("+{n:.0} FPS")), vd::STATUS_SUCCESS))
     } else if n <= -1.0 {
-        Some((Line::format(format_args!("-{:.0} FPS", -n)), vd::ACCENT_CORAL))
+        Some((Line::format(format_args!("-{:.0} FPS", -n)), vd::STATUS_DANGER))
     } else {
         None
     }
@@ -111,18 +115,35 @@ pub fn hint_text(settings: &Settings) -> Line<64> {
     l
 }
 
-pub fn restart_banner_lines(n: u32) -> (Line<64>, &'static str) {
-    let head = if n == 1 {
-        Line::format(format_args!("1 setting needs a game restart to apply"))
-    } else {
-        Line::format(format_args!("{n} settings need a game restart to apply"))
-    };
-    (head, "Keep playing or Restart later")
+pub fn restart_banner_lines(n: u32) -> (Line<96>, &'static str) {
+    restart_banner_lines_for(n, UiLocale::En)
+}
+
+pub fn restart_banner_lines_for(n: u32, locale: UiLocale) -> (Line<96>, &'static str) {
+    match locale {
+        UiLocale::En => {
+            let head = if n == 1 {
+                Line::format(format_args!("1 setting needs a game restart to apply"))
+            } else {
+                Line::format(format_args!("{n} settings need a game restart to apply"))
+            };
+            (head, "Keep playing or Restart later")
+        }
+        UiLocale::Ar => {
+            let head = if n == 1 {
+                Line::format(format_args!("إعداد واحد يتطلب إعادة تشغيل اللعبة"))
+            } else {
+                Line::format(format_args!("{n} إعدادات تتطلب إعادة تشغيل اللعبة"))
+            };
+            (head, "إعادة التشغيل لاحقاً")
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
     pub t: f64,
+    pub locale: UiLocale,
     pub reduce_motion: bool,
     pub settings: Settings,
     pub effective: [When; SETTING_COUNT],
@@ -234,8 +255,15 @@ pub fn overlay_with_achievements(
             prewarm::paint_banner(p, &w);
         }
         let sheet_w = v.sheet_visible_w(fw);
+        let center = if sheet_w <= 0.0 {
+            fw * 0.5
+        } else if v.locale.is_rtl() {
+            (fw - sheet_w) * 0.5
+        } else {
+            sheet_w + (fw - sheet_w) * 0.5
+        };
         let lane = ToastLane {
-            center: (fw - sheet_w) * 0.5,
+            center,
             avoid: hud_footprint(p, v),
         };
         let other_top = v.hint > VISIBLE || v.notice > VISIBLE;
@@ -261,10 +289,16 @@ fn sheen_line(p: &mut Painter, r: Rect, strength: f32) {
 fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>) {
     let (fw, fh) = (p.full_w(), p.full_h());
     let sw = box_width(fw);
+    let rtl = v.locale.is_rtl();
     let level = v.sheet.clamp(0.0, 1.0);
     let slide = (1.0 - v.sheet.min(1.02)) * (sw + BOX_MARGIN) * v.motion();
+    let sheet_x = if rtl {
+        fw - BOX_MARGIN - sw + slide
+    } else {
+        BOX_MARGIN - slide
+    };
     let sheet = Rect::new(
-        fw - BOX_MARGIN - sw + slide,
+        sheet_x,
         BOX_MARGIN,
         sw,
         (fh - 2.0 * BOX_MARGIN).max(0.0),
@@ -277,25 +311,37 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     } else {
         (level * 2.5).min(1.0)
     });
-    let radius = vd::RADIUS_L * 1.4;
-    p.glass(sheet, OBSIDIAN, [radius; 4], 0.08);
+    let radius = vd::RADIUS_CARD;
+    p.glass(sheet, OBSIDIAN, [radius; 4], 0.06);
     p.border(sheet, vd::BORDER_HAIRLINE, 1.0, radius, None);
-    p.gradient(
-        Rect::new(sheet.x, sheet.y + radius, 1.0, sheet.h * 0.6),
-        [faded(WHITE, 0.30), faded(WHITE, 0.10), faded(WHITE, 0.0)],
-        180.0,
-        0.0,
-    );
     p.hit(node::SHEET, Part::Row, sheet);
     p.push_clip(sheet);
 
-    let x = sheet.x + PAD;
-    let right = sheet.right() - PAD;
-    header(p, v, x, right);
-    tabs(p, v, x, right);
+    let rail_w = vd::NAV_RAIL_W.min(sw * 0.30);
+    let rail_x = if rtl { sheet.right() - rail_w } else { sheet.x };
+    let rail = Rect::new(rail_x, sheet.y, rail_w, sheet.h);
+    p.rect_corners(
+        rail,
+        vd::RAIL_SURFACE,
+        if rtl {
+            [0.0, radius, radius, 0.0]
+        } else {
+            [radius, 0.0, 0.0, radius]
+        },
+    );
+    let div_x = if rtl { rail.x } else { rail.right() - 1.0 };
+    p.rect(Rect::new(div_x, sheet.y, 1.0, sheet.h), vd::BORDER_HAIRLINE, 0.0);
+
+    let x = if rtl { sheet.x + PAD } else { rail.right() + PAD };
+    let right = if rtl { rail.x - PAD } else { sheet.right() - PAD };
+
+    nav_rail(p, v, rail, rtl);
+    header(p, v, x, right, rtl);
 
     let footer_top = sheet.bottom() - FOOTER_H;
     let full_menu_y = footer_top - GAP - FULL_MENU_H;
+    let stage_x = x - 12.0;
+    let stage_w = right - x + 24.0;
     if v.tab == Tab::Achievements {
         achievements_tab(p, v, achievements, sheet, x, right, full_menu_y);
     } else {
@@ -315,42 +361,35 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
         }
 
         p.push_clip(Rect::new(
-            sheet.x,
+            stage_x,
             ROWS_TOP - 4.0,
-            sw,
-            stack_top - ROWS_TOP - 4.0,
+            stage_w,
+            (stack_top - ROWS_TOP - 4.0).max(0.0),
         ));
         let scroll = row_scroll(v.focus_y, v.rows.len(), stack_top - 8.0 - ROWS_TOP);
-        rows(p, v, x, right, scroll);
+        rows(p, v, x, right, scroll, rtl);
         p.pop_clip();
 
         if let Some(id) = explained {
-            blurb_card(p, id, Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H));
+            blurb_card(p, v.locale, id, Rect::new(stage_x, blurb_y, stage_w, BLURB_H));
         }
         if !v.conflicts.is_empty() {
-            conflict_card(p, v, Rect::new(x - 12.0, card_y, right - x + 24.0, CARD_H));
+            conflict_card(p, v, Rect::new(stage_x, card_y, stage_w, CARD_H), rtl);
         }
         if v.banner {
-            restart_banner(
-                p,
-                v,
-                Rect::new(x - 12.0, banner_y, right - x + 24.0, BANNER_H),
-            );
+            restart_banner(p, v, Rect::new(stage_x, banner_y, stage_w, BANNER_H), rtl);
         }
     }
-    let total_w = right - x + 24.0;
-    let third = (total_w - GAP * 2.0) / 3.0;
-    full_menu_button(p, v, Rect::new(x - 12.0, full_menu_y, third, FULL_MENU_H));
-    bundle_button(
-        p,
-        v,
-        Rect::new(x - 12.0 + third + GAP, full_menu_y, third, FULL_MENU_H),
-    );
-    exit_game_button(
-        p,
-        v,
-        Rect::new(x - 12.0 + (third + GAP) * 2.0, full_menu_y, third, FULL_MENU_H),
-    );
+    let third = (stage_w - GAP * 2.0) / 3.0;
+    if rtl {
+        exit_game_button(p, v, Rect::new(stage_x, full_menu_y, third, FULL_MENU_H));
+        bundle_button(p, v, Rect::new(stage_x + third + GAP, full_menu_y, third, FULL_MENU_H));
+        full_menu_button(p, v, Rect::new(stage_x + (third + GAP) * 2.0, full_menu_y, third, FULL_MENU_H));
+    } else {
+        full_menu_button(p, v, Rect::new(stage_x, full_menu_y, third, FULL_MENU_H));
+        bundle_button(p, v, Rect::new(stage_x + third + GAP, full_menu_y, third, FULL_MENU_H));
+        exit_game_button(p, v, Rect::new(stage_x + (third + GAP) * 2.0, full_menu_y, third, FULL_MENU_H));
+    }
     p.rect(
         Rect::new(x, footer_top, right - x, 1.0),
         vd::BORDER_HAIRLINE,
@@ -358,28 +397,105 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     );
     let cy = footer_top + FOOTER_H * 0.5;
     if v.exit_confirm {
-        p.text("Exit to Desktop? Press Enter/A again to confirm", x, cy + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY, false);
+        let msg = if rtl {
+            "الخروج لسطح المكتب؟ اضغط Enter/A للتأكيد"
+        } else {
+            "Exit to Desktop? Press Enter/A again to confirm"
+        };
+        if rtl {
+            p.text_right(msg, right, cy + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY, false);
+        } else {
+            p.text(msg, x, cy + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY, false);
+        }
     } else {
-        glyph_bar(p, v, x, cy);
+        glyph_bar(p, v, x, right, cy, rtl);
     }
     p.pop_clip();
 }
 
+fn nav_rail(p: &mut Painter, v: &View, rail: Rect, rtl: bool) {
+    let emblem_size = 28.0;
+    if rtl {
+        larp_ui::views::dukkan_emblem(p, rail.right() - 16.0 - emblem_size, rail.y + 24.0, emblem_size);
+        p.text_right("دكّان جيمز", rail.right() - 52.0, rail.y + 44.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text_right("منفذ الألعاب", rail.right() - 16.0, rail.y + 68.0, ty::OVERLINE, vd::TEXT_TERTIARY, false);
+    } else {
+        larp_ui::views::dukkan_emblem(p, rail.x + 16.0, rail.y + 24.0, emblem_size);
+        p.text("Dukkan", rail.x + 52.0, rail.y + 44.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text("COMMAND DECK", rail.x + 16.0, rail.y + 68.0, ty::OVERLINE, vd::TEXT_TERTIARY, false);
+    }
+
+    let first_tab = usize::from(v.native_pause);
+    let end_tab = if v.achievements_enabled {
+        Tab::ALL.len()
+    } else {
+        Tab::ALL.len() - 1
+    };
+    let tabs = &Tab::ALL[first_tab..end_tab];
+    for (i, tab) in tabs.iter().enumerate() {
+        let top = rail.y + 94.0 + i as f32 * 48.0;
+        let item = Rect::new(rail.x + 10.0, top, rail.w - 20.0, 40.0);
+        let active = *tab == v.tab;
+        if active {
+            p.rect(item, vd::SURFACE_HOVER, vd::RADIUS_XS);
+            let stripe_x = if rtl {
+                item.right() - vd::FOCUS_STRIPE_W
+            } else {
+                item.x
+            };
+            p.rect(
+                Rect::new(stripe_x, item.y + 5.0, vd::FOCUS_STRIPE_W, item.h - 10.0),
+                vd::FOCUS_STRIPE,
+                1.5,
+            );
+        }
+        let color = if active { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
+        let label = tab.label_for(v.locale);
+        if rtl {
+            p.text_right(label, item.right() - 14.0, top + 26.0, ty::LABEL, color, false);
+        } else {
+            p.text(label, item.x + 14.0, top + 26.0, ty::LABEL, color, false);
+        }
+        p.hit(node::TAB_BASE + tab.index() as u32, Part::Tab, item);
+    }
+
+    let lang_r = Rect::new(rail.x + 12.0, rail.bottom() - 50.0, rail.w - 24.0, 34.0);
+    p.rect(lang_r, vd::SURFACE_BASE, vd::RADIUS_S);
+    p.border(lang_r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_S, None);
+    let half_w = lang_r.w * 0.5;
+    let active_lang = if v.locale == UiLocale::Ar { 1 } else { 0 };
+    let lang_knob = Rect::new(
+        lang_r.x + 3.0 + half_w * active_lang as f32,
+        lang_r.y + 3.0,
+        half_w - 6.0,
+        lang_r.h - 6.0,
+    );
+    p.rect(lang_knob, vd::ACCENT_MAGENTA, vd::RADIUS_XS);
+    for (idx, (lbl, nid)) in [("EN", node::LANG_EN), ("عربي", node::LANG_AR)].into_iter().enumerate() {
+        let color = if idx == active_lang { vd::ON_ACCENT } else { vd::TEXT_SECONDARY };
+        p.text_center(lbl, lang_r.x + half_w * (idx as f32 + 0.5), lang_r.y + 22.0, ty::OVERLINE, color);
+        p.hit(nid, Part::Button, Rect::new(lang_r.x + half_w * idx as f32, lang_r.y, half_w, lang_r.h));
+    }
+}
+
 fn full_menu_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.footer_slot_base, FULL_MENU_LABEL, node::FULL_MENU);
+    let lbl = if v.locale.is_rtl() { FULL_MENU_LABEL_AR } else { FULL_MENU_LABEL };
+    footer_button(p, v, r, v.footer_slot_base, lbl, node::FULL_MENU);
 }
 
 fn bundle_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.footer_slot_base + 1, "Bug Bundle (Ctrl+F12)", node::BUG_BUNDLE);
+    let lbl = if v.locale.is_rtl() { BUNDLE_LABEL_AR } else { BUNDLE_LABEL_EN };
+    footer_button(p, v, r, v.footer_slot_base + 1, lbl, node::BUG_BUNDLE);
 }
 
 fn exit_game_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.footer_slot_base + 2, EXIT_GAME_LABEL, node::EXIT_GAME);
+    let lbl = if v.locale.is_rtl() { EXIT_GAME_LABEL_AR } else { EXIT_GAME_LABEL };
+    footer_button(p, v, r, v.footer_slot_base + 2, lbl, node::EXIT_GAME);
 }
 
 fn footer_button(p: &mut Painter, v: &View, r: Rect, slot: usize, label: &str, node: u32) {
     if v.sheet_open && v.focus_visible && v.focus == slot {
-        focus_frame(p, r);
+        focus_frame(p, r, v.locale.is_rtl());
     } else {
         p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
         p.border(r, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
@@ -395,66 +511,69 @@ pub fn row_scroll(focus_y: f32, rows: usize, view_h: f32) -> f32 {
     (focus_y + ROW_H - 6.0 - view_h).clamp(0.0, max)
 }
 
-fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
-    p.text(
-        "LMB SETTINGS",
-        x,
-        54.0,
-        ty::OVERLINE,
-        vd::ACCENT_CYAN,
-        false,
-    );
-    let heading = if v.tab == Tab::Achievements { "Achievements" } else { "Graphics" };
-    p.text(heading, x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
-    let rate_left = rate_badge(p, v, right, 114.0);
-    let long = display_line(&v.display, true);
-    let fits = x + p.measure(long.as_str(), ty::CAPTION, true) + GAP <= rate_left;
-    let line = if fits {
-        long
+fn header(p: &mut Painter, v: &View, x: f32, right: f32, rtl: bool) {
+    let ribbon = Rect::new(x - 10.0, 42.0, right - x + 20.0, 34.0);
+    p.rect(ribbon, vd::RIBBON_SURFACE, vd::RADIUS_S);
+    p.border(ribbon, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_S, None);
+    let upscaler = if v.status.upscaler.is_empty() { "TAA" } else { v.status.upscaler };
+    let vram_pct = (v.status.vram_fraction() * 100.0).round() as u32;
+    let ribbon_line: Line<96> = if v.stats.samples == 0 {
+        Line::format(format_args!("-- FPS · -- ms · {upscaler} · VRAM {vram_pct}%"))
+    } else if v.status.fg != FgHealth::Off {
+        Line::format(format_args!(
+            "{:.0} FPS · {:.1} ms · {upscaler} · {}× · VRAM {vram_pct}%",
+            v.stats.fps, v.stats.frame_ms, v.status.fg_factor
+        ))
     } else {
-        display_line(&v.display, false)
+        Line::format(format_args!(
+            "{:.0} FPS · {:.1} ms · {upscaler} · VRAM {vram_pct}%",
+            v.stats.fps, v.stats.frame_ms
+        ))
     };
-    p.text(
-        line.as_str(),
-        x,
-        114.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        true,
-    );
+    if rtl {
+        p.text_right(ribbon_line.as_str(), ribbon.right() - 12.0, ribbon.y + 22.0, ty::CAPTION, vd::ACCENT_CYAN, true);
+    } else {
+        p.text(ribbon_line.as_str(), ribbon.x + 12.0, ribbon.y + 22.0, ty::CAPTION, vd::ACCENT_CYAN, true);
+    }
 
-    let labels = ["Simple", "Advanced"];
-    let seg_w = 104.0;
-    let seg = Rect::new(right - seg_w * 2.0, 58.0, seg_w * 2.0, 38.0);
-    p.rect(seg, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
-    p.border(seg, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_PILL, None);
+    let heading = v.tab.label_for(v.locale);
+    let labels = if rtl { ["بسيط", "متقدم"] } else { ["Simple", "Pro"] };
+    let seg_w = 78.0;
+    let seg = if rtl {
+        Rect::new(x - 10.0, 88.0, seg_w * 2.0, 34.0)
+    } else {
+        Rect::new(right + 10.0 - seg_w * 2.0, 88.0, seg_w * 2.0, 34.0)
+    };
+    p.rect(seg, faded(vd::SURFACE_BASE, 0.90), vd::RADIUS_S);
+    p.border(seg, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_S, None);
     let knob = Rect::new(
         seg.x + 3.0 + seg_w * v.mode_pos.clamp(0.0, 1.0),
         seg.y + 3.0,
         seg_w - 6.0,
         seg.h - 6.0,
     );
-    p.rect(knob, vd::SURFACE_HOVER, vd::RADIUS_PILL);
-    p.border(knob, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
+    p.rect(knob, vd::SURFACE_HOVER, vd::RADIUS_XS);
+    p.border(knob, vd::BORDER_STRONG, 1.0, vd::RADIUS_XS, None);
     for (i, label) in labels.iter().enumerate() {
         let active = (i == 1) == (v.mode == ViewMode::Advanced);
-        let color = if active {
-            vd::TEXT_PRIMARY
-        } else {
-            vd::TEXT_SECONDARY
-        };
+        let color = if active { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
         let cx = seg.x + seg_w * (i as f32 + 0.5);
-        p.text_center(label, cx, seg.y + 25.0, ty::CAPTION, color);
-        let id = if i == 0 {
-            node::MODE_SIMPLE
-        } else {
-            node::MODE_ADVANCED
-        };
-        p.hit(
-            id,
-            Part::Button,
-            Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h),
-        );
+        p.text_center(label, cx, seg.y + 22.0, ty::CAPTION, color);
+        let id = if i == 0 { node::MODE_SIMPLE } else { node::MODE_ADVANCED };
+        p.hit(id, Part::Button, Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h));
+    }
+
+    if rtl {
+        p.text_right(heading, right, 114.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        let long = display_line(&v.display, true);
+        p.text_right(long.as_str(), right, 144.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
+    } else {
+        p.text(heading, x, 114.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        let rate_left = rate_badge(p, v, right + 10.0, 144.0);
+        let long = display_line(&v.display, true);
+        let fits = x + p.measure(long.as_str(), ty::CAPTION, true) + GAP <= rate_left;
+        let line = if fits { long } else { display_line(&v.display, false) };
+        p.text(line.as_str(), x, 144.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
     }
 }
 
@@ -496,80 +615,24 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
     )
 }
 
-fn blurb_card(p: &mut Painter, id: SettingId, r: Rect) {
-    p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
-    p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
+fn blurb_card(p: &mut Painter, locale: UiLocale, id: SettingId, r: Rect) {
+    p.rect(r, faded(vd::SURFACE_BASE, 0.88), vd::RADIUS_S);
+    p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_S, None);
     p.push_clip(r);
     let spec = id.spec();
-    let x = r.x + 16.0;
-    p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-    p.text(spec.blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.text(spec.blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.pop_clip();
-}
-
-fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
-    let y = 132.0;
-    let h = 42.0;
-    let inner = right - x;
-    let first_tab = usize::from(v.native_pause);
-    let end_tab = if v.achievements_enabled {
-        Tab::ALL.len()
+    let blurb = spec.blurb_for(locale);
+    if locale.is_rtl() {
+        let rx = r.right() - 16.0;
+        p.text_right(spec.label_for(locale), rx, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text_right(blurb[0], rx, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.text_right(blurb[1], rx, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
     } else {
-        Tab::ALL.len() - 1
-    };
-    let tabs = &Tab::ALL[first_tab..end_tab];
-    let count = tabs.len();
-    let mut widths = [0.0f32; Tab::ALL.len()];
-    for (i, tab) in tabs.iter().enumerate() {
-        widths[i] = p.measure(tab.short_label(), ty::CAPTION, false) + 12.0;
+        let x = r.x + 16.0;
+        p.text(spec.label_for(locale), x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text(blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.text(blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
     }
-    let total = widths.iter().sum::<f32>();
-    let extra = ((inner - total) / count as f32).max(0.0);
-    let scale = (inner / total).min(1.0);
-    let mut xs = [0.0f32; Tab::ALL.len() + 1];
-    xs[0] = x;
-    for i in 0..count {
-        widths[i] = widths[i] * scale + extra;
-        xs[i + 1] = xs[i] + widths[i];
-    }
-    let bar = Rect::new(x, y, inner, h);
-    p.rect(bar, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
-    let last = count - 1;
-    let pos = (v.tab_pos - first_tab as f32).clamp(0.0, last as f32);
-    let (i0, frac) = (pos.floor() as usize, pos.fract());
-    let i1 = (i0 + 1).min(last);
-    let ix = lerp(xs[i0], xs[i1], frac);
-    let iw = lerp(widths[i0], widths[i1], frac);
-    p.rect(
-        Rect::new(ix + 3.0, y + 3.0, iw - 6.0, h - 6.0),
-        vd::SURFACE_HOVER,
-        vd::RADIUS_PILL,
-    );
-    p.gradient(
-        Rect::new(ix + iw * 0.5 - 16.0, y + h - 7.0, 32.0, 3.0),
-        vd::SUNSET_STOPS,
-        90.0,
-        1.5,
-    );
-    for (i, tab) in tabs.iter().enumerate() {
-        let color = if *tab == v.tab {
-            vd::TEXT_PRIMARY
-        } else {
-            vd::TEXT_SECONDARY
-        };
-        let slot = Rect::new(xs[i], y, widths[i], h);
-        p.push_clip(slot);
-        p.text_center(
-            tab.short_label(),
-            xs[i] + widths[i] * 0.5,
-            y + 27.0,
-            ty::CAPTION,
-            color,
-        );
-        p.pop_clip();
-        p.hit(node::TAB_BASE + tab.index() as u32, Part::Tab, slot);
-    }
+    p.pop_clip();
 }
 
 
@@ -600,35 +663,45 @@ fn octagon(p: &mut Painter, x: f32, cy: f32, size: f32) {
     );
 }
 
-fn focus_frame(p: &mut Painter, r: Rect) {
-    p.rect(r, vd::FOCUS_FILL, vd::RADIUS_M);
+fn focus_frame(p: &mut Painter, r: Rect, rtl: bool) {
+    p.rect(r, vd::FOCUS_FILL, vd::RADIUS_S);
     p.border(
         r,
-        vd::FOCUS_RING,
-        2.0,
-        vd::RADIUS_M,
-        Some((vd::FOCUS_GLOW, 12.0)),
+        vd::BORDER_CONTROL,
+        1.0,
+        vd::RADIUS_S,
+        Some((vd::FOCUS_GLOW, 8.0)),
+    );
+    let stripe_x = if rtl {
+        r.right() - vd::FOCUS_STRIPE_W
+    } else {
+        r.x
+    };
+    p.rect(
+        Rect::new(stripe_x, r.y + 6.0, vd::FOCUS_STRIPE_W, r.h - 12.0),
+        vd::FOCUS_STRIPE,
+        1.5,
     );
 }
 
-fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
+fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, rtl: bool) {
     let inner = right - x;
     let n = v.rows.len();
     let ring = v.sheet_open && v.focus_visible && v.focus < n;
     if ring {
         let fy = ROWS_TOP + v.focus_y.clamp(0.0, (n - 1) as f32 * ROW_H) - scroll;
-        focus_frame(p, Rect::new(x - 16.0, fy, inner + 32.0, ROW_H - 6.0));
+        focus_frame(p, Rect::new(x - 12.0, fy, inner + 24.0, ROW_H - 6.0), rtl);
     }
     for (i, &id) in v.rows.as_slice().iter().enumerate() {
         let y = ROWS_TOP + i as f32 * ROW_H - scroll;
         if y + ROW_H < ROWS_TOP - 4.0 {
             continue;
         }
-        let row = Rect::new(x - 16.0, y, inner + 32.0, ROW_H - 6.0);
+        let row = Rect::new(x - 12.0, y, inner + 24.0, ROW_H - 6.0);
         let focused = ring && i == v.focus;
         let hovered = v.sheet_open && v.hover == Some(i);
         if hovered && !focused {
-            p.rect(row, vd::SURFACE_HOVER, vd::RADIUS_M);
+            p.rect(row, vd::SURFACE_HOVER, vd::RADIUS_S);
         }
         let flash = v.flash[id.index()];
         if flash > 0.01 {
@@ -636,7 +709,7 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
                 row,
                 faded(vd::ACCENT_CYAN, 0.95 * flash),
                 2.0,
-                vd::RADIUS_M,
+                vd::RADIUS_S,
                 Some((faded(vd::ACCENT_CYAN, 0.3 * flash), 10.0)),
             );
         } else if i + 1 < n && !focused && !hovered && !(ring && i + 1 == v.focus) && v.hover != Some(i + 1) {
@@ -647,10 +720,7 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
             );
         }
         let spec = id.spec();
-        let lw = p.text(spec.label, x, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-        if v.conflicts.involves(id) {
-            octagon(p, x + lw + 10.0, y + 21.0, 18.0);
-        }
+        let lbl = spec.label_for(v.locale);
         let locked = v.locked & 1 << id.index() != 0;
         let clamped = v.clamped & 1 << id.index() != 0;
         let disabled_reason = row_disabled_reason(&v.settings, id);
@@ -660,22 +730,39 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
         } else if let Some(reason) = disabled_reason {
             (vd::TEXT_TERTIARY, reason)
         } else if clamped {
-            (vd::STATUS_WARNING, "(clamped)")
+            (vd::STATUS_WARNING, if rtl { "(مقيّد)" } else { "(clamped)" })
         } else if when == When::Start {
             if v.pending.contains(id) {
-                (vd::STATUS_WARNING, "Restart required")
+                (vd::STATUS_WARNING, if rtl { "يتطلب إعادة التشغيل" } else { "Restart required" })
             } else {
-                (vd::TEXT_SECONDARY, "Restart")
+                (vd::TEXT_SECONDARY, if rtl { "إعادة التشغيل" } else { "Restart" })
             }
         } else if id == SettingId::FrameGen && v.status.fg_name == "Streamline" {
-            (when_color(when), "Live · Streamline")
+            (when_color(when), if rtl { "مباشر · Streamline" } else { "Live · Streamline" })
         } else if id == SettingId::FrameGen && v.status.fg_name == "NGX" {
-            (when_color(when), "Live · NGX")
+            (when_color(when), if rtl { "مباشر · NGX" } else { "Live · NGX" })
         } else {
-            (when_color(when), when.badge())
+            (when_color(when), when.badge_for(v.locale))
         };
-        p.rect(Rect::new(x + 1.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
-        p.text(badge, x + 13.0, y + 46.0, ty::OVERLINE, wc, false);
+
+        if rtl {
+            let rx = right - 6.0;
+            let lw = p.measure(lbl, ty::LABEL, false);
+            p.text_right(lbl, rx, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+            if v.conflicts.involves(id) {
+                octagon(p, rx - lw - 28.0, y + 21.0, 18.0);
+            }
+            p.rect(Rect::new(rx - 7.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
+            p.text_right(badge, rx - 13.0, y + 46.0, ty::OVERLINE, wc, false);
+        } else {
+            let lx = x + 6.0;
+            let lw = p.text(lbl, lx, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+            if v.conflicts.involves(id) {
+                octagon(p, lx + lw + 10.0, y + 21.0, 18.0);
+            }
+            p.rect(Rect::new(lx + 1.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
+            p.text(badge, lx + 13.0, y + 46.0, ty::OVERLINE, wc, false);
+        }
 
         let cy = y + 27.0;
         let value_color = if focused || hovered {
@@ -683,34 +770,39 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
         } else {
             vd::TEXT_SECONDARY
         };
-        let n = node::ROW_BASE + id.index() as u32;
-        p.hit(n, Part::Label, row);
+        let n_id = node::ROW_BASE + id.index() as u32;
+        p.hit(n_id, Part::Label, row);
+        let ctrl_edge = if rtl { x } else { right };
         match spec.control {
             _ if locked || disabled_reason.is_some() => {
-                p.text_right(v.settings.label(id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+                if rtl {
+                    p.text(v.settings.label_for(id, v.locale), ctrl_edge, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+                } else {
+                    p.text_right(v.settings.label_for(id, v.locale), ctrl_edge, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+                }
             }
             Control::Toggle => {
-                let track = toggle(p, right, cy, v.settings.is_on(id));
-                p.hit(n, Part::Toggle, arrow_target(track, row));
+                let track = toggle(p, ctrl_edge, cy, v.settings.is_on(id), rtl);
+                p.hit(n_id, Part::Toggle, arrow_target(track, row));
             }
             Control::Choice => {
-                let (left, right_arrow) = stepper(p, right, cy, v.settings.label(id), value_color);
-                p.hit(n, Part::StepLeft, arrow_target(left, row));
-                p.hit(n, Part::StepRight, arrow_target(right_arrow, row));
+                let (left_a, right_a) = stepper(p, ctrl_edge, cy, v.settings.label_for(id, v.locale), value_color, rtl);
+                p.hit(n_id, Part::StepLeft, arrow_target(left_a, row));
+                p.hit(n_id, Part::StepRight, arrow_target(right_a, row));
             }
             Control::Slider => {
-                let (track, knob_x) = slider(p, right, cy, &v.settings, id, value_color);
-                let left = track.x - ARROW_PAD;
-                let end = track.right() + ARROW_PAD;
+                let (track, knob_x) = slider(p, ctrl_edge, cy, &v.settings, id, value_color, rtl, v.locale);
+                let left_pad = track.x - ARROW_PAD;
+                let right_pad = track.right() + ARROW_PAD;
                 p.hit(
-                    n,
+                    n_id,
                     Part::StepLeft,
-                    Rect::new(left, row.y, knob_x - left, row.h),
+                    Rect::new(left_pad, row.y, knob_x - left_pad, row.h),
                 );
                 p.hit(
-                    n,
+                    n_id,
                     Part::StepRight,
-                    Rect::new(knob_x, row.y, end - knob_x, row.h),
+                    Rect::new(knob_x, row.y, right_pad - knob_x, row.h),
                 );
             }
         }
@@ -728,8 +820,9 @@ fn arrow_target(painted: Rect, row: Rect) -> Rect {
     )
 }
 
-fn toggle(p: &mut Painter, right: f32, cy: f32, on: bool) -> Rect {
-    let track = Rect::new(right - 52.0, cy - 14.0, 52.0, 28.0);
+fn toggle(p: &mut Painter, edge: f32, cy: f32, on: bool, rtl: bool) -> Rect {
+    let tx = if rtl { edge } else { edge - 52.0 };
+    let track = Rect::new(tx, cy - 14.0, 52.0, 28.0);
     if on {
         p.gradient(
             track,
@@ -742,164 +835,156 @@ fn toggle(p: &mut Painter, right: f32, cy: f32, on: bool) -> Rect {
         p.border(track, vd::BORDER_CONTROL, 1.0, vd::RADIUS_PILL, None);
     }
     let kx = if on { track.x + 28.0 } else { track.x + 4.0 };
-    let knob = if on {
-        vd::TEXT_PRIMARY
-    } else {
-        vd::TEXT_SECONDARY
-    };
+    let knob = if on { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
     p.rect(Rect::new(kx, cy - 10.0, 20.0, 20.0), knob, vd::RADIUS_PILL);
     track
 }
 
-fn stepper(p: &mut Painter, right: f32, cy: f32, value: &str, color: Rgba) -> (Rect, Rect) {
-    let right_arrow = Rect::new(right - 9.0, cy - 7.0, 9.0, 14.0);
-    p.shape(right_arrow, Shape::TriangleRight, vd::TEXT_SECONDARY);
-    let x = p.text_right(value, right - 22.0, cy + 6.0, ty::LABEL, color, false);
-    let left_arrow = Rect::new(x - 22.0, cy - 7.0, 9.0, 14.0);
-    p.shape(left_arrow, Shape::TriangleLeft, vd::TEXT_SECONDARY);
-    (left_arrow, right_arrow)
+fn stepper(p: &mut Painter, edge: f32, cy: f32, value: &str, color: Rgba, rtl: bool) -> (Rect, Rect) {
+    if rtl {
+        let left_arrow = Rect::new(edge, cy - 7.0, 9.0, 14.0);
+        p.shape(left_arrow, Shape::TriangleLeft, vd::TEXT_SECONDARY);
+        let vw = p.text(value, edge + 22.0, cy + 6.0, ty::LABEL, color, false);
+        let right_arrow = Rect::new(edge + 22.0 + vw + 13.0, cy - 7.0, 9.0, 14.0);
+        p.shape(right_arrow, Shape::TriangleRight, vd::TEXT_SECONDARY);
+        (left_arrow, right_arrow)
+    } else {
+        let right_arrow = Rect::new(edge - 9.0, cy - 7.0, 9.0, 14.0);
+        p.shape(right_arrow, Shape::TriangleRight, vd::TEXT_SECONDARY);
+        let x = p.text_right(value, edge - 22.0, cy + 6.0, ty::LABEL, color, false);
+        let left_arrow = Rect::new(x - 22.0, cy - 7.0, 9.0, 14.0);
+        p.shape(left_arrow, Shape::TriangleLeft, vd::TEXT_SECONDARY);
+        (left_arrow, right_arrow)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slider(
     p: &mut Painter,
-    right: f32,
+    edge: f32,
     cy: f32,
     s: &Settings,
     id: SettingId,
     color: Rgba,
+    rtl: bool,
+    locale: UiLocale,
 ) -> (Rect, f32) {
-    let label = s.label(id);
+    let label = s.label_for(id, locale);
     let tw = p.measure(label, ty::LABEL, true);
-    let value_x = right - tw.max(84.0);
-    p.text(label, value_x, cy + 6.0, ty::LABEL, color, true);
-    let w = 150.0;
-    let x = value_x - 18.0 - w;
+    let w = 136.0;
+    let x = if rtl {
+        p.text(label, edge, cy + 6.0, ty::LABEL, color, true);
+        edge + tw.max(68.0) + 14.0
+    } else {
+        let value_x = edge - tw.max(76.0);
+        p.text(label, value_x, cy + 6.0, ty::LABEL, color, true);
+        value_x - 16.0 - w
+    };
     let steps = id.spec().options.len().saturating_sub(1).max(1) as f32;
     let f = s.get(id) as f32 / steps;
     let d = id.spec().default as f32 / steps;
-    p.rect(
-        Rect::new(x, cy - 3.0, w, 6.0),
-        vd::SURFACE_HOVER,
-        vd::RADIUS_PILL,
-    );
-    p.rect(
-        Rect::new(x, cy - 3.0, w * f, 6.0),
-        vd::ACCENT_CYAN,
-        vd::RADIUS_PILL,
-    );
-    p.rect(
-        Rect::new(x + w * d - 1.0, cy - 9.0, 2.0, 18.0),
-        vd::TEXT_TERTIARY,
-        1.0,
-    );
+    p.rect(Rect::new(x, cy - 3.0, w, 6.0), vd::SURFACE_HOVER, vd::RADIUS_PILL);
+    p.rect(Rect::new(x, cy - 3.0, w * f, 6.0), vd::ACCENT_CYAN, vd::RADIUS_PILL);
+    p.rect(Rect::new(x + w * d - 1.0, cy - 9.0, 2.0, 18.0), vd::TEXT_TERTIARY, 1.0);
     let kx = x + w * f;
-    p.rect(
-        Rect::new(kx - 9.0, cy - 9.0, 18.0, 18.0),
-        vd::TEXT_PRIMARY,
-        vd::RADIUS_PILL,
-    );
+    p.rect(Rect::new(kx - 9.0, cy - 9.0, 18.0, 18.0), vd::TEXT_PRIMARY, vd::RADIUS_PILL);
     (Rect::new(x, cy - 3.0, w, 6.0), kx)
 }
 
-fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
+fn conflict_card(p: &mut Painter, v: &View, r: Rect, rtl: bool) {
     let Some(c) = v.conflicts.first() else {
         return;
     };
-    p.rect(r, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_M);
-    p.rect(r, faded(vd::STATUS_DANGER, 0.10), vd::RADIUS_M);
-    p.border(r, faded(vd::STATUS_DANGER, 0.55), 1.0, vd::RADIUS_M, None);
-    octagon(p, r.x + 18.0, r.y + 30.0, 24.0);
+    p.rect(r, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_S);
+    p.rect(r, faded(vd::STATUS_DANGER, 0.10), vd::RADIUS_S);
+    p.border(r, faded(vd::STATUS_DANGER, 0.55), 1.0, vd::RADIUS_S, None);
     let more = v.conflicts.count().saturating_sub(1);
-    let title: Line<80> = if more > 0 {
-        Line::format(format_args!("{} · +{more} more", c.title()))
+    let (title_text, why_text, why_lbl, fix_lbl) = if rtl {
+        let t = match c {
+            crate::conflict::Conflict::RayReconstruction => "تعارض إعادة بناء الأشعة",
+            crate::conflict::Conflict::Fixed60TripleFg => "توليد 3× أو أكثر مع حد 60 FPS",
+        };
+        let w = match c {
+            crate::conflict::Conflict::RayReconstruction => "يعمل فقط عند اختيار DLSS كرافع للدقة.",
+            crate::conflict::Conflict::Fixed60TripleFg => "المضاعف 3× مع سقف 60 إطار يقلل الإطارات الأصلية.",
+        };
+        (t, w, "السبب؟", "إصلاح تلقائي")
     } else {
-        Line::format(format_args!("{}", c.title()))
+        (c.title(), c.why(), "Why?", "Auto-Fix")
     };
-    p.text(
-        title.as_str(),
-        r.x + 54.0,
-        r.y + 36.0,
-        ty::LABEL,
-        vd::STATUS_DANGER_TEXT,
-        false,
-    );
-    let why_x = r.x + 54.0;
-    let ww = p.text(
-        "Why?",
-        why_x,
-        r.y + 72.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    p.text(
-        c.why(),
-        why_x + ww + 8.0,
-        r.y + 72.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        false,
-    );
-
-    let label = "Auto-Fix";
-    let lw = p.measure(label, ty::LABEL, false);
-    let pill = Rect::new(r.right() - 16.0 - lw - 32.0, r.y + 12.0, lw + 32.0, 36.0);
-    p.border(
-        pill,
-        faded(vd::ACCENT_CYAN, 0.0),
-        1.0,
-        vd::RADIUS_PILL,
-        Some((faded(vd::ACCENT_CYAN, 0.45), 10.0)),
-    );
-    p.rect(pill, vd::ACCENT_CYAN, vd::RADIUS_PILL);
-    p.text(
-        label,
-        pill.x + 16.0,
-        pill.y + 24.0,
-        ty::LABEL,
-        vd::ON_ACCENT,
-        false,
-    );
-    let gw = glyph_width(p, v.device, Cue::Fix);
-    let gx = pill.x - 10.0 - gw;
-    glyph(p, v.device, Cue::Fix, gx, pill.y + 18.0);
-    p.hit(
-        node::FIX,
-        Part::Button,
-        Rect::new(
-            gx - 4.0,
-            pill.y - 4.0,
-            pill.right() - gx + 8.0,
-            pill.h + 8.0,
-        ),
-    );
+    let title: Line<128> = if more > 0 {
+        if rtl {
+            Line::format(format_args!("{title_text} · +{more} إضافي"))
+        } else {
+            Line::format(format_args!("{title_text} · +{more} more"))
+        }
+    } else {
+        Line::format(format_args!("{title_text}"))
+    };
+    let lw = p.measure(fix_lbl, ty::LABEL, false);
+    if rtl {
+        octagon(p, r.right() - 42.0, r.y + 30.0, 24.0);
+        p.text_right(title.as_str(), r.right() - 54.0, r.y + 36.0, ty::LABEL, vd::STATUS_DANGER_TEXT, false);
+        let rx = r.right() - 54.0;
+        let ww = p.measure(why_lbl, ty::LABEL, false);
+        p.text_right(why_lbl, rx, r.y + 72.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text_right(why_text, rx - ww - 8.0, r.y + 72.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        let pill = Rect::new(r.x + 16.0, r.y + 12.0, lw + 32.0, 36.0);
+        p.border(pill, faded(vd::ACCENT_CYAN, 0.0), 1.0, vd::RADIUS_PILL, Some((faded(vd::ACCENT_CYAN, 0.45), 10.0)));
+        p.rect(pill, vd::ACCENT_CORAL, vd::RADIUS_PILL);
+        p.text(fix_lbl, pill.x + 16.0, pill.y + 24.0, ty::LABEL, vd::ON_ACCENT, false);
+        let gx = pill.right() + 10.0;
+        let gw = glyph(p, v.device, Cue::Fix, gx, pill.y + 18.0);
+        p.hit(node::FIX, Part::Button, Rect::new(pill.x - 4.0, pill.y - 4.0, (gx + gw) - pill.x + 8.0, pill.h + 8.0));
+    } else {
+        octagon(p, r.x + 18.0, r.y + 30.0, 24.0);
+        p.text(title.as_str(), r.x + 54.0, r.y + 36.0, ty::LABEL, vd::STATUS_DANGER_TEXT, false);
+        let why_x = r.x + 54.0;
+        let ww = p.text(why_lbl, why_x, r.y + 72.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        p.text(why_text, why_x + ww + 8.0, r.y + 72.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        let pill = Rect::new(r.right() - 16.0 - lw - 32.0, r.y + 12.0, lw + 32.0, 36.0);
+        p.border(pill, faded(vd::ACCENT_CYAN, 0.0), 1.0, vd::RADIUS_PILL, Some((faded(vd::ACCENT_CYAN, 0.45), 10.0)));
+        p.rect(pill, vd::ACCENT_CORAL, vd::RADIUS_PILL);
+        p.text(fix_lbl, pill.x + 16.0, pill.y + 24.0, ty::LABEL, vd::ON_ACCENT, false);
+        let gw = glyph_width(p, v.device, Cue::Fix);
+        let gx = pill.x - 10.0 - gw;
+        glyph(p, v.device, Cue::Fix, gx, pill.y + 18.0);
+        p.hit(node::FIX, Part::Button, Rect::new(gx - 4.0, pill.y - 4.0, pill.right() - gx + 8.0, pill.h + 8.0));
+    }
 }
 
-fn restart_banner(p: &mut Painter, v: &View, r: Rect) {
-    p.rect(r, faded(vd::SURFACE_VOID, 0.62), vd::RADIUS_M);
-    p.rect(r, faded(vd::STATUS_WARNING, 0.09), vd::RADIUS_M);
-    p.border(r, faded(vd::STATUS_WARNING, 0.55), 1.0, vd::RADIUS_M, None);
-    p.restart_icon(r.x + 30.0, r.y + 30.0, 11.0, vd::STATUS_WARNING);
-    let (head, tail) = restart_banner_lines(v.pending.count());
-    let x = r.x + 56.0;
-    p.text(
-        head.as_str(),
-        x,
-        r.y + 32.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    let (lead, link) = tail.split_at(tail.len() - "Restart later".len());
-    let lw = p.text(lead, x, r.y + 58.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    let lx = x + lw;
-    let kw = p.text(link, lx, r.y + 58.0, ty::CAPTION, vd::ACCENT_CYAN, false);
-    p.rect(Rect::new(lx, r.y + 62.0, kw, 1.5), vd::ACCENT_CYAN, 0.0);
-    let link_r = Rect::new(lx - 8.0, r.y + 40.0, kw + 16.0, 30.0);
-    if v.sheet_open && v.focus == v.rows.len() {
-        focus_frame(p, link_r);
+fn restart_banner(p: &mut Painter, v: &View, r: Rect, rtl: bool) {
+    p.rect(r, faded(vd::SURFACE_VOID, 0.62), vd::RADIUS_S);
+    p.rect(r, faded(vd::STATUS_WARNING, 0.09), vd::RADIUS_S);
+    p.border(r, faded(vd::STATUS_WARNING, 0.55), 1.0, vd::RADIUS_S, None);
+    let (head, tail) = restart_banner_lines_for(v.pending.count(), v.locale);
+    if rtl {
+        p.restart_icon(r.right() - 30.0, r.y + 30.0, 11.0, vd::STATUS_WARNING);
+        let rx = r.right() - 56.0;
+        p.text_right(head.as_str(), rx, r.y + 32.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        let kw = p.measure(tail, ty::CAPTION, false);
+        p.text_right(tail, rx, r.y + 58.0, ty::CAPTION, vd::ACCENT_CYAN, false);
+        p.rect(Rect::new(rx - kw, r.y + 62.0, kw, 1.5), vd::ACCENT_CYAN, 0.0);
+        let link_r = Rect::new(rx - kw - 8.0, r.y + 40.0, kw + 16.0, 30.0);
+        if v.sheet_open && v.focus == v.rows.len() {
+            focus_frame(p, link_r, true);
+        }
+        p.hit(node::LATER, Part::Button, link_r);
+    } else {
+        p.restart_icon(r.x + 30.0, r.y + 30.0, 11.0, vd::STATUS_WARNING);
+        let x = r.x + 56.0;
+        p.text(head.as_str(), x, r.y + 32.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        let (lead, link) = tail.split_at(tail.len() - "Restart later".len());
+        let lw = p.text(lead, x, r.y + 58.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        let lx = x + lw;
+        let kw = p.text(link, lx, r.y + 58.0, ty::CAPTION, vd::ACCENT_CYAN, false);
+        p.rect(Rect::new(lx, r.y + 62.0, kw, 1.5), vd::ACCENT_CYAN, 0.0);
+        let link_r = Rect::new(lx - 8.0, r.y + 40.0, kw + 16.0, 30.0);
+        if v.sheet_open && v.focus == v.rows.len() {
+            focus_frame(p, link_r, false);
+        }
+        p.hit(node::LATER, Part::Button, link_r);
     }
-    p.hit(node::LATER, Part::Button, link_r);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -986,7 +1071,7 @@ fn face(p: &mut Painter, f: Face, x: f32, cy: f32) {
     let (cx, s) = (x + FACE * 0.5, FACE * 0.22);
     let letter = |p: &mut Painter, fill: Rgba, c: &str| {
         p.rect(r, fill, vd::RADIUS_PILL);
-        p.text_center(c, cx, cy + 5.0, ty::OVERLINE, vd::ON_ACCENT);
+        p.text_center(c, cx, cy + 5.0, ty::OVERLINE, vd::SURFACE_VOID);
     };
     match f {
         Face::A => letter(p, vd::STATUS_SUCCESS, "A"),
@@ -1031,31 +1116,55 @@ fn face(p: &mut Painter, f: Face, x: f32, cy: f32) {
 }
 
 fn cue_label(v: &View, cue: Cue) -> &'static str {
-    match cue {
-        Cue::Change => "Change",
-        Cue::Back => "Close",
-        Cue::Fix if v.conflicts.is_empty() && v.undo_live => "Undo",
-        Cue::Fix => "Auto-Fix",
-        Cue::Mode => "Simple / Advanced",
-        Cue::Tabs => "Tabs",
+    match (v.locale, cue) {
+        (UiLocale::En, Cue::Change) => "Change",
+        (UiLocale::En, Cue::Back) => "Close",
+        (UiLocale::En, Cue::Fix) if v.conflicts.is_empty() && v.undo_live => "Undo",
+        (UiLocale::En, Cue::Fix) => "Auto-Fix",
+        (UiLocale::En, Cue::Mode) => "Simple / Pro",
+        (UiLocale::En, Cue::Tabs) => "Tabs",
+        (UiLocale::Ar, Cue::Change) => "تعديل",
+        (UiLocale::Ar, Cue::Back) => "إغلاق",
+        (UiLocale::Ar, Cue::Fix) if v.conflicts.is_empty() && v.undo_live => "تراجع",
+        (UiLocale::Ar, Cue::Fix) => "إصلاح",
+        (UiLocale::Ar, Cue::Mode) => "بسيط / متقدم",
+        (UiLocale::Ar, Cue::Tabs) => "التبويبات",
     }
 }
 
-fn glyph_bar(p: &mut Painter, v: &View, x: f32, cy: f32) {
-    let mut cx = x;
-    for cue in CUES {
-        if cue == Cue::Fix && v.conflicts.is_empty() && !v.undo_live {
-            continue;
+fn glyph_bar(p: &mut Painter, v: &View, x: f32, right: f32, cy: f32, rtl: bool) {
+    if rtl {
+        let mut rx = right;
+        for cue in CUES {
+            if cue == Cue::Fix && v.conflicts.is_empty() && !v.undo_live {
+                continue;
+            }
+            let gw = glyph_width(p, v.device, cue);
+            rx -= gw;
+            glyph(p, v.device, cue, rx, cy);
+            rx -= 8.0;
+            rx = p.text_right(cue_label(v, cue), rx, cy + 5.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+            rx -= 16.0;
+            if rx < x {
+                break;
+            }
         }
-        cx += glyph(p, v.device, cue, cx, cy) + 8.0;
-        cx += p.text(
-            cue_label(v, cue),
-            cx,
-            cy + 5.0,
-            ty::CAPTION,
-            vd::TEXT_SECONDARY,
-            false,
-        ) + 22.0;
+    } else {
+        let mut cx = x;
+        for cue in CUES {
+            if cue == Cue::Fix && v.conflicts.is_empty() && !v.undo_live {
+                continue;
+            }
+            cx += glyph(p, v.device, cue, cx, cy) + 8.0;
+            cx += p.text(
+                cue_label(v, cue),
+                cx,
+                cy + 5.0,
+                ty::CAPTION,
+                vd::TEXT_SECONDARY,
+                false,
+            ) + 16.0;
+        }
     }
 }
 
@@ -1107,33 +1216,59 @@ fn hud_layout(p: &mut Painter, v: &View, rate: &str, details: &[Line<128>]) -> R
         width.max(p.measure(line.as_str(), ty::CAPTION, true))
     });
     let morph = v.hud_morph.clamp(0.0, 1.0);
-    Rect::new(
-        HUD_MARGIN,
-        HUD_MARGIN,
-        (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN),
-        HUD_COMPACT_H + details.len() as f32 * HUD_DETAIL_ROW_H * morph,
-    )
+    let w = (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN);
+    let h = HUD_COMPACT_H + details.len() as f32 * HUD_DETAIL_ROW_H * morph;
+    let (x, y) = match v.status.hud_corner {
+        1 => ((p.full_w() - HUD_MARGIN - w).max(HUD_MARGIN), HUD_MARGIN),
+        2 => (HUD_MARGIN, (p.full_h() - HUD_MARGIN - h).max(HUD_MARGIN)),
+        3 => (
+            (p.full_w() - HUD_MARGIN - w).max(HUD_MARGIN),
+            (p.full_h() - HUD_MARGIN - h).max(HUD_MARGIN),
+        ),
+        _ => (HUD_MARGIN, HUD_MARGIN),
+    };
+    Rect::new(x, y, w, h)
 }
 
-fn hud_details(v: &View) -> ([Line<128>; 5], usize) {
+fn hud_details(v: &View) -> ([Line<128>; 4], usize) {
     let status = &v.status;
+    let ar = v.locale.is_rtl();
     let low: Line<16> = if v.stats.low1_fps > 0.0 {
         Line::format(format_args!("{:.0} FPS", v.stats.low1_fps))
     } else {
         Line::format(format_args!("--"))
     };
-    let gpu = frame_time(v.stats.gpu_ms);
     let cpu = frame_time((v.stats.cpu_ms > 0.0).then_some(v.stats.cpu_ms));
-    let (fg, _) = fg_line(status);
-    let upscaler = if status.upscaler.is_empty() { "Native" } else { status.upscaler };
+    let timing = match (ar, v.stats.gpu_ms) {
+        (true, Some(gpu_ms)) => {
+            let gpu = frame_time(Some(gpu_ms));
+            Line::format(format_args!("البطاقة  {}  |  المعالج  {}", gpu.as_str(), cpu.as_str()))
+        }
+        (true, None) => Line::format(format_args!("المعالج  {}", cpu.as_str())),
+        (false, Some(gpu_ms)) => {
+            let gpu = frame_time(Some(gpu_ms));
+            Line::format(format_args!("GPU  {}  |  CPU  {}", gpu.as_str(), cpu.as_str()))
+        }
+        (false, None) => Line::format(format_args!("CPU  {}", cpu.as_str())),
+    };
+    let (fg, _) = fg_line_for(status, v.locale);
+    let upscaler = if status.upscaler.is_empty() {
+        if ar { "أصلي" } else { "Native" }
+    } else {
+        status.upscaler
+    };
     let specs = status.specs.as_str();
+    let low_line = if ar {
+        Line::format(format_args!("1% الأدنى  {}", low.as_str()))
+    } else {
+        Line::format(format_args!("1% low  {}", low.as_str()))
+    };
     ([
-        Line::format(format_args!("1% low  {}", low.as_str())),
-        Line::format(format_args!("VRAM  {:.1} / {:.1} GB", status.vram_used_gb, status.vram_total_gb)),
-        Line::format(format_args!("GPU  {}  |  CPU  {}", gpu.as_str(), cpu.as_str())),
+        low_line,
+        timing,
         Line::format(format_args!("{upscaler}  |  {}", fg.as_str())),
         Line::format(format_args!("{specs}")),
-    ], if specs.is_empty() { 4 } else { 5 })
+    ], if specs.is_empty() { 3 } else { 4 })
 }
 
 fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
@@ -1156,12 +1291,13 @@ fn hud(p: &mut Painter, v: &View) {
     p.push_clip(r);
     let baseline = r.y + 17.0;
     p.text(rate.as_str(), r.x + 10.0, baseline, ty::CAPTION, WHITE, true);
+    let detail_color = if v.display.hdr { WHITE } else { vd::TEXT_SECONDARY };
     for (index, line) in details.iter().enumerate() {
         let y = baseline + HUD_DETAIL_ROW_H * (index + 1) as f32;
         if y > r.bottom() - 3.0 {
             break;
         }
-        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, vd::TEXT_SECONDARY, true);
+        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, detail_color, true);
     }
     p.pop_clip();
     p.set_opacity(1.0);
@@ -1175,30 +1311,45 @@ fn frame_time(ms: Option<f32>) -> Line<16> {
 }
 
 pub fn fg_line(st: &PerfStatus) -> (Line<96>, bool) {
+    fg_line_for(st, UiLocale::En)
+}
+
+pub fn fg_line_for(st: &PerfStatus, locale: UiLocale) -> (Line<96>, bool) {
     let name = if st.fg_name.is_empty() { "FG" } else { st.fg_name };
     let mut cap: Line<32> = Line::new();
     if st.reflex_cap_fps > 0 {
-        cap = Line::format(format_args!(" · Reflex {} fps cap", st.reflex_cap_fps));
+        cap = match locale {
+            UiLocale::En => Line::format(format_args!(" · Reflex {} fps cap", st.reflex_cap_fps)),
+            UiLocale::Ar => Line::format(format_args!(" · سقف Reflex {} FPS", st.reflex_cap_fps)),
+        };
     }
-    match st.fg {
-        FgHealth::Off => (
+    match (locale, st.fg) {
+        (UiLocale::En, FgHealth::Off) => (
             Line::format(format_args!("Frame generation off{}", cap.as_str())),
             false,
         ),
-        FgHealth::Active => (
+        (UiLocale::Ar, FgHealth::Off) => (
+            Line::format(format_args!("توليد الإطارات متوقف{}", cap.as_str())),
+            false,
+        ),
+        (UiLocale::En, FgHealth::Active) | (UiLocale::Ar, FgHealth::Active) => (
             Line::format(format_args!("{name} {}×{}", st.fg_factor, cap.as_str())),
             false,
         ),
-        FgHealth::Paused => (
-            Line::format(format_args!(
-                "{name} {}× paused{}",
-                st.fg_factor,
-                cap.as_str()
-            )),
+        (UiLocale::En, FgHealth::Paused) => (
+            Line::format(format_args!("{name} {}× paused{}", st.fg_factor, cap.as_str())),
             true,
         ),
-        FgHealth::Fallback => (
+        (UiLocale::Ar, FgHealth::Paused) => (
+            Line::format(format_args!("{name} {}× متوقف مؤقتاً{}", st.fg_factor, cap.as_str())),
+            true,
+        ),
+        (UiLocale::En, FgHealth::Fallback) => (
             Line::format(format_args!("{name} fell back to 1×{}", cap.as_str())),
+            true,
+        ),
+        (UiLocale::Ar, FgHealth::Fallback) => (
+            Line::format(format_args!("{name} عاد إلى 1×{}", cap.as_str())),
             true,
         ),
     }
@@ -1241,68 +1392,137 @@ fn segments_width(p: &mut Painter, segments: &[(&str, Tone)], token: TypeToken) 
 }
 
 fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
-    let segments = hint_segments(&v.settings);
-    let tw = segments_width(p, &segments, ty::LABEL);
-    let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
-    toast_shell(p, r, v.hint);
-    p.gradient(
-        Rect::new(r.x + 22.0, r.y + 18.0, 8.0, 8.0),
-        vd::SUNSET_STOPS,
-        vd::SUNSET_ANGLE_DEG,
-        vd::RADIUS_PILL,
-    );
-    let mut x = r.x + 42.0;
-    for (s, tone) in segments {
-        x += p.text(s, x, r.y + 28.0, ty::LABEL, tone.color(), false);
+    if v.locale.is_rtl() {
+        let msg = if v.settings.is_on(SettingId::PadChord) {
+            "الإعدادات: F10 / Start+Select  ·  مؤشر الأداء: F9"
+        } else {
+            "الإعدادات: F10  ·  مؤشر الأداء: F9"
+        };
+        let tw = p.measure(msg, ty::LABEL, false);
+        let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
+        toast_shell(p, r, v.hint);
+        p.gradient(
+            Rect::new(r.right() - 30.0, r.y + 18.0, 8.0, 8.0),
+            vd::SUNSET_STOPS,
+            vd::SUNSET_ANGLE_DEG,
+            vd::RADIUS_PILL,
+        );
+        p.text_right(msg, r.right() - 42.0, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+    } else {
+        let segments = hint_segments(&v.settings);
+        let tw = segments_width(p, &segments, ty::LABEL);
+        let r = toast_rect(lane, tw + 64.0, v.hint, v.motion());
+        toast_shell(p, r, v.hint);
+        p.gradient(
+            Rect::new(r.x + 22.0, r.y + 18.0, 8.0, 8.0),
+            vd::SUNSET_STOPS,
+            vd::SUNSET_ANGLE_DEG,
+            vd::RADIUS_PILL,
+        );
+        let mut x = r.x + 42.0;
+        for (s, tone) in segments {
+            x += p.text(s, x, r.y + 28.0, ty::LABEL, tone.color(), false);
+        }
     }
     p.set_opacity(1.0);
 }
 
+#[cfg(test)]
 fn notice_message(kind: ToastKind, first_fixed: Option<(SettingId, u8, u8)>, fixed_len: usize, settings: &Settings) -> Line<224> {
-    match (kind, first_fixed, fixed_len) {
-        (ToastKind::Screenshot(ScreenshotNotice::Saved(path)), _, _) =>
+    notice_message_for(kind, first_fixed, fixed_len, settings, UiLocale::En)
+}
+
+fn notice_message_for(
+    kind: ToastKind,
+    first_fixed: Option<(SettingId, u8, u8)>,
+    fixed_len: usize,
+    settings: &Settings,
+    locale: UiLocale,
+) -> Line<224> {
+    let ar = locale.is_rtl();
+    match (ar, kind, first_fixed, fixed_len) {
+        (true, ToastKind::Screenshot(ScreenshotNotice::Saved(path)), _, _) =>
+            Line::format(format_args!("تم حفظ لقطة الشاشة في {}", path.as_str())),
+        (false, ToastKind::Screenshot(ScreenshotNotice::Saved(path)), _, _) =>
             Line::format(format_args!("Screenshot saved to {}", path.as_str())),
-        (ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
+        (true, ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
+            Line::format(format_args!("تعذّر حفظ لقطة الشاشة: {}", error.as_str())),
+        (false, ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
             Line::format(format_args!("Couldn't save screenshot: {}", error.as_str())),
-        (ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
+        (true, ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
+            Line::format(format_args!("تم الحفظ — أعد تشغيل اللعبة لتفعيل توليد الإطارات")),
+        (false, ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
             Line::format(format_args!("Saved — restart the game to start Streamline Frame Generation")),
-        (ToastKind::SettingSaved(_, When::Start), _, _) => Line::format(format_args!("Saved — restart to apply")),
-        (ToastKind::SettingSaved(_, When::Reset), _, _) => Line::format(format_args!("Saved — applies at the next frame reset")),
-        (ToastKind::SettingSaved(_, When::Now), _, _) => Line::format(format_args!("Applied live")),
-        (ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
-        (ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
-        (ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
+        (true, ToastKind::SettingSaved(_, When::Start), _, _) =>
+            Line::format(format_args!("تم الحفظ — أعد التشغيل للتطبيق")),
+        (false, ToastKind::SettingSaved(_, When::Start), _, _) =>
+            Line::format(format_args!("Saved — restart to apply")),
+        (true, ToastKind::SettingSaved(_, When::Reset), _, _) =>
+            Line::format(format_args!("تم الحفظ — يُطبَّق عند إعادة ضبط الإطار التالي")),
+        (false, ToastKind::SettingSaved(_, When::Reset), _, _) =>
+            Line::format(format_args!("Saved — applies at the next frame reset")),
+        (true, ToastKind::SettingSaved(_, When::Now), _, _) =>
+            Line::format(format_args!("تم التطبيق فوراً")),
+        (false, ToastKind::SettingSaved(_, When::Now), _, _) =>
+            Line::format(format_args!("Applied live")),
+        (true, ToastKind::Undone, _, _) => Line::format(format_args!("تم التراجع عن الإصلاح التلقائي")),
+        (false, ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
+        (true, ToastKind::BundleCapturing, _, _) => Line::format(format_args!("جارٍ حفظ حزمة التشخيص...")),
+        (false, ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
+        (true, ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
+            Line::format(format_args!("حُفظت الحزمة {}\\{} — محفوظة محلياً، لا يُرفع شيء تلقائياً.", bundle::FOLDER, n.name()))
+        }
+        (false, ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
             Line::format(format_args!("Saved {}\\{} — Saved locally, nothing is uploaded automatically.", bundle::FOLDER, n.name()))
         }
-        (ToastKind::Bundle(n), _, _) if n.is_saved() => {
+        (true, ToastKind::Bundle(n), _, _) if n.is_saved() => {
+            Line::format(format_args!("حُفظت {} — محفوظة محلياً، لا يُرفع شيء تلقائياً.", n.name()))
+        }
+        (false, ToastKind::Bundle(n), _, _) if n.is_saved() => {
             Line::format(format_args!("Saved {} — Saved locally, nothing is uploaded automatically.", n.name()))
         }
-        (ToastKind::Bundle(_), _, _) => Line::format(format_args!("Couldn't save the bug bundle")),
-        (ToastKind::Achievement(n), _, _) => Line::format(format_args!("{}", n.title.as_str())),
-        (ToastKind::ApplyFailed(id), _, _) => Line::format(format_args!(
+        (true, ToastKind::Bundle(_), _, _) => Line::format(format_args!("تعذّر حفظ حزمة التشخيص")),
+        (false, ToastKind::Bundle(_), _, _) => Line::format(format_args!("Couldn't save the bug bundle")),
+        (_, ToastKind::Achievement(n), _, _) => Line::format(format_args!("{}", n.title.as_str())),
+        (true, ToastKind::ApplyFailed(id), _, _) => Line::format(format_args!(
+            "تعذّر تغيير {}، أُبقيت {}",
+            id.spec().label_for(locale),
+            settings.label_for(id, locale)
+        )),
+        (false, ToastKind::ApplyFailed(id), _, _) => Line::format(format_args!(
             "Couldn't change {}, kept {}",
             id.spec().label,
             settings.label(id)
         )),
-        (ToastKind::SaveFailed(id), _, _) => Line::format(format_args!(
+        (true, ToastKind::SaveFailed(id), _, _) => Line::format(format_args!(
+            "تغيّر {} لكن تعذّر حفظه",
+            id.spec().label_for(locale)
+        )),
+        (false, ToastKind::SaveFailed(id), _, _) => Line::format(format_args!(
             "{} changed but couldn't be saved",
             id.spec().label
         )),
-        (_, Some((id, _, new)), 1) => Line::format(format_args!(
+        (true, _, Some((id, _, _)), 1) => Line::format(format_args!(
+            "إصلاح تلقائي: ضُبط {}",
+            id.spec().label_for(locale)
+        )),
+        (false, _, Some((id, _, new)), 1) => Line::format(format_args!(
             "Auto-Fix: {} turned {}",
             id.spec().label,
             id.spec().options.get(new as usize).copied().unwrap_or("")
         )),
-        (_, _, n) => Line::format(format_args!("Auto-Fix changed {n} settings")),
+        (true, _, _, n) => Line::format(format_args!("تم تعديل {n} إعدادات تلقائياً")),
+        (false, _, _, n) => Line::format(format_args!("Auto-Fix changed {n} settings")),
     }
 }
 
 fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
-    let msg = notice_message(v.notice_kind, v.fixed.get(0), v.fixed.len(), &v.settings);
+    let msg = notice_message_for(v.notice_kind, v.fixed.get(0), v.fixed.len(), &v.settings, v.locale);
     let mw = p.measure(msg.as_str(), ty::LABEL, false);
     let undo = v.undo_live && v.notice_kind == ToastKind::AutoFixed;
     let gw = glyph_width(p, v.device, Cue::Fix);
-    let uw = p.measure("Undo", ty::LABEL, false);
+    let undo_lbl = if v.locale.is_rtl() { "تراجع" } else { "Undo" };
+    let uw = p.measure(undo_lbl, ty::LABEL, false);
     let tail = if undo { 24.0 + gw + 8.0 + uw } else { 0.0 };
     let r = toast_rect(lane, 42.0 + mw + tail + 22.0, v.notice, v.motion());
     toast_shell(p, r, v.notice);
@@ -1335,7 +1555,7 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         );
         glyph(p, v.device, Cue::Fix, ux, cy);
         p.text(
-            "Undo",
+            undo_lbl,
             ux + gw + 8.0,
             cy + 6.0,
             ty::LABEL,
@@ -1719,7 +1939,7 @@ fn achievements_tab(
     let chip_w = (card_w - chip_gap * 2.0) / 3.0;
     let filter_ring = v.sheet_open && v.focus_visible && v.focus == 0;
     if filter_ring {
-        focus_frame(p, Rect::new(card_x - 3.0, filter_y - 3.0, card_w + 6.0, filter_h + 6.0));
+        focus_frame(p, Rect::new(card_x - 3.0, filter_y - 3.0, card_w + 6.0, filter_h + 6.0), v.locale.is_rtl());
     }
     let filter_specs = [
         (AchievementFilter::All, ach.rows().len(), node::ACH_FILTER_ALL),
@@ -1824,7 +2044,7 @@ fn achievements_tab(
         );
         let focused = v.sheet_open && v.focus_visible && v.focus == ctrl_base + i;
         if focused {
-            focus_frame(p, cr);
+            focus_frame(p, cr, v.locale.is_rtl());
         } else if *is_action {
             p.rect(cr, faded(ACH_GOLD, 0.16), vd::RADIUS_M);
             p.border(cr, faded(ACH_GOLD, 0.55), 1.0, vd::RADIUS_M, None);
@@ -1929,7 +2149,7 @@ fn paint_achievement_row(
 ) {
     let focused = v.sheet_open && v.focus_visible && v.focus == 1 + row_idx;
     if focused {
-        focus_frame(p, r);
+        focus_frame(p, r, v.locale.is_rtl());
     } else {
         p.rect(
             r,
@@ -2081,8 +2301,31 @@ mod tests {
 
     #[test]
     fn expanded_hud_displays_unknown_and_measured_gpu_times() {
+        use crate::settings::value;
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+
         assert_eq!(frame_time(None).as_str(), "-");
         assert_eq!(frame_time(Some(7.5)).as_str(), "7.5 ms");
+
+        let boot = Settings::defaults().with(SettingId::PerfHud, value::HUD_EXPANDED);
+        let mut v = OverlayShell::new(boot, display_4k(), 0.0).view();
+        v.stats = PerfStats {
+            samples: 60,
+            fps: 120.0,
+            low1_fps: 95.0,
+            frame_ms: 8.3,
+            cpu_ms: 4.2,
+            gpu_ms: None,
+            jitter_ms: 0.2,
+        };
+        let (details, len) = hud_details(&v);
+        assert!(details[..len].iter().all(|l| !l.as_str().contains("GPU")));
+        assert!(details[..len].iter().any(|l| l.as_str().contains("CPU  4.2 ms")));
+
+        v.stats.gpu_ms = Some(7.5);
+        let (details, len) = hud_details(&v);
+        assert!(details[..len].iter().any(|l| l.as_str().contains("GPU  7.5 ms") && l.as_str().contains("CPU  4.2 ms")));
     }
 
     #[test]
@@ -2174,7 +2417,7 @@ mod tests {
                 vd::TEXT_SECONDARY,
                 vd::TEXT_TERTIARY,
                 vd::ACCENT_CYAN,
-                vd::ACCENT_CORAL,
+                vd::STATUS_DANGER,
                 vd::STATUS_SUCCESS,
             ] {
                 let (a, b) = (luminance(fg), luminance(bg));
@@ -2256,18 +2499,18 @@ mod tests {
 
     #[test]
     fn the_box_takes_about_a_third_of_the_screen_and_never_leaves_it() {
-        assert_eq!(box_width(1920.0), 576.0);
+        assert!((box_width(1920.0) - 680.0).abs() < 1e-3);
         assert_eq!(box_width(3840.0), SHEET_MAX_W);
         assert_eq!(box_width(1280.0), SHEET_MIN_W);
         assert_eq!(box_width(500.0), 500.0 - 2.0 * BOX_MARGIN);
     }
 
     #[test]
-    fn the_frame_rate_delta_reads_plus_or_minus_in_mint_or_coral() {
+    fn the_frame_rate_delta_reads_plus_or_minus_in_mint_or_danger() {
         let (gain, mint) = delta_label(8.2).expect("gain");
         assert_eq!((gain.as_str(), mint), ("+8 FPS", vd::STATUS_SUCCESS));
-        let (loss, coral) = delta_label(-4.6).expect("loss");
-        assert_eq!((loss.as_str(), coral), ("-5 FPS", vd::ACCENT_CORAL));
+        let (loss, danger) = delta_label(-4.6).expect("loss");
+        assert_eq!((loss.as_str(), danger), ("-5 FPS", vd::STATUS_DANGER));
         assert!(delta_label(0.4).is_none());
         assert!(delta_label(-0.4).is_none());
     }
@@ -2281,11 +2524,13 @@ mod tests {
         let mut text = TextSystem::new();
         packet.reset(OutputSpec::new(1920, 1080, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
-        let inner = SHEET_MIN_W - 2.0 * PAD + 24.0 - 32.0;
+        let rail_w = vd::NAV_RAIL_W.min(SHEET_MIN_W * 0.30);
+        let stage_w = SHEET_MIN_W - rail_w - 2.0 * PAD + 24.0;
+        let inner = stage_w - 32.0;
         let mut wide = Vec::new();
         for id in SettingId::ALL {
             let spec = id.spec();
-            for line in spec.blurb {
+            for line in spec.blurb_for(UiLocale::En).into_iter().chain(spec.blurb_for(UiLocale::Ar)) {
                 assert!(!line.is_empty(), "{id:?}");
                 assert!(!line.contains("LARP_"), "{id:?}: {line}");
                 let w = p.measure(line, ty::CAPTION, false);
@@ -2319,12 +2564,14 @@ mod tests {
         let mut text = TextSystem::new();
         packet.reset(OutputSpec::new(1920, 1080, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
-        let half = (SHEET_MIN_W - 2.0 * PAD + 24.0 - GAP) * 0.5;
-        for label in [FULL_MENU_LABEL, bundle::BUTTON_LABEL] {
+        let rail_w = vd::NAV_RAIL_W.min(SHEET_MIN_W * 0.30);
+        let half = (SHEET_MIN_W - rail_w - 2.0 * PAD + 24.0 - GAP) * 0.5;
+        for label in [FULL_MENU_LABEL, FULL_MENU_LABEL_AR, BUNDLE_LABEL_EN, BUNDLE_LABEL_AR] {
             let w = p.measure(label, FOOTER_TYPE, false);
-            assert!(w + 24.0 <= half, "{label} is {w:.0} wide in a {half:.0} button");
+            assert!(w + 16.0 <= half, "{label} is {w:.0} wide in a {half:.0} button");
         }
-        assert!(bundle::BUTTON_LABEL.contains(bundle::HOTKEY));
+        assert!(BUNDLE_LABEL_EN.contains(bundle::HOTKEY));
+        assert!(BUNDLE_LABEL_AR.contains(bundle::HOTKEY));
     }
 
     #[test]
@@ -2492,5 +2739,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f9_hud_respects_hud_corner_and_omits_duplicate_or_zero_vram() {
+        use crate::settings::value;
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+
+        let boot = Settings::defaults().with(SettingId::PerfHud, value::HUD_EXPANDED);
+        let mut v = OverlayShell::new(boot, display_4k(), 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 1.0;
+        v.stats = mini_stats(120.0, 8.3);
+        v.status = PerfStatus {
+            vram_used_gb: 8.4,
+            vram_total_gb: 16.0,
+            ..PerfStatus::default()
+        };
+
+        let (details, len) = hud_details(&v);
+        assert_eq!(len, 3);
+        assert!(details[..len].iter().all(|l| !l.as_str().contains("VRAM")));
+
+        let zero_vram = PerfStatus::default();
+        assert!(!rate_line_with_status(&v.stats, &zero_vram).as_str().contains("VRAM"));
+
+        let expected = [
+            (0u8, true, true),
+            (1u8, false, true),
+            (2u8, true, false),
+            (3u8, false, false),
+        ];
+        for (corner, left, top) in expected {
+            v.status.hud_corner = corner;
+            let r = hud_footprint(&mut p, &v).expect("hud footprint");
+            let ex = if left { HUD_MARGIN } else { p.full_w() - HUD_MARGIN - r.w };
+            let ey = if top { HUD_MARGIN } else { p.full_h() - HUD_MARGIN - r.h };
+            assert!((r.x - ex).abs() < 1e-3, "corner {corner}: x {} vs {ex}", r.x);
+            assert!((r.y - ey).abs() < 1e-3, "corner {corner}: y {} vs {ey}", r.y);
+        }
+    }
+
+    #[test]
+    fn arabic_locale_strings_and_reduce_motion_are_wired_for_hud_and_toasts() {
+        use crate::bundle::BundleNotice;
+
+        let st = PerfStatus {
+            fg: FgHealth::Off,
+            fg_factor: 2,
+            fg_name: "DLSS",
+            reflex_cap_fps: 120,
+            ..PerfStatus::default()
+        };
+        assert!(fg_line_for(&st, UiLocale::Ar).0.as_str().contains("توليد الإطارات متوقف"));
+        assert!(fg_line_for(&PerfStatus { fg: FgHealth::Paused, ..st }, UiLocale::Ar).0.as_str().contains("متوقف مؤقتاً"));
+        assert!(fg_line_for(&PerfStatus { fg: FgHealth::Fallback, ..st }, UiLocale::Ar).0.as_str().contains("عاد إلى 1×"));
+
+        let s = Settings::defaults();
+        assert_eq!(notice_message_for(ToastKind::Undone, None, 0, &s, UiLocale::Ar).as_str(), "تم التراجع عن الإصلاح التلقائي");
+        assert!(notice_message_for(ToastKind::Bundle(BundleNotice::saved("r.zip")), None, 0, &s, UiLocale::Ar).as_str().contains("حُفظت"));
+
+        let lane = ToastLane { center: 960.0, avoid: None };
+        let still_hidden = toast_rect(lane, 300.0, 0.0, 0.0);
+        let still_shown = toast_rect(lane, 300.0, 1.0, 0.0);
+        assert_eq!(still_hidden.y, still_shown.y);
     }
 }

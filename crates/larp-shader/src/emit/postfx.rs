@@ -210,7 +210,7 @@ fn find_grid_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> 
 }
 
 fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
-    find_postfx_gradient_muls(native).or_else(|| find_grid_gradient_muls(native))
+    find_postfx_gradient_muls(native)
 }
 
 /// Heat haze (`LARP_HEAT_HAZE=0`) in `PS_EarlyComposite_HeatHaze_*`.
@@ -366,10 +366,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
         |find: &dyn Fn(&NativeProgram) -> bool| programs.iter().filter(|p| !ruled(p)).any(find);
     Strips {
         gradient: asked.gradient
-            && has(&|p| {
-                (composite && find_postfx_gradient_muls(p).is_some())
-                    || (grid && find_grid_gradient_muls(p).is_some())
-            }),
+            && has(&|p| composite && find_postfx_gradient_muls(p).is_some()),
         heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
     }
 }

@@ -33,10 +33,24 @@ const MOTION_SLOT: usize = 4;
 /// specular.
 const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 
-/// Frames a G-buffer seen stays good for the upscaling (its targets are the
-/// same textures from frame to frame; this drops a set the title stopped
-/// binding: a menu, a load).
-pub(crate) const FRESH_FRAMES: u64 = 1;
+pub(crate) const MAX_FRESH_FRAMES: u64 = 4;
+
+fn guide_age_limit(value: &str) -> u64 {
+    value
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(MAX_FRESH_FRAMES)
+        .clamp(1, MAX_FRESH_FRAMES)
+}
+
+/// Frames a G-buffer seen stays good for upscaling (`LARP_RR_FRESH_FRAMES`, clamped `1..=4`,
+/// default `4`).
+pub(crate) fn fresh_frames() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default())
+    })
+}
 
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
@@ -62,7 +76,17 @@ pub(crate) fn usable(
     size: [u32; 2],
     render: [u32; 2],
 ) -> Result<(), &'static str> {
-    if now.saturating_sub(seen) > FRESH_FRAMES {
+    usable_within(seen, now, size, render, fresh_frames())
+}
+
+fn usable_within(
+    seen: u64,
+    now: u64,
+    size: [u32; 2],
+    render: [u32; 2],
+    limit: u64,
+) -> Result<(), &'static str> {
+    if now.saturating_sub(seen) > limit {
         return Err("no G-buffer bound in the last frames");
     }
     if size[0] < render[0] || size[1] < render[1] {
@@ -276,9 +300,12 @@ mod tests {
 
     #[test]
     fn a_gbuffer_guides_while_fresh_and_large_enough() {
-        assert!(usable(100, 100, [1707, 960], [1707, 960]).is_ok());
-        assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
-        assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
-        assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+        assert!(usable_within(100, 100, [1707, 960], [1707, 960], MAX_FRESH_FRAMES).is_ok());
+        assert!(usable_within(100, 100 + MAX_FRESH_FRAMES, [2560, 1440], [1707, 960], MAX_FRESH_FRAMES).is_ok());
+        assert!(usable_within(100, 101 + MAX_FRESH_FRAMES, [2560, 1440], [1707, 960], MAX_FRESH_FRAMES).is_err());
+        assert!(usable_within(100, 100, [1280, 720], [1707, 960], MAX_FRESH_FRAMES).is_err());
+        assert_eq!(guide_age_limit("0"), 1);
+        assert_eq!(guide_age_limit("2"), 2);
+        assert_eq!(guide_age_limit("99"), MAX_FRESH_FRAMES);
     }
 }

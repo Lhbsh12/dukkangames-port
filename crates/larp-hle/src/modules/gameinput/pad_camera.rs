@@ -26,9 +26,9 @@ impl Bind {
 
     fn from_text(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
-            "off" | "0" | "false" | "no" | "none" => Self::Off,
+            "stick_clicks" | "stickclicks" | "1" | "true" | "yes" => Self::StickClicks,
             "steam_grip" | "2" => Self::SteamGrip,
-            _ => Self::StickClicks,
+            _ => Self::Off,
         }
     }
 }
@@ -67,7 +67,12 @@ impl Edge {
 fn held(bind: Bind, pad: PadState, grips: u8) -> bool {
     match bind {
         Bind::Off => false,
-        Bind::StickClicks => pad.buttons & (LEFT_STICK | RIGHT_STICK) == (LEFT_STICK | RIGHT_STICK),
+        Bind::StickClicks => {
+            const TRIGGER_SUPPRESS: f32 = 30.0 / 255.0;
+            pad.buttons & (LEFT_STICK | RIGHT_STICK) == (LEFT_STICK | RIGHT_STICK)
+                && pad.left_trigger < TRIGGER_SUPPRESS
+                && pad.right_trigger < TRIGGER_SUPPRESS
+        }
         Bind::SteamGrip => grips & 1 != 0,
     }
 }
@@ -136,10 +141,45 @@ mod tests {
         set_binding(9);
         assert!(binding() == Bind::Off);
         assert!(Bind::from_text(" Steam_Grip ") == Bind::SteamGrip);
-        assert!(Bind::from_text("") == Bind::StickClicks);
+        assert!(Bind::from_text("") == Bind::Off);
+        assert!(Bind::from_text("unknown") == Bind::Off);
         assert!(Bind::from_text("stick_clicks") == Bind::StickClicks);
         for off in ["off", " OFF ", "0"] {
             assert!(Bind::from_text(off) == Bind::Off, "{off}");
         }
+    }
+
+    #[test]
+    fn stick_clicks_are_suppressed_while_triggers_are_held() {
+        let both = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            ..PadState::default()
+        };
+        assert!(held(Bind::StickClicks, both, 0));
+        assert!(!held(
+            Bind::StickClicks,
+            PadState {
+                left_trigger: 30.0 / 255.0,
+                ..both
+            },
+            0
+        ));
+        assert!(!held(
+            Bind::StickClicks,
+            PadState {
+                right_trigger: 30.0 / 255.0,
+                ..both
+            },
+            0
+        ));
+        assert!(held(
+            Bind::StickClicks,
+            PadState {
+                left_trigger: 29.0 / 255.0,
+                right_trigger: 29.0 / 255.0,
+                ..both
+            },
+            0
+        ));
     }
 }

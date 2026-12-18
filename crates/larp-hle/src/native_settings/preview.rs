@@ -390,8 +390,9 @@ unsafe extern "system" fn update(component: *mut u8) {
     let original =
         unsafe { std::mem::transmute::<usize, Lifecycle>(ORIGINAL_UPDATE.load(Ordering::Acquire)) };
     unsafe { original(component) };
-    SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
-    super::sync_menu_fg_pause();
+    if !SETTINGS_OPEN_ACTIVE.swap(true, Ordering::AcqRel) {
+        super::sync_menu_fg_pause();
+    }
     let provider = component.wrapping_add(COMPONENT_PROVIDER) as usize;
     if !larp_gpu::frame::window_focused() {
         larp_gpu::frame::heal_window_focus();

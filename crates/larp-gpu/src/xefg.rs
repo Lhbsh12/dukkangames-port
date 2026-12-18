@@ -148,11 +148,42 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
+static SETTINGS_XESS: AtomicBool = AtomicBool::new(false);
+static SETTINGS_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+/// Notes whether `frame_generator = xess` was selected by settings or env before startup.
+pub(crate) fn ask_generator_xess(selected: bool) {
+    SETTINGS_XESS.store(selected, Relaxed);
+}
+
+/// Notes the generated-frames count (`frame_generation` = 1..5 -> 2x..6x; 0 = off) before startup.
+pub(crate) fn ask_frame_count(generated_each: u32) {
+    SETTINGS_COUNT.store(generated_each, Relaxed);
+}
+
+fn resolve_asked(env: Option<&str>, xess_selected: bool, generated_each: u32) -> u32 {
+    if let Some(n) = env
+        .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse::<u32>().ok())
+        .filter(|n| (2..=4).contains(n))
+    {
+        return n;
+    }
+    if !xess_selected || generated_each == 0 {
+        return 0;
+    }
+    generated_each.saturating_add(1).clamp(2, 4)
+}
+
+/// The multiplier asked for (`LARP_XESS_FG` 2..4, or `frame_generator = xess` + `frame_generation` 2x..4x; 0: off).
 fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    static ASKED: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        resolve_asked(
+            std::env::var("LARP_XESS_FG").ok().as_deref(),
+            SETTINGS_XESS.load(Relaxed),
+            SETTINGS_COUNT.load(Relaxed),
+        )
+    });
+    *ASKED
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -612,6 +643,21 @@ fn make<T>(
         return None;
     }
     let interpolated = asked.saturating_sub(1).min(props.max_supported_interpolations.max(1));
+    let most = props.max_supported_interpolations.saturating_add(1);
+    let actual = interpolated.saturating_add(1);
+    if asked > most {
+        CAPPED_TO.store(actual, Relaxed);
+        tracing::warn!(
+            asked,
+            most,
+            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
+            asked,
+            most,
+            actual,
+        );
+    } else {
+        CAPPED_TO.store(0, Relaxed);
+    }
     let code = unsafe { (api.set_interpolated)(contexts.fg, interpolated) };
     if !succeeded(code) {
         tracing::warn!(code, interpolated, "XeSS frame generation: the multiplier was refused; presenting without it");
@@ -1400,5 +1446,18 @@ mod context_tests {
         assert_eq!(Arc::strong_count(&pooled2), 2);
         retired_batches.clear();
         assert_eq!(Arc::strong_count(&pooled2), 1);
+    }
+
+    #[test]
+    fn resolve_asked_prefers_env_else_settings_with_xefg_bounds() {
+        assert_eq!(resolve_asked(Some("3x"), false, 0), 3);
+        assert_eq!(resolve_asked(Some("2"), true, 5), 2);
+        assert_eq!(resolve_asked(Some("invalid"), true, 1), 2);
+        assert_eq!(resolve_asked(None, true, 0), 0);
+        assert_eq!(resolve_asked(None, true, 1), 2);
+        assert_eq!(resolve_asked(None, true, 2), 3);
+        assert_eq!(resolve_asked(None, true, 3), 4);
+        assert_eq!(resolve_asked(None, true, 5), 4);
+        assert_eq!(resolve_asked(None, false, 2), 0);
     }
 }

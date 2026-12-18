@@ -15,7 +15,8 @@ impl Conflict {
     pub fn title(self) -> &'static str {
         match self {
             Conflict::RayReconstruction => "Ray Reconstruction mismatch",
-            Conflict::Fixed60TripleFg => "Skodar 3× or more on a fixed 60 Hz",
+            Conflict::Fixed60TripleFg => "Frame Gen 3× or more on a fixed 60 Hz",
+
         }
     }
 

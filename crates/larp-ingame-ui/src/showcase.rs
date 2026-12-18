@@ -193,7 +193,7 @@ pub fn perf_status() -> PerfStatus {
     PerfStatus {
         fg: FgHealth::Active,
         fg_factor: 2,
-        fg_name: "Skodar",
+        fg_name: "MVFG",
         upscaler: "DLSS K",
         rt: true,
         hdr: true,
@@ -201,6 +201,7 @@ pub fn perf_status() -> PerfStatus {
         vram_used_gb: 9.8,
         vram_total_gb: 31.4,
         ram_used_gb: 18.4,
+        hud_corner: 1,
         ..PerfStatus::default()
     }
 }
@@ -496,7 +497,8 @@ mod tests {
                     let glass = packet.glass();
                     let corner = glass.iter().find(|g| g.slot == SLOT_CORNER).unwrap();
                     let margin = (crate::paint::HUD_MARGIN * ui_scale(SPEC.width, SPEC.height)) as i32;
-                    assert_eq!(&corner.rect[..2], &[margin, margin]);
+                    assert_eq!(corner.rect[1], margin);
+                    assert_eq!(corner.rect[2], SPEC.width as i32 - margin);
                     assert!(glass.iter().any(|g| g.slot == SLOT_MIDDLE));
                     assert!(glass.iter().filter(|g| g.slot == SLOT_MIDDLE).all(|g| !overlaps(corner.rect, g.rect)));
                     let (tops, huds, hits) = toast_and_hud_pairs(&packet);

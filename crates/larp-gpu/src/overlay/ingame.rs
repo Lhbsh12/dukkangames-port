@@ -49,6 +49,9 @@ static REQUESTED_OPEN_ACHIEVEMENTS: AtomicBool = AtomicBool::new(false);
 
 pub fn set_hud_mode(mode: u8) {
     REQUESTED_HUD.store(mode, Release);
+    if classic() {
+        super::perf::set_size(super::perf::Size::of(u32::from(mode)));
+    }
 }
 
 /// Wakes `tick()` so `OverlayShell` drains newly enqueued achievement unlock toasts.
@@ -425,6 +428,9 @@ pub fn tick() -> Replays {
     let mode = REQUESTED_HUD.swap(u8::MAX, Acquire);
     if mode != u8::MAX {
         o.shell.set_hud_mode(mode, t);
+        if classic() {
+            super::perf::set_size(super::perf::Size::of(u32::from(mode)));
+        }
     }
     let _ = ACHIEVEMENT_PENDING.swap(false, Acquire);
     if REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Acquire)
@@ -727,6 +733,20 @@ fn now_nanos() -> u64 {
     (now() * 1.0e9) as u64
 }
 
+fn vram_gib(budget: u64, used: u64) -> (f32, f32) {
+    if budget == 0 {
+        (0.0, 0.0)
+    } else {
+        let gib = f64::from(1u32 << 30);
+        ((used as f64 / gib) as f32, (budget as f64 / gib) as f32)
+    }
+}
+
+fn sample_gpu_ms(ms: f32, busy: Option<f32>, fg: FgHealth, fg_factor: u8) -> Option<f32> {
+    let scale = if fg == FgHealth::Active && fg_factor > 1 { f32::from(fg_factor) } else { 1.0 };
+    busy.map(|b| ms * b * scale)
+}
+
 enum Fault {
     Device(windows::core::Error),
     Render(RenderError),
@@ -957,12 +977,14 @@ impl Ingame {
         let head = PRESENT.head.load(Acquire);
         let from = self.drained.max(head.saturating_sub(SAMPLES as u64));
         let busy = crate::overlay::perf::busy_share();
+        let perf = self.shell.perf_status();
+        let (fg, fg_factor) = (perf.fg, perf.fg_factor);
         for at in from..head {
             let ms = f32::from_bits(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed) as u32);
             if ms.is_finite() && ms > 0.0 {
                 self.shell.push_frame_sample(FrameSample {
                     frame_ms: ms,
-                    gpu_ms: busy.map(|b| ms * b),
+                    gpu_ms: sample_gpu_ms(ms, busy, fg, fg_factor),
                     cpu_ms: larp_core::flight::last_cpu_ms(),
                 });
             }
@@ -1000,7 +1022,7 @@ impl Ingame {
         };
         let (vram_used_gb, vram_total_gb) = host
             .video_memory()
-            .map_or((0.0, 0.0), |[budget, used, ..]| (used as f32 / 1.0e9, budget as f32 / 1.0e9));
+            .map_or((0.0, 0.0), |[budget, used, ..]| vram_gib(budget, used));
         let hdr = crate::hdr::hdr_active();
         let specs = if hud_specs_enabled() {
             let (gpu_name, driver) = detected_gpu_specs().unwrap_or_else(|| host.adapter_specs());
@@ -1018,6 +1040,8 @@ impl Ingame {
         } else {
             larp_ingame_ui::line::Line::new()
         };
+        let (right, bottom) = crate::overlay::panels::sides();
+        let hud_corner = u8::from(right) | (u8::from(bottom) << 1);
         self.shell.set_perf_status(PerfStatus {
             fg,
             fg_factor,
@@ -1029,6 +1053,7 @@ impl Ingame {
             vram_used_gb,
             vram_total_gb,
             ram_used_gb: process_ram_gb(),
+            hud_corner,
             specs,
         });
         let base = self.host.current_display_info();

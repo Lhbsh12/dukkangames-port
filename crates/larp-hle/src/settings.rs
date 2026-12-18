@@ -31,7 +31,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 use larp_gpu::overlay::ingame;
 
 pub use menu::{
@@ -122,9 +122,14 @@ impl Opt {
             }
             When::Now
                 if self.def.target == Target::FrameGenerator
-                    && (is_skodar_pick(self.def, pick) || is_skodar_pick(self.def, self.running)) =>
+                    && (is_startup_generator_pick(self.def, pick) || is_startup_generator_pick(self.def, self.running)) =>
             {
-                When::Start("Skodar hooks Streamline before the host device is made")
+                let msg = if is_xess_pick(self.def, pick) || is_xess_pick(self.def, self.running) {
+                    "Intel XeSS frame generation picks its swap chain before the host device is made"
+                } else {
+                    "Skodar hooks Streamline before the host device is made"
+                };
+                When::Start(msg)
             }
             When::Now if crosses_presenter(self.def, pick) => {
                 When::Start("Streamline owns this run's swap chain and generates with DLSS only")
@@ -560,6 +565,116 @@ pub fn set_dof_change_hook(hook: fn(bool)) {
     hook(dof_enabled());
 }
 
+static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+
+/// Horizontal first-person FOV at 16:9 in degrees, or `None` to keep the game's default.
+pub fn first_person_fov() -> Option<f32> {
+    let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Live override of `LARP_RAIN_FIX`: `None` follows the launcher env var.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Called once during startup after `apps/larp/src/rain.rs` installs its weather hook.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
+/// Whether `effect` should remain enabled for pre-launch binary patches (`aim_vignette`).
+pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return true };
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::ScreenEffect(effect))
+        .and_then(Opt::written)
+        .is_none_or(|v| v >= 0.5)
+}
+
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter()
+        .find(|o| o.def.target == Target::DrawScale)
+        .and_then(Opt::written)
+}
+
+/// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`, and inverse
+/// `small_cull_threshold` for `< 1.0`) from their captured base `o.title`, or restores
+/// `o.title` when `scale` is `None`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = match scale {
+            None => base,
+            Some(s) => match o.def.key {
+                "lod_scale" => {
+                    let base = lod_default().unwrap_or(base);
+                    if base > 0.0 {
+                        (base * s).clamp(0.15, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "grass_lod" => {
+                    if base > 0.0 {
+                        (base * s).clamp(0.10, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "small_cull_threshold" => {
+                    if s < 1.0 {
+                        if base > 0.0 {
+                            (base / s).min(4.0)
+                        } else {
+                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                        }
+                    } else {
+                        base
+                    }
+                }
+                _ => base,
+            },
+        };
+        if o.def.key == "lod_scale" {
+            lod_want(scale.map(|_| val).or_else(lod_default));
+        }
+        // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
+        unsafe { put(block, o.def.target, val) };
+    }
+}
+
 fn flicker_note(def: &Setting, pick: Pick, tree_tessellation_allowed: bool) -> Option<&'static str> {
     (def.key == "tree_tessellation_enabled"
         && tree_tessellation_allowed
@@ -605,6 +720,13 @@ fn effective_block_value(
             "settings: tree_tessellation_enabled = on overridden to off (makes foliage and ferns flicker); set LARP_ALLOW_TREE_TESSELLATION=1 to keep it on"
         ));
         return Some(0.0);
+    }
+    if key == "taa" && external_upscaler_active && keep_taa && explicit.is_some_and(|v| v == 0.0) {
+        static TAA_KEEP: std::sync::Once = std::sync::Once::new();
+        TAA_KEEP.call_once(|| tracing::info!(
+            "settings: taa = 0 ignored while an external upscaler is active to preserve camera jitter (set LARP_BYPASS_GAME_TAA=1 or LARP_KEEP_GAME_TAA=0 to disable)"
+        ));
+        return None;
     }
     if explicit.is_some() {
         return floor(key, explicit, title);
@@ -722,6 +844,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RrPreset => match text.trim().to_ascii_lowercase().as_str() {
@@ -820,11 +943,14 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
+        Target::FirstPersonFov | Target::RainFix => None,
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -851,7 +977,7 @@ pub fn env_takes_every_choice(s: &Setting) -> bool {
 }
 
 pub fn env_locks(s: &Setting) -> bool {
-    !matches!(s.target, Target::HdrTonemap { .. } | Target::TextureBias)
+    !matches!(s.target, Target::HdrTonemap { .. } | Target::TextureBias | Target::Language)
 }
 
 const TESSELLATION: [&str; 3] = ["tessellation", "tree_tessellation_enabled", "water_tessellation_quality"];
@@ -866,6 +992,14 @@ pub fn restarts_title(s: &Setting) -> bool {
 
 fn is_skodar_pick(def: &Setting, pick: Pick) -> bool {
     pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "skodar"))
+}
+
+fn is_xess_pick(def: &Setting, pick: Pick) -> bool {
+    pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "xess"))
+}
+
+fn is_startup_generator_pick(def: &Setting, pick: Pick) -> bool {
+    is_skodar_pick(def, pick) || is_xess_pick(def, pick)
 }
 
 /// Startup application phase for layer options: options that decide how the host
@@ -990,6 +1124,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::ScreenEffect(effect) => {
+            let kept = value.is_none_or(|v| v >= 0.5);
+            match effect {
+                ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
+                ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
+                ScreenEffect::AimVignette => {}
+            }
+        }
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -999,7 +1145,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::DrawScale | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 
@@ -1044,7 +1190,26 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::RainFix => {
+            if RAIN_HOOK.load(Ordering::Relaxed) {
+                String::new()
+            } else {
+                "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".to_owned()
+            }
+        }
+        Target::RrScale
+        | Target::RrPreset
+        | Target::VramLimit
+        | Target::TextureBias
+        | Target::Language
+        | Target::FirstPerson
+        | Target::FirstPersonFov
+        | Target::ScreenEffect(_)
+        | Target::DrawScale
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -1486,6 +1651,9 @@ pub fn load(path: PathBuf) {
         use_saved_output(output, match_monitor);
     }
     apply_startup_with(&mut opts, ours);
+    if let Some(tag) = extra::standalone_arabic_language(&file, None) {
+        larp_core::i18n::set_language(Some(tag));
+    }
     if let Some(fps) = opts
         .iter()
         .find(|o| o.def.key == "frame_rate" && o.env.is_none())
@@ -1806,6 +1974,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ScreenEffect(_)
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::RainFix
             | Target::Language => None,
         }
     }
@@ -1857,6 +2031,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ScreenEffect(_)
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::RainFix
             | Target::Language => {}
         }
     }
@@ -1880,6 +2060,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     let mut startup_frame_rate: Option<u32> = None;
     let ext_upscaler = larp_gpu::dlss::external_active();
@@ -1889,7 +2070,10 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        if first || o.written().is_none() {
+        if first
+            || (o.written().is_none()
+                && !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)))
+        {
             o.title = Some(was);
         }
         let explicit = o.written();
@@ -1930,6 +2114,13 @@ pub unsafe fn applying(block: *mut u8) {
         if first && o.def.key == "rt_local_shadows" {
             let booted = effective.unwrap_or(was).round().max(0.0) as u32;
             RT_LOCAL_BOOT.store(booted.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     drop(guard);
@@ -2011,13 +2202,20 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
         o.launch_value = None;
-        if o.def.target.in_block() {
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block() {
             let explicit = pick.map(|i| o.def.choices[i].value);
             let mut val = effective_block_value(
                 o.def.key,
@@ -2041,10 +2239,18 @@ pub unsafe fn asking(manager: usize) {
                 if o.def.key == "frame_rate" {
                     live_frame_rate = Some(Some(v.round() as u32));
                 }
+                if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                    recalc_draw_scale = true;
+                }
             }
         } else if o.def.key == "frame_rate" {
             live_frame_rate = Some(None);
         }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -2148,6 +2354,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn taa_zero_is_ignored_while_external_upscaler_keeps_taa() {
+        assert_eq!(
+            super::effective_block_value("taa", Some(0.0), true, true, Some(1.0), false),
+            None
+        );
+        assert_eq!(
+            super::effective_block_value("taa", Some(0.0), true, false, Some(1.0), false),
+            Some(0.0)
+        );
+        assert_eq!(
+            super::effective_block_value("taa", Some(0.0), false, true, Some(1.0), false),
+            Some(0.0)
+        );
+        assert_eq!(
+            super::effective_block_value("taa", None, true, false, Some(1.0), false),
+            Some(0.0)
+        );
+        assert_eq!(
+            super::effective_block_value("taa", Some(1.0), true, true, Some(1.0), false),
+            Some(1.0)
+        );
+    }
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
         let res = SETTINGS
@@ -2511,6 +2740,13 @@ mod tests {
         opt.running = skodar;
         opt.wanted = dlss;
         assert!(matches!(opt.when(true), When::Start(_)));
+        let xess = parse(fg_def, "xess").unwrap();
+        opt.running = dlss;
+        opt.wanted = xess;
+        assert!(matches!(opt.when(true), When::Start(_)));
+        opt.running = xess;
+        opt.wanted = dlss;
+        assert!(matches!(opt.when(true), When::Start(_)));
     }
 
     #[test]
@@ -2523,7 +2759,7 @@ mod tests {
             for (i, choice) in def.choices.iter().enumerate() {
                 opt.wanted = Some(i);
                 let waits = matches!(opt.when(true), super::When::Start(_));
-                assert_eq!(waits, choice.text == "skodar" || (proxied && choice.text != "dlss"), "{proxied} {}", choice.text);
+                assert_eq!(waits, choice.text == "skodar" || choice.text == "xess" || (proxied && choice.text != "dlss"), "{proxied} {}", choice.text);
             }
             opt.wanted = None;
             assert_eq!(opt.when(true), super::When::Now, "{proxied} default");
@@ -2547,7 +2783,7 @@ mod tests {
         assert_eq!(restarting.len(), 4, "{restarting:?}");
         assert!(restarting.contains(&"frame_generator"));
         let unlocked: Vec<&str> = SETTINGS.iter().filter(|s| s.env.is_some() && !super::env_locks(s)).map(|s| s.key).collect();
-        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && !unlocked.contains(&"frame_rate"));
+        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && unlocked.contains(&"language") && !unlocked.contains(&"frame_rate"));
     }
 
     #[test]
@@ -2744,5 +2980,37 @@ mod tests {
         assert_eq!(opts[1].wanted, parse(tonemap, "aces").unwrap(), "saved F10 tonemap wins over launcher env");
         assert_eq!(opts[2].wanted, None, "off-grid peak nits passes exact startup float without snapping");
         assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
+    }
+
+    #[test]
+    fn dukkan_draw_scale_fov_rain_and_screen_effect_helpers() {
+        use larp_game::settings::ScreenEffect;
+        assert_eq!(super::parse_scale_env("125%", 0.25, 4.0), Some(1.25));
+        assert_eq!(super::parse_scale_env("0.75", 0.25, 4.0), Some(0.75));
+        assert_eq!(super::parse_scale_env("10", 0.25, 4.0), None);
+        assert!(super::is_draw_scale_controlled("lod_scale"));
+        assert!(super::is_draw_scale_controlled("grass_lod"));
+        assert!(super::is_draw_scale_controlled("small_cull_threshold"));
+        assert!(!super::is_draw_scale_controlled("shadow_distance"));
+
+        let ds_def = SETTINGS.iter().find(|s| s.key == "draw_scale").unwrap();
+        let ds_pick = parse(ds_def, "150%").unwrap();
+        let opt_ds = Opt {
+            def: ds_def,
+            wanted: ds_pick,
+            running: ds_pick,
+            launch_value: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert_eq!(super::draw_scale_value(&[opt_ds]), Some(1.5));
+
+        assert!(super::screen_effect_kept(ScreenEffect::AimVignette));
+        assert!(super::screen_effect_kept(ScreenEffect::DarkEdges));
+        assert!(super::screen_effect_kept(ScreenEffect::HeatHaze));
+        for target_key in ["first_person_fov", "rain_fix", "crowd_density", "traffic_density"] {
+            assert!(SETTINGS.iter().any(|s| s.key == target_key), "{target_key}");
+        }
     }
 }

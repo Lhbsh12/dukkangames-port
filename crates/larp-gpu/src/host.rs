@@ -20441,12 +20441,14 @@ fn driving_snapshot() -> String {
     let [gap_33ms, pre_20ms, max_gap_us, max_pre_us, flight_dumps] = larp_core::flight::driving_counts();
     let [slfg_on, slfg_off, slfg_tag_drops, slfg_grace_held, slfg_set_max_us] = crate::slfg::driving_counts();
     let [sk_on, sk_off, sk_tag_drops, sk_grace_held, sk_set_max_us] = crate::skodar::driving_counts();
+    let [present_incomplete, present_unmet_waits, pq_unmet_behind, pq_unmet_before_copy, pq_skipped_copies, pq_signal_failures] =
+        incomplete_frame_counts();
     let sl_on = slfg_on + sk_on;
     let sl_off = slfg_off + sk_off;
     let sl_tag_drops = slfg_tag_drops + sk_tag_drops;
     let sl_grace_held = slfg_grace_held + sk_grace_held;
     let sl_set_max_us = slfg_set_max_us.max(sk_set_max_us);
-    let fields: [(&str, String); 48] = [
+    let fields: [(&str, String); 54] = [
         ("heap_buffers_placed", placed.to_string()),
         ("heap_buffers_given_back", given_back.to_string()),
         ("heap_pieces_lost", lost.to_string()),
@@ -20495,6 +20497,12 @@ fn driving_snapshot() -> String {
         ("sl_tag_drops", sl_tag_drops.to_string()),
         ("sl_grace_held", sl_grace_held.to_string()),
         ("sl_set_options_max_us", sl_set_max_us.to_string()),
+        ("present_incomplete", present_incomplete.to_string()),
+        ("present_unmet_waits", present_unmet_waits.to_string()),
+        ("pq_unmet_behind_waits", pq_unmet_behind.to_string()),
+        ("pq_unmet_before_copy_waits", pq_unmet_before_copy.to_string()),
+        ("pq_skipped_copies", pq_skipped_copies.to_string()),
+        ("pq_signal_failures", pq_signal_failures.to_string()),
     ];
     telemetry_json(&fields)
 }
@@ -21265,18 +21273,14 @@ impl Meter {
 
     #[cold]
     #[inline(never)]
-    fn update_caption(&mut self, hwnd: HWND, fps: f64, ms: f64, draws: f64) {
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+    fn update_caption(&mut self, hwnd: HWND, _fps: f64, _ms: f64, _draws: f64) {
+        let desired = larp_core::title_identity::display_name();
+        let desired_u16: Vec<u16> = desired.encode_utf16().collect();
+        if self.caption.as_deref() == Some(desired_u16.as_slice()) {
+            return;
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        self.caption = Some(desired_u16.clone());
+        let mut text = desired_u16;
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -21286,7 +21290,7 @@ impl Meter {
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
+                .name("title-caption".into())
                 .spawn(|| {
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -22855,14 +22859,17 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
+                PRESENT_UNMET_WAITS.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             crate::slfg::resizing();
-            crate::xefg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            // Drop the swap chain COM handle BEFORE destroying Intel's XeSS FG / XeLL
+            // contexts so its internal swap chain refcount reaches 0 cleanly.
             *presenter = None;
+            crate::xefg::resizing();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -23029,6 +23036,18 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if xefg {
+                        // Windowed/letterboxed or exposure-toned presents draw the primary scene
+                        // into `back` instead of taking the `whole` fast path; tag `back` here
+                        // (still hudless: before `over` planes and before host overlays draw).
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                            copy.hold(inputs);
+                        }
+                        if !over.is_empty() {
+                            to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        }
+                    }
                 }
                 for plane in over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -23597,6 +23616,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     if result.0 == 0 {
         return;
     }
+    INCOMPLETE_PRESENTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
@@ -25040,7 +25060,12 @@ mod alt_enter_tests {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("larp");
+    const CLASS: PCWSTR = w!("DukkanGamesTitle");
+    let (hicon_big, hicon_small) = larp_core::title_identity::hicons();
+    let title: Vec<u16> = larp_core::title_identity::display_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -25049,6 +25074,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: HICON(hicon_big as *mut _),
+            hIconSm: HICON(hicon_small as *mut _),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -25060,10 +25087,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -25073,7 +25100,16 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        if hicon_big != 0 {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big);
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon_big)));
+        }
+        if hicon_small != 0 {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_small);
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon_small)));
+        }
+        Ok(hwnd)
     }
 }
 
@@ -26124,6 +26160,18 @@ impl MeterReport {
         if let Some(report) = ON_EVERY_REPORT.get() {
             report();
         }
+        let [present_inc, present_unmet, pq_behind, pq_before, pq_skip, pq_sig] = incomplete_frame_counts();
+        if present_inc + present_unmet + pq_behind + pq_before + pq_skip + pq_sig > 0 {
+            tracing::debug!(
+                present_incomplete = present_inc,
+                present_unmet_waits = present_unmet,
+                pq_unmet_behind_waits = pq_behind,
+                pq_unmet_before_copy_waits = pq_before,
+                pq_skipped_copies = pq_skip,
+                pq_signal_failures = pq_sig,
+                "incomplete-frame counters"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::log(line_frames);
@@ -26189,6 +26237,22 @@ mod async_meter_tests {
     }
 }
 
+static INCOMPLETE_PRESENTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_UNMET_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative incomplete-frame counters across `host` and `present_queue`:
+/// `[present_incomplete, present_unmet_waits, pq_unmet_behind_waits, pq_unmet_before_copy_waits, pq_skipped_copies, pq_signal_failures]`.
+pub(crate) fn incomplete_frame_counts() -> [u64; 6] {
+    let pq = crate::present_queue::incomplete_counts();
+    [
+        INCOMPLETE_PRESENTS_SKIPPED.load(Ordering::Relaxed),
+        PRESENT_UNMET_WAITS.load(Ordering::Relaxed),
+        pq[0],
+        pq[1],
+        pq[2],
+        pq[3],
+    ]
+}
 #[cfg(test)]
 mod copy_wait_tests {
     use super::*;

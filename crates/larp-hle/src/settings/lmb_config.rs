@@ -2597,6 +2597,8 @@ pub fn set_control_entry(doc: &mut LmbDocument, key: &str, value: Option<&str>) 
                 LmbValue::Bool(value.and_then(parse_tolerant_bool).unwrap_or(false)),
             );
         }
+        "" => {}
+        _ if k.starts_with('_') => {}
         _ => match value {
             Some(v) => doc.set("controls.bindings", k, LmbValue::Str(v.to_owned())),
             None => doc.remove("controls.bindings", k),
@@ -3472,5 +3474,23 @@ vignette = true
         assert_eq!(on_disk.get_i64("display", "hdr_peak_nits"), Some(1400));
         assert_eq!(on_disk.get_bool("graphics", "vignette"), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_control_entry_ignores_empty_and_internal_keys() {
+        let mut doc = LmbDocument::new();
+        set_control_entry(&mut doc, "", Some("Space"));
+        set_control_entry(&mut doc, "   ", Some("E"));
+        set_control_entry(&mut doc, "_vodka_flight", Some("1"));
+        set_control_entry(&mut doc, "move_forward", Some("W"));
+
+        let bindings = doc.section_entries("controls.bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(doc.get_str("controls.bindings", "move_forward").as_deref(), Some("W"));
+        assert_eq!(doc.get_str("controls.bindings", ""), None);
+        assert_eq!(doc.get_str("controls.bindings", "_vodka_flight"), None);
+
+        set_control_entry(&mut doc, "move_forward", None);
+        assert!(doc.section_entries("controls.bindings").is_empty());
     }
 }

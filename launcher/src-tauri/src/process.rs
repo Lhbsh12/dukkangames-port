@@ -621,7 +621,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
+    "LARP_CONFIG",
     "LARP_PERF_OVERLAY",
+    "LARP_PANEL_CORNER",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_LANGUAGE",
     "LARP_GAME_LANGUAGE",
@@ -718,7 +720,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     config::validate_path("shaderReplace", &paths.shader_replace)?;
     config::validate_path("modsDir", &paths.mods_dir)?;
 
-    let resolved_cache = config::resolve_v06_cache_dir(&paths.cache_dir);
+    let resolved_cache = config::resolve_v07_cache_dir(&paths.cache_dir);
     fs::create_dir_all(&resolved_cache).context("Creating the shader cache directory")?;
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
@@ -907,15 +909,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
+    let perf_overlay_env = match launch.perf_overlay.as_str() {
+        "mini" => "mini",
+        "detail" => "medium",
+        _ => "0",
+    };
     child
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
         )
-        .env(
-            "LARP_PERF_OVERLAY",
-            if launch.perf_overlay { "1" } else { "0" },
-        );
+        .env("LARP_PERF_OVERLAY", perf_overlay_env)
+        .env("LARP_PANEL_CORNER", &launch.panel_corner);
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
@@ -985,6 +990,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         let display_mode = match saved_settings.get("display_mode").map(String::as_str) {
             Some("windowed") => "windowed",
+            Some("fullscreen") => "fullscreen",
             _ => "borderless",
         };
         child.env("LARP_DISPLAY_MODE", display_mode);
@@ -1038,6 +1044,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         if saved_settings.get("perf_alerts").map(String::as_str) == Some("off") {
             child.env("LARP_NO_ADVISOR", "1");
         }
+        if std::env::var_os("LARP_CONFIG").is_none() && root.is_dir() {
+            if let Ok(lmb_path) = sync_lmb_toml(root, launch, &saved_settings) {
+                child.env("LARP_CONFIG", lmb_path);
+            }
+        }
     }
     if kind == Kind::Shaders {
         return Ok(child);
@@ -1061,6 +1072,97 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+fn sync_lmb_toml(
+    base: &Path,
+    launch: &config::LaunchOptions,
+    saved_settings: &Values,
+) -> Result<PathBuf> {
+    let path = base.join("lmb.toml");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let perf_overlay = match launch.perf_overlay.as_str() {
+        "mini" => "mini",
+        "detail" => "medium",
+        _ => "off",
+    };
+    let fg = saved_settings
+        .get("frame_generator")
+        .map(String::as_str)
+        .filter(|v| *v != "default")
+        .unwrap_or(launch.frame_generator.as_str());
+    let streamline_auto = matches!(fg, "dlss" | "auto" | "default");
+
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut current_section = String::new();
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if !sections.iter().any(|(s, _)| s == &current_section) {
+                sections.push((current_section.clone(), Vec::new()));
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if let Some((_, entries)) = sections.iter_mut().find(|(s, _)| s == &current_section) {
+                if let Some(existing_entry) = entries.iter_mut().find(|(ek, _)| ek == &key) {
+                    existing_entry.1 = val;
+                } else {
+                    entries.push((key, val));
+                }
+            } else {
+                sections.push((current_section.clone(), vec![(key, val)]));
+            }
+        }
+    }
+
+    let upsert = |sections: &mut Vec<(String, Vec<(String, String)>)>,
+                  sec: &str,
+                  key: &str,
+                  val: String| {
+        if let Some((_, entries)) = sections.iter_mut().find(|(s, _)| s == sec) {
+            if let Some(entry) = entries.iter_mut().find(|(k, _)| k == key) {
+                entry.1 = val;
+            } else {
+                entries.push((key.to_string(), val));
+            }
+        } else {
+            sections.push((sec.to_string(), vec![(key.to_string(), val)]));
+        }
+    };
+
+    upsert(&mut sections, "ui", "perf_overlay", format!("\"{perf_overlay}\""));
+    upsert(
+        &mut sections,
+        "ui",
+        "panel_corner",
+        format!("\"{}\"", launch.panel_corner),
+    );
+    if streamline_auto {
+        upsert(&mut sections, "graphics", "streamline", "\"auto\"".to_string());
+    }
+
+    let mut out = String::new();
+    for (sec, entries) in &sections {
+        if !sec.is_empty() {
+            out.push_str(&format!("[{sec}]\n"));
+        }
+        for (k, v) in entries {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        out.push('\n');
+    }
+
+    let tmp_path = base.join("lmb.toml.tmp");
+    fs::write(&tmp_path, out)?;
+    fs::rename(&tmp_path, &path)?;
+    Ok(path)
 }
 
 fn parse_slash_pair(head: &str) -> Option<(u64, u64)> {
@@ -2107,7 +2209,7 @@ mod tests {
                 game_dir: game,
                 larp_exe: root.join("DukkanGamesEngine.exe"),
                 data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache-v06"),
+                cache_dir: temp.path().join("cache-v07"),
                 ..Default::default()
             },
             ..Default::default()
@@ -2306,6 +2408,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get_display_mode().as_deref(), Some("windowed"));
+
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([("display_mode".into(), "fullscreen".into())]),
+        )
+        .unwrap();
+        assert_eq!(get_display_mode().as_deref(), Some("fullscreen"));
     }
 
     #[test]
@@ -2468,11 +2577,11 @@ mod tests {
         assert!(empty.failed);
         assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
 
-        // Populate cache-v06 packfile -> saves receipt & verifies cleanly
-        let cache_v06 = temp.path().join("cache-v06").join("shaders");
-        fs::create_dir_all(&cache_v06).unwrap();
-        fs::write(cache_v06.join("shaders.data"), [1u8; 64]).unwrap();
-        fs::write(cache_v06.join("shaders.index"), [2u8; 104]).unwrap();
+        // Populate cache-v07 packfile -> saves receipt & verifies cleanly
+        let cache_v07 = temp.path().join("cache-v07").join("shaders");
+        fs::create_dir_all(&cache_v07).unwrap();
+        fs::write(cache_v07.join("shaders.data"), [1u8; 64]).unwrap();
+        fs::write(cache_v07.join("shaders.index"), [2u8; 104]).unwrap();
         let verified = finalize_shader_prep_with_hardware(
             &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
         );
@@ -2724,6 +2833,74 @@ mod tests {
         );
         assert!(script.contains(r"'C:\Port\DukkanGamesEngine-znver5.exe'"), "{script}");
         assert!(script.contains("'--exe','DukkanGamesEngine-znver5.exe'"), "{script}");
+    }
+
+    #[test]
+    fn play_exports_perf_overlay_levels_and_panel_corner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        config.launch.perf_overlay = "mini".into();
+        config.launch.panel_corner = "bottom-right".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_PERF_OVERLAY").map(String::as_str), Some("mini"));
+        assert_eq!(envs.get("LARP_PANEL_CORNER").map(String::as_str), Some("bottom-right"));
+
+        config.launch.perf_overlay = "detail".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_PERF_OVERLAY").map(String::as_str), Some("medium"));
+    }
+
+    #[test]
+    fn sync_lmb_toml_merges_ui_and_graphics_while_preserving_user_sections() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        fs::create_dir_all(&root).unwrap();
+        let lmb_path = root.join("lmb.toml");
+        fs::write(
+            &lmb_path,
+            "[custom]\nuser_key = \"keep\"\n\n[ui]\nother_ui = true\n",
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.launch.perf_overlay = "detail".into();
+        config.launch.panel_corner = "top-right".into();
+        config.launch.frame_generator = "dlss".into();
+
+        sync_lmb_toml(&root, &config.launch, &Values::new()).unwrap();
+
+        let written = fs::read_to_string(&lmb_path).unwrap();
+        assert!(written.contains("[custom]\nuser_key = \"keep\""));
+        assert!(written.contains("[ui]\n"));
+        assert!(written.contains("other_ui = true"));
+        assert!(written.contains("perf_overlay = \"medium\""));
+        assert!(written.contains("panel_corner = \"top-right\""));
+        assert!(written.contains("[graphics]\nstreamline = \"auto\""));
     }
 }
 

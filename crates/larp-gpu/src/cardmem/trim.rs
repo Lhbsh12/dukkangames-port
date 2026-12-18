@@ -226,7 +226,11 @@ pub(crate) fn step(
             crate::host::retire_release_many(gone.retired);
         }
     }
-    if freed_bytes > 0 || tier >= Tier::Critical {
+    const EMPTY_HEAP_COOLDOWN_TICKS: u64 = 40; // ~10s at 250ms nominal tick
+    let empty_heap_due = freed_bytes > 0
+        || (tier >= Tier::Critical
+            && (state.ticks.is_multiple_of(EMPTY_HEAP_COOLDOWN_TICKS) || tier > was));
+    if empty_heap_due {
         sources.release_empty_heaps(tier, freed_bytes);
     }
     out.order = chosen;

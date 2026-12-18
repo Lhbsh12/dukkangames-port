@@ -153,6 +153,7 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::DsTriggers => Link::Kept { key: "ds_triggers", var: Some("LARP_DS_TRIGGERS"), values: &["0", "1"], takes: Takes::Now },
         SettingId::DsHaptics => Link::Kept { key: "ds_haptics", var: Some("LARP_DS_HAPTICS"), values: &["0", "1"], takes: Takes::Now },
+        SettingId::Language => Link::Kept { key: "language", var: Some("LARP_LANGUAGE"), values: &["en", "ar"], takes: Takes::Now },
     }
 }
 
@@ -296,7 +297,12 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                         return Ok(Takes::Start);
                     }
                 }
-                SettingId::PerfHud => larp_gpu::overlay::ingame::set_hud_mode(v),
+                SettingId::PerfHud => {
+                    larp_gpu::overlay::ingame::set_hud_mode(v);
+                    if larp_gpu::overlay::ingame::classic() {
+                        larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(v)));
+                    }
+                }
                 SettingId::Vsync => larp_gpu::set_vsync(v == value::ON),
                 SettingId::DlssPreset => larp_gpu::dlss::set_sr_preset(kept),
                 SettingId::ControlPreset => {
@@ -306,6 +312,7 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                 SettingId::Prompts => larp_game::prompts::hook::set_mode(v),
                 SettingId::DsTriggers => crate::modules::gameinput::set_adaptive_triggers(v == value::ON),
                 SettingId::DsHaptics => crate::modules::gameinput::set_haptics(v == value::ON),
+                SettingId::Language => larp_core::i18n::set_language(Some(kept)),
                 SettingId::DepthOfField => super::set_dof_enabled(v == value::ON),
                 SettingId::TouchpadMap => crate::modules::gameinput::set_touchpad_map(v == value::ON),
                 SettingId::PadFirstPerson => crate::modules::gameinput::set_pad_first_person(v),
@@ -321,7 +328,17 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
         }
         Link::MenuStyle => match v {
             _ if larp_gpu::overlay::ingame::legacy_forced() => Err(HostError::Rejected),
-            value::STYLE_QUICK | value::STYLE_CLASSIC => Ok(Takes::Now),
+            value::STYLE_QUICK | value::STYLE_CLASSIC => {
+                let classic = v == value::STYLE_CLASSIC;
+                larp_gpu::overlay::ingame::set_style(larp_gpu::overlay::ingame::classic_style(
+                    larp_gpu::overlay::ingame::legacy_forced(),
+                    classic,
+                ));
+                if classic && let Some(hud) = shown(s, SettingId::PerfHud) {
+                    larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(hud)));
+                }
+                Ok(Takes::Now)
+            }
             _ => Err(HostError::Rejected),
         },
         Link::KbmEnabled => match v {
@@ -553,6 +570,12 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
             None => kept,
         },
         "prompts" => super::lmb_config::prompt_choice(kept).unwrap_or(kept),
+        "overlay_hud" => match kept.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "none" => "off",
+            "compact" | "mini" | "small" => "compact",
+            "1" | "medium" | "detail" | "detailed" | "full" | "2" => "expanded",
+            _ => kept,
+        },
         "overlay_reduce_motion" => match super::lmb_config::parse_tolerant_bool(kept) {
             Some(true) => "1",
             Some(false) => "",

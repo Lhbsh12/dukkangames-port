@@ -19,20 +19,65 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static POSTFX_ASKED: OnceLock<Strips> = OnceLock::new();
+
+fn postfx_asked() -> Strips {
+    *POSTFX_ASKED.get_or_init(|| Strips {
+        gradient: !KEEP_DARK_EDGES.load(Ordering::Acquire),
+        heat_haze: !KEEP_HEAT_HAZE.load(Ordering::Acquire),
+    })
+}
+
+/// Which requested PostFX strips actually alter `container`.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// Keeps the dark screen edges (`kept`) or strips them at translation (`LARP_DARK_EDGES=0`).
+pub fn ask_dark_edges(kept: bool) {
+    ask_postfx(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps heat-haze shimmer (`kept`) or strips it at translation (`LARP_HEAT_HAZE=0`).
+pub fn ask_heat_haze(kept: bool) {
+    ask_postfx(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask_postfx(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Release);
+    if let Some(asked) = POSTFX_ASKED.get()
+        && left_out(*asked) == kept
+    {
+        tracing::info!(
+            "settings: {row} is {} at the next start (earlier shaders kept the first choice)",
+            if kept { "on" } else { "off" }
+        );
+    }
+}
 
 /// Sidecar file beside the shader cache listing pixel shader hashes learned from prior
 /// AMD device removals (`larp_shader::emit::set_learned_no_live_quads`), one 16-hex hash per line.
 const LEARNED_NO_LIVE_QUADS_FILE: &str = "no-live-quads-learned.txt";
+static OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    if CACHE.get().is_some() {
+        return;
+    }
     let learned_path = dir.join(LEARNED_NO_LIVE_QUADS_FILE);
     let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
         .unwrap_or_default()
@@ -56,7 +101,10 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            OPEN_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+        }
     }
 }
 
@@ -98,8 +146,11 @@ fn export_snapshot_of(cache: Option<&Cache>, dst: &std::path::Path) -> Result<()
 }
 
 fn program_flags(container: &[u8]) -> u8 {
+    let strips = postfx_strips(container);
     u8::from(larp_shader::emit::differs_by_diagnostics(container))
         | (u8::from(larp_shader::emit::learned_no_live_quads_takes(container)) << 1)
+        | (u8::from(strips.gradient) << 2)
+        | (u8::from(strips.heat_haze) << 3)
 }
 
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
@@ -117,8 +168,31 @@ fn program_inputs_of(flags: u8, rules: &[u8; 32], container: &[u8]) -> [u8; 32] 
 }
 
 /// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
+pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Cache open or write persistence errors recorded since process start.
+pub fn store_failures() -> u64 {
+    OPEN_ERRORS.load(Ordering::Relaxed) + larp_pipeline::persist_failures()
+}
+
+/// Flushes queued shader packfile writes to disk.
+pub fn flush() -> Result<(), String> {
+    match CACHE.get() {
+        Some(cache) => cache.flush().map_err(|e| format!("{e:#}")),
+        None => Err("shader cache is not open".to_owned()),
+    }
+}
+
+/// Initializes host GPU state, DXBC->DXIL build signature, and cert context prior to offline shader cache preparation.
+pub fn prepare_host() -> Result<(), String> {
+    let _ = crate::hdr::hdr_enabled();
+    if crate::host::host().is_none() {
+        return Err("no D3D12 host device".to_owned());
+    }
+    let _ = build();
+    Ok(())
 }
 
 const BUILD_DOMAIN: &[u8] = b"larp-shader-cache-build-v1";
@@ -387,12 +461,22 @@ impl CacheEntry {
     }
 }
 
+/// Translates (or validates a cached entry for) one console shader container and stores it.
+pub fn warm_container(container: &[u8]) -> Result<(), String> {
+    host_shader(container).map(|_| ())
+}
+
 type Translation = (HostShader, Option<CacheEntry>);
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_postfx_strips(strips, || {
+            larp_shader::emit::translate(c).map_err(|e| e.to_string())
+        })
+    };
     translation(container, "shader.dxil", || larp_shader::emit::rules_for(container), translate)
 }
 
@@ -400,7 +484,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_postfx_strips(strips, || {
+            larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string())
+        })
+    };
     translation(container, "shader-quad-mask.dxil", || larp_shader::emit::rules_for(container), translate)
 }
 

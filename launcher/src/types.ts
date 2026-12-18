@@ -52,7 +52,8 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
-  perfOverlay: boolean
+  perfOverlay: 'off' | 'mini' | 'detail'
+  panelCorner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean

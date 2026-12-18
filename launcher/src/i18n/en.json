@@ -422,8 +422,20 @@
     "jumpSystem": "Arabic & Driver",
     "jumpEngine": "Engine & Memory",
     "jumpOverrides": "INI Overrides",
-    "chooseEngineFolder": "Open Runtime Folder"
+    "chooseEngineFolder": "Open Runtime Folder",
+    "perfOverlayOff": "Off",
+    "perfOverlayCompact": "Compact",
+    "perfOverlayDetailed": "Detailed",
+    "panelCorner": "Overlay Corner",
+    "cornerTopLeft": "Top Left",
+    "cornerTopRight": "Top Right",
+    "cornerBottomLeft": "Bottom Left",
+    "cornerBottomRight": "Bottom Right",
+    "streamlineAuto": "Auto (Streamline if installed)",
+    "streamlineOff": "Off (Standard NGX / No Skodar)",
+    "vignetteDarkEdges": "Vignette (Dark Edges)"
   },
+
   "keybinds": {
     "loading": "Loading controls (bindings.ini)…",
     "loadError": "Could not load controls (bindings.ini).",

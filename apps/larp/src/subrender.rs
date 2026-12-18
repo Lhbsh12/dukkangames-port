@@ -1593,9 +1593,14 @@ fn boost_capped(raw: Option<&str>) -> bool {
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
+        matches!(
+            std::env::var("LARP_LIGHTING_SPLIT")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true" | "on" | "yes")
         )
     })
 }

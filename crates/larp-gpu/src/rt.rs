@@ -7122,10 +7122,7 @@ fn refit_get(dest: u64) -> Option<Refit> {
     REFITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&dest).copied())
 }
 
-fn refit_note(dest: u64, refit: Option<Refit>) {
-    if tl_refit_every().is_none() {
-        return;
-    }
+fn refit_set(dest: u64, refit: Option<Refit>) {
     let mut m = REFITS.lock().unwrap_or_else(|e| e.into_inner());
     let m = m.get_or_insert_with(std::collections::HashMap::new);
     match refit {
@@ -7136,6 +7133,13 @@ fn refit_note(dest: u64, refit: Option<Refit>) {
             m.remove(&dest);
         }
     }
+}
+
+fn refit_note(dest: u64, refit: Option<Refit>) {
+    if tl_refit_every().is_none() {
+        return;
+    }
+    refit_set(dest, refit);
 }
 
 /// Whether a top-level build of `count` instances with `flags` is an update of the structure
@@ -10383,8 +10387,8 @@ mod live_parts_tests {
         // Discarded recording cancels its own REFITS + pending tokens while preserving newer owners.
         let rec1 = super::alloc_record_id();
         let rec2 = super::alloc_record_id();
-        super::refit_note(0xF100, Some(super::Refit { count: 1, flags: 1, gpu: 0xAA, updates: 0, record_id: rec1 }));
-        super::refit_note(0xF200, Some(super::Refit { count: 1, flags: 1, gpu: 0xBB, updates: 0, record_id: rec2 }));
+        super::refit_set(0xF100, Some(super::Refit { count: 1, flags: 1, gpu: 0xAA, updates: 0, record_id: rec1 }));
+        super::refit_set(0xF200, Some(super::Refit { count: 1, flags: 1, gpu: 0xBB, updates: 0, record_id: rec2 }));
         let (tok_d1, tok_d2) = {
             let mut s = super::heap_slots();
             let s = s.get_or_insert_with(Slots::default);
@@ -10415,7 +10419,7 @@ mod live_parts_tests {
             assert!(!s.take_pending(0xF100, tok_d1), "discarded pending token must be cancelled");
             assert!(s.take_pending(0xF200, tok_d2), "unrelated pending token must survive");
         }
-        super::refit_note(0xF200, None);
+        super::refit_set(0xF200, None);
 
         hs.register_handle(1, 0x1111, 0xA000, None);
         let old_tok = hs.by_handle[&0x1111].1;

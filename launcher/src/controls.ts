@@ -99,7 +99,24 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
-    control: 'toggle',
+    control: 'segmented',
+    choices: [
+      ['off', 'Off'],
+      ['mini', 'Compact'],
+      ['detail', 'Detailed'],
+    ],
+  },
+  {
+    key: 'panelCorner',
+    label: 'Overlay Corner',
+    description: 'Corner of the screen for the F9 Performance Overlay.',
+    control: 'select',
+    choices: [
+      ['top-left', 'Top Left'],
+      ['top-right', 'Top Right'],
+      ['bottom-left', 'Bottom Left'],
+      ['bottom-right', 'Bottom Right'],
+    ],
   },
   {
     key: 'dsTriggers',
@@ -534,6 +551,7 @@ export const graphicsTabFields: string[] = [
   'vram_limit',
   'gamma',
   'perfOverlay',
+  'panelCorner',
   'panel_scale',
   'perf_alerts',
 ]
@@ -561,7 +579,6 @@ export const postfxFields: string[] = [
   'depth_of_field',
   'vignette',
   'aim_vignette',
-  'dark_edges',
   'heat_haze',
 ]
 

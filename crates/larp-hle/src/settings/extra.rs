@@ -9,6 +9,8 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use larp_ingame_ui::host::LockReason;
+
 use super::State;
 use super::menu;
 
@@ -340,8 +342,57 @@ pub(super) fn fixed(i: usize) -> bool {
     }
 }
 
+pub(super) fn is_set_by_menu(var: &str) -> bool {
+    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
+}
+
+/// Only keys applied from the raw TOML override table are permanent configuration locks.
+static OVERRIDES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn record_override(var: &str) {
+    let mut keys = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner());
+    if !keys.iter().any(|key| key.eq_ignore_ascii_case(var)) {
+        keys.push(var.to_owned());
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LockPolicy {
+    pub(super) benchmark: bool,
+    pub(super) launch: bool,
+}
+
+impl LockPolicy {
+    pub(super) fn startup() -> Self {
+        Self {
+            benchmark: std::env::var_os("LARP_BENCH_PROFILE").is_some(),
+            launch: std::env::var("LARP_LOCK_ENV").is_ok_and(|s| s.trim() == "1"),
+        }
+    }
+
+    pub(super) fn reason(self, var: &str, seeded: bool) -> Option<LockReason> {
+        if explicit_override(var) {
+            Some(LockReason::Override)
+        } else if seeded && self.benchmark {
+            Some(LockReason::Benchmark)
+        } else if seeded && self.launch {
+            Some(LockReason::Launch)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn explicit_override(var: &str) -> bool {
+    OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k.eq_ignore_ascii_case(var))
+}
+
 pub(super) fn fixed_by_user(var: &str) -> bool {
-    std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
+    LockPolicy::startup().reason(var, launch_seed(var)).is_some()
+}
+
+pub(super) fn launch_seed(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !is_set_by_menu(var)
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -349,7 +400,10 @@ static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Notes that `var` was set from the menu's file at the start.
 pub fn set_by_menu(var: &'static str) {
-    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+    let mut list = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&var) {
+        list.push(var);
+    }
 }
 
 /// Returns `Some("ar")` when running standalone without an explicit `LARP_LANGUAGE`
@@ -619,7 +673,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
-        let now = larp_gpu::set_borderless(value == "borderless");
+        let now = larp_gpu::set_borderless(matches!(value, "borderless" | "fullscreen"));
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
@@ -671,7 +725,7 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         .filter_map(|&(key, value)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             let opt = &s.opts[index];
-            if opt.env.is_some() {
+            if menu::opt_lock(s, index).is_some() {
                 return None;
             }
             Some((index, key, super::parse(opt.def, value)?))

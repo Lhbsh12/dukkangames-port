@@ -1,6 +1,6 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
+//! ([`perf`]) in a screen corner, and the shader progress pill
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -295,22 +295,22 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [0x07, 0x0B, 0x14];
+const BORDER: [u8; 3] = [0x28, 0x38, 0x4F];
+const TITLE_BAND: [u8; 3] = [0x0B, 0x14, 0x28];
+const SELECTED_BAND: [u8; 3] = [0x16, 0x2D, 0x5C];
+const RULE: [u8; 3] = [0x28, 0x38, 0x4F];
+const MARK: [u8; 3] = [0xF3, 0xF6, 0xFC];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [0xF3, 0xF6, 0xFC],
+        Tone::Text => [0xD4, 0xDF, 0xEE],
+        Tone::Dim => [0x7E, 0x93, 0xAE],
+        Tone::Value => [0x83, 0xB6, 0xFF],
+        Tone::Fixed => [0xF3, 0xC1, 0x8A],
+        Tone::Now => [0x7A, 0xDD, 0xBB],
+        Tone::Later => [0xF3, 0xC1, 0x8A],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -453,74 +453,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
-        let mut col = column;
-        for c in text.chars() {
-            let cw = larp_core::i18n::char_width(c) as u32 * big;
-            if col + cw > u32::from(panel.columns) {
-                break;
-            }
-            if c == ' ' {
-                col += cw;
-                continue;
-            }
-            if c.is_ascii() {
-                let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
-                // The picture's pixels for one of the glyph's.
-                let k = look.scale * big as f32;
-                let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                    for x in x0..x1 {
-                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
-                            }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
-                        }
-                    }
-                }
-            } else {
-                let left = look.margin + col * CELL_W;
-                let (x0, y0) = (px(left), px(top));
-                let cell_w_px = px(cw * CELL_W).max(1);
-                let cell_h_px = px(GLYPH_H * big).max(1);
-                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
-                    let x1 = (x0 + cell_w_px).min(width);
-                    let y1 = (y0 + cell_h_px).min(height);
-                    for y in y0..y1 {
-                        let my = (y - y0) as usize;
-                        for x in x0..x1 {
-                            let mx = (x - x0) as usize;
-                            let alpha = mask[my * cell_w_px as usize + mx];
-                            if alpha > 0 {
-                                let cover = f32::from(alpha) / 255.0;
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
-                                        as u8
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            col += cw;
+        if larp_ui::arabic::needs_shaping(text) {
+            let shaped = larp_ui::arabic::shape_visual(text);
+            draw_span_chars(
+                shaped.iter().copied(),
+                column,
+                u32::from(panel.columns),
+                top,
+                big,
+                colour,
+                &look,
+                is_zh_tw,
+                width,
+                height,
+                &mut pixels,
+                None,
+            );
+        } else {
+            draw_span_chars(
+                text.chars(),
+                column,
+                u32::from(panel.columns),
+                top,
+                big,
+                colour,
+                &look,
+                is_zh_tw,
+                width,
+                height,
+                &mut pixels,
+                None,
+            );
         }
     }
     Picture {
@@ -528,6 +491,250 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_span_chars(
+    chars: impl Iterator<Item = char>,
+    column: u32,
+    max_columns: u32,
+    top: u32,
+    big: u32,
+    colour: [u8; 3],
+    look: &Look,
+    is_zh_tw: bool,
+    width: u32,
+    height: u32,
+    pixels: &mut [[u8; 3]],
+    mut rgba: Option<&mut Vec<[u8; 4]>>,
+) {
+    let px = |v: u32| look.px(v);
+    let mut col = column;
+    for c in chars {
+        let cw = larp_core::i18n::char_width(c) as u32 * big;
+        if cw == 0 {
+            continue;
+        }
+        if col + cw > max_columns {
+            break;
+        }
+        if c == ' ' {
+            col += cw;
+            continue;
+        }
+        let blend_at = |at: usize, cover: f32, pixels: &mut [[u8; 3]], rgba: &mut Option<&mut Vec<[u8; 4]>>| {
+            let under = pixels[at];
+            pixels[at] = std::array::from_fn(|n| {
+                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+            });
+            if let Some(alpha_buf) = rgba.as_deref_mut() {
+                let dst = alpha_buf[at];
+                alpha_buf[at] = [
+                    (f32::from(dst[0]) + (f32::from(colour[0]) - f32::from(dst[0])) * cover).round() as u8,
+                    (f32::from(dst[1]) + (f32::from(colour[1]) - f32::from(dst[1])) * cover).round() as u8,
+                    (f32::from(dst[2]) + (f32::from(colour[2]) - f32::from(dst[2])) * cover).round() as u8,
+                    dst[3].max((cover * 255.0).round() as u8),
+                ];
+            }
+        };
+        if c.is_ascii() {
+            let glyph = font::glyph(c);
+            let left = look.margin + col * CELL_W + big;
+            let k = look.scale * big as f32;
+            let (x0, y0) = (px(left), px(top));
+            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+            let y1 = px(top + GLYPH_H * big).min(height);
+            for y in y0..y1 {
+                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                for x in x0..x1 {
+                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                    let mut cover = 0.0f32;
+                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                            if glyph[gy][gx] {
+                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                            }
+                        }
+                    }
+                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        blend_at((y * width + x) as usize, cover, pixels, &mut rgba);
+                    }
+                }
+            }
+        } else {
+            let left = look.margin + col * CELL_W;
+            let (x0, y0) = (px(left), px(top));
+            let cell_w_px = px(cw * CELL_W).max(1);
+            let cell_h_px = px(GLYPH_H * big).max(1);
+            if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
+                let x1 = (x0 + cell_w_px).min(width);
+                let y1 = (y0 + cell_h_px).min(height);
+                for y in y0..y1 {
+                    let my = (y - y0) as usize;
+                    for x in x0..x1 {
+                        let mx = (x - x0) as usize;
+                        let alpha = mask[my * cell_w_px as usize + mx];
+                        if alpha > 0 {
+                            let cover = f32::from(alpha) / 255.0;
+                            blend_at((y * width + x) as usize, cover, pixels, &mut rgba);
+                        }
+                    }
+                }
+            }
+        }
+        col += cw;
+    }
+}
+
+/// Renders `Place::Top` shader optimization progress as a slim Dukkan Midnight Navy
+/// pill with an Electric Blue border, indicator dot, progress track, and Arabic BiDi text.
+fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
+    let raw_title = panel
+        .rows
+        .first()
+        .and_then(|r| r.spans.first())
+        .map_or("", |s| s.text.trim());
+    let filled = panel
+        .rows
+        .iter()
+        .find_map(|r| match &r.band {
+            Band::Meter { parts, .. } => parts.first().map(|&(f, _)| f),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let pct = ((u32::from(filled) * 100 + u32::from(u16::MAX) / 2) / u32::from(u16::MAX)).min(100);
+    let pill_text = if raw_title.contains('%') || raw_title.is_empty() {
+        raw_title.to_owned()
+    } else {
+        format!("{raw_title} {pct}%")
+    };
+
+    let shaped = larp_ui::arabic::needs_shaping(&pill_text).then(|| larp_ui::arabic::shape_visual(&pill_text));
+    let rtl = shaped.as_ref().is_some_and(|s| s.iter().any(|&c| larp_ui::arabic::is_rtl_char(c)));
+    let text_cols: u32 = match &shaped {
+        Some(run) => run
+            .iter()
+            .map(|&c| larp_core::i18n::char_width(c) as u32)
+            .sum::<u32>()
+            .max(12),
+        None => larp_core::i18n::display_width(&pill_text).max(12) as u32,
+    };
+
+    let pad_x = 14u32;
+    let total_cols = text_cols + 3;
+    let w_unscaled = 2 * pad_x + total_cols * CELL_W;
+    let h_unscaled = 32u32;
+    let pill_look = Look { margin: pad_x, ..look };
+    let width = pill_look.px(w_unscaled).max(8);
+    let height = pill_look.px(h_unscaled).max(8);
+
+    let navy: [u8; 3] = [0x0A, 0x13, 0x26];
+    let border: [u8; 3] = [0x3B, 0x82, 0xF6];
+    let bar_fill: [u8; 3] = [0x60, 0xA5, 0xFA];
+    let bar_track: [u8; 3] = [0x1D, 0x2A, 0x3F];
+    let dot_col: [u8; 3] = [0x60, 0xA5, 0xFA];
+    let r = height as f32 * 0.5;
+    let border_w = (1.4 * look.scale).clamp(1.0, 2.5);
+    let bar_h = (2.5 * look.scale).clamp(2.0, 5.0);
+    let progress = f32::from(filled) / f32::from(u16::MAX);
+    let dot_cx = if rtl {
+        width as f32 - r * 0.85
+    } else {
+        r * 0.85
+    };
+    let dot_cy = height as f32 * 0.5;
+    let dot_r = (3.2 * look.scale).max(2.0);
+
+    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut rgba = vec![[0u8; 4]; (width * height) as usize];
+    for y in 0..height {
+        let fy = y as f32 + 0.5;
+        let dy = fy - height as f32 * 0.5;
+        let on_bar = fy >= height as f32 - border_w - bar_h && fy <= height as f32 - border_w;
+        for x in 0..width {
+            let fx = x as f32 + 0.5;
+            let cx = fx.clamp(r, width as f32 - r);
+            let dx = fx - cx;
+            let dist = (dx * dx + dy * dy).sqrt() - (r - 0.5);
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let at = (y * width + x) as usize;
+            let mut rgb = if dist >= -border_w {
+                border
+            } else if on_bar {
+                let inset = r * 0.5;
+                let span_x = (width as f32 - 2.0 * inset).max(1.0);
+                let frac = ((fx - inset) / span_x).clamp(0.0, 1.0);
+                if (!rtl && frac <= progress) || (rtl && frac >= 1.0 - progress) {
+                    bar_fill
+                } else {
+                    bar_track
+                }
+            } else {
+                navy
+            };
+
+            let d_dot = ((fx - dot_cx).powi(2) + (fy - dot_cy).powi(2)).sqrt();
+            if d_dot <= dot_r + 0.5 && dist < -border_w {
+                let dc = (dot_r + 0.5 - d_dot).clamp(0.0, 1.0);
+                rgb = std::array::from_fn(|c: usize| {
+                    (f32::from(rgb[c]) + (f32::from(dot_col[c]) - f32::from(rgb[c])) * dc).round() as u8
+                });
+            }
+
+            let alpha_norm = cov * (238.0 / 255.0);
+            rgba[at] = [rgb[0], rgb[1], rgb[2], (alpha_norm * 255.0).round() as u8];
+            pixels[at] = std::array::from_fn(|c: usize| {
+                (f32::from(BACKGROUND[c]) + (f32::from(rgb[c]) - f32::from(BACKGROUND[c])) * alpha_norm).round() as u8
+            });
+        }
+    }
+
+    let text_col_start = if rtl { 1 } else { 2 };
+    let text_top = (h_unscaled - GLYPH_H) / 2;
+    let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let text_rgb = [0xF3, 0xF6, 0xFC];
+    match &shaped {
+        Some(run) => draw_span_chars(
+            run.iter().copied(),
+            text_col_start,
+            total_cols,
+            text_top,
+            1,
+            text_rgb,
+            &pill_look,
+            is_zh_tw,
+            width,
+            height,
+            &mut pixels,
+            Some(&mut rgba),
+        ),
+        None => draw_span_chars(
+            pill_text.chars(),
+            text_col_start,
+            total_cols,
+            text_top,
+            1,
+            text_rgb,
+            &pill_look,
+            is_zh_tw,
+            width,
+            height,
+            &mut pixels,
+            Some(&mut rgba),
+        ),
+    }
+
+    Picture {
+        width,
+        height,
+        pixels,
+        rgba: Some(rgba),
     }
 }
 
@@ -981,7 +1188,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, Panel, Place, SLOTS, Texel, encode, picture, raster, raster_top_pill, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1093,11 +1300,18 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
+                }
+                Place::Top => {
+                    let look = Look::corner(corner_scale(height));
+                    let pic = raster_top_pill(panel, look);
+                    let inset = look.px(CORNER_INSET);
+                    (pic.width + 2 * inset <= width && pic.height + 2 * inset <= height).then_some(())?;
+                    (pic, inset)
                 }
             };
             Some((squeeze(picture, fx, fy), inset))
@@ -1197,7 +1411,8 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, (14 * height).div_ceil(941)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
@@ -1413,5 +1628,41 @@ mod tests {
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R10G10B10A2_UNORM, true), (0, 1));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (1, 0));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (2, 0));
+    }
+
+    #[test]
+    fn top_shader_pill_renders_slim_rounded_dukkan_pill_for_en_and_ar() {
+        use super::{Band, Look, Panel, Row, Span, Tone, raster, raster_top_pill};
+        for title in [
+            "Dukkan Engine · GPU Pipelines (1st Launch)",
+            "محرّك دكّان · مسارات الرسوميات (تشغيل أول)",
+        ] {
+            let panel = Panel {
+                columns: 40,
+                rows: vec![
+                    Row {
+                        band: Band::Plain,
+                        spans: vec![
+                            Span { column: 0, text: title.into(), tone: Tone::Text },
+                            Span { column: 28, text: "370 / 1000".into(), tone: Tone::Value },
+                        ],
+                    },
+                    Row {
+                        band: Band::Meter { parts: vec![(24248, [120, 170, 255])], mark: None, thick: 4 },
+                        spans: Vec::new(),
+                    },
+                ],
+            }
+            .fit(40);
+            let pill = raster_top_pill(&panel, Look::corner(1.0));
+            assert!(pill.width > 200 && pill.height == 32);
+            let rgba = pill.rgba.as_ref().expect("pill provides rounded RGBA");
+            assert_eq!(rgba[0][3], 0, "outer pill corners must be transparent");
+            let center = rgba[(pill.height as usize / 2) * pill.width as usize + pill.width as usize / 2];
+            assert!(center[3] > 200, "pill interior must be opaque navy");
+
+            let plain = raster(&panel, Look::menu(1));
+            assert!(plain.pixels.iter().any(|&p| p == [0xF3, 0xF6, 0xFC] || p == [0xD4, 0xDF, 0xEE]));
+        }
     }
 }
