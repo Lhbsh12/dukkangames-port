@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use fontdue::{Font, FontSettings};
 
@@ -13,6 +13,137 @@ pub static ARABIC_REGULAR: &[u8] =
 pub static ARABIC_SEMIBOLD: &[u8] =
     include_bytes!("../assets/fonts/IBMPlexSansArabic-SemiBold.ttf");
 
+static INTER_REGULAR_FONT: LazyLock<Font> = LazyLock::new(|| {
+    Font::from_bytes(
+        INTER_REGULAR,
+        FontSettings {
+            scale: 64.0,
+            ..FontSettings::default()
+        },
+    )
+    .expect("embedded Inter parses")
+});
+
+static ARABIC_REGULAR_FONT: LazyLock<Font> = LazyLock::new(|| {
+    Font::from_bytes(
+        ARABIC_REGULAR,
+        FontSettings {
+            scale: 64.0,
+            ..FontSettings::default()
+        },
+    )
+    .expect("embedded IBM Plex Sans Arabic parses")
+});
+
+fn resolve_proportional_font(c: char, px: f32) -> (&'static Font, f32) {
+    let inter = &*INTER_REGULAR_FONT;
+    if inter.lookup_glyph_index(c) != 0 {
+        (inter, px)
+    } else {
+        let arabic = &*ARABIC_REGULAR_FONT;
+        if arabic.lookup_glyph_index(c) != 0 {
+            (arabic, px * ARABIC_METRICS_SCALE)
+        } else {
+            (inter, px)
+        }
+    }
+}
+
+fn proportional_baseline(px: f32, height_px: usize) -> i32 {
+    let inter_m = INTER_REGULAR_FONT
+        .horizontal_line_metrics(px)
+        .expect("Inter has horizontal metrics");
+    let arabic_m = ARABIC_REGULAR_FONT
+        .horizontal_line_metrics(px * ARABIC_METRICS_SCALE)
+        .expect("IBM Plex Sans Arabic has horizontal metrics");
+    let ascent = inter_m.ascent.max(arabic_m.ascent);
+    let descent = inter_m.descent.min(arabic_m.descent);
+    let line_h = ascent - descent;
+    let top_pad = (height_px as f32 - line_h) * 0.5;
+    (top_pad + ascent).round() as i32
+}
+
+/// Measures a visually-shaped proportional run (cursive Arabic in `ARABIC_REGULAR`
+/// scaled by `ARABIC_METRICS_SCALE`, Latin/ASCII/digits in `INTER_REGULAR`) using
+/// exact proportional glyph advances with no fixed-width cell centering.
+pub fn measure_proportional_run(text: &str, px: f32) -> f32 {
+    let shaped = crate::arabic::shape_visual(text);
+    let mut pen_x = 0.0f32;
+    let mut prev: Option<char> = None;
+    for &c in shaped.as_slice() {
+        let (font, eff_px) = resolve_proportional_font(c, px);
+        if let Some(p) = prev {
+            if !crate::arabic::is_rtl_char(p) && !crate::arabic::is_rtl_char(c) {
+                let (fp, _) = resolve_proportional_font(p, px);
+                if std::ptr::eq(fp, font) {
+                    pen_x += font.horizontal_kern(p, c, eff_px).unwrap_or(0.0);
+                }
+            }
+        }
+        pen_x += font.metrics(c, eff_px).advance_width;
+        prev = Some(c);
+    }
+    pen_x
+}
+
+/// Rasterizes a visually-shaped proportional run onto a single shared baseline
+/// inside `0..height_px`. Invokes `emit(x, y, coverage)` only for pixels where
+/// `coverage > 0`, `x >= 0`, and `0 <= y < height_px as i32`.
+pub fn rasterize_proportional_run(
+    text: &str,
+    px: f32,
+    height_px: usize,
+    mut emit: impl FnMut(i32, i32, u8),
+) {
+    if height_px == 0 || text.is_empty() {
+        return;
+    }
+    let shaped = crate::arabic::shape_visual(text);
+    let baseline = proportional_baseline(px, height_px);
+    let h_limit = height_px as i32;
+    let mut pen_x = 0.0f32;
+    let mut prev: Option<char> = None;
+    for &c in shaped.as_slice() {
+        let (font, eff_px) = resolve_proportional_font(c, px);
+        let rtl = crate::arabic::is_rtl_char(c);
+        if let Some(p) = prev {
+            if !rtl && !crate::arabic::is_rtl_char(p) {
+                let (fp, _) = resolve_proportional_font(p, px);
+                if std::ptr::eq(fp, font) {
+                    pen_x += font.horizontal_kern(p, c, eff_px).unwrap_or(0.0);
+                }
+            }
+        }
+        let (metrics, coverage) = font.rasterize(c, eff_px);
+        if metrics.width > 0 && metrics.height > 0 {
+            let origin_x = if rtl {
+                pen_x.floor() as i32 + metrics.xmin
+            } else {
+                pen_x.round() as i32 + metrics.xmin
+            };
+            let y0 = baseline - metrics.ymin - metrics.height as i32;
+            for row in 0..metrics.height as i32 {
+                let dy = y0 + row;
+                if dy < 0 || dy >= h_limit {
+                    continue;
+                }
+                for col in 0..metrics.width as i32 {
+                    let dx = origin_x + col;
+                    if dx < 0 {
+                        continue;
+                    }
+                    let cov = coverage[row as usize * metrics.width + col as usize];
+                    if cov > 0 {
+                        emit(dx, dy, cov);
+                    }
+                }
+            }
+        }
+        pen_x += metrics.advance_width;
+        prev = Some(c);
+    }
+}
+
 /// Rasterizes a single Arabic glyph (base letter or Presentation Form-B / ligature)
 /// from the bundled IBM Plex Sans Arabic Regular font into a `cell_w x cell_h`
 /// greyscale coverage mask centered horizontally on a shared baseline.
@@ -21,17 +152,7 @@ pub fn rasterize_arabic_cell(ch: char, cell_w: u32, cell_h: u32) -> Option<Vec<u
     if cell_w == 0 || cell_h == 0 {
         return None;
     }
-    static FONT: OnceLock<Font> = OnceLock::new();
-    let font = FONT.get_or_init(|| {
-        Font::from_bytes(
-            ARABIC_REGULAR,
-            FontSettings {
-                scale: 64.0,
-                ..FontSettings::default()
-            },
-        )
-        .expect("embedded IBM Plex Sans Arabic parses")
-    });
+    let font = &*ARABIC_REGULAR_FONT;
     if font.lookup_glyph_index(ch) == 0 {
         return None;
     }
@@ -307,7 +428,11 @@ impl TextSystem {
             .font(weight)
             .horizontal_line_metrics(px)
             .expect("Inter has horizontal metrics");
-        (m.ascent, m.descent)
+        let a = self
+            .arabic_font(weight)
+            .horizontal_line_metrics(px * ARABIC_METRICS_SCALE)
+            .expect("IBM Plex Sans Arabic has horizontal metrics");
+        (m.ascent.max(a.ascent), m.descent.min(a.descent))
     }
 
     pub fn glyph(&mut self, weight: Weight, px: f32, c: char) -> AtlasGlyph {
@@ -404,8 +529,13 @@ impl TextSystem {
         };
         if g.uv[2] > g.uv[0] {
             let h = (g.uv[3] - g.uv[1]) as i32;
+            let origin_x = if crate::arabic::is_rtl_char(c) {
+                (*pen + shift).floor() as i32 + g.xmin
+            } else {
+                (*pen + shift).round() as i32 + g.xmin
+            };
             emit(PlacedGlyph {
-                x: (*pen + shift).round() as i32 + g.xmin,
+                x: origin_x,
                 y: baseline.round() as i32 - g.ymin - h,
                 uv: g.uv,
             });
@@ -579,5 +709,65 @@ mod tests {
         assert!((width - drawn_width).abs() < 1e-3);
         assert!(!placed.is_empty());
         assert!(!t.overflowed());
+    }
+
+    #[test]
+    fn proportional_run_measures_joined_arabic_narrower_than_fixed_cells() {
+        let sample = "محرك دكان";
+        let px = 18.0;
+        let width = measure_proportional_run(sample, px);
+        assert!(width > 0.0, "expected positive width, got {width}");
+        let char_count = sample.chars().count() as f32;
+        let fixed_cell_width = char_count * px * 0.85;
+        assert!(
+            width < fixed_cell_width,
+            "proportional width {width} should be strictly narrower than fixed-cell width {fixed_cell_width}"
+        );
+    }
+
+    #[test]
+    fn proportional_run_rasterizes_arabic_words_without_clipping_or_seams() {
+        let height_px = 32usize;
+        for word in ["محرك", "دكان", "المسارات", "الرسوميات"] {
+            for px in [14.0f32, 16.0, 18.0, 20.0] {
+                let mut pixels = Vec::new();
+                rasterize_proportional_run(word, px, height_px, |x, y, cov| {
+                    assert!(cov > 0);
+                    assert!(x >= 0, "negative x={x} for {word} at {px}px");
+                    assert!(
+                        (0..height_px as i32).contains(&y),
+                        "y={y} out of bounds for {word} at {px}px"
+                    );
+                    pixels.push((x, y));
+                });
+                assert!(!pixels.is_empty(), "expected pixels for {word} at {px}px");
+
+                if word == "محرك" {
+                    let min_x = pixels.iter().map(|&(x, _)| x).min().unwrap();
+                    let max_x = pixels.iter().map(|&(x, _)| x).max().unwrap();
+                    let width = (max_x - min_x + 1) as usize;
+                    let mut col_has_ink = vec![false; width];
+                    for &(x, _) in &pixels {
+                        col_has_ink[(x - min_x) as usize] = true;
+                    }
+                    // The connected core of "محرك" (مـحـر) precedes isolated ك;
+                    // allow at most 1 inter-letter break for the non-joining ر|ك boundary.
+                    let mut gaps = 0usize;
+                    let mut in_gap = false;
+                    for &ink in &col_has_ink {
+                        if !ink && !in_gap {
+                            gaps += 1;
+                            in_gap = true;
+                        } else if ink {
+                            in_gap = false;
+                        }
+                    }
+                    assert!(
+                        gaps <= 1,
+                        "unexpected internal seam(s) in \"محرك\" at {px}px: {gaps} gaps"
+                    );
+                }
+            }
+        }
     }
 }

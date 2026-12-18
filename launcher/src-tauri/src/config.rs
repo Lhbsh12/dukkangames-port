@@ -122,6 +122,8 @@ pub struct LaunchOptions {
     pub frame_generator: String,
     pub dualsense_speaker: bool,
     pub overlay_legacy: bool,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for LaunchOptions {
@@ -168,6 +170,7 @@ impl Default for LaunchOptions {
             frame_generator: "auto".into(),
             dualsense_speaker: false,
             overlay_legacy: false,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -204,6 +207,10 @@ fn default_arabic_font() -> String {
     "ibm_plex".into()
 }
 
+fn default_update_channel() -> String {
+    "stable".into()
+}
+
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
@@ -225,6 +232,12 @@ pub struct Config {
     pub arabic_mode: String,
     #[serde(default = "default_arabic_font")]
     pub arabic_font: String,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Config {
@@ -238,6 +251,9 @@ impl Default for Config {
             auto_tuned_signature: String::new(),
             arabic_mode: default_arabic_mode(),
             arabic_font: default_arabic_font(),
+            update_channel: default_update_channel(),
+            active_profile: None,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -578,7 +594,7 @@ pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
         if name.eq_ignore_ascii_case("cache-v06") {
             return raw.to_path_buf();
         }
-        if name.eq_ignore_ascii_case("cache") {
+        if name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case("cache-v07") {
             if let Some(parent) = raw.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -1136,5 +1152,57 @@ mod tests {
             unsafe { env::set_var("LARP_GAME_DIR", v) };
         }
         assert_eq!(cfg_empty.paths.game_dir, PathBuf::new());
+    }
+
+    #[test]
+    fn unknown_fields_survive_round_trip_alongside_ds_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = serde_json::json!({
+            "futureConfigFlag": true,
+            "futureNested": { "k": "v" },
+            "launch": {
+                "dsInput": "native",
+                "futureLaunchFlag": 42,
+                "futureLaunchLabel": "exp"
+            }
+        });
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.update_channel, "stable");
+        assert_eq!(loaded.active_profile, None);
+        assert_eq!(loaded.launch.ds_input, PlayStationInput::Native);
+        assert_eq!(loaded.extra.get("futureConfigFlag"), Some(&serde_json::json!(true)));
+        assert_eq!(loaded.extra.get("futureNested"), Some(&serde_json::json!({ "k": "v" })));
+        assert_eq!(loaded.launch.extra.get("futureLaunchFlag"), Some(&serde_json::json!(42)));
+        assert_eq!(loaded.launch.extra.get("futureLaunchLabel"), Some(&serde_json::json!("exp")));
+
+        loaded.save(dir.path()).unwrap();
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(reloaded.launch.ds_input, PlayStationInput::Native);
+        assert_eq!(reloaded.extra, loaded.extra);
+        assert_eq!(reloaded.launch.extra, loaded.launch.extra);
+    }
+
+    #[test]
+    fn resolve_v06_cache_dir_maps_cache_v07_to_cache_v06() {
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new("cache-v07")),
+            PathBuf::from("cache-v06")
+        );
+        let exp = Path::new(r"C:\DukkanGames\cache-v07");
+        assert_eq!(
+            resolve_v06_cache_dir(exp),
+            PathBuf::from(r"C:\DukkanGames\cache-v06")
+        );
+        let exp_upper = Path::new(r"D:\Port\CACHE-V07");
+        assert_eq!(
+            resolve_v06_cache_dir(exp_upper),
+            PathBuf::from(r"D:\Port\cache-v06")
+        );
     }
 }

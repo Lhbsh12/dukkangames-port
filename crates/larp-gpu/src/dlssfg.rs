@@ -1763,8 +1763,8 @@ fn back_plan(work: BackWork) -> impl Iterator<Item = (BackStep, D3D12_RESOURCE_S
         (work.copy, BackStep::Copy, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
         (work.stretch, BackStep::Stretch, Some(D3D12_RESOURCE_STATE_RENDER_TARGET)),
         (work.layered, BackStep::Layers, Some(D3D12_RESOURCE_STATE_RENDER_TARGET)),
-        (work.panel, BackStep::Panel, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
         (true, BackStep::Ingame, None),
+        (work.panel, BackStep::Panel, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
     ]
     .into_iter()
     .filter(|(wanted, ..)| *wanted)
@@ -1788,9 +1788,10 @@ mod back_plan_tests {
 
     fn ingame_state(w: BackWork) -> D3D12_RESOURCE_STATES {
         let plan: Vec<_> = back_plan(w).collect();
-        assert_eq!(plan.last().map(|s| s.0), Some(BackStep::Ingame), "{w:?}");
+        let ingame = plan.iter().position(|s| s.0 == BackStep::Ingame).expect("ingame step");
+        assert_eq!(ingame, plan.len() - 1 - usize::from(w.panel), "{w:?}");
         assert_eq!(plan.iter().filter(|s| s.0 == BackStep::Ingame).count(), 1, "{w:?}");
-        plan.last().expect("ingame step").1
+        plan[ingame].1
     }
 
     #[test]
@@ -1804,9 +1805,10 @@ mod back_plan_tests {
         assert_eq!(ingame_state(work(false, false, true, false)), target, "a direct warp under planes");
         assert_eq!(ingame_state(work(true, false, true, false)), target, "a copy under planes");
         assert_eq!(ingame_state(work(false, true, true, false)), target, "a stretch under planes");
-        for (copy, stretch, layered) in [(true, false, false), (false, true, false), (false, false, false), (false, false, true)] {
-            assert_eq!(ingame_state(work(copy, stretch, layered, true)), copy_dest, "the legacy panel last");
-        }
+        assert_eq!(ingame_state(work(true, false, false, true)), copy_dest, "copy before legacy panel");
+        assert_eq!(ingame_state(work(false, true, false, true)), target, "stretch before legacy panel");
+        assert_eq!(ingame_state(work(false, false, false, true)), present, "direct warp before legacy panel");
+        assert_eq!(ingame_state(work(false, false, true, true)), target, "planes before legacy panel");
     }
 
     #[test]
@@ -1814,8 +1816,8 @@ mod back_plan_tests {
         for bits in 0..16u8 {
             let w = work(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
             let plan: Vec<_> = back_plan(w).collect();
-            let wanted = [w.copy, w.stretch, w.layered, w.panel, true];
-            let steps = [BackStep::Copy, BackStep::Stretch, BackStep::Layers, BackStep::Panel, BackStep::Ingame];
+            let wanted = [w.copy, w.stretch, w.layered, true, w.panel];
+            let steps = [BackStep::Copy, BackStep::Stretch, BackStep::Layers, BackStep::Ingame, BackStep::Panel];
             let expected: Vec<_> = steps.iter().zip(wanted).filter(|(_, on)| *on).map(|(s, _)| *s).collect();
             assert_eq!(plan.iter().map(|s| s.0).collect::<Vec<_>>(), expected, "{w:?}");
             for (step, at) in &plan {
@@ -1825,7 +1827,8 @@ mod back_plan_tests {
                     BackStep::Ingame => {}
                 }
             }
-            let before = plan.iter().rev().nth(1).map_or(D3D12_RESOURCE_STATE_PRESENT, |s| s.1);
+            let ingame_idx = plan.iter().position(|s| s.0 == BackStep::Ingame).expect("ingame");
+            let before = ingame_idx.checked_sub(1).map_or(D3D12_RESOURCE_STATE_PRESENT, |i| plan[i].1);
             assert_eq!(ingame_state(w), before, "{w:?}");
         }
     }

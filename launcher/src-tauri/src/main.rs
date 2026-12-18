@@ -11,6 +11,7 @@ mod hardware;
 mod mods;
 mod pcsetup;
 mod process;
+mod profiles;
 mod receipt_gate;
 mod runtimes;
 mod settings;
@@ -536,6 +537,166 @@ async fn rollback_to_classic_port(
 }
 
 #[tauri::command]
+fn list_profiles(state: State<'_, Launcher>) -> Reply<profiles::ProfileListResult> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    reply(profiles::list_profiles(&state.base, &cfg))
+}
+
+#[tauri::command]
+fn save_profile(
+    state: State<'_, Launcher>,
+    name: String,
+    id: Option<String>,
+    include_keybinds: Option<bool>,
+) -> Reply<profiles::UserProfile> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    reply(profiles::save_profile(
+        &state.base,
+        &cfg,
+        &name,
+        id.as_deref(),
+        include_keybinds.unwrap_or(true),
+    ))
+}
+
+#[tauri::command]
+fn apply_profile(state: State<'_, Launcher>, id: String) -> Reply<profiles::ProfileApplyResult> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    reply(profiles::apply_profile(&state.base, &cfg, &id))
+}
+
+#[tauri::command]
+fn rename_profile(
+    state: State<'_, Launcher>,
+    id: String,
+    new_name: String,
+) -> Reply<profiles::UserProfile> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(profiles::rename_profile(&state.base, &id, &new_name))
+}
+
+#[tauri::command]
+fn delete_profile(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    reply(profiles::delete_profile(&state.base, &cfg, &id))
+}
+
+#[tauri::command]
+fn undo_last_profile_switch(state: State<'_, Launcher>) -> Reply<profiles::ProfileApplyResult> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    reply(profiles::undo_last_switch(&state.base, &cfg))
+}
+
+#[tauri::command]
+fn export_profile(state: State<'_, Launcher>, id: String, dest_path: PathBuf) -> Reply<()> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(profiles::export_profile(&state.base, &id, &dest_path))
+}
+
+#[tauri::command]
+fn import_profile(state: State<'_, Launcher>, src_path: PathBuf) -> Reply<profiles::UserProfile> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(profiles::import_profile(&state.base, &src_path))
+}
+
+#[tauri::command]
+fn is_experimental_unlocked(state: State<'_, Launcher>) -> bool {
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    updater::is_experimental_unlocked(&state.base, &cfg.update_channel)
+}
+
+#[tauri::command]
+async fn check_channel_release(
+    state: State<'_, Launcher>,
+    channel: String,
+) -> Reply<updater::ChannelReleaseInfo> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(updater::check_channel_release_for_base(&base, &channel)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn switch_release_channel(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    channel: String,
+    expected_tag: String,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop GTA VI before switching release channels so your saves finish cleanly."
+            );
+            let mut extra_data_dirs = vec![state.base.join("data")];
+            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
+                if !saved.paths.data_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.data_dir);
+                }
+                if !saved.paths.game_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
+                }
+            }
+            updater::switch_release_channel_with_data_dirs(
+                &app,
+                &larp_exe,
+                &extra_data_dirs,
+                &channel,
+                &expected_tag,
+            )
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn ensure_arabic_mod(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    fast_preflight: Option<bool>,
+) -> Reply<arabic_mod::ArabicModStatus> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            let root = process::runtime_dir(&cfg.paths.larp_exe)
+                .unwrap_or_else(|_| state.base.clone());
+            let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
+                .then_some(cfg.paths.mods_dir.as_path());
+            let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
+                            .unwrap_or_else(|| root.join("mods"));
+            arabic_mod::ensure_installed_for_mode(
+                &app,
+                &mods_dir,
+                &cfg.arabic_mode,
+                &cfg.arabic_font,
+                fast_preflight.unwrap_or(false),
+            )
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn arabic_mod_busy() -> bool {
+    arabic_mod::is_busy()
+}
+
+#[tauri::command]
 async fn check_game_update(game_dir: PathBuf) -> Reply<updater::GameUpdateStatus> {
     async_runtime::spawn_blocking(move || reply(updater::check_game_update(&game_dir)))
         .await
@@ -831,6 +992,28 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
             });
+            {
+                let bg_app = app.handle().clone();
+                let bg_base = app.state::<Launcher>().base.clone();
+                std::thread::spawn(move || {
+                    let cfg = Config::load(&bg_base).unwrap_or_else(|_| Config::initial(&bg_base));
+                    if cfg.arabic_mode != arabic_mod::MODE_OFF {
+                        let root = process::runtime_dir(&cfg.paths.larp_exe)
+                            .unwrap_or_else(|_| bg_base.clone());
+                        let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
+                            .then_some(cfg.paths.mods_dir.as_path());
+                        let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
+                            .unwrap_or_else(|| root.join("mods"));
+                        let _ = arabic_mod::ensure_installed_for_mode(
+                            &bg_app,
+                            &mods_dir,
+                            &cfg.arabic_mode,
+                            &cfg.arabic_font,
+                            false,
+                        );
+                    }
+                });
+            }
             let (mut target_w, mut target_h) = (1360.0_f64, 880.0_f64);
             if let Ok(Some(mon)) = app.primary_monitor() {
                 let scale = mon.scale_factor().max(1.0);
@@ -894,6 +1077,19 @@ fn main() {
             import_runtime,
             arabic_mod_status,
             set_arabic_mod,
+            ensure_arabic_mod,
+            arabic_mod_busy,
+            list_profiles,
+            save_profile,
+            apply_profile,
+            rename_profile,
+            delete_profile,
+            undo_last_profile_switch,
+            export_profile,
+            import_profile,
+            is_experimental_unlocked,
+            check_channel_release,
+            switch_release_channel,
             check_update,
             check_update_space,
             install_update,

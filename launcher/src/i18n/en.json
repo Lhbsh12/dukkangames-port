@@ -229,7 +229,7 @@
     "tuneEnhancedBadge": "6 GB & Anti-Stutter",
     "tuneEnhancedDesc": "Smoothest gameplay with anti-stutter tuning for your PC.",
     "tune6gbVram": "6 GB VRAM",
-    "tune6gbVramDesc": "1080p · −1 Tex · Fits 6 GB",
+    "tune6gbVramDesc": "1080p · −2 Tex · Fits 6 GB",
     "tuneSeriesS": "Xbox Series S",
     "tuneSeriesSDesc": "1080p · Balanced",
     "tuneSeriesX": "Xbox Series X",
@@ -342,7 +342,10 @@
     "pcFixShaderPackDesc": "Foreign or missing shader-replace files were found beside DukkanGamesEngine.exe.",
     "tuneCustom": "Custom",
     "tuneCustomDesc": "Fine-tune 10 quick visuals & smoothness controls anytime.",
-    "openModsBtn": "Open Mods"
+    "openModsBtn": "Open Mods",
+    "arabicPreflightBusy": "Another task is running — wait for it to finish before checking Arabic files.",
+    "arabicPreflightChecking": "Checking Arabic localization files…",
+    "arabicPreflightWarning": "Arabic localization check warning: {error}"
   },
   "settings": {
     "graphics": "Graphics",
@@ -598,7 +601,8 @@
     "seriesSNativeAssert": "Series S mode cannot use Native / DLAA scaling (0x80000003). Switch to Balanced or Quality in Graphics settings.",
     "watchdogAssert": "30-Second Hang Watchdog (0x80000003): First-time shader compile took over 30s. Click Play again — progress is already saved.",
     "missingCorruptFilesAssert": "Missing or damaged game file (0x80000003). Open DukkanGames Setup and run Repair Files on your game folder.",
-    "genericAssert": "Game assertion stop (0x80000003). Open Logs Folder or verify your game files in DukkanGames Setup.",
+    "genericAssert": "Game assertion stop (0x80000003 at {offset}). Open Logs Folder or verify your game files in DukkanGames Setup.",
+    "streamingPauseAssert": "Graphics memory ran low during world streaming (0x80000003 at +0x2279daa). Lower Texture Detail or apply the 6 GB VRAM preset in PC Setup, then try again.",
     "cppException0e06": "Graphics or runtime component error (0xE06D7363). Update your NVIDIA driver, verify Runtimes, and check PC Setup."
   },
   "mods": {
@@ -697,5 +701,50 @@
     "trimToFit": "Trim to fit",
     "undo": "Undo",
     "homePill": "Memory {used}/{budget} GB"
+  },
+  "profiles": {
+    "title": "Profiles",
+    "label": "Active Profile",
+    "note": "Custom profiles stay saved through every update.",
+    "emptyOption": "No saved profile selected",
+    "activeBadge": "Active: {name}",
+    "applyBtn": "Apply",
+    "saveNewBtn": "Save As New",
+    "updateCurrentBtn": "Update Current",
+    "renameBtn": "Rename",
+    "deleteBtn": "Delete",
+    "undoBtn": "Undo",
+    "exportBtn": "Export",
+    "importBtn": "Import",
+    "saveModalTitle": "Save New Profile",
+    "renameModalTitle": "Rename Profile",
+    "deleteModalTitle": "Delete Profile",
+    "deleteConfirm": "Delete the profile \"{name}\"? This cannot be undone.",
+    "nameLabel": "Profile Name",
+    "includeKeybinds": "Include keybinds",
+    "nameRequired": "Please enter a profile name.",
+    "appliedNotice": "Profile applied.",
+    "updatedNotice": "Profile updated.",
+    "renamedNotice": "Profile renamed.",
+    "deletedNotice": "Profile deleted.",
+    "undoneNotice": "Previous settings restored.",
+    "exportedNotice": "Profile exported.",
+    "importedNotice": "Profile imported.",
+    "exportTitle": "Export Profile",
+    "importTitle": "Import Profile",
+    "savedNotice": "Profile saved."
+  },
+  "channel": {
+    "title": "Release Channel",
+    "trackDefault": "Default (Stable)",
+    "trackExperimental": "Experimental",
+    "installAlt": "Install / Switch to Experimental",
+    "switchToDefault": "Switch Back to Stable",
+    "confirmAltTitle": "Switch to Experimental?",
+    "confirmDefaultTitle": "Switch Back to Stable?",
+    "confirmAltBody": "Switching to {version} uses a separate shader cache (cache-v07). Your existing cache-v06, saves, profiles, and Arabic mod stay safe, and you can switch back anytime.",
+    "confirmDefaultBody": "Returning to {version} reuses cache-v06. Your saves and profiles stay safe.",
+    "cancelBtn": "Cancel",
+    "confirmBtn": "Confirm"
   }
 }

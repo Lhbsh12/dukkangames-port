@@ -1340,6 +1340,14 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     };
     let move_up = single_key(&["moveup", "move_up"], b'W');
     let move_down = single_key(&["movedown", "move_down"], b'S');
+    let horn_vks = optional_keys(&["horn", "input_veh_horn"]);
+    let partial_trigger_vks = if custom.contains_key("partial_trigger") {
+        key_for(&["partial_trigger"], b'N')
+    } else if horn_vks.iter().any(|&vk| vk.eq_ignore_ascii_case(&b'N')) {
+        Vec::new()
+    } else {
+        vec![b'N']
+    };
 
     Bindings {
         buttons,
@@ -1361,12 +1369,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         handbrake_vk,
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn", "input_veh_horn"]),
+        horn_vks,
         radio_vks: optional_keys(&["radio_wheel"]),
         headlights_vks: optional_keys(&["headlights", "input_veh_headlight_next"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
-        partial_trigger_vks: key_for(&["partial_trigger"], b'N'),
+        partial_trigger_vks,
         flight: FlightBinds {
             throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
             throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
@@ -6699,5 +6707,15 @@ melee = Mouse4
         assert_eq!(ly, 1.0);
         assert_ne!(buttons & X, 0);
         assert_ne!(buttons & RIGHT_SHOULDER, 0);
+    }
+
+    #[test]
+    fn vodka_default_horn_n_does_not_collide_with_default_partial_trigger() {
+        let parsed = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        let merged = merge_bindings_and_controls(&parsed, &HashMap::new());
+        let cfg = build_bindings(&merged);
+        assert_eq!(cfg.horn_vks, vec![b'N']);
+        assert!(cfg.partial_trigger_vks.is_empty());
+        assert!(!cfg.horn_vks.iter().any(|vk| cfg.partial_trigger_vks.contains(vk)));
     }
 }

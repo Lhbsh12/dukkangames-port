@@ -1386,12 +1386,16 @@ fn show_classic(s: &State) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
                 OVERLAY_STYLE_ROW => (
-                    OVERLAY_STYLE_LABEL,
-                    OVERLAY_STYLE_WORDS[usize::from(super::overlay_style_classic(s))],
+                    larp_core::i18n::text("menu.overlay_style.label"),
+                    larp_core::i18n::text(if super::overlay_style_classic(s) {
+                        "menu.overlay_style.classic"
+                    } else {
+                        "menu.overlay_style.quick"
+                    }),
                     larp_core::i18n::text("menu.when.now"),
                 ),
                 DOF_ROW => (
-                    "Depth of field",
+                    larp_core::i18n::text("menu.dof.label"),
                     larp_core::i18n::text(if super::dof_enabled() { "menu.choice.on" } else { "menu.choice.off" }),
                     larp_core::i18n::text("menu.when.now"),
                 ),
@@ -1466,8 +1470,8 @@ fn show_classic(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(OVERLAY_STYLE_ROW)) => wrap(OVERLAY_STYLE_ABOUT, (COLUMNS - 2) as usize),
-        (None, Some(DOF_ROW)) => wrap("Toggles depth of field blur passes live (LARP_DOF).", (COLUMNS - 2) as usize),
+        (None, Some(OVERLAY_STYLE_ROW)) => wrap(larp_core::i18n::text("menu.overlay_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(DOF_ROW)) => wrap(larp_core::i18n::text("menu.dof.about"), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),

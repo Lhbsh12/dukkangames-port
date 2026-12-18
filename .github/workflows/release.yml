@@ -5,6 +5,17 @@ on:
     tags:
       - 'v*-dukkangames.*'
       - 'v*-dukkan.*'
+      - 'v*-exp.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag override (defaults to current ref name)'
+        type: string
+        required: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -14,6 +25,12 @@ jobs:
     runs-on: windows-latest
     env:
       ENABLE_AUTHENTICODE: ${{ vars.ENABLE_AUTHENTICODE || 'false' }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+      CI: 'true'
+      NO_UPDATE_NOTIFIER: '1'
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
 
     steps:
       - name: Checkout repository
@@ -30,11 +47,16 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.9
 
       - name: Cache Rust workspaces & targets
         uses: Swatinem/rust-cache@v2
@@ -56,27 +78,49 @@ jobs:
           pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust workspace & launcher tests
+      - name: Run Rust workspace, contract, launcher, and packaging tests
         shell: pwsh
         env:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
-          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
         run: |
           cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path crates/larp-gpu/tests/dlss_contract_audit.rs) {
+            cargo test -p larp-gpu --test dlss_contract_audit --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path crates/larp-shader/tests/sources.rs) {
+            cargo test -p larp-shader --test sources --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
           cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path packaging/frontier-launcher/tests/launch-options.Tests.ps1) {
+            pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Build x64 release executables & dukkangames-port-win64.zip (LMB v0.8.0)
+      - name: Build x64 release executables & dukkangames-port-win64.zip
         shell: pwsh
         env:
           DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
-          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
           GH_TOKEN: ${{ github.token }}
         run: |
           $prebuiltArgs = @()
-          $prevTag = (& git describe --tags --abbrev=0 --match "v0.8.0-dukkangames.*" "HEAD^" 2>$null | Out-String).Trim()
+          $prevTag = ''
+          if ($env:RELEASE_TAG -match '^v(\d+\.\d+)\.') {
+            $majorMinor = $Matches[1]
+            if ($env:RELEASE_TAG -like '*-exp.*') {
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-exp.*" "HEAD^" 2>$null | Out-String).Trim()
+            } else {
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-dukkangames.*" --match "v$majorMinor.0-dukkan.*" "HEAD^" 2>$null | Out-String).Trim()
+            }
+          }
           if ($LASTEXITCODE -eq 0 -and $prevTag) {
             $changed = @(& git diff --name-only "$prevTag..HEAD")
             $engineChanged = @($changed | Where-Object { $_ -match '^(apps/larp/|crates/|shaders/|Cargo\.toml$|Cargo\.lock$|\.cargo/)' })
@@ -100,6 +144,8 @@ jobs:
                 } finally {
                   $zipArchive.Dispose()
                 }
+              } else {
+                Write-Host "Could not download assets from $prevTag (e.g., draft-only release); falling back to full engine build"
               }
             }
           }
@@ -136,20 +182,29 @@ jobs:
         env:
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
-          git archive --format=zip --prefix="dukkangames-port-${{ github.ref_name }}/" -o dist/dukkangames-port-source.zip HEAD
+          git archive --format=zip --prefix="dukkangames-port-${{ env.RELEASE_TAG }}/" -o dist/dukkangames-port-source.zip HEAD
           $winHash = (Get-FileHash -Algorithm SHA256 dist/dukkangames-port-win64.zip).Hash.ToLowerInvariant()
           $srcHash = (Get-FileHash -Algorithm SHA256 dist/dukkangames-port-source.zip).Hash.ToLowerInvariant()
           $manifest = @(
-            "# DukkanGames Port ${{ github.repository }} ${{ github.ref_name }}"
+            "# DukkanGames Port ${{ github.repository }} ${{ env.RELEASE_TAG }}"
             "$winHash  dukkangames-port-win64.zip"
             "$srcHash  dukkangames-port-source.zip"
           ) -join "`n"
           [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest + "`n", [Text.UTF8Encoding]::new($false))
           node scripts/sign-ed25519.mjs --input dist/SHA256SUMS.txt --output dist/SHA256SUMS.txt.sig
+          if ($LASTEXITCODE -ne 0) { throw 'Ed25519 signing failed' }
+          if (Test-Path -LiteralPath 'scripts/verify-ed25519.mjs' -PathType Leaf) {
+            node scripts/verify-ed25519.mjs --sums dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset dist/dukkangames-port-win64.zip --name dukkangames-port-win64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'Post-sign Ed25519 verification failed' }
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-exp.') }}
+          make_latest: ${{ contains(env.RELEASE_TAG, '-exp.') && 'false' || 'true' }}
           files: |
             dist/dukkangames-port-win64.zip
             dist/dukkangames-port-source.zip

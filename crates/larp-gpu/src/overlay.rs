@@ -254,6 +254,11 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+/// Whether a middle panel (such as the classic Shift+F10 settings menu) is shown.
+pub(crate) fn middle_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
@@ -454,16 +459,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
         if larp_ui::arabic::needs_shaping(text) {
-            let shaped = larp_ui::arabic::shape_visual(text);
-            draw_span_chars(
-                shaped.iter().copied(),
-                column,
-                u32::from(panel.columns),
+            let x_start = look.px(look.margin + column * CELL_W) as i32;
+            let max_x = look.px(look.margin + u32::from(panel.columns) * CELL_W).min(width) as i32;
+            draw_arabic_span(
+                text,
+                x_start,
+                max_x,
                 top,
                 big,
                 colour,
                 &look,
-                is_zh_tw,
                 width,
                 height,
                 &mut pixels,
@@ -589,6 +594,53 @@ fn draw_span_chars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_arabic_span(
+    text: &str,
+    x_px: i32,
+    max_x_px: i32,
+    top: u32,
+    big: u32,
+    colour: [u8; 3],
+    look: &Look,
+    width: u32,
+    height: u32,
+    pixels: &mut [[u8; 3]],
+    mut rgba: Option<&mut Vec<[u8; 4]>>,
+) {
+    let px_fn = |v: u32| look.px(v);
+    let cell_h_px = px_fn(GLYPH_H * big).max(1);
+    let font_px = (cell_h_px as f32 * 0.78).max(8.0);
+    let _run_w = larp_ui::text::measure_proportional_run(text, font_px);
+    let y0 = px_fn(top) as i32;
+    let x_limit = max_x_px.min(width as i32);
+    let y_limit = (y0 + cell_h_px as i32).min(height as i32);
+    let blend_at = |at: usize, cover: f32, pixels: &mut [[u8; 3]], rgba: &mut Option<&mut Vec<[u8; 4]>>| {
+        let under = pixels[at];
+        pixels[at] = std::array::from_fn(|n| {
+            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+        });
+        if let Some(alpha_buf) = rgba.as_deref_mut() {
+            let dst = alpha_buf[at];
+            alpha_buf[at] = [
+                (f32::from(dst[0]) + (f32::from(colour[0]) - f32::from(dst[0])) * cover).round() as u8,
+                (f32::from(dst[1]) + (f32::from(colour[1]) - f32::from(dst[1])) * cover).round() as u8,
+                (f32::from(dst[2]) + (f32::from(colour[2]) - f32::from(dst[2])) * cover).round() as u8,
+                dst[3].max((cover * 255.0).round() as u8),
+            ];
+        }
+    };
+    larp_ui::text::rasterize_proportional_run(text, font_px, cell_h_px as usize, |dx, dy, cov| {
+        let x = x_px + dx;
+        let y = y0 + dy;
+        if x < 0 || x >= x_limit || y < 0 || y >= y_limit {
+            return;
+        }
+        let cover = f32::from(cov) / 255.0;
+        blend_at((y as u32 * width + x as u32) as usize, cover, pixels, &mut rgba);
+    });
+}
+
 /// Renders `Place::Top` shader optimization progress as a slim Dukkan Midnight Navy
 /// pill with an Electric Blue border, indicator dot, progress track, and Arabic BiDi text.
 fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
@@ -612,24 +664,31 @@ fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
         format!("{raw_title} {pct}%")
     };
 
-    let shaped = larp_ui::arabic::needs_shaping(&pill_text).then(|| larp_ui::arabic::shape_visual(&pill_text));
+    let is_arabic = larp_ui::arabic::needs_shaping(&pill_text);
+    let shaped = is_arabic.then(|| larp_ui::arabic::shape_visual(&pill_text));
     let rtl = shaped.as_ref().is_some_and(|s| s.iter().any(|&c| larp_ui::arabic::is_rtl_char(c)));
-    let text_cols: u32 = match &shaped {
+
+    let pad_x = 14u32;
+    let h_unscaled = 32u32;
+    let pill_look = Look { margin: pad_x, ..look };
+    let height = pill_look.px(h_unscaled).max(8);
+    let text_font_px = (pill_look.px(GLYPH_H).max(1) as f32 * 0.78).max(8.0);
+    let ar_run_w = is_arabic.then(|| larp_ui::text::measure_proportional_run(&pill_text, text_font_px).ceil() as u32);
+    let dot_reserve = pill_look.px(20).max(14);
+    let total_cols: u32 = match &shaped {
         Some(run) => run
             .iter()
             .map(|&c| larp_core::i18n::char_width(c) as u32)
             .sum::<u32>()
-            .max(12),
-        None => larp_core::i18n::display_width(&pill_text).max(12) as u32,
+            .max(12)
+            + 3,
+        None => larp_core::i18n::display_width(&pill_text).max(12) as u32 + 3,
     };
-
-    let pad_x = 14u32;
-    let total_cols = text_cols + 3;
-    let w_unscaled = 2 * pad_x + total_cols * CELL_W;
-    let h_unscaled = 32u32;
-    let pill_look = Look { margin: pad_x, ..look };
-    let width = pill_look.px(w_unscaled).max(8);
-    let height = pill_look.px(h_unscaled).max(8);
+    let width = if let Some(run_w) = ar_run_w {
+        (pill_look.px(pad_x) * 2 + run_w.max(pill_look.px(12 * CELL_W)) + dot_reserve).max(8)
+    } else {
+        pill_look.px(2 * pad_x + total_cols * CELL_W).max(8)
+    };
 
     let navy: [u8; 3] = [0x0A, 0x13, 0x26];
     let border: [u8; 3] = [0x3B, 0x82, 0xF6];
@@ -699,22 +758,30 @@ fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
     let text_top = (h_unscaled - GLYPH_H) / 2;
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     let text_rgb = [0xF3, 0xF6, 0xFC];
-    match &shaped {
-        Some(run) => draw_span_chars(
-            run.iter().copied(),
-            text_col_start,
-            total_cols,
+    if let Some(run_w) = ar_run_w {
+        let pad_px = pill_look.px(pad_x);
+        let (x_start, max_x) = if rtl {
+            let right_edge = width.saturating_sub(pad_px + dot_reserve);
+            (right_edge.saturating_sub(run_w) as i32, right_edge as i32)
+        } else {
+            let left_edge = pad_px + dot_reserve;
+            (left_edge as i32, width.saturating_sub(pad_px) as i32)
+        };
+        draw_arabic_span(
+            &pill_text,
+            x_start,
+            max_x,
             text_top,
             1,
             text_rgb,
             &pill_look,
-            is_zh_tw,
             width,
             height,
             &mut pixels,
             Some(&mut rgba),
-        ),
-        None => draw_span_chars(
+        );
+    } else {
+        draw_span_chars(
             pill_text.chars(),
             text_col_start,
             total_cols,
@@ -727,7 +794,7 @@ fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
             height,
             &mut pixels,
             Some(&mut rgba),
-        ),
+        );
     }
 
     Picture {
@@ -1635,7 +1702,7 @@ mod tests {
         use super::{Band, Look, Panel, Row, Span, Tone, raster, raster_top_pill};
         for title in [
             "Dukkan Engine · GPU Pipelines (1st Launch)",
-            "محرّك دكّان · مسارات الرسوميات (تشغيل أول)",
+            "محرّك دكّان · مسارات الرسوميات (تشغيل أول مرة)",
         ] {
             let panel = Panel {
                 columns: 40,
@@ -1663,6 +1730,82 @@ mod tests {
 
             let plain = raster(&panel, Look::menu(1));
             assert!(plain.pixels.iter().any(|&p| p == [0xF3, 0xF6, 0xFC] || p == [0xD4, 0xDF, 0xEE]));
+        }
+    }
+
+    #[test]
+    fn top_shader_pill_arabic_renders_connected_proportional_run() {
+        use super::{Band, Look, Panel, Row, Span, Tone, raster_top_pill};
+        let panel = Panel {
+            columns: 40,
+            rows: vec![
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        Span {
+                            column: 0,
+                            text: "محرّك دكّان · مسارات الرسوميات (تشغيل أول مرة)".into(),
+                            tone: Tone::Text,
+                        },
+                        Span {
+                            column: 28,
+                            text: "370 / 1000".into(),
+                            tone: Tone::Value,
+                        },
+                    ],
+                },
+                Row {
+                    band: Band::Meter {
+                        parts: vec![(24248, [120, 170, 255])],
+                        mark: None,
+                        thick: 4,
+                    },
+                    spans: Vec::new(),
+                },
+            ],
+        }
+        .fit(40);
+
+        let pill = raster_top_pill(&panel, Look::corner(1.0));
+        assert_eq!(pill.height, 32);
+        let rgba = pill.rgba.as_ref().expect("pill provides rounded RGBA");
+        assert_eq!(rgba[0][3], 0, "outer pill corners must be transparent");
+        let center = rgba[(pill.height as usize / 2) * pill.width as usize + pill.width as usize / 2];
+        assert!(center[3] > 200, "pill interior must be opaque navy");
+
+        // Verify connected proportional Arabic glyphs have no spurious blank vertical gap
+        // across the right-hand words ("محرك" / "دكان").
+        let w = pill.width as usize;
+        let text_top = 7usize;
+        let text_bot = 25usize;
+        let mut active_cols = vec![false; w];
+        for x in 0..w {
+            for y in text_top..text_bot {
+                let p = rgba[y * w + x];
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+                    active_cols[x] = true;
+                    break;
+                }
+            }
+        }
+        let active_count = active_cols.iter().filter(|&&b| b).count();
+        assert!(active_count > 60, "expected substantial Arabic text ink, got {active_count} cols");
+        if let Some(last_ink) = active_cols.iter().rposition(|&b| b) {
+            let word_start = last_ink.saturating_sub(24);
+            let mut max_blank_run = 0usize;
+            let mut cur_blank = 0usize;
+            for &ink in &active_cols[word_start..=last_ink] {
+                if ink {
+                    cur_blank = 0;
+                } else {
+                    cur_blank += 1;
+                    max_blank_run = max_blank_run.max(cur_blank);
+                }
+            }
+            assert!(
+                max_blank_run < 6,
+                "spurious blank vertical gap ({max_blank_run} px) inside connected Arabic word"
+            );
         }
     }
 }

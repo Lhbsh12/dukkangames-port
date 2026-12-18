@@ -1,0 +1,140 @@
+name: CI DukkanGames Port
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-and-i18n:
+    runs-on: ubuntu-latest
+    env:
+      CI: 'true'
+      NO_UPDATE_NOTIFIER: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Verify i18n dictionaries
+        run: node launcher/scripts/verify-i18n.mjs
+
+      - name: Install launcher dependencies
+        run: pnpm --dir launcher install --frozen-lockfile
+
+      - name: Type-check launcher UI
+        run: pnpm --dir launcher exec tsc --noEmit
+
+      - name: Build launcher UI
+        run: pnpm --dir launcher build
+
+  rust-and-package-windows:
+    runs-on: windows-latest
+    env:
+      CI: 'true'
+      NO_UPDATE_NOTIFIER: '1'
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - name: Cache Rust workspaces & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+          prefix-key: "v1-port-msvc"
+
+      - name: Build launcher UI (required for Tauri generate_context)
+        shell: pwsh
+        run: |
+          pnpm --dir launcher install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir launcher build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace, contract, launcher, and packaging tests
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+        run: |
+          cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path crates/larp-gpu/tests/dlss_contract_audit.rs) {
+            cargo test -p larp-gpu --test dlss_contract_audit --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path crates/larp-shader/tests/sources.rs) {
+            cargo test -p larp-shader --test sources --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
+          cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path packaging/frontier-launcher/tests/launch-options.Tests.ps1) {
+            pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build sandbox x64 package zip
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+        run: ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly
+
+      - name: Upload sandbox artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dukkangames-port-win64
+          path: dist/dukkangames-port-win64.zip
+          retention-days: 7

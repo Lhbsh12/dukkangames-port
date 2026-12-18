@@ -44,6 +44,7 @@ pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
 const LEGACY_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
+pub const EXPERIMENTAL_FLAG_FILE: &str = "experimental.flag";
 pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
@@ -124,6 +125,19 @@ pub struct UpdateProgress {
     pub total: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelReleaseInfo {
+    pub channel: String,
+    pub current_version: String,
+    pub target_tag: String,
+    pub target_version: String,
+    pub available: bool,
+    pub requires_shader_prep: bool,
+    pub summary: String,
+    pub published_at: Option<String>,
+}
+
 const DEFAULT_CLASSIC_VERSION: &str = "0.7.5-dukkangames.5";
 const DEFAULT_CLASSIC_TAG: &str = "v0.7.5-dukkangames.5";
 const CLASSIC_BACKUP_DIR: &str = "classic-backup";
@@ -175,6 +189,10 @@ struct GitHubRelease {
     body: Option<String>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
@@ -284,6 +302,38 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
+}
+
+fn is_experimental_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let Some((core, pre)) = rest.split_once("-exp.") else {
+        return false;
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    all_digits(maj) && all_digits(min) && all_digits(pat) && all_digits(pre)
+}
+
+pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+    base.join(EXPERIMENTAL_FLAG_FILE).is_file()
+        || config_channel.eq_ignore_ascii_case("experimental")
+        || CURRENT_VERSION.contains("-exp.")
+}
+
+fn select_latest_experimental_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
+    releases
+        .iter()
+        .filter(|r| !r.draft && r.prerelease && is_experimental_tag(&r.tag_name))
+        .filter_map(|r| parse_semver(&r.tag_name).map(|ver| (ver, r)))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -637,19 +687,172 @@ fn format_space_error(preflight: &crate::pcsetup::SpacePreflight, action_label: 
     }
 }
 
+fn check_stable_for_base() -> Result<UpdateInfo> {
+    ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
+        Ok(info) => Ok(info),
+        Err(api_err) => {
+            // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
+            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))
+        }
+    }
+}
+
+fn fetch_latest_experimental_release(
+    repo: &str,
+    api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(
+        !repo.is_empty(),
+        "This build has no DukkanGames Port update repository configured."
+    );
+    let list_url = format!("{}/repos/{repo}/releases?per_page=30", api_url.trim_end_matches('/'));
+    let client = http_client(Duration::from_secs(20), allow_local_http)?;
+    let response = client
+        .get(&list_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .context("Checking GitHub for experimental DukkanGames Port releases")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        bail!("GitHub API rate limit reached while checking experimental releases (HTTP {status})");
+    }
+    ensure!(status.is_success(), "GitHub returned HTTP {status}");
+    let mut body = String::new();
+    response.take(2_097_153).read_to_string(&mut body)?;
+    ensure!(body.len() <= 2_097_152, "Release metadata too large");
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(&body).with_context(|| "Parsing GitHub releases list")?;
+    let release = select_latest_experimental_release(&releases)
+        .context("No published experimental release found")?;
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let checksums_sig = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+    if !allow_local_http {
+        for (file, entry) in [
+            (ASSET_NAME, asset),
+            (CHECKSUMS_NAME, checksums),
+            (CHECKSUMS_SIG_NAME, checksums_sig),
+        ] {
+            ensure!(
+                entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
+                "Missing or invalid experimental DukkanGames Port release file {file}"
+            );
+        }
+    }
+
+    let sums = checksums.context("Missing SHA256SUMS.txt on experimental release")?;
+    let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig on experimental release")?;
+    let signed_digest = Some(signed_checksum(
+        &client,
+        &sums.browser_download_url,
+        &sig.browser_download_url,
+        repo,
+        &release.tag_name,
+        public_key,
+    )?);
+
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version,
+        update_available: is_newer(CURRENT_VERSION, release.tag_name.trim().trim_start_matches(['v', 'V'])),
+        release_name: release
+            .name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| release.tag_name.clone()),
+        release_url: if !release
+            .html_url
+            .starts_with(&format!("https://github.com/{repo}/releases/"))
+        {
+            format!("https://github.com/{repo}/releases/tag/{}", release.tag_name)
+        } else {
+            release.html_url.clone()
+        },
+        notes: release.body.clone().unwrap_or_default(),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
+        source: "GitHub".to_owned(),
+        space_check: None,
+    })
+}
+
 /// Only the configured DukkanGames Port fork repository can supply an update.
 pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut info = match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
-        Ok(info) => info,
-        Err(api_err) => {
-            // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
-            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
-        }
+    let is_exp = crate::config::Config::read_saved(base)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
+    let mut info = if is_exp {
+        fetch_latest_experimental_release(REPO, "https://api.github.com", false, UPDATE_PUBLIC_KEY)?
+    } else {
+        check_stable_for_base()?
     };
     info.space_check = Some(check_space_for_update(base, info.asset_size, true));
     Ok(info)
+}
+
+pub fn check_channel_release_for_base(base: &Path, channel: &str) -> Result<ChannelReleaseInfo> {
+    let norm = channel.trim().to_ascii_lowercase();
+    let (info, requires_shader_prep) = match norm.as_str() {
+        "experimental" => {
+            let info = fetch_latest_experimental_release(
+                REPO,
+                "https://api.github.com",
+                false,
+                UPDATE_PUBLIC_KEY,
+            )?;
+            let req_prep = !(base.join("cache-v07").is_dir()
+                && base.join("shader-prep-receipt-v07.json").is_file());
+            (info, req_prep)
+        }
+        "stable" => {
+            let info = check_stable_for_base()?;
+            let req_prep = !(base.join("cache-v06").is_dir()
+                && base.join("shader-prep-receipt.json").is_file());
+            (info, req_prep)
+        }
+        _ => bail!("Invalid release channel: {channel}"),
+    };
+    let target_tag = if info.latest_version.starts_with('v') {
+        info.latest_version.clone()
+    } else {
+        format!("v{}", info.latest_version)
+    };
+    let available = !info.latest_version.is_empty() && info.latest_version != CURRENT_VERSION;
+    Ok(ChannelReleaseInfo {
+        channel: norm,
+        current_version: CURRENT_VERSION.to_owned(),
+        target_tag,
+        target_version: info.latest_version,
+        available,
+        requires_shader_prep,
+        summary: info.notes,
+        published_at: None,
+    })
 }
 
 /// Only the configured DukkanGames Port fork repository can supply an update.
@@ -697,6 +900,7 @@ fn check_release_url_inner(
     ensure!(body.len() <= 2_097_152, "Release metadata too large");
     let release: GitHubRelease =
         serde_json::from_str(&body).with_context(|| "Parsing GitHub release metadata")?;
+    ensure!(!release.draft, "Refusing to use draft release {}", release.tag_name);
     let latest_version = release
         .tag_name
         .trim()
@@ -987,10 +1191,13 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         "data"
             | "saves"
             | "save-backups"
+            | "savesvault"
+            | "profiles"
             | "classic-backup"
             | "7952987a"
             | "cache"
             | "cache-v06"
+            | "cache-v07"
             | "pipelines"
             | "shaders"
             | "logs"
@@ -1015,6 +1222,9 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             top.as_str(),
             "launcher-config.json"
                 | "shader-prep-receipt.json"
+                | "shader-prep-receipt-v07.json"
+                | "lmb.toml"
+                | "experimental.flag"
                 | "config.json"
                 | "activation-receipt.json"
                 | "settings.ini"
@@ -1746,28 +1956,14 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
     dirs
 }
 
-/// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
-pub fn install_and_restart_with_data_dirs(
+fn stage_and_restart_update(
     app: &AppHandle,
     core_exe: &Path,
     extra_data_dirs: &[PathBuf],
+    base_hint: &Path,
+    info: UpdateInfo,
+    pre_restart: impl FnOnce() -> Result<()>,
 ) -> Result<UpdateInfo> {
-    let base_hint = extra_data_dirs
-        .first()
-        .and_then(|d| d.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-                .unwrap_or_default()
-        });
-    let info = check_for_base(&base_hint)?;
-    if !info.update_available {
-        bail!("DukkanGames Port v{} is already up to date", info.current_version);
-    }
-
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe
         .parent()
@@ -1784,11 +1980,11 @@ pub fn install_and_restart_with_data_dirs(
         "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before updating."
     );
 
-    let cfg = crate::config::Config::read_saved(&base_hint)
+    let cfg = crate::config::Config::read_saved(base_hint)
         .ok()
         .flatten()
         .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
-        .unwrap_or_else(|| crate::config::Config::initial(&base_hint));
+        .unwrap_or_else(|| crate::config::Config::initial(base_hint));
     let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
     let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     let has_saves = save_candidates
@@ -1835,6 +2031,7 @@ pub fn install_and_restart_with_data_dirs(
     let extracted = read_release_archive(archive_file)?;
     drop(temp);
     apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+        pre_restart()?;
         emit_progress(
             app,
             "restarting",
@@ -1851,6 +2048,80 @@ pub fn install_and_restart_with_data_dirs(
     })?;
     app.exit(0);
     Ok(info)
+}
+
+/// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
+pub fn install_and_restart_with_data_dirs(
+    app: &AppHandle,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+) -> Result<UpdateInfo> {
+    let base_hint = extra_data_dirs
+        .first()
+        .and_then(|d| d.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap_or_default()
+        });
+    let info = check_for_base(&base_hint)?;
+    if !info.update_available {
+        bail!("DukkanGames Port v{} is already up to date", info.current_version);
+    }
+    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, || Ok(()))
+}
+
+/// Switch between the `stable` and `experimental` release channels, intentionally bypassing the
+/// same-channel `!info.update_available` guard so Experimental -> Stable downgrades are allowed.
+pub fn switch_release_channel_with_data_dirs(
+    app: &AppHandle,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    channel: &str,
+    expected_tag: &str,
+) -> Result<UpdateInfo> {
+    let norm = channel.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "experimental" => {
+            ensure!(
+                is_experimental_tag(expected_tag),
+                "Expected experimental tag matching vX.Y.Z-exp.N, got: {expected_tag}"
+            );
+        }
+        "stable" => {
+            ensure!(
+                !expected_tag.trim().is_empty() && !is_experimental_tag(expected_tag),
+                "Expected non-experimental stable tag, got: {expected_tag}"
+            );
+        }
+        _ => bail!("Invalid release channel: {channel}"),
+    }
+
+    let base_hint = extra_data_dirs
+        .first()
+        .and_then(|d| d.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap_or_default()
+        });
+    let mut cfg = crate::config::Config::load(&base_hint)?;
+    if let Err(err) = crate::profiles::backup_for_channel_switch(&base_hint, &cfg) {
+        eprintln!("Warning: profile backup before channel switch failed: {err:#}");
+    }
+
+    let info = fetch_tagged_release(REPO, expected_tag, None, false, UPDATE_PUBLIC_KEY)?;
+    let save_base = base_hint.clone();
+    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, move || {
+        cfg.update_channel = norm;
+        cfg.save(&save_base)
+    })
 }
 
 fn classic_backup_dir(base: &Path) -> PathBuf {
@@ -3640,5 +3911,73 @@ mod tests {
 
         // Idempotent second call
         assert_eq!(retire_legacy_shaders_on_boot(base).unwrap(), 0);
+    }
+
+    #[test]
+    fn experimental_tag_validation_is_strict() {
+        assert!(is_experimental_tag("v0.9.0-exp.1"));
+        assert!(is_experimental_tag("v1.0.0-exp.12"));
+        assert!(!is_experimental_tag("v0.9.0-experimental.1"));
+        assert!(!is_experimental_tag("v0.9.0-dukkangames.1"));
+        assert!(!is_experimental_tag("v0.9.0-exp.abc"));
+        assert!(!is_experimental_tag("../v0.9.0-exp.1"));
+    }
+
+    #[test]
+    fn semver_orders_experimental_below_same_stable_release() {
+        let s8 = parse_semver("v0.8.0-dukkangames.5").unwrap();
+        let e1 = parse_semver("v0.9.0-exp.1").unwrap();
+        let e2 = parse_semver("v0.9.0-exp.2").unwrap();
+        let s9 = parse_semver("v0.9.0-dukkangames.1").unwrap();
+        assert!(s8 < e1);
+        assert!(e1 < e2);
+        assert!(e2 < s9);
+    }
+
+    #[test]
+    fn protected_user_paths_include_channel_and_v07_state() {
+        assert!(is_protected_user_path(Path::new("profiles/foo.json")));
+        assert!(is_protected_user_path(Path::new("SavesVault/x")));
+        assert!(is_protected_user_path(Path::new("cache-v07/a")));
+        assert!(is_protected_user_path(Path::new("lmb.toml")));
+        assert!(is_protected_user_path(Path::new("shader-prep-receipt-v07.json")));
+        assert!(is_protected_user_path(Path::new("experimental.flag")));
+    }
+
+    #[test]
+    fn experimental_unlock_checks_flag_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        assert!(!is_experimental_unlocked(base, "stable"));
+        assert!(is_experimental_unlocked(base, "experimental"));
+
+        fs::write(base.join(EXPERIMENTAL_FLAG_FILE), b"").unwrap();
+        assert!(is_experimental_unlocked(base, "stable"));
+    }
+
+    #[test]
+    fn select_latest_experimental_release_filters_drafts_and_non_prereleases() {
+        let mk = |tag: &str, prerelease: bool, draft: bool| GitHubRelease {
+            tag_name: tag.to_owned(),
+            name: None,
+            body: None,
+            html_url: String::new(),
+            prerelease,
+            draft,
+            assets: Vec::new(),
+        };
+        let releases = vec![
+            mk("v0.9.0-exp.1", true, false),
+            mk("v0.9.0-exp.3", true, true),
+            mk("v0.9.0-exp.2", false, false),
+            mk("v0.9.0-dukkangames.1", false, false),
+        ];
+        assert_eq!(
+            select_latest_experimental_release(&releases).map(|r| r.tag_name.as_str()),
+            Some("v0.9.0-exp.1")
+        );
+
+        let stable_only = vec![mk("v0.9.0-dukkangames.1", false, false)];
+        assert!(select_latest_experimental_release(&stable_only).is_none());
     }
 }

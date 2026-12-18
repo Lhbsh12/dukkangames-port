@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 0.8.0-dukkangames.5 - Custom Profiles, Arabic Auto-Repair, 6 GB VRAM Tuning & Overlay Fixes
+
+- Added **Custom Profiles** in `Settings → Game` (`profiles/*.json`, protected across every update): save, apply, rename, update, delete, undo last switch, and import/export JSON with optional `bindings.ini` keybinds while preserving all game paths, saves, and activation data.
+- Hardened **Arabic localization** (`arabic_mod.rs`): respects custom `mods_dir`, verifies/repairs the active DLL via SHA-256, prevents startup-vs-Play race conditions (`arabicBusy`), fails fast when offline, and auto-installs/repairs before launch.
+- Upgraded the **`6 GB VRAM`** preset (`2 levels down` textures + `2×` Frame Generation by GPU tier), added safe RTX 40 `2×`/`3×`/`4×` MFG selector handling, and fixed **`Apply recommended`** clearing setup warnings reliably.
+- Fixed **`Shift+F10` overlay z-order** (loading progress bar now renders behind the menu), localized missing `Shift+F10` Arabic labels/defaults, polished cursive Arabic `(تشغيل أول مرة)` / top pill text, fixed the `Horn = N` vs `b'N'` collision, and guarded `refreshBindings()` against empty payloads.
+- Added `+0x2279daa` streaming-pause crash guidance and preserved unknown launcher config keys (`extra`) across future updates.
+
 ## 0.8.0-dukkangames.4 - Stabilization Update, Vodka Keyboard Map & 6 GB VRAM Setup
 
 - Replaced the `Low-End PC / Laptop` (`low-pc`) preset with a dedicated **`6 GB VRAM`** (`6gb-vram`) preset (automatic migration for existing configs, `1 level down` textures, `70%` draw scale, `65%` crowd/traffic, and FG `off` for clean `< 5.28 GB` headroom), and fixed the **`vram-fit.ts`** usage bar.

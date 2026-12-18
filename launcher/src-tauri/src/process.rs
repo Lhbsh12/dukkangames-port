@@ -1395,6 +1395,14 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if kind == Kind::Play
+                && config.arabic_mode != crate::arabic_mod::MODE_OFF
+                && larp_modman::env_off()
+            {
+                output.note(
+                    "Warning: LARP_NO_MODS=1 is set in the environment; Arabic subtitles and mods are disabled for this launch.",
+                );
+            }
             let result = runner.run(first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play {
                 let _ = crate::pcsetup::sync_saves_to_vault(&config.paths.data_dir);
@@ -1922,6 +1930,12 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
+            } else if lower.contains("+0x2279daa") {
+                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game ran out of VRAM budget while streaming assets. Lower Texture Detail or apply the 6 GB VRAM preset in Settings, and close background GPU apps.".into()
+            } else if let Some((_, offset)) = fault_site(&lower, hex) {
+                format!(
+                    "Game Assertion / Breakpoint (0x80000003 at +0x{offset:x}): Check data\\7952987A\\crashes.log for details, or verify your game files."
+                )
             } else {
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
@@ -2725,6 +2739,26 @@ mod tests {
         assert!(script.contains(r"'C:\Port\DukkanGamesEngine-znver5.exe'"), "{script}");
         assert!(script.contains("'--exe','DukkanGamesEngine-znver5.exe'"), "{script}");
     }
+
+    #[test]
+    fn breakpoint_diagnosis_handles_vram_deadlock_and_preserves_generic_offset() {
+        let vram = diagnose_exit_code(
+            Kind::Play,
+            Some(0x8000_0003_u32 as i32),
+            "larp: unhandled exception 0x80000003 at game_scarlett_master.exe+0x2279DAA",
+        );
+        assert!(vram.contains("+0x2279daa"), "{vram}");
+        assert!(vram.contains("VRAM") && vram.contains("Texture Detail"), "{vram}");
+        assert!(!vram.contains("verify your game files"), "{vram}");
+
+        let generic = diagnose_exit_code(
+            Kind::Play,
+            Some(0x8000_0003_u32 as i32),
+            "larp: unhandled exception 0x80000003 at game_scarlett_master.exe+0x123456",
+        );
+        assert!(generic.contains("+0x123456"), "{generic}");
+        assert!(generic.contains("0x80000003"), "{generic}");
+    }
 }
 
 fn resolve_effective_ui_language(
@@ -2745,11 +2779,11 @@ fn resolve_effective_ui_language(
         return None;
     }
     if !larp_modman::env_off() {
+        let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
+            .then_some(config.paths.mods_dir.as_path());
         let mut candidate_roots: Vec<PathBuf> = Vec::new();
-        if !config.paths.mods_dir.as_os_str().is_empty() {
-            if let Some(parent) = config.paths.mods_dir.parent() {
-                candidate_roots.push(parent.to_path_buf());
-            }
+        if let Some(custom) = custom_mods {
+            candidate_roots.push(custom.parent().unwrap_or(root).to_path_buf());
         } else {
             candidate_roots.push(root.to_path_buf());
             if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
@@ -2757,11 +2791,14 @@ fn resolve_effective_ui_language(
             }
         }
         let arabic_active = candidate_roots.iter().any(|r| {
-            let status = crate::arabic_mod::inspect(Some(r), &config.arabic_font);
+            let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(r), custom_mods);
+            let status = crate::arabic_mod::inspect_in_dir(mods_dir.as_deref(), &config.arabic_font);
             status.active_mode != crate::arabic_mod::MODE_OFF
-                || !larp_modman::active_arabic_mods(&r.join("mods"))
-                    .unwrap_or_default()
-                    .is_empty()
+                || mods_dir.as_deref().is_some_and(|dir| {
+                    !larp_modman::active_arabic_mods(dir)
+                        .unwrap_or_default()
+                        .is_empty()
+                })
         });
         if arabic_active {
             return Some("ar".to_owned());
