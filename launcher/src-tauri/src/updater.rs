@@ -214,10 +214,14 @@ fn is_experimental_tag(tag: &str) -> bool {
     valid_core && !exp.is_empty() && exp.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+fn is_experimental_unlocked_for_version(base: &Path, config_channel: &str, current_version: &str) -> bool {
     config_channel.eq_ignore_ascii_case("experimental")
-        || CURRENT_VERSION.contains("-exp.")
+        || current_version.contains("-exp.")
         || base.join(EXPERIMENTAL_FLAG_FILE).is_file()
+}
+
+pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+    is_experimental_unlocked_for_version(base, config_channel, CURRENT_VERSION)
 }
 
 fn select_latest_experimental_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
@@ -4020,10 +4024,11 @@ mod tests {
     #[test]
     fn experimental_unlock_checks_flag_and_channel() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!is_experimental_unlocked(dir.path(), "stable"));
-        assert!(is_experimental_unlocked(dir.path(), "experimental"));
+        assert!(!is_experimental_unlocked_for_version(dir.path(), "stable", "0.8.0-dukkangames.5"));
+        assert!(is_experimental_unlocked_for_version(dir.path(), "stable", "0.9.0-exp.1"));
+        assert!(is_experimental_unlocked_for_version(dir.path(), "experimental", "0.8.0-dukkangames.5"));
         fs::write(dir.path().join(EXPERIMENTAL_FLAG_FILE), b"1").unwrap();
-        assert!(is_experimental_unlocked(dir.path(), "stable"));
+        assert!(is_experimental_unlocked_for_version(dir.path(), "stable", "0.8.0-dukkangames.5"));
     }
 
     #[test]
