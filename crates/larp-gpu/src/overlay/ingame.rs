@@ -7,12 +7,12 @@ use larp_ingame_ui::settings::value;
 use larp_ingame_ui::input::InputKind;
 use larp_ingame_ui::{
     DisplayInfo, FgHealth, FrameSample, GamePauseState, InputEvent, OverlayHost, OverlayShell,
-    PerfStats, PerfStatus, Replays, Routed, SettingId, Settings, SheetState,
+    PerfStats, PerfStatus, PrewarmLook, PrewarmReport, Replays, Routed, SettingId, Settings, SheetState,
 };
 use larp_ui::primitives::{FramePacket, OutputSpec, Stamp};
 use larp_ui::resolve::OutputMode;
 use larp_ui::shade::UiParams;
-use larp_ui::text::TextSystem;
+use larp_ui::text::{TextSystem, Weight};
 use larp_ui_d3d12::device::{DeviceOwnership, Gpu};
 use larp_ui_d3d12::renderer::{ExternalTarget, RenderError, UiRenderer};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,6 +25,15 @@ use crate::present_queue::PresentQueue;
 const SAMPLES: usize = 128;
 const STATUS_EVERY_S: f64 = 0.5;
 
+#[cfg(test)]
+static RAM_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+fn process_ram_gb() -> f32 {
+    #[cfg(test)]
+    RAM_SAMPLES.fetch_add(1, Relaxed);
+    (crate::host::private_bytes() as f64 / f64::from(1u32 << 30)) as f32
+}
+
 const UNKNOWN: u8 = 0;
 const YES: u8 = 1;
 const NO: u8 = 2;
@@ -33,13 +42,49 @@ static LOADING: AtomicBool = AtomicBool::new(true);
 static WANTED: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
+// Settings callbacks may already hold STATE through the F10 input path.
+static REQUESTED_HUD: AtomicU8 = AtomicU8::new(u8::MAX);
+static ACHIEVEMENT_PENDING: AtomicBool = AtomicBool::new(false);
+static REQUESTED_OPEN_ACHIEVEMENTS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hud_mode(mode: u8) {
+    REQUESTED_HUD.store(mode, Release);
+}
+
+/// Wakes `tick()` so `OverlayShell` drains newly enqueued achievement unlock toasts.
+pub fn notify_achievement_pending() {
+    if !BENCH.load(Relaxed) {
+        ACHIEVEMENT_PENDING.store(true, Release);
+    }
+}
+
+/// Requests opening the F10 Achievements tab (for example from `XGameUiShowAchievementsAsync`).
+pub fn request_open_achievements() {
+    if !BENCH.load(Relaxed) {
+        REQUESTED_OPEN_ACHIEVEMENTS.store(true, Release);
+    }
+}
+
 static TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BENCH: AtomicBool = AtomicBool::new(false);
-static PAD_CHORD: AtomicBool = AtomicBool::new(false);
+static PAD_CHORD: AtomicBool = AtomicBool::new(true);
 static CLASSIC: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static DRAWABLE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static STATE: Mutex<Option<Ingame>> = Mutex::new(None);
+
+const PREWARM_ACTIVE: u8 = 1;
+const PREWARM_LOADING: u8 = 2;
+const PREWARM_BANNER: u8 = 4;
+pub(crate) const PREWARM_MISSES_BEFORE_FALLBACK: u64 = 240;
+
+static PREWARM_MADE: AtomicU64 = AtomicU64::new(0);
+static PREWARM_OF: AtomicU64 = AtomicU64::new(0);
+static PREWARM_FLAGS: AtomicU8 = AtomicU8::new(0);
+static PREWARM_LIVE: AtomicBool = AtomicBool::new(false);
+static PREWARM_MISSES: AtomicU64 = AtomicU64::new(0);
+static PREWARM_PRESENTED: AtomicU64 = AtomicU64::new(0);
+static LOADING_SCREEN: AtomicBool = AtomicBool::new(true);
 
 // Isolate the counters written by Present from the input-poll flags.
 #[repr(align(64))]
@@ -99,6 +144,92 @@ pub fn boot_settings(saved: Settings, bench: bool) -> Settings {
     if bench { saved.with(SettingId::BootHint, value::OFF).with(SettingId::PerfHud, value::HUD_OFF) } else { saved }
 }
 
+pub(crate) fn prewarm_flags(report: PrewarmReport) -> u8 {
+    match report.look {
+        None => 0,
+        Some(look) => {
+            PREWARM_ACTIVE
+                | if report.loading_cache { PREWARM_LOADING } else { 0 }
+                | if look == PrewarmLook::Banner { PREWARM_BANNER } else { 0 }
+        }
+    }
+}
+
+pub(crate) fn prewarm_from(made: u64, of: u64, flags: u8) -> PrewarmReport {
+    if flags & PREWARM_ACTIVE == 0 {
+        return PrewarmReport::IDLE;
+    }
+    let look = if flags & PREWARM_BANNER != 0 { PrewarmLook::Banner } else { PrewarmLook::Boot };
+    PrewarmReport::active(made, of, flags & PREWARM_LOADING != 0, look)
+}
+
+pub(crate) fn report_prewarm(report: PrewarmReport) {
+    let flags = prewarm_flags(report);
+    PREWARM_MADE.store(report.made, Relaxed);
+    PREWARM_OF.store(report.of, Relaxed);
+    if PREWARM_FLAGS.swap(flags, Release) & PREWARM_ACTIVE == 0 && flags & PREWARM_ACTIVE != 0 {
+        PREWARM_MISSES.store(0, Relaxed);
+    }
+}
+
+fn reported_prewarm() -> PrewarmReport {
+    let flags = PREWARM_FLAGS.load(Acquire);
+    prewarm_from(PREWARM_MADE.load(Relaxed), PREWARM_OF.load(Relaxed), flags)
+}
+
+fn prewarm_pending() -> bool {
+    PREWARM_FLAGS.load(Acquire) & PREWARM_ACTIVE != 0 || PREWARM_LIVE.load(Acquire)
+}
+
+pub fn note_screen(pause: GamePauseState) {
+    LOADING_SCREEN.store(matches!(pause, GamePauseState::Loading | GamePauseState::Frontend), Relaxed);
+}
+
+pub(crate) fn on_loading_screen() -> bool {
+    LOADING_SCREEN.load(Relaxed)
+}
+
+pub(crate) fn prewarm_drawable(installed: bool, failed: bool, bench: bool, drawable: u8, misses: u64) -> bool {
+    installed && !failed && !bench && drawable != NO && misses < PREWARM_MISSES_BEFORE_FALLBACK
+}
+
+pub(crate) fn draws_prewarm() -> bool {
+    prewarm_drawable(
+        INSTALLED.load(Acquire),
+        FAILED.load(Relaxed),
+        BENCH.load(Relaxed),
+        DRAWABLE.load(Relaxed),
+        PREWARM_MISSES.load(Relaxed),
+    )
+}
+
+pub(crate) fn end_prewarm() {
+    report_prewarm(PrewarmReport::IDLE);
+    PREWARM_MISSES.store(0, Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn prewarm_presented() -> u64 {
+    PREWARM_PRESENTED.load(Relaxed)
+}
+
+fn heading_drawable(text: &TextSystem, s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| text.has_glyph(Weight::Semibold, c) && text.has_glyph(Weight::Regular, c))
+}
+
+fn adopt_headings(shell: &mut OverlayShell) -> Option<TextSystem> {
+    if larp_core::i18n::language().starts_with("en") {
+        return None;
+    }
+    let text = TextSystem::new();
+    let compiling = larp_core::i18n::text("overlay.compiling_pipelines");
+    let loading = larp_core::i18n::text("overlay.loading_pipelines");
+    if heading_drawable(&text, compiling) && heading_drawable(&text, loading) {
+        shell.set_prewarm_titles(compiling, loading);
+    }
+    Some(text)
+}
+
 /// Seconds on the clock every overlay event and frame is stamped with.
 pub fn now() -> f64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -117,10 +248,13 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
     let mut shell = OverlayShell::new(boot_settings(saved, bench), display, t);
     shell.adopt_timing(&*host);
     shell.set_pause_state(GamePauseState::Loading, t);
+    let text = if bench { None } else { adopt_headings(&mut shell) };
+    shell.set_prewarm_only(classic());
+    shell.set_prewarm(reported_prewarm(), t);
     let ingame = Ingame {
         shell,
         host,
-        text: None,
+        text,
         packet: None,
         revision: 0,
         drained: PRESENT.head.load(Relaxed),
@@ -230,6 +364,9 @@ pub fn route_pointer(x: f32, y: f32, client: (f32, f32), down: Option<bool>) -> 
         None => InputKind::PointerMove { x, y },
         Some(down) => InputKind::PointerButton { x, y, down, displayed: o.displayed.unwrap_or(Stamp { epoch: 0, revision: 0 }) },
     };
+    if !o.shell.accepts_pointer(kind) {
+        return None;
+    }
     let routed = o.shell.handle(InputEvent { t: now(), kind }, &mut *o.host);
     publish(state.as_ref());
     Some(routed)
@@ -264,20 +401,39 @@ pub fn bug_bundle_key() -> bool {
 pub(crate) fn bundle_view() -> Option<(Settings, DisplayInfo, PerfStats)> {
     let state = lock();
     let o = state.as_ref()?;
-    Some((*o.shell.settings(), o.shell.display_info(), o.shell.telemetry().stats()))
+    let display = o.host.current_display_info();
+    let running = o.shell.running_settings(&*o.host).with(SettingId::Hdr, u8::from(display.hdr));
+    Some((running, display, o.shell.telemetry().stats()))
 }
 
 /// Advances the shell's timers from the input poll and returns the pad
 /// presses it hands back to the game.
 pub fn tick() -> Replays {
-    if !TICK_ACTIVE.load(Acquire) {
+    if !TICK_ACTIVE.load(Acquire)
+        && REQUESTED_HUD.load(Acquire) == u8::MAX
+        && !crate::hdrshot::notice_pending()
+        && !ACHIEVEMENT_PENDING.load(Acquire)
+        && !REQUESTED_OPEN_ACHIEVEMENTS.load(Acquire)
+    {
         return Replays::default();
     }
     let mut state = lock();
     let Some(o) = state.as_mut() else {
         return Replays::default();
     };
-    let mut replays = o.shell.tick(now(), &mut *o.host);
+    let t = now();
+    let mode = REQUESTED_HUD.swap(u8::MAX, Acquire);
+    if mode != u8::MAX {
+        o.shell.set_hud_mode(mode, t);
+    }
+    let _ = ACHIEVEMENT_PENDING.swap(false, Acquire);
+    if REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Acquire)
+        && usable()
+        && o.shell.pause_state().allows_sheet()
+    {
+        o.shell.open_achievements_tab(t, &*o.host);
+    }
+    let mut replays = o.shell.tick(t, &mut *o.host);
     if replays.is_empty() {
         replays = std::mem::take(&mut o.queued);
     }
@@ -374,6 +530,7 @@ fn sample_present(t: u64, shown_frames: u32) {
 pub(crate) struct Pending {
     stamp: Stamp,
     drawn_mask: u32,
+    prewarm: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,19 +611,27 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
     if !INSTALLED.load(Acquire) || BENCH.load(Relaxed) {
         return None;
     }
+    let prewarm = prewarm_pending();
     let rtv = target_format(back.format);
-    let Some(rtv) = rtv.filter(|_| !classic()) else {
+    let Some(rtv) = rtv.filter(|_| !classic() || prewarm) else {
         if OPEN.load(Acquire) {
             release_input();
         }
+        missed_prewarm();
         return None;
     };
-    if !WANTED.load(Acquire) {
+    if !WANTED.load(Acquire) && !prewarm {
         return None;
     }
     let mut state = lock();
-    let o = state.as_mut()?;
+    let Some(o) = state.as_mut() else {
+        missed_prewarm();
+        return None;
+    };
     if o.in_flight || FAILED.load(Relaxed) {
+        if FAILED.load(Relaxed) {
+            missed_prewarm();
+        }
         return None;
     }
     let target = Target { queue, hdr: back.hdr, back: back.resource, rtv, width: back.width, height: back.height, state: back.state };
@@ -482,8 +647,15 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
         Err(e) => {
             o.fail(host, &e);
             publish(state.as_ref());
+            missed_prewarm();
             None
         }
+    }
+}
+
+fn missed_prewarm() {
+    if PREWARM_FLAGS.load(Relaxed) & PREWARM_ACTIVE != 0 {
+        PREWARM_MISSES.fetch_add(1, Relaxed);
     }
 }
 
@@ -505,6 +677,10 @@ pub(crate) fn finish(host: &Host, pending: Option<Pending>, sent: Sent) {
         Ok(true) => {
             o.shell.presented(pending.stamp, pending.drawn_mask);
             o.displayed = Some(pending.stamp);
+            if pending.prewarm {
+                PREWARM_MISSES.store(0, Relaxed);
+                PREWARM_PRESENTED.fetch_add(1, Relaxed);
+            }
         }
         Ok(false) => {}
         Err(e) => o.fail(host, &Fault::Render(e)),
@@ -534,7 +710,8 @@ fn lock() -> MutexGuard<'static, Option<Ingame>> {
 
 fn publish(state: Option<&Ingame>) {
     let failed = FAILED.load(Relaxed);
-    let (wanted, open, tick_active, pad_chord) = state.map_or((false, false, false, false), |o| {
+    let (wanted, open, tick_active, pad_chord) = state.map_or((false, false, false, true), |o| {
+        PREWARM_LIVE.store(!failed && o.shell.prewarm_visible(), Release);
         let wanted = !failed && !o.shell.is_idle();
         let open = !failed && o.shell.sheet_state() == SheetState::Open;
         let tick_active = (!failed && o.shell.needs_tick()) || !o.queued.is_empty();
@@ -615,13 +792,14 @@ fn generation_status(source: Generation) -> (FgHealth, u8, &'static str) {
     let active = |shown: u32, name| (FgHealth::Active, shown.min(255) as u8, name);
     let paused = |asked: u32, name| (FgHealth::Paused, (asked.min(5) + 1) as u8, name);
     match source {
-        Streamline { shown, .. } if shown > 1 => active(shown, "DLSS"),
-        Streamline { asked, on: true, .. } if asked > 0 => (FgHealth::Fallback, 1, "DLSS"),
-        Streamline { asked, .. } if asked > 0 => paused(asked, "DLSS"),
+        Streamline { shown, .. } if shown > 1 => active(shown, "Streamline"),
+        Streamline { asked, on: true, .. } if asked > 0 => (FgHealth::Fallback, 1, "Streamline"),
+        Streamline { asked, .. } if asked > 0 => paused(asked, "Streamline"),
         Xe { shown, .. } if shown > 1 => active(shown, "XeSS"),
         Xe { on: true, .. } => paused(1, "XeSS"),
         Skodar { shown, .. } if shown > 1 => active(shown, Generator::Skodar.name()),
         Skodar { asked, .. } if asked > 0 => paused(asked, Generator::Skodar.name()),
+        Host(Generator::Dlss, each) if each > 0 => active(each.saturating_add(1), "NGX"),
         Host(g, each) if each > 0 => active(each.saturating_add(1), g.name()),
         _ => (FgHealth::Off, 1, ""),
     }
@@ -646,6 +824,8 @@ impl Ingame {
     fn compose(&mut self, host: &Host, list: &ID3D12GraphicsCommandList, target: Target) -> Result<Option<Pending>, Fault> {
         let t = now();
         self.drain(t);
+        self.shell.set_prewarm_only(classic());
+        self.shell.set_prewarm(reported_prewarm(), t);
         if t - self.status_at >= STATUS_EVERY_S {
             self.status_at = t;
             self.refresh_status(host, target);
@@ -698,8 +878,9 @@ impl Ingame {
             final_state: target.state,
             supports_srv: false,
         };
+        let prewarm = self.shell.prewarm_visible();
         let recorded = d.renderer.record_into_target(&d.gpu, list, packet, &external, completed)?;
-        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask }))
+        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask, prewarm }))
     }
 
     fn ready(&mut self, host: &Host, target: Target, mode: OutputMode) -> Result<(), Fault> {
@@ -814,7 +995,6 @@ impl Ingame {
             crate::dlss::DLSS => "DLSS",
             crate::dlss::DLSS_RR => "DLSS RR",
             crate::dlss::FSR => "FSR",
-            crate::dlss::DITTO => "DittoSR",
             crate::dlss::XESS => "XeSS",
             _ => "",
         };
@@ -822,6 +1002,22 @@ impl Ingame {
             .video_memory()
             .map_or((0.0, 0.0), |[budget, used, ..]| (used as f32 / 1.0e9, budget as f32 / 1.0e9));
         let hdr = crate::hdr::hdr_active();
+        let specs = if hud_specs_enabled() {
+            let (gpu_name, driver) = detected_gpu_specs().unwrap_or_else(|| host.adapter_specs());
+            format_specs_strip(
+                &gpu_name,
+                driver.as_deref(),
+                env!("CARGO_PKG_VERSION"),
+                target.width,
+                target.height,
+                upscaler,
+                fg,
+                fg_factor,
+                fg_name,
+            )
+        } else {
+            larp_ingame_ui::line::Line::new()
+        };
         self.shell.set_perf_status(PerfStatus {
             fg,
             fg_factor,
@@ -832,6 +1028,8 @@ impl Ingame {
             reflex_cap_fps: crate::pacing::last_reflex_cap_fps(),
             vram_used_gb,
             vram_total_gb,
+            ram_used_gb: process_ram_gb(),
+            specs,
         });
         let base = self.host.current_display_info();
         self.shell.set_display_info(DisplayInfo { width: target.width, height: target.height, hdr, ..base });
@@ -855,6 +1053,63 @@ impl Ingame {
         self.in_flight = false;
         let _ = self.retire_draw(host);
     }
+}
+
+static DETECTED_GPU_SPECS: OnceLock<(String, Option<String>)> = OnceLock::new();
+
+/// Records the detected GPU adapter name and driver version (e.g. from `advisor.rs`)
+/// for the optional 1-line F9 Hardware/Build Specs Strip (`LARP_HUD_SPECS=1`).
+pub fn set_detected_gpu_specs(name: String, driver: Option<String>) {
+    if !name.trim().is_empty() {
+        let _ = DETECTED_GPU_SPECS.set((name, driver));
+    }
+}
+
+fn detected_gpu_specs() -> Option<(String, Option<String>)> {
+    DETECTED_GPU_SPECS.get().cloned()
+}
+
+pub fn hud_specs_enabled() -> bool {
+    std::env::var("LARP_HUD_SPECS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_specs_strip(
+    gpu: &str,
+    driver: Option<&str>,
+    build: &str,
+    width: u32,
+    height: u32,
+    upscaler: &str,
+    fg: FgHealth,
+    fg_factor: u8,
+    fg_name: &str,
+) -> larp_ingame_ui::line::Line<128> {
+    use core::fmt::Write;
+    let mut line = larp_ingame_ui::line::Line::new();
+    let gpu = gpu.trim();
+    if !gpu.is_empty() {
+        let _ = write!(line, "{gpu}");
+    } else {
+        let _ = write!(line, "GPU");
+    }
+    if let Some(drv) = driver.filter(|d| !d.trim().is_empty()) {
+        let _ = write!(line, " | drv {drv}");
+    }
+    if !build.trim().is_empty() {
+        let _ = write!(line, " | v{build}");
+    }
+    let _ = write!(line, " | {width}x{height}");
+    let up = if upscaler.is_empty() { "Native" } else { upscaler };
+    if fg == FgHealth::Active && fg_factor > 1 {
+        let name = if fg_name.is_empty() { "FG" } else { fg_name };
+        let _ = write!(line, " | {up} + {name} {fg_factor}x");
+    } else {
+        let _ = write!(line, " | {up}");
+    }
+    line
 }
 
 #[cfg(test)]

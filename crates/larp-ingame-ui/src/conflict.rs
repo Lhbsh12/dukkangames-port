@@ -15,7 +15,7 @@ impl Conflict {
     pub fn title(self) -> &'static str {
         match self {
             Conflict::RayReconstruction => "Ray Reconstruction mismatch",
-            Conflict::Fixed60TripleFg => "Frame Gen 3× or more on a fixed 60 Hz",
+            Conflict::Fixed60TripleFg => "Skodar 3× or more on a fixed 60 Hz",
         }
     }
 
@@ -48,7 +48,7 @@ impl Conflict {
                 s.known(SettingId::RayReconstruction) == Some(value::ON)
                     && s
                         .known(SettingId::Upscaler)
-                        .is_some_and(|u| u != value::UPSCALER_DLSS)
+                        .is_some_and(|u| u != value::UPSCALER_DLSS && u != value::UPSCALER_DLSS_RR)
             }
             Conflict::Fixed60TripleFg => {
                 s.known(SettingId::Refresh) == Some(value::FPS_60)

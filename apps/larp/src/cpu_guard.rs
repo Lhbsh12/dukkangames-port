@@ -2,7 +2,7 @@
 //! (`znver5`, `x86-64-v3`).
 //!
 //! Why raw `CPUID` instead of `std::arch::is_x86_feature_detected!`:
-//! When `DukkanGamesEngine.exe` is compiled with `-C target-cpu=znver5`, the std macro
+//! When `larp.exe` is compiled with `-C target-cpu=znver5`, the std macro
 //! constant-folds compile-time enabled features (`avxvnni`, `avx512f`, etc.) to
 //! `true` without querying hardware. On AMD Ryzen 7000 series (Zen 4: 7600X,
 //! 7700X, 7800X3D, 7900X3D, 7950X3D), AVX-512F/BW/DQ/VL/VNNI are supported so
@@ -58,13 +58,13 @@ impl RequiredIsa {
         match self {
             Self::Generic => "",
             Self::X86_64V3 => {
-                "DukkanGames Engine: DukkanGamesEngine.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\nMissing: "
+                "larp: larp.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\nMissing: "
             }
             Self::AlderLake => {
-                "DukkanGames Engine: DukkanGamesEngine-alderlake.exe needs an Intel 12th gen (Alder Lake) or newer CPU.\r\nMissing: "
+                "larp: larp-alderlake.exe needs an Intel 12th gen (Alder Lake) or newer CPU.\r\nMissing: "
             }
             Self::Znver5 => {
-                "DukkanGames Engine: DukkanGamesEngine-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\nMissing: "
+                "larp: larp-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\nMissing: "
             }
         }
     }
@@ -73,7 +73,7 @@ impl RequiredIsa {
         match self {
             Self::Generic => "",
             Self::X86_64V3 => ".\r\n",
-            Self::AlderLake | Self::Znver5 => ".\r\nRun DukkanGamesEngine.exe instead.\r\n",
+            Self::AlderLake | Self::Znver5 => ".\r\nRun larp.exe instead.\r\n",
         }
     }
 }
@@ -394,7 +394,7 @@ unsafe extern "system" {
 static NO_MESSAGEBOX: [u8; 19] = *b"LARP_NO_MESSAGEBOX\0";
 
 #[cfg(windows)]
-static TITLE: [u8; 37] = *b"DukkanGames Engine: incompatible CPU\0";
+static TITLE: [u8; 23] = *b"larp: incompatible CPU\0";
 
 #[cfg(windows)]
 core::arch::global_asm!(
@@ -781,8 +781,8 @@ mod tests {
         assert_eq!(missing, vec!["avxvnni", "avx512vp2intersect"]);
         assert_eq!(
             guard_text(RequiredIsa::Znver5, z4),
-            "DukkanGames Engine: DukkanGamesEngine-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\n\
-             Missing: avxvnni, avx512vp2intersect.\r\nRun DukkanGamesEngine.exe instead.\r\n"
+            "larp: larp-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\n\
+             Missing: avxvnni, avx512vp2intersect.\r\nRun larp.exe instead.\r\n"
         );
     }
 
@@ -835,8 +835,8 @@ mod tests {
                 RequiredIsa::Znver5,
                 zen5_ryzen_9000() & !mask_of(&["avx512vbmi2", "avx512vpopcntdq"])
             ),
-            "DukkanGames Engine: DukkanGamesEngine-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\n\
-             Missing: avx512vbmi2, avx512vpopcntdq.\r\nRun DukkanGamesEngine.exe instead.\r\n"
+            "larp: larp-znver5.exe needs an AVX-512 / Zen 5 CPU (AMD Ryzen 9000 or newer).\r\n\
+             Missing: avx512vbmi2, avx512vpopcntdq.\r\nRun larp.exe instead.\r\n"
         );
         for build in [RequiredIsa::X86_64V3, RequiredIsa::AlderLake] {
             assert_eq!(build.feature_mask() & mask_of(&ZEN4_AVX512_EXTENSIONS), 0);
@@ -846,12 +846,12 @@ mod tests {
     }
 
     #[test]
-    fn alderlake_names_each_missing_feature_and_points_back_to_dukkan_engine_exe() {
+    fn alderlake_names_each_missing_feature_and_points_back_to_larp_exe() {
         let no_sha_adx = intel_alder_raptor_lake() & !mask_of(&["sha", "adx"]);
         assert_eq!(
             guard_text(RequiredIsa::AlderLake, no_sha_adx),
-            "DukkanGames Engine: DukkanGamesEngine-alderlake.exe needs an Intel 12th gen (Alder Lake) or newer CPU.\r\n\
-             Missing: sha, adx.\r\nRun DukkanGamesEngine.exe instead.\r\n"
+            "larp: larp-alderlake.exe needs an Intel 12th gen (Alder Lake) or newer CPU.\r\n\
+             Missing: sha, adx.\r\nRun larp.exe instead.\r\n"
         );
         assert_eq!(
             missing_features(RequiredIsa::AlderLake, v3_base()),
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(missing, vec!["avx2", "fma", "bmi2", "f16c"]);
         assert_eq!(
             guard_text(RequiredIsa::X86_64V3, old),
-            "DukkanGames Engine: DukkanGamesEngine.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\n\
+            "larp: larp.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\n\
              Missing: avx2, fma, bmi2, f16c.\r\n"
         );
     }
@@ -892,7 +892,7 @@ mod tests {
                 RequiredIsa::X86_64V3,
                 mask_of(&["avx2", "fma", "bmi1", "bmi2", "f16c", "lzcnt", "movbe"])
             ),
-            "DukkanGames Engine: DukkanGamesEngine.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\n\
+            "larp: larp.exe needs a CPU with AVX2/FMA/BMI2 (x86-64-v3: Intel Haswell, AMD Ryzen or newer).\r\n\
              Missing: popcnt, sse3, ssse3, sse4.1, sse4.2, cmpxchg16b, lahfsahf.\r\n"
         );
     }
@@ -1069,16 +1069,9 @@ mod tests {
         assert!(
             RequiredIsa::AlderLake
                 .header()
-                .contains("DukkanGamesEngine-alderlake.exe")
+                .contains("larp-alderlake.exe")
         );
         assert!(RequiredIsa::X86_64V3.header().contains("AVX2/FMA/BMI2"));
-        assert!(!RequiredIsa::X86_64V3.header().to_ascii_lowercase().contains("larp"));
-        assert!(!RequiredIsa::AlderLake.header().to_ascii_lowercase().contains("larp"));
-        assert!(!RequiredIsa::Znver5.header().to_ascii_lowercase().contains("larp"));
-        assert!(!RequiredIsa::Znver5.footer().to_ascii_lowercase().contains("larp"));
-        let title_str = std::str::from_utf8(&TITLE[..TITLE.len() - 1]).unwrap();
-        assert!(title_str.contains("DukkanGames Engine"));
-        assert!(!title_str.to_ascii_lowercase().contains("larp"));
     }
 
     const ZEN5_9800X3D_EAX: u32 = 0x00B4_0F40;

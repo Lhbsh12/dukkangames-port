@@ -29,6 +29,20 @@ impl<const N: usize> Line<N> {
     }
 }
 
+impl<const N: usize> PartialEq for Line<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl<const N: usize> Eq for Line<N> {}
+
+impl<const N: usize> core::hash::Hash for Line<N> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 impl<const N: usize> Default for Line<N> {
     fn default() -> Self {
         Self::new()

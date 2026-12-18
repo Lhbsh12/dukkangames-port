@@ -415,6 +415,7 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// Root parameter of the layer's constants (`b13 space50`, `crate::tonemap`) when bound.
     pub(crate) layer_constants: Option<u32>,
+    pub(crate) nvapi_extn_param: Option<u32>,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline using a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -422,6 +423,93 @@ pub(crate) struct Stage {
     pub(crate) specialized: Option<Arc<Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+}
+
+/// Remaining non-`Constants`, non-`Table`, non-`Other` `RootType` variants,
+/// kept compact so [`UserDataStep`] stays within 12 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UnlistedRootType {
+    Descriptor,
+    ImmediateSampler,
+    ResourceHeap,
+    SamplerHeap,
+}
+
+impl UnlistedRootType {
+    pub(crate) const fn into_root_type(self) -> larp_shader::RootType {
+        match self {
+            Self::Descriptor => larp_shader::RootType::Descriptor,
+            Self::ImmediateSampler => larp_shader::RootType::ImmediateSampler,
+            Self::ResourceHeap => larp_shader::RootType::ResourceHeap,
+            Self::SamplerHeap => larp_shader::RootType::SamplerHeap,
+        }
+    }
+}
+
+/// One pre-compiled step of `HostShader::user_data`, stored flat on [`Plan`]
+/// so `draw::State::bind_stages` never matches `RootType` or resolves `Stage::translated()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserDataStep {
+    /// `RootType::Constants`: dword `dword` of root constant parameter `slot`.
+    Constant { index: u32, slot: u8, dword: u32 },
+    /// `RootType::Table`: listed table offset from `made`, else heap byte offset of `slot`.
+    Table { index: u32, slot: u8 },
+    /// `RootType::Other(USER_VIEW_BIAS)`: shadow-buffer byte bias of root view `slot`.
+    ViewBias { index: u32, slot: u8 },
+    /// `RootType::Other(USER_PROMO_DELTAS)`: packed promoted-CBV deltas.
+    PromoDeltas { index: u32 },
+    /// `RootType::Other(USER_PROMO_DELTAS_WIDE)`: wide promoted-CBV delta word `dword`.
+    PromoDeltasWide { index: u32, dword: u32 },
+    /// `RootType::Other(USER_QUAD_MASK)`: active quad sample mask.
+    QuadMask { index: u32 },
+    /// `RootType::Other(USER_MEMORY_BASE)`: host base index of title-memory directory.
+    MemoryBase { index: u32 },
+    /// `RootType::Other(USER_VIEW_ADDRESS)`: low 32 bits of view title address.
+    ViewAddressLo { index: u32, slot: u8, dword: u32 },
+    /// `RootType::Other(USER_VIEW_ADDRESS + 1)`: high 32 bits of view title address.
+    ViewAddressHi { index: u32, slot: u8, dword: u32 },
+    /// Constant `0` (`USER_GROUP_BASE`, `USER_ZERO`, `USER_RTAS..USER_RTAS+RTAS_VIEWS`).
+    Zero { index: u32 },
+    /// Any other `RootType::Other(kind)` (delegates to `host_word` warning + `0`).
+    UnknownHost { index: u32, kind: u32, slot: u8 },
+    /// Any remaining `RootType` (`Descriptor`, `ImmediateSampler`, `ResourceHeap`, `SamplerHeap`).
+    UnlistedRoot { index: u32, slot: u8, root: UnlistedRootType },
+}
+
+const _: () = assert!(std::mem::size_of::<UserDataStep>() <= 12);
+
+impl UserDataStep {
+    pub(crate) fn from_user_data(u: &larp_shader::emit::UserData) -> Self {
+        use larp_shader::RootType;
+        use larp_shader::emit::{
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE,
+            USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, sites,
+        };
+        let index = u.index;
+        match u.root {
+            RootType::Constants => Self::Constant { index, slot: u.slot, dword: u.dword },
+            RootType::Table => Self::Table { index, slot: u.slot },
+            RootType::Descriptor => Self::UnlistedRoot { index, slot: u.slot, root: UnlistedRootType::Descriptor },
+            RootType::ImmediateSampler => {
+                Self::UnlistedRoot { index, slot: u.slot, root: UnlistedRootType::ImmediateSampler }
+            }
+            RootType::ResourceHeap => Self::UnlistedRoot { index, slot: u.slot, root: UnlistedRootType::ResourceHeap },
+            RootType::SamplerHeap => Self::UnlistedRoot { index, slot: u.slot, root: UnlistedRootType::SamplerHeap },
+            RootType::Other(kind) => match kind {
+                USER_VIEW_BIAS => Self::ViewBias { index, slot: u.slot },
+                USER_PROMO_DELTAS => Self::PromoDeltas { index },
+                USER_PROMO_DELTAS_WIDE => Self::PromoDeltasWide { index, dword: u.dword },
+                USER_QUAD_MASK => Self::QuadMask { index },
+                USER_MEMORY_BASE => Self::MemoryBase { index },
+                USER_VIEW_ADDRESS => Self::ViewAddressLo { index, slot: u.slot, dword: u.dword },
+                k if k == USER_VIEW_ADDRESS + 1 => Self::ViewAddressHi { index, slot: u.slot, dword: u.dword },
+                USER_GROUP_BASE | USER_ZERO => Self::Zero { index },
+                k if k.wrapping_sub(sites::USER_RTAS) < u32::from(sites::RTAS_VIEWS) => Self::Zero { index },
+                other => Self::UnknownHost { index, kind: other, slot: u.slot },
+            },
+        }
+    }
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -439,6 +527,15 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
+    /// Hoisted from `Translated` / `HostShader` so bind avoids `Stage::translated()`.
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) replaced: bool,
+    pub(crate) packed_shifts: bool,
+    pub(crate) has_half_views: bool,
+    pub(crate) store_provenance: larp_shader::emit::StoreProvenance,
+    /// Pre-compiled `HostShader::user_data` steps in exact source order.
+    pub(crate) user_data_steps: Vec<UserDataStep>,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -483,7 +580,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(crate) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -569,6 +666,7 @@ impl Plan {
             })
             .collect();
         let needs_t252 = host.root_srvs.contains(&SLOT_TABLES);
+        let user_data_steps = host.user_data.iter().map(UserDataStep::from_user_data).collect();
         Plan {
             lists: needs_t252 || !host.flat_tables.is_empty() || !host.promo_cbvs.is_empty(),
             needs_t252,
@@ -576,6 +674,13 @@ impl Plan {
             promo_cbvs: host.promo_cbvs.clone(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            stores: t.stores,
+            stores_by_address: t.stores_by_address,
+            replaced: t.replaced,
+            packed_shifts: t.packed_shifts,
+            has_half_views: !host.half_views.is_empty(),
+            store_provenance: host.store_provenance.clone(),
+            user_data_steps,
             biased,
             structure_user,
             table_used,
@@ -667,6 +772,7 @@ pub(crate) struct HostPipeline {
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     pub(crate) uber: Option<super::dual::Twin>,
+    pub(crate) rr_strip: Option<RrStripSibling>,
     pub(crate) gfx_canon: bool,
     pub(crate) t4_shader_facts: std::sync::OnceLock<(bool, bool)>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -931,6 +1037,27 @@ pub(crate) fn hash_root_blob(bytes: &[u8]) -> [u64; 2] {
 }
 
 impl HostPipeline {
+    pub(crate) fn bound_pso(&self) -> &ID3D12PipelineState {
+        self.bound_pso_for(
+            larp_shader::emit::rr_rt_blend(),
+            crate::dlss::rr_denoising(),
+            crate::rrhit::full_res_reflections(),
+        )
+    }
+
+    #[inline]
+    fn bound_pso_for(
+        &self,
+        blend: larp_shader::emit::RrRtBlend,
+        rr_denoising: bool,
+        full_res: bool,
+    ) -> &ID3D12PipelineState {
+        match &self.rr_strip {
+            Some(sibling) if sibling.strip.engaged(blend, rr_denoising, full_res) => &sibling.pso,
+            _ => &self.pso,
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -1096,6 +1223,10 @@ impl HostPipeline {
             stages.get(i).and_then(|&(s, _, q)| translation(s, q, fallback))
         }
 
+        let uses_nvapi = |shader: &Shader, translated: &Translated| -> Option<bool> {
+            if compute.is_none() || !larp_shader::emit::sites::nvapi_op98() { return Some(false) }
+            Some(larp_shader::emit::uses_nvapi_op98(&translated.dxil_bytes(shader)?))
+        };
         let mut bound = Vec::with_capacity(stages.len());
         let mut places = Vec::new();
         let mut canon_made: Option<(ID3D12RootSignature, Arc<[u8]>)> = None;
@@ -1149,6 +1280,7 @@ impl HostPipeline {
                             heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
                             layer_constants: None,
+                            nvapi_extn_param: None,
                             fallback,
                             specialized: specialized_stages[i].clone(),
                             plan: Plan::of(translated),
@@ -1164,18 +1296,20 @@ impl HostPipeline {
             let (shader, _, quad) = stages[0];
             let translated = resolve_stage(&stages, &specialized_stages, 0, fallback)?;
             let t = &translated.host;
+            let native = uses_nvapi(shader, translated)?;
             let global = cs_single_root && super::cs_canon::global_title_eligible(t, translated.replaced);
             let (promoted_samplers, mapped) = if global {
-                (super::cs_canon::title_static_samplers(aniso16), super::cs_canon::map_compute_stage_global(t))
+                (super::cs_canon::title_static_samplers(aniso16), super::cs_canon::map_compute_stage_global(t, native))
             } else {
                 let (registers, promoted) = super::cs_canon::declared_static_samplers(t, aniso16);
-                let mapped = super::cs_canon::map_compute_stage_with_samplers(t, &registers, &promoted);
+                let mapped = super::cs_canon::map_compute_stage_with_samplers(t, &registers, &promoted, native);
                 (promoted, mapped)
             };
             let root_key = |key: super::cs_canon::CsCanonKey| {
                 if global {
                     super::cs_canon::CsCanonRootKey::GlobalTitle {
                         kind: key.kind,
+                        nvapi_extn: key.nvapi_extn,
                         root_data: RootDataStatic::Off,
                         aniso16,
                     }
@@ -1212,6 +1346,7 @@ impl HostPipeline {
                                 heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                                 quad,
                                 layer_constants: None,
+                                nvapi_extn_param: mapped.nvapi_extn_param,
                                 fallback,
                                 specialized: specialized_stages[0].clone(),
                                 plan: Plan::of(translated),
@@ -1290,10 +1425,15 @@ impl HostPipeline {
                         heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                         quad,
                         layer_constants: None,
+                        nvapi_extn_param: None,
                         fallback,
                         specialized: specialized_stages[i].clone(),
                         plan: Plan::of(translated),
                     };
+                    if uses_nvapi(shader, translated)? {
+                        stage.nvapi_extn_param = Some(params.len() as u32);
+                        super::cs_canon::push_nvapi_table(&mut params, &mut ranges, visibility);
+                    }
                     if hdr_layer_constants(&shader.hash) {
                         stage.layer_constants = Some(params.len() as u32);
                         params.push(hdr_layer_cbv(visibility));
@@ -1570,26 +1710,15 @@ impl HostPipeline {
             })
         };
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
-            };
+            let native = bound[0].nvapi_extn_param.is_some();
+            let salt = if native { "nvapi-u127-s99" } else { "" };
             let hdr_layer = has_layer_constants;
-            let name = super::blobs::name_with_hdr_mode("compute", &root_blob, &[code_bytes(&code(0))], "", hdr_layer, hdr_mode);
+            let compute_name = |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &root_blob, &[bytes], salt, hdr_layer, hdr_mode);
+            let name = compute_name(code_bytes(&code(0)));
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
+            let made = compute_pipeline(&host.device, &root, code(0), &name, native);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1623,6 +1752,7 @@ impl HostPipeline {
                     && !s.plan.structures
                     && !s.heap_structures
                     && s.layer_constants.is_none()
+                    && s.nvapi_extn_param.is_none()
                     && !s.walks_listed
                     && s.flat_tables.is_empty()
                     && s.promo_cbvs.is_empty()
@@ -1630,8 +1760,10 @@ impl HostPipeline {
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
+            let rr_strip = bound.first().and_then(|stage| rr_strip_sibling(stage, &host.device, &root, compute_name));
             return Some(HostPipeline {
                 uber,
+                rr_strip,
                 gfx_canon: false,
                 t4_shader_facts: Default::default(),
                 depth_bias: None,
@@ -1751,6 +1883,7 @@ impl HostPipeline {
                     && !s.plan.structures
                     && !s.heap_structures
                     && s.layer_constants.is_none()
+                    && s.nvapi_extn_param.is_none()
                     && !s.walks_listed
                     && s.flat_tables.is_empty()
                     && s.promo_cbvs.is_empty()
@@ -1759,6 +1892,7 @@ impl HostPipeline {
             });
             return Some(HostPipeline {
                 uber: None,
+                rr_strip: None,
                 gfx_canon,
                 t4_shader_facts: Default::default(),
                 depth_bias,
@@ -1911,6 +2045,7 @@ impl HostPipeline {
                 && !s.plan.structures
                 && !s.heap_structures
                 && s.layer_constants.is_none()
+                && s.nvapi_extn_param.is_none()
                 && !s.walks_listed
                 && s.flat_tables.is_empty()
                 && s.promo_cbvs.is_empty()
@@ -1934,6 +2069,7 @@ impl HostPipeline {
         });
         Some(HostPipeline {
             uber,
+            rr_strip: None,
             gfx_canon,
             t4_shader_facts: Default::default(),
             depth_bias,
@@ -2199,6 +2335,81 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+fn compute_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    cs: D3D12_SHADER_BYTECODE,
+    name: &str,
+    native: bool,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: cs,
+        ..Default::default()
+    };
+    super::blobs::pipeline(
+        name,
+        "compute",
+        // SAFETY: the description points at live data; the cached
+        // blob outlives the call.
+        |cached| unsafe {
+            let _slot = native.then(|| crate::nvapi::enter_extn_slot_space(
+                device, crate::nvapi::NVAPI_EXTN_REGISTER, crate::nvapi::NVAPI_EXTN_SPACE)).transpose()?;
+            device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+        },
+    )
+}
+
+pub(crate) struct RrStripSibling {
+    strip: larp_shader::emit::RrStrip,
+    pso: ID3D12PipelineState,
+}
+
+fn rr_strip_sibling(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl FnOnce(&[u8]) -> String,
+) -> Option<RrStripSibling> {
+    let strip = stage.shader.rr_strip()?;
+    let hash = &stage.shader.hash;
+    let stock = stage.translated();
+    if stage.quad || stage.fallback || stage.specialized.is_some() || stock.replaced {
+        tracing::info!(%hash, "rr strip variant: the program binds as other than its translation, the stock program stays bound");
+        return None;
+    }
+    if super::blobs::is_cached_only() {
+        return None;
+    }
+    let variant = stage.shader.rr_strip_translated()?;
+    if !super::dual::abi_matches(&stock.host, &variant.host) || stock.host.samplers != variant.host.samplers {
+        tracing::warn!(%hash, "rr strip variant: binds other than the program, the stock program stays bound");
+        return None;
+    }
+    let Some(code) = variant.dxil_bytes(&stage.shader).filter(|bytes| !bytes.is_empty()) else {
+        tracing::warn!(%hash, "rr strip variant: translated DXIL unavailable, the stock program stays bound");
+        return None;
+    };
+    let variant_native = larp_shader::emit::sites::nvapi_op98() && larp_shader::emit::uses_nvapi_op98(&code);
+    if variant_native != stage.nvapi_extn_param.is_some() {
+        tracing::warn!(%hash, "rr strip variant: native NVAPI extension binding differs from stock, the stock program stays bound");
+        return None;
+    }
+    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+    match compute_pipeline(device, root, cs, &name(&code), variant_native) {
+        Ok(pso) => {
+            tracing::info!(%hash, ?strip, "rr strip variant: made");
+            crate::host::name(&pso, || format!("{hash} rr strip"));
+            Some(RrStripSibling { strip, pso })
+        }
+        Err(error) => {
+            tracing::warn!(%hash, %error, "rr strip variant: refused, the stock program stays bound");
+            None
+        }
     }
 }
 
@@ -2903,12 +3114,14 @@ impl HostPipeline {
             heap_structures: false,
             quad: false,
             layer_constants: None,
+            nvapi_extn_param: None,
             fallback: false,
             specialized: None,
             plan,
         };
         HostPipeline {
             uber: None,
+            rr_strip: None,
             gfx_canon: false,
             t4_shader_facts: Default::default(),
             depth_bias: None,
@@ -2932,5 +3145,110 @@ impl HostPipeline {
             exposure_wait: false,
             card_name: std::sync::OnceLock::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod native_rt_hardware {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires native NVIDIA D3D12 and LARP_RT_TEST_CORPUS"]
+    fn native_rt_position_psos() {
+        crate::shader_replace::open().unwrap();
+        let host = host().expect("D3D12 host");
+        crate::nvapi::qualify_rt_positions();
+        assert!(larp_shader::emit::sites::nvapi_op98(), "candidate and committed boot readbacks must match");
+        eprintln!("NVAPI u0 space99 op97/op98 boot readback passed");
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_RT_TEST_CORPUS").unwrap());
+        let views: u32 = std::env::var("LARP_RT_TEST_VIEWS").unwrap().parse().unwrap();
+        crate::descriptor::host::probe_view_limit();
+        larp_shader::emit::set_view_heap_limit(views - 1);
+        larp_shader::emit::set_view_title_limit(views - (2 + (1 << 17) + (1 << 18)));
+        for hash in ["08e50a381bf0a55d", "0fa0a1fcb90a8d21", "41d9434155880e8a",
+                     "381ef16494cc782d", "6d7fe7745ab9c6d8", "8e5d070d8d4793ea"] {
+            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            let shader = super::super::shader("compute", &bytes);
+            let pipeline = HostPipeline::new(std::slice::from_ref(&shader), None, false).expect("native compute PSO");
+            assert_eq!(larp_shader::emit::view_heap_limit(), views - 1);
+            let stage = &pipeline.stages[0];
+            let code = stage.translated().dxil_bytes(&shader).unwrap();
+            assert!(larp_shader::emit::uses_nvapi_op98(&code));
+            assert!(!stage.translated().replaced);
+            let param = stage.nvapi_extn_param.expect("extension root parameter");
+            eprintln!("PSO {hash} views={views} root={param} dxil={}", blake3::hash(&code));
+        }
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rr_strip_hardware {
+    use super::*;
+    use larp_shader::emit::{RrRtBlend, RrStrip};
+    use windows::core::Interface;
+
+    #[test]
+    #[ignore = "requires native NVIDIA D3D12 and LARP_RR_TEST_CORPUS"]
+    fn rr_strip_sibling_psos_and_live_binding() {
+        crate::shader_replace::open().unwrap();
+        let host = host().expect("D3D12 host");
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_RR_TEST_CORPUS").unwrap());
+        let blend = larp_shader::emit::rr_rt_blend();
+        let expect_siblings = blend != RrRtBlend::Off;
+        let views: u32 = std::env::var("LARP_RT_TEST_VIEWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+        crate::descriptor::host::probe_view_limit();
+        larp_shader::emit::set_view_heap_limit(views - 1);
+        larp_shader::emit::set_view_title_limit(views - (2 + (1 << 17) + (1 << 18)));
+
+        let cases = [
+            ("71883e40620a567a", true, true),   // RT_OPAQUE_TEMPORAL_RESOLVE
+            ("63381c3250b287fa", true, false),  // RT_OPAQUE_SPATIAL_FILTER_STD
+            ("ff6fdf23ce0b9048", true, false),  // RT_OPAQUE_SPATIAL_FILTER
+            ("34992f2b65a789a5", false, false), // Alpha resolve (must stay stock-only)
+        ];
+        let mut sibling_count = 0usize;
+        for (hash, is_target, is_temporal) in cases {
+            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            let shader = super::super::shader("compute", &bytes);
+            let pipeline = HostPipeline::new(std::slice::from_ref(&shader), None, false)
+                .expect("RR compute PSO");
+            let stock_raw = pipeline.pso.as_raw();
+            if is_target && expect_siblings {
+                let sibling = pipeline
+                    .rr_strip
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{hash}: expected compiled RR strip sibling PSO under {blend:?}"));
+                let sib_raw = sibling.pso.as_raw();
+                assert_ne!(sib_raw, stock_raw, "{hash}: sibling PSO must be distinct from stock PSO");
+                if is_temporal {
+                    assert!(matches!(sibling.strip, RrStrip::Temporal(_)), "{hash}: expected Temporal strip");
+                } else {
+                    assert_eq!(sibling.strip, RrStrip::Spatial, "{hash}: expected Spatial strip");
+                }
+                // Live per-dispatch binding matrix:
+                assert_eq!(pipeline.bound_pso().as_raw(), stock_raw, "{hash}: stock bound when RR inactive");
+                assert_eq!(pipeline.bound_pso_for(blend, false, false).as_raw(), stock_raw);
+                assert_eq!(pipeline.bound_pso_for(blend, false, true).as_raw(), stock_raw);
+                let want_half = if is_temporal || blend == RrRtBlend::Raw { sib_raw } else { stock_raw };
+                assert_eq!(pipeline.bound_pso_for(blend, true, false).as_raw(), want_half);
+                assert_eq!(pipeline.bound_pso_for(blend, true, true).as_raw(), sib_raw);
+                assert_eq!(pipeline.bound_pso_for(RrRtBlend::Off, true, true).as_raw(), stock_raw);
+                sibling_count += 1;
+                eprintln!("RR_STRIP_PSO {hash} blend={blend:?} strip={:?} stock={stock_raw:?} sibling={sib_raw:?}", sibling.strip);
+            } else {
+                assert!(pipeline.rr_strip.is_none(), "{hash}: unexpected RR strip sibling under {blend:?}");
+                assert_eq!(pipeline.bound_pso_for(blend, true, true).as_raw(), stock_raw);
+                eprintln!("RR_STRIP_PSO {hash} blend={blend:?} strip=None stock={stock_raw:?}");
+            }
+        }
+        let expected_siblings = if expect_siblings { 3 } else { 0 };
+        assert_eq!(sibling_count, expected_siblings);
+        eprintln!("RR_STRIP_HW_OK blend={blend:?} siblings={sibling_count}");
+        // SAFETY: live device handle.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     }
 }

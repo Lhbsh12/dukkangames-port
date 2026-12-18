@@ -365,9 +365,13 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+    let gone = THROUGH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|through| through.remove(&resource));
+    if let Some(gone) = gone {
+        crate::host::retire(gone);
     }
 }
 
@@ -761,9 +765,7 @@ mod alias_refresh_tests {
         let pitch = footprint.Footprint.RowPitch as usize;
         let width = footprint.Footprint.Width as usize;
         let height = footprint.Footprint.Height as usize;
-        let buf_width = unsafe { buffer.GetDesc() }.Width as usize;
-        let unpadded_end = footprint.Offset as usize + height.checked_sub(1).map_or(0, |h| h * pitch + width * 4);
-        let range = D3D12_RANGE { Begin: 0, End: unpadded_end.min(buf_width) };
+        let range = D3D12_RANGE { Begin: 0, End: footprint.Offset as usize + pitch * height };
         // SAFETY: readback buffer after completed execute.
         unsafe {
             buffer.Map(0, Some(&range), Some(&mut ptr)).expect("map readback");

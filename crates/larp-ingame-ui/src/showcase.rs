@@ -2,8 +2,9 @@ use larp_ui::hits::{HitMap, Part};
 use larp_ui::primitives::{FramePacket, OutputSpec, PacketError};
 use larp_ui::text::TextSystem;
 
+use crate::achievements::{AchievementNotice, AchievementSettingsView, AchievementsSnapshot};
 use crate::bundle::BundleNotice;
-use crate::host::{DisplayInfo, HostError, OverlayHost, ToastKind};
+use crate::host::{DisplayInfo, HostError, OverlayHost, ScreenshotNotice, ToastKind};
 use crate::input::{InputEvent, InputKind, Key, PadButton, PadFamily};
 use crate::settings::{SettingId, Settings, When, value};
 use crate::shell::{OverlayShell, node};
@@ -32,9 +33,16 @@ pub struct RecordingHost {
     pub refuse_full_menu: bool,
     pub held: Option<Settings>,
     pub fixed: Vec<SettingId>,
+    pub clamped: Vec<SettingId>,
     pub bundles: usize,
     pub refuse_bundle: bool,
     pub bundle_done: Option<BundleNotice>,
+    pub shot_done: Option<ScreenshotNotice>,
+    pub exits: usize,
+    pub achievements: Option<AchievementsSnapshot>,
+    pub ach_toasts: Vec<AchievementNotice>,
+    pub ach_settings_saved: Vec<AchievementSettingsView>,
+    pub ach_test_toasts: usize,
 }
 
 impl RecordingHost {
@@ -102,8 +110,59 @@ impl OverlayHost for RecordingHost {
         self.held
     }
 
+    fn poll_achievement_toast(&mut self) -> Option<AchievementNotice> {
+        if self.ach_toasts.is_empty() {
+            None
+        } else {
+            Some(self.ach_toasts.remove(0))
+        }
+    }
+
+    fn achievements_snapshot(&self) -> Option<AchievementsSnapshot> {
+        self.achievements
+    }
+
+    fn set_achievement_settings(&mut self, settings: AchievementSettingsView) -> Result<(), HostError> {
+        self.ach_settings_saved.push(settings);
+        if let Some(snap) = self.achievements.as_mut() {
+            snap.settings = settings;
+        }
+        Ok(())
+    }
+
+    fn trigger_test_achievement_toast(&mut self) -> Result<(), HostError> {
+        self.ach_test_toasts += 1;
+        let pos = self
+            .achievements
+            .map_or(Default::default(), |s| s.settings.position);
+        self.ach_toasts.push(AchievementNotice {
+            id: 14,
+            title: crate::line::Line::format(format_args!("Daredevil Circuit")),
+            subtitle: crate::line::Line::format(format_args!("Test Preview · 40G")),
+            gamerscore: 40,
+            tier: crate::achievements::AchievementTier::Silver,
+            secret: false,
+            progress_only: false,
+            position: pos,
+        });
+        Ok(())
+    }
+
     fn fixed(&self, id: SettingId) -> bool {
         self.fixed.contains(&id)
+    }
+
+    fn clamped(&self, id: SettingId) -> bool {
+        self.clamped.contains(&id)
+    }
+
+    fn poll_screenshot_toast(&mut self) -> Option<ScreenshotNotice> {
+        self.shot_done.take()
+    }
+
+    fn exit_game(&mut self) -> bool {
+        self.exits += 1;
+        true
     }
 
     fn request_bug_bundle(&mut self) -> Result<(), HostError> {
@@ -134,13 +193,15 @@ pub fn perf_status() -> PerfStatus {
     PerfStatus {
         fg: FgHealth::Active,
         fg_factor: 2,
-        fg_name: "MVFG",
+        fg_name: "Skodar",
         upscaler: "DLSS K",
         rt: true,
         hdr: true,
         reflex_cap_fps: 118,
         vram_used_gb: 9.8,
         vram_total_gb: 31.4,
+        ram_used_gb: 18.4,
+        ..PerfStatus::default()
     }
 }
 
@@ -435,8 +496,7 @@ mod tests {
                     let glass = packet.glass();
                     let corner = glass.iter().find(|g| g.slot == SLOT_CORNER).unwrap();
                     let margin = (crate::paint::HUD_MARGIN * ui_scale(SPEC.width, SPEC.height)) as i32;
-                    assert_eq!(corner.rect[1], margin);
-                    assert_eq!(corner.rect[2], SPEC.width as i32 - margin);
+                    assert_eq!(&corner.rect[..2], &[margin, margin]);
                     assert!(glass.iter().any(|g| g.slot == SLOT_MIDDLE));
                     assert!(glass.iter().filter(|g| g.slot == SLOT_MIDDLE).all(|g| !overlaps(corner.rect, g.rect)));
                     let (tops, huds, hits) = toast_and_hud_pairs(&packet);

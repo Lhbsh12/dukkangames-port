@@ -120,13 +120,11 @@ fn include_targets_are_data_and_path_modules_are_translator_code() {
     let files = all_sources();
     let data = larp_shader::data_sources();
     let rust_inputs = || translator_files().chain(data.iter().copied().filter(|name| name.ends_with(".rs")));
-    let mut included_targets = BTreeSet::new();
     for name in rust_inputs() {
         let tokens = normalize::code_tokens(&files[name]);
         for target in include_targets(&tokens) {
             let target = resolve(name, &target);
             assert!(data.contains(&target.as_str()), "{name} includes {target}, which is not a data source");
-            included_targets.insert(target);
         }
         for target in literal_after(&tokens, &["#", "[", "path", "="]) {
             let target = resolve(name, &target);
@@ -137,10 +135,11 @@ fn include_targets_are_data_and_path_modules_are_translator_code() {
         }
     }
     for name in data {
-        assert!(
-            included_targets.contains(*name),
-            "{name} is a data source no translator code includes"
-        );
+        let included = rust_inputs().any(|from| {
+            let tokens = normalize::code_tokens(&files[from]);
+            include_targets(&tokens).any(|target| resolve(from, &target) == *name)
+        });
+        assert!(included, "{name} is a data source no translator code includes");
     }
 }
 

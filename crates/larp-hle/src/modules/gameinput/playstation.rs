@@ -145,7 +145,21 @@ fn parse_trigger_setting(raw: Option<&str>) -> TriggerSetting {
     }
 }
 
+static LIVE_TRIGGERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+#[cfg(windows)]
+pub(crate) fn set_adaptive_triggers(on: bool) {
+    LIVE_TRIGGERS.store(u8::from(on), std::sync::atomic::Ordering::Release);
+    if !on { clear_effects(); }
+    sync_active_hooks();
+}
+
 fn trigger_setting() -> TriggerSetting {
+    match LIVE_TRIGGERS.load(std::sync::atomic::Ordering::Acquire) {
+        0 => return TriggerSetting::Off,
+        1 => return TriggerSetting::Auto,
+        _ => {}
+    }
     static SETTING: std::sync::LazyLock<TriggerSetting> = std::sync::LazyLock::new(|| {
         parse_trigger_setting(std::env::var("LARP_DS_TRIGGERS").ok().as_deref())
     });
@@ -181,9 +195,8 @@ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// mode when `LARP_DUALSENSE=0`.
 pub(super) fn hooks_enabled() -> bool {
     match trigger_setting() {
-        TriggerSetting::Off => false,
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
-        TriggerSetting::Auto => {
+        TriggerSetting::Off | TriggerSetting::Auto => {
             #[cfg(windows)]
             {
                 mode() != Mode::Off
@@ -378,7 +391,7 @@ pub(super) fn triggers() -> Triggers {
     static INTENSITY: std::sync::LazyLock<Intensity> = std::sync::LazyLock::new(|| {
         let value = std::env::var("LARP_DS_TRIGGER_STRENGTH").ok();
         Intensity::parse(value.as_deref()).unwrap_or_else(|| {
-            tracing::warn!(value = value.as_deref().unwrap_or_default(), "LARP_DS_TRIGGER_STRENGTH: expected strong, medium, weak or off; using strong");
+            tracing::warn!(value = value.as_deref().unwrap_or_default(), "LARP_DS_TRIGGER_STRENGTH: expected strong, medium, weak, off or 0-100; using strong");
             Intensity::Strong
         })
     });
@@ -437,26 +450,42 @@ pub(super) fn set_levels(feedback: super::Feedback, left: f32, right: f32) {
     };
 }
 
-fn parse_wall_mode(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("wall"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerRumble {
+    Vibrate,
+    Wall,
+    Off,
 }
 
-fn trigger_rumble_wall() -> bool {
-    static WALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        parse_wall_mode(std::env::var("LARP_DS_TRIGGER_RUMBLE").ok().as_deref())
+fn parse_trigger_rumble(raw: Option<&str>) -> TriggerRumble {
+    let Some(value) = raw.map(str::trim) else {
+        return TriggerRumble::Vibrate;
+    };
+    if value.eq_ignore_ascii_case("wall") {
+        TriggerRumble::Wall
+    } else if ["0", "off", "false", "none"].iter().any(|w| value.eq_ignore_ascii_case(w)) {
+        TriggerRumble::Off
+    } else {
+        TriggerRumble::Vibrate
+    }
+}
+
+fn trigger_rumble() -> TriggerRumble {
+    static RUMBLE: std::sync::LazyLock<TriggerRumble> = std::sync::LazyLock::new(|| {
+        parse_trigger_rumble(std::env::var("LARP_DS_TRIGGER_RUMBLE").ok().as_deref())
     });
-    *WALL
+    *RUMBLE
 }
 
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
 /// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
 /// when `LARP_DS_TRIGGER_RUMBLE=wall`.
 fn vibration(level: f32) -> Trigger {
-    vibration_for_mode(level, trigger_rumble_wall())
+    vibration_for_mode(level, trigger_rumble())
 }
 
-fn vibration_for_mode(level: f32, wall: bool) -> Trigger {
-    if level <= 0.0 {
+fn vibration_for_mode(level: f32, rumble: TriggerRumble) -> Trigger {
+    if level <= 0.0 || rumble == TriggerRumble::Off {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
@@ -466,7 +495,7 @@ fn vibration_for_mode(level: f32, wall: bool) -> Trigger {
     if force == 0 {
         return [0u8; 11];
     }
-    if wall {
+    if rumble == TriggerRumble::Wall {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
@@ -780,6 +809,28 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// Capacitive contacts are independent of the mechanical touchpad/VIEW click.
+fn touchpad(kind: Sony, report: &[u8], bluetooth: bool) -> super::touchpad::Fingers {
+    let at = match (kind, report.first(), bluetooth) {
+        (Sony::DualSense, Some(0x01), false) => 33,
+        (Sony::DualSense, Some(0x31), true) => 34,
+        _ => return [None; 2],
+    };
+    let Some(contacts) = report.get(at..at + 8) else { return [None; 2] };
+    std::array::from_fn(|finger| {
+        let [id, x, xy, y] = contacts[finger * 4..finger * 4 + 4].try_into().unwrap();
+        if id & 0x80 != 0 {
+            return None;
+        }
+        let x = u16::from(x) | (u16::from(xy & 0x0f) << 8);
+        let y = u16::from(xy >> 4) | (u16::from(y) << 4);
+        Some(super::touchpad::Finger {
+            id: id & 0x7f,
+            at: [(f32::from(x) / 1919.0).min(1.0), (f32::from(y) / 1079.0).min(1.0)],
+        })
+    })
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1018,7 +1069,7 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{fingers, hid_paths, pads, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1148,7 +1199,7 @@ mod host {
         AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, audio_path,
         clear_effects, dongle_empty, effect_off, enabled, headphones_in, lightbar, mac, parse,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers, with_audio_path,
+        sync_active_hooks, touchpad, triggers, with_audio_path,
     };
 
     /// How often to look for newly connected pads.
@@ -1175,6 +1226,7 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        fingers: super::super::touchpad::Fingers,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
@@ -1214,6 +1266,11 @@ mod host {
             .iter()
             .filter_map(|pad| Some((pad.id, pad.state?)))
             .collect()
+    }
+
+    pub(in super::super) fn fingers(id: u64) -> super::super::touchpad::Fingers {
+        lock().iter().find(|pad| pad.id == id && pad.state.is_some())
+            .map_or([None; 2], |pad| pad.fingers)
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
@@ -1296,6 +1353,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            fingers: [None; 2],
             rumble: (0x8000, 0x4000),
             releasing,
         });
@@ -1490,6 +1548,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            fingers: [None; 2],
                             rumble: (0, 0),
                             releasing: false,
                         });
@@ -1559,10 +1618,11 @@ mod host {
             bluetooth,
         } = link;
         // Sets the state, and tells the motor speeds the title wants.
-        let set = |state: Option<PadState>| {
+        let set = |state: Option<PadState>, fingers| {
             super::super::host::late_hid(id, state.as_ref());
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
+                pad.fingers = fingers;
                 pad.rumble
             })
         };
@@ -1701,7 +1761,7 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                set(None);
+                set(None, [None; 2]);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1723,7 +1783,7 @@ mod host {
                 parse(kind, report, bluetooth).map(Some)
             };
             if let Some(state) = state
-                && let Some(asked) = set(state)
+                && let Some(asked) = set(state, touchpad(kind, report, bluetooth))
             {
                 wanted = asked;
             }
@@ -2080,6 +2140,23 @@ mod tests {
     }
 
     #[test]
+    fn dualsense_contacts_decode_on_usb_and_bluetooth_without_clicks() {
+        let expected = Some(crate::modules::gameinput::touchpad::Finger {
+            id: 0x24, at: [0x650 as f32 / 1919.0, 0x305 as f32 / 1079.0],
+        });
+        for (bluetooth, id, offset) in [(false, 0x01, 33), (true, 0x31, 34)] {
+            let mut report = [0; 78];
+            report[0] = id;
+            report[offset..offset + 8].copy_from_slice(&[0x24, 0x50, 0x56, 0x30, 0x80, 0, 0, 0]);
+            assert_eq!(touchpad(Sony::DualSense, &report, bluetooth), [expected, None]);
+            report[offset + 4] = 0x42;
+            assert_eq!(touchpad(Sony::DualSense, &report, bluetooth)[1].unwrap().id, 0x42);
+            assert_eq!(touchpad(Sony::DualSense, &report[..offset + 7], bluetooth), [None; 2]);
+        }
+        assert_eq!(touchpad(Sony::DualSense, &[0x01; 64], true), [None; 2]);
+    }
+
+    #[test]
     fn a_usb_report_reads_as_a_pad() {
         let mut report = [0u8; 64];
         report[0] = 0x01;
@@ -2432,18 +2509,32 @@ mod tests {
         assert!(!parse_flag(Some("0 ")));
         assert!(!parse_flag(None));
 
-        assert!(parse_wall_mode(Some("wall")));
-        assert!(parse_wall_mode(Some("wall ")));
-        assert!(parse_wall_mode(Some(" WALL ")));
-        assert!(!parse_wall_mode(Some("0 ")));
-        assert!(!parse_wall_mode(None));
+        assert_eq!(parse_trigger_rumble(Some("wall")), TriggerRumble::Wall);
+        assert_eq!(parse_trigger_rumble(Some("wall ")), TriggerRumble::Wall);
+        assert_eq!(parse_trigger_rumble(Some(" WALL ")), TriggerRumble::Wall);
+        assert_eq!(parse_trigger_rumble(Some("0 ")), TriggerRumble::Off);
+        assert_eq!(parse_trigger_rumble(Some("1")), TriggerRumble::Vibrate);
+        assert_eq!(parse_trigger_rumble(None), TriggerRumble::Vibrate);
 
-        let wall = vibration_for_mode(1.0, true);
+        let wall = vibration_for_mode(1.0, TriggerRumble::Wall);
         assert_eq!(wall[0], 0x21);
         assert_eq!(wall[9], 0);
-        let vib = vibration_for_mode(1.0, false);
+        assert_eq!(vibration_for_mode(1.0, TriggerRumble::Off), [0u8; 11]);
+        let vib = vibration_for_mode(1.0, TriggerRumble::Vibrate);
         assert_eq!(vib[0], 0x26);
         assert_eq!(vib[9], 80);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_trigger_choice_can_go_from_off_to_standby() {
+        let old = LIVE_TRIGGERS.load(std::sync::atomic::Ordering::Acquire);
+        set_adaptive_triggers(false);
+        assert!(!enabled());
+        set_adaptive_triggers(true);
+        assert_eq!(trigger_setting(), TriggerSetting::Auto);
+        LIVE_TRIGGERS.store(old, std::sync::atomic::Ordering::Release);
+        sync_active_hooks();
     }
 
     #[test]
@@ -2501,8 +2592,8 @@ mod tests {
         });
         assert_eq!(zero_vib, effect_off());
         // Sub-threshold scalar rumble rounding to force=0 must not emit mode 0x26/0x21.
-        assert_eq!(vibration_for_mode(0.05, false), [0u8; 11]);
-        assert_eq!(vibration_for_mode(0.05, true), [0u8; 11]);
+        assert_eq!(vibration_for_mode(0.05, TriggerRumble::Vibrate), [0u8; 11]);
+        assert_eq!(vibration_for_mode(0.05, TriggerRumble::Wall), [0u8; 11]);
         let active = Triggers {
             left: [0; 11],
             right: vibration(0.5),
@@ -2518,6 +2609,32 @@ mod tests {
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    #[test]
+    fn dualsense_menu_rows_reach_the_pad_as_saved() {
+        use crate::settings::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
+        use super::super::ps5_trigger::Intensity;
+        let exported = |controls: &str| {
+            let doc = LmbDocument::parse(&format!("[controls]\n{controls}"));
+            build_startup_plan(&doc, false).resolve(|_| false)
+        };
+        let var = |changes: &[StartupEnv], name: &str| {
+            changes.iter().find_map(|change| match change {
+                StartupEnv::Menu(var, value) if *var == name => Some(value.clone()),
+                _ => None,
+            })
+        };
+        let off = exported("ds_trigger_strength = 0\nds_trigger_rumble = false\nds_lightbar = false\n");
+        assert_eq!(Intensity::parse(var(&off, "LARP_DS_TRIGGER_STRENGTH").as_deref()), Some(Intensity::Off));
+        assert_eq!(parse_trigger_rumble(var(&off, "LARP_DS_TRIGGER_RUMBLE").as_deref()), TriggerRumble::Off);
+        assert_eq!(var(&off, "LARP_DS_LIGHTBAR").as_deref().and_then(parse_lightbar_color), Some([0, 0, 0]));
+        let half = exported("ds_trigger_strength = 50\n");
+        assert_eq!(Intensity::parse(var(&half, "LARP_DS_TRIGGER_STRENGTH").as_deref()), Some(Intensity::Percent(50)));
+        let on = exported("ds_trigger_strength = 100\nds_trigger_rumble = true\nds_lightbar = true\n");
+        assert_eq!(Intensity::parse(var(&on, "LARP_DS_TRIGGER_STRENGTH").as_deref()), Some(Intensity::Strong));
+        assert_eq!(parse_trigger_rumble(var(&on, "LARP_DS_TRIGGER_RUMBLE").as_deref()), TriggerRumble::Vibrate);
+        assert_eq!(var(&on, "LARP_DS_LIGHTBAR"), None);
     }
 
     #[cfg(windows)]

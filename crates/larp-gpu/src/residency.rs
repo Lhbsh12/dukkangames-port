@@ -24,9 +24,6 @@
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
-//!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,7 +32,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_PRIORITY,
+    D3D12_HEAP_FLAGS, D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_FLAGS, D3D12_RESIDENCY_PRIORITY,
     D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12CommandList,
     ID3D12CommandQueue, ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12DeviceChild,
     ID3D12Fence, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
@@ -88,25 +85,53 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Auto,
+    On,
+    Off,
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+fn mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    const WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "off", "false", "no"];
+    match larp_core::switch::word_in("LARP_RESIDENCY_PRIORITY", value, &WORDS) {
+        Some("1" | "on" | "true" | "yes") => Mode::On,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        _ => Mode::Auto,
+    }
+}
+
+fn decide(mode: Mode, dedicated: u64) -> Option<bool> {
+    match mode {
+        Mode::On => Some(true),
+        Mode::Off => Some(false),
+        Mode::Auto if dedicated == 0 => None,
+        Mode::Auto => Some(!crate::heaps::low_end(dedicated)),
+    }
+}
+
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    static MODE: std::sync::LazyLock<Mode> =
+        std::sync::LazyLock::new(|| mode(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref()));
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let dedicated = match *MODE {
+        Mode::Auto => crate::host::host_if_initialized().map_or(0, crate::host::Host::adapter_memory),
+        Mode::On | Mode::Off => 0,
+    };
+    let Some(on) = decide(*MODE, dedicated) else {
+        return true;
+    };
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        tracing::info!(
+            on,
+            mode = ?*MODE,
+            dedicated_mb = dedicated >> 20,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY=0|1|auto; auto is off under 10 GiB)"
+        );
         on
     })
 }
@@ -286,8 +311,12 @@ fn gate_uses_queue_wait(queue_dev_key: Option<usize>, pending_device: usize) -> 
 /// Enqueues a nonresident texture before the caller publishes it. On refusal
 /// the caller drops it and retries normal resident creation.
 pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    let retries = retries_past_refusal(crate::cardmem::ledger_mode(), crate::cardmem::large_card_now());
     if !admits_async_paging() {
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        if retries {
+            crate::cardmem::relieve();
+        }
         return false;
     }
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
@@ -319,9 +348,13 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let value = f.value + 1;
     // SAFETY: a live pageable of `device` and a fence of ours, used by this
     // enqueue alone; the paging queue signals `value` once resident.
-    let asked = unsafe {
-        paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &[Some(pageable)], &f.fence, value)
+    let make_resident = |flags| unsafe {
+        paging_device.EnqueueMakeResident(flags, &[Some(pageable.clone())], &f.fence, value)
     };
+    let (asked, owed) = resident_or_owed(retries, make_resident, crate::cardmem::relieve);
+    if owed {
+        owe_residency(device, resource);
+    }
     let mut p = paging();
     if let Err(e) = asked {
         p.free.push(f);
@@ -343,6 +376,31 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+fn retries_past_refusal(mode: crate::cardmem::LedgerMode, large_card: bool) -> bool {
+    mode != crate::cardmem::LedgerMode::Off && !large_card
+}
+
+fn resident_or_owed<T, E>(
+    retries: bool,
+    mut make_resident: impl FnMut(D3D12_RESIDENCY_FLAGS) -> Result<T, E>,
+    relieve: impl FnOnce(),
+) -> (Result<T, E>, bool) {
+    let asked = make_resident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+    if asked.is_ok() || !retries {
+        return (asked, false);
+    }
+    relieve();
+    let asked = make_resident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+    let owed = asked.is_err();
+    (asked, owed)
+}
+
+fn owe_residency(device: &ID3D12Device, resource: &ID3D12Resource) {
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, &[resource.GetDesc()]).SizeInBytes };
+    crate::cardmem::add(crate::cardmem::LEDGER_DEBT, 1);
+    crate::cardmem::add(crate::cardmem::LEDGER_DEBT_BYTES, bytes);
 }
 
 fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
@@ -640,20 +698,112 @@ mod tests {
     use windows::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 
     use super::{
-        Priority, counts, flag_on, for_texture_flags, gate_uses_queue_wait, may_page_async, set_heap, set_resource,
-        wait_until,
+        Mode, Priority, counts, decide, for_texture_flags, gate_uses_queue_wait, may_page_async, mode, set_heap,
+        set_resource, wait_until,
     };
 
     #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+    fn a_refused_residency_retries_unless_the_ledger_is_off_or_the_card_is_large() {
+        use crate::cardmem::LedgerMode;
+        assert!(!super::retries_past_refusal(LedgerMode::Off, false));
+        assert!(super::retries_past_refusal(LedgerMode::Warn, false));
+        assert!(super::retries_past_refusal(LedgerMode::Enforce, false));
+        for mode in [LedgerMode::Off, LedgerMode::Warn, LedgerMode::Enforce] {
+            assert!(!super::retries_past_refusal(mode, true));
         }
+    }
+
+    fn ladder(retries: bool, answers: &[bool]) -> (Vec<&'static str>, bool, bool) {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_FLAG_NONE};
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut answers = answers.iter().copied();
+        let (asked, owed) = super::resident_or_owed(
+            retries,
+            |flags| {
+                calls.borrow_mut().push(match flags {
+                    D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET => "deny",
+                    D3D12_RESIDENCY_FLAG_NONE => "none",
+                    _ => "other",
+                });
+                if answers.next().expect("an answer per call") { Ok(()) } else { Err(()) }
+            },
+            || calls.borrow_mut().push("relieve"),
+        );
+        (calls.into_inner(), asked.is_ok(), owed)
+    }
+
+    #[test]
+    fn a_residency_refused_after_relief_is_never_paged_past_the_budget_asynchronously() {
+        assert_eq!(ladder(true, &[true]), (vec!["deny"], true, false));
+        assert_eq!(ladder(true, &[false, true]), (vec!["deny", "relieve", "deny"], true, false));
+        assert_eq!(ladder(true, &[false, false]), (vec!["deny", "relieve", "deny"], false, true));
+        assert_eq!(ladder(false, &[false]), (vec!["deny"], false, false));
+        assert_eq!(ladder(false, &[true]), (vec!["deny"], true, false));
+    }
+
+    #[test]
+    fn env_mode_defaults_to_auto_and_reads_on_off_words() {
+        assert_eq!(mode(None), Mode::Auto);
+        assert_eq!(mode(Some(OsStr::new(""))), Mode::Auto);
+        assert_eq!(mode(Some(OsStr::new("auto"))), Mode::Auto);
+        assert_eq!(mode(Some(OsStr::new(" AUTO "))), Mode::Auto);
+        assert_eq!(mode(Some(OsStr::new("maybe"))), Mode::Auto);
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", "YES", " 1 ", "on\r\n"] {
+            assert_eq!(mode(Some(OsStr::new(on))), Mode::On, "{on:?} should force residency priorities on");
+        }
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
+            assert_eq!(mode(Some(OsStr::new(off))), Mode::Off, "{off:?} should disable residency priorities");
+        }
+    }
+
+    #[test]
+    fn auto_mode_tags_from_10_gib_and_overrides_win_on_every_card() {
+        let gib = |n: u64| n << 30;
+        for (dedicated, auto) in [
+            (gib(6), false),
+            (gib(8), false),
+            (gib(10) - 1, false),
+            (gib(10), true),
+            (gib(12), true),
+            (gib(16), true),
+            (gib(32), true),
+        ] {
+            assert_eq!(decide(Mode::Auto, dedicated), Some(auto), "auto at {dedicated}");
+            assert_eq!(decide(Mode::On, dedicated), Some(true), "forced on at {dedicated}");
+            assert_eq!(decide(Mode::Off, dedicated), Some(false), "forced off at {dedicated}");
+        }
+        assert_eq!(decide(Mode::Auto, 0), None);
+        assert_eq!(decide(Mode::On, 0), Some(true));
+        assert_eq!(decide(Mode::Off, 0), Some(false));
+    }
+
+    fn enabled_on_card(name: &str, simulated_mb: &str, asked: Option<&str>, expected: bool) {
+        crate::cardmem::isolated_gpu_test_env(name, Some(simulated_mb), &[("LARP_RESIDENCY_PRIORITY", asked)], || {
+            let host = crate::host::host().expect("D3D12 host");
+            assert_eq!(host.adapter_memory(), simulated_mb.parse::<u64>().unwrap() << 20);
+            assert_eq!(super::enabled(), expected);
+            assert_eq!(super::enabled(), expected);
+        });
+    }
+
+    #[test]
+    fn auto_leaves_a_6_gib_card_to_wddm() {
+        enabled_on_card(concat!(module_path!(), "::auto_leaves_a_6_gib_card_to_wddm"), "6144", None, false);
+    }
+
+    #[test]
+    fn auto_tags_a_32_gib_card() {
+        enabled_on_card(concat!(module_path!(), "::auto_tags_a_32_gib_card"), "32768", Some("auto"), true);
+    }
+
+    #[test]
+    fn forced_on_tags_an_8_gib_card() {
+        enabled_on_card(concat!(module_path!(), "::forced_on_tags_an_8_gib_card"), "8192", Some("1"), true);
+    }
+
+    #[test]
+    fn forced_off_leaves_a_12_gib_card_to_wddm() {
+        enabled_on_card(concat!(module_path!(), "::forced_off_leaves_a_12_gib_card_to_wddm"), "12288", Some("0"), false);
     }
 
     #[test]

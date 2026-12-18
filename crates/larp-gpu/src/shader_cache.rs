@@ -19,55 +19,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, Strips, UserData};
+use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
-static OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
-static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
-static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
-static POSTFX_ASKED: OnceLock<Strips> = OnceLock::new();
-
-fn postfx_asked() -> Strips {
-    *POSTFX_ASKED.get_or_init(|| Strips {
-        gradient: !KEEP_DARK_EDGES.load(Ordering::Acquire),
-        heat_haze: !KEEP_HEAT_HAZE.load(Ordering::Acquire),
-    })
-}
-
-/// Which requested PostFX strips actually alter `container`.
-pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
-    let asked = postfx_asked();
-    if !asked.any() {
-        return Strips::default();
-    }
-    larp_shader::emit::postfx_strips_for(container, asked)
-}
-
-/// Keeps the dark screen edges (`kept`) or strips them at translation (`LARP_DARK_EDGES=0`).
-pub fn ask_dark_edges(kept: bool) {
-    ask_postfx(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
-}
-
-/// Keeps heat-haze shimmer (`kept`) or strips it at translation (`LARP_HEAT_HAZE=0`).
-pub fn ask_heat_haze(kept: bool) {
-    ask_postfx(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
-}
-
-fn ask_postfx(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
-    keep.store(kept, Ordering::Release);
-    if let Some(asked) = POSTFX_ASKED.get()
-        && left_out(*asked) == kept
-    {
-        tracing::info!(
-            "settings: {row} is {} at the next start (earlier shaders kept the first choice)",
-            if kept { "on" } else { "off" }
-        );
-    }
-}
 
 /// Sidecar file beside the shader cache listing pixel shader hashes learned from prior
 /// AMD device removals (`larp_shader::emit::set_learned_no_live_quads`), one 16-hex hash per line.
@@ -75,9 +33,6 @@ const LEARNED_NO_LIVE_QUADS_FILE: &str = "no-live-quads-learned.txt";
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    if CACHE.get().is_some() {
-        return;
-    }
     let learned_path = dir.join(LEARNED_NO_LIVE_QUADS_FILE);
     let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
         .unwrap_or_default()
@@ -101,10 +56,7 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => {
-            OPEN_ERRORS.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
-        }
+        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
 }
 
@@ -146,14 +98,12 @@ fn export_snapshot_of(cache: Option<&Cache>, dst: &std::path::Path) -> Result<()
 }
 
 fn program_flags(container: &[u8]) -> u8 {
-    let strips = postfx_strips(container);
     u8::from(larp_shader::emit::differs_by_diagnostics(container))
         | (u8::from(larp_shader::emit::learned_no_live_quads_takes(container)) << 1)
-        | (u8::from(strips.gradient) << 2)
-        | (u8::from(strips.heat_haze) << 3)
 }
 
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
+    crate::nvapi::qualify_rt_positions();
     let _ = crate::pipeline::cs_canon::cs_bank0();
     program_inputs_of(program_flags(container), &larp_shader::emit::rules_for(container), container)
 }
@@ -167,38 +117,15 @@ fn program_inputs_of(flags: u8, rules: &[u8; 32], container: &[u8]) -> [u8; 32] 
 }
 
 /// Shaders found in the cache and translated since the start.
-pub fn counts() -> (u64, u64) {
+pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
-}
-
-/// Cache open or write persistence errors recorded since process start.
-pub fn store_failures() -> u64 {
-    OPEN_ERRORS.load(Ordering::Relaxed) + larp_pipeline::persist_failures()
-}
-
-/// Flushes queued shader packfile writes to disk.
-pub fn flush() -> Result<(), String> {
-    match CACHE.get() {
-        Some(cache) => cache.flush().map_err(|e| format!("{e:#}")),
-        None => Err("shader cache is not open".to_owned()),
-    }
-}
-
-/// Initializes host state (HDR mode, GPU adapter capabilities, and cache build digest)
-/// prior to offline shader cache preparation.
-pub fn prepare_host() -> Result<(), String> {
-    let _ = crate::hdr::hdr_enabled();
-    if crate::host::host().is_none() {
-        return Err("no D3D12 host device".to_owned());
-    }
-    let _ = build();
-    Ok(())
 }
 
 const BUILD_DOMAIN: &[u8] = b"larp-shader-cache-build-v1";
 const HOST_PROFILE_DOMAIN: &[u8] = b"larp-shader-cache-host-profile-v1";
 const CERT_FILE: &str = "translations.viccert";
 const QUAD_MASK_ID: &str = "shader-quad-mask.dxil";
+const RR_STRIP_ID: &str = "shader-rr-strip.dxil";
 
 static CERT: OnceLock<Option<Armed>> = OnceLock::new();
 static CERT_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -213,6 +140,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
         // Resolve HDR join settings and device capabilities before capturing any host-dependent inputs.
         let _ = crate::hdr::hdr_enabled();
         let _ = crate::host::host();
+        crate::nvapi::qualify_rt_positions();
         assert!(larp_shader::emit::sites::host_rt_initialized());
         build_digest(&larp_shader::TRANSLATOR_DIGEST, &self_digest(), host_profile())
     })
@@ -259,6 +187,8 @@ fn host_profile() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's (USER_ZERO #2811), AMD's (max/min & RTZ f16),
         // or supports SM 6.2 native 16-bit shader ops.
         hash.update(&[
+            u8::from(larp_shader::emit::sites::nvapi_op98()),
+            u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
             u8::from(larp_shader::emit::host_nvidia()),
             u8::from(larp_shader::emit::host_is_amd()),
             u8::from(larp_shader::emit::host_native_16bit()),
@@ -462,38 +392,30 @@ type Translation = (HostShader, Option<CacheEntry>);
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
-    let strips = postfx_strips(container);
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_postfx_strips(strips, || {
-            larp_shader::emit::translate(c).map_err(|e| e.to_string())
-        })
-    };
-    translation(container, "shader.dxil", translate)
-}
-
-/// Translates (or validates a cached entry for) one console shader container and stores it.
-pub fn warm_container(container: &[u8]) -> Result<(), String> {
-    host_shader(container).map(|_| ())
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    translation(container, "shader.dxil", || larp_shader::emit::rules_for(container), translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
-    let strips = postfx_strips(container);
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_postfx_strips(strips, || {
-            larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string())
-        })
-    };
-    translation(container, "shader-quad-mask.dxil", translate)
+    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-mask.dxil", || larp_shader::emit::rules_for(container), translate)
+}
+
+pub(crate) fn host_shader_rr_stripped(container: &[u8], blend: larp_shader::emit::RrRtBlend) -> Result<Translation, String> {
+    let translate = move |c: &[u8]| larp_shader::emit::translate_rr_stripped(c, blend).map_err(|e| e.to_string());
+    translation(container, RR_STRIP_ID, || larp_shader::emit::rules_for_rr_stripped(container, blend), translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
+    rules: impl FnOnce() -> [u8; 32],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<Translation, String> {
+    crate::nvapi::qualify_rt_positions();
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -501,7 +423,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             program_flags(container),
-            &larp_shader::emit::rules_for(container),
+            &rules(),
             container,
             translate,
             &armed_cert,
@@ -1496,8 +1418,6 @@ fn a_program_s_inputs_follow_its_flags_its_rules_by_hash_and_its_bytes() {
     let base = program_inputs_of(0, &[1; 32], b"container");
     assert_eq!(base, program_inputs_of(0, &[1; 32], b"container"));
     assert_ne!(base, program_inputs_of(2, &[1; 32], b"container"));
-    assert_ne!(base, program_inputs_of(4, &[1; 32], b"container"));
-    assert_ne!(base, program_inputs_of(8, &[1; 32], b"container"));
     assert_ne!(base, program_inputs_of(0, &[2; 32], b"container"));
     assert_ne!(base, program_inputs_of(0, &[1; 32], b"container2"));
 }
@@ -1524,4 +1444,64 @@ fn a_compute_program_s_inputs_are_taken_once_the_compute_bank_is_settled() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&child.stderr));
+}
+
+#[cfg(test)]
+mod rr_strip_cache_tests {
+    use super::*;
+
+    const BUILD: [u8; 32] = [21; 32];
+    const STOCK_RULES: [u8; 32] = [0; 32];
+    const TEMPORAL_0_RULES: [u8; 32] = [30; 32];
+    const TEMPORAL_05_RULES: [u8; 32] = [31; 32];
+    const CONTAINER: &[u8] = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+
+    fn no_cert() -> Option<&'static Armed> {
+        None
+    }
+
+    fn never(_: &[u8]) -> Result<HostShader, String> {
+        panic!("a cached entry is served without translating")
+    }
+
+    fn lookup(cache: &Cache, id: &'static str, rules: &[u8; 32], translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync) -> HostShader {
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        cached(cache, id, &BUILD, wave32, 0, rules, CONTAINER, translate, &no_cert).unwrap().0
+    }
+
+    fn miss(cache: &Cache, id: &'static str, rules: &[u8; 32], shader: &HostShader) {
+        let ran = AtomicBool::new(false);
+        let served = lookup(cache, id, rules, |_| {
+            ran.store(true, Ordering::Relaxed);
+            Ok(shader.clone())
+        });
+        assert!(ran.load(Ordering::Relaxed), "{id}: served another variant's entry");
+        assert_eq!(&served, shader);
+    }
+
+    #[test]
+    fn stock_and_each_rr_strip_cap_keep_entries_of_their_own() {
+        let stock = larp_shader::emit::translate(CONTAINER).expect("the fixture translates");
+        let variant = |meetings| HostShader { lds_meetings: [meetings, 0], ..stock.clone() };
+        let (same_rules, temporal_0, temporal_05) = (variant(11), variant(12), variant(13));
+        assert!(![&same_rules, &temporal_0, &temporal_05].contains(&&stock));
+
+        let dir = std::env::temp_dir().join(format!("larp-rr-strip-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+        miss(&cache, "shader.dxil", &STOCK_RULES, &stock);
+        miss(&cache, RR_STRIP_ID, &STOCK_RULES, &same_rules);
+        miss(&cache, RR_STRIP_ID, &TEMPORAL_0_RULES, &temporal_0);
+        miss(&cache, RR_STRIP_ID, &TEMPORAL_05_RULES, &temporal_05);
+        cache.flush().unwrap();
+        drop(cache);
+
+        let cache = Cache::open(&dir).unwrap();
+        assert_eq!(lookup(&cache, "shader.dxil", &STOCK_RULES, never), stock);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &STOCK_RULES, never), same_rules);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &TEMPORAL_0_RULES, never), temporal_0);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &TEMPORAL_05_RULES, never), temporal_05);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

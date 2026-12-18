@@ -104,7 +104,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod execz_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, latch_rr_shader_gate, parse_rr_rt_blend, rr_rt_blend_excluded_hashes, rr_rt_blend_excluded_hashes_for, rr_rt_blend_for, rr_shader_gate, rules_for, set_host_nvidia_windows, shadow_atlas_layout_hashes, submerged_volume_columns_hash};
+pub use by_hash::{RrRtBlend, RrStrip, code_key, parse_rr_rt_blend, rr_rt_blend, rr_strip, rules_for, set_host_nvidia_windows, shadow_atlas_layout_hashes, submerged_volume_columns_hash};
 pub mod sites;
 mod const_fold;
 pub use const_fold::{ConstAssumption, ConstAssumptions, ConstKind, translate_with_const_assumptions};
@@ -120,9 +120,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
-mod postfx;
 mod rect;
-pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod sampler;
 mod shader;
 mod threading;
@@ -515,6 +513,27 @@ pub struct HostShader {
     pub promo_cbvs: Vec<PromoCbv>,
 }
 
+/// The extension marker travels with the selected DXIL (including cache hits
+/// and replacements): PSV UAVStructuredWithCounter, u127 space99, StructuredBuffer.
+pub fn uses_nvapi_op98(dxil: &[u8]) -> bool {
+    fn marker(dxil: &[u8]) -> Option<bool> {
+        let container = crate::Container::parse(dxil).ok()?;
+        let psv = container.part(crate::FourCC::PSV0)?.data;
+        let word = |s: &[u8]| Some(u32::from_le_bytes(s.get(..4)?.try_into().ok()?));
+        let table = psv.get(4usize.checked_add(word(psv)? as usize)?..)?;
+        let count = word(table)? as usize;
+        if count == 0 { return Some(false) }
+        let stride = word(table.get(4..)?)? as usize;
+        if stride < 24 { return None }
+        let records = table.get(8..)?.get(..count.checked_mul(stride)?)?;
+        Some(records.chunks_exact(stride).any(|r| {
+            [9, sites::NVAPI_SPACE, sites::NVAPI_REGISTER, sites::NVAPI_REGISTER, 12]
+                .into_iter().zip(r.chunks_exact(4)).all(|(n, bytes)| word(bytes) == Some(n))
+        }))
+    }
+    marker(dxil).unwrap_or(false)
+}
+
 impl HostShader {
     pub fn sampler_register(&self, n: usize) -> u32 {
         if self.global_sampler_regs {
@@ -625,6 +644,17 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with the opaque RT reflection denoiser programs as their stripped siblings under
+/// `blend` ([`rr_strip`]); every other program translates as by [`translate`].
+pub fn translate_rr_stripped(container: &[u8], blend: RrRtBlend) -> Result<HostShader, ShaderError> {
+    by_hash::with_rr_strip(blend, || translate(container))
+}
+
+/// [`rules_for`] of the translation [`translate_rr_stripped`] makes.
+pub fn rules_for_rr_stripped(container: &[u8], blend: RrRtBlend) -> [u8; 32] {
+    by_hash::with_rr_strip(blend, || rules_for(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -692,7 +722,6 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     tile_balance::apply(c.raw, &mut native);
-    postfx::apply(&mut native);
     Ok(native)
 }
 
@@ -1623,6 +1652,8 @@ fn widen(
     widen_with(c, native, p, per_lane_resources, Vec::new(), Vec::new(), first, None)
 }
 
+const SCALAR_TEST_ROUNDS: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 fn widen_with(
     c: &Container,
@@ -1663,12 +1694,15 @@ fn widen_with(
     };
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
     let mut raised: Option<io::Io> = None;
+    let mut tests: crate::det::HashSet<usize> = Default::default();
+    let mut test_rounds = 0usize;
     loop {
         let (made_st, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
                 let mut st = match &settled {
+                    _ if !tests.is_empty() => structure::structure_wide_tests(p, &wide, &tests)?,
                     Some(joins) => structure::structure_wide_after(p, &wide, joins)?,
                     None => structure::structure_wide(p, &wide)?,
                 };
@@ -1692,6 +1726,15 @@ fn widen_with(
                 (&made_st, made_io, res)
             }
         };
+        if lower::made_on() && wave_scalar_tests_enabled() && test_rounds <= SCALAR_TEST_ROUNDS {
+            let found = lower::scalar_tests(p, st);
+            if found != tests {
+                test_rounds += 1;
+                tests = if test_rounds > SCALAR_TEST_ROUNDS { Default::default() } else { found };
+                settled = None;
+                continue;
+            }
+        }
         lower::take_needs();
         let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
@@ -2293,6 +2336,11 @@ std::thread_local! {
     static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static FLM_FMAD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W32_CBV_REMAT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static F1_FAST_SCAN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WRITE_ONLY_LDS_STRIP_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FIXED_LDS_STORES_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WAVE_SCALAR_TESTS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static UNREAD_QUERY_STATE_DROP_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn parse_env_or_opt_flag(env_var: &str, opt_name: &str, default: bool) -> bool {
@@ -2443,6 +2491,66 @@ pub fn w32_pressure_hoist_enabled() -> bool {
 
 pub fn with_w32_pressure_hoist<R>(on: bool, f: impl FnOnce() -> R) -> R {
     with_opt_override(&W32_PRESSURE_HOIST_OVR, on, f)
+}
+
+pub fn f1_fast_scan_enabled() -> bool {
+    if let Some(v) = F1_FAST_SCAN_OVR.with(|o| o.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_F1_FAST_SCAN", "F1-FAST-SCAN", true))
+}
+
+pub fn with_f1_fast_scan<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&F1_FAST_SCAN_OVR, on, f)
+}
+
+pub fn write_only_lds_strip_enabled() -> bool {
+    if let Some(v) = WRITE_ONLY_LDS_STRIP_OVR.with(|o| o.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_WRITE_ONLY_LDS_STRIP", "WRITE-ONLY-LDS-STRIP", true))
+}
+
+pub fn with_write_only_lds_strip<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&WRITE_ONLY_LDS_STRIP_OVR, on, f)
+}
+
+pub fn fixed_lds_stores_enabled() -> bool {
+    if let Some(v) = FIXED_LDS_STORES_OVR.with(|o| o.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_FIXED_LDS_STORES", "FIXED-LDS-STORES", true))
+}
+
+pub fn with_fixed_lds_stores<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&FIXED_LDS_STORES_OVR, on, f)
+}
+
+pub fn wave_scalar_tests_enabled() -> bool {
+    if let Some(v) = WAVE_SCALAR_TESTS_OVR.with(|o| o.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_WAVE_SCALAR_TESTS", "WAVE-SCALAR-TESTS", true))
+}
+
+pub fn with_wave_scalar_tests<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&WAVE_SCALAR_TESTS_OVR, on, f)
+}
+
+pub fn unread_query_state_drop_enabled() -> bool {
+    if let Some(v) = UNREAD_QUERY_STATE_DROP_OVR.with(|o| o.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_UNREAD_QUERY_STATE_DROP", "UNREAD-QUERY-STATE-DROP", true))
+}
+
+pub fn with_unread_query_state_drop<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&UNREAD_QUERY_STATE_DROP_OVR, on, f)
 }
 
 pub fn w32_pressure_v2_enabled() -> bool {

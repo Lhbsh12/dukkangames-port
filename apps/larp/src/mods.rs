@@ -1,26 +1,26 @@
-//! Native mod DLL/ASI loader, `mods` CLI runner, and MFG Unlocker loader for DukkanGames Engine.
+//! Native mod DLL/ASI loader and MFG Unlocker loader for `larp`.
 //!
 //! - `LARP_MFG_UNLOCKER=1` (or `true`/`on`) or `LARP_MFG_UNLOCKER_DLL=<path>`: enables the
 //!   built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada / RTX 50 Blackwell) and also loads
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
-//! - Built-in `mods\` loader (managed via `larp-modman`):
-//!   1. `LARP_NO_MODS=1` skips 100% of mods including Arabic localization (diagnostic safe mode).
-//!   2. Otherwise active Arabic localization (`gta6_arabic_fr.dll` / `gta6_arabic_subs.dll`) loads FIRST.
-//!   3. If `mods\all-off.txt` exists, third-party user `.dll`/`.asi` mods and `vicehook.dll` are
-//!      skipped while keeping active Arabic localization enabled.
-//!   4. Otherwise `vicehook.dll` (or `LARP_PLUGIN_HOST`) loads first (owning adjacent `.asi` files),
-//!      followed by remaining `.dll` mods in `load-order.txt` order, then ASCII-sorted.
-//! - A `winmm.dll` proxy beside `DukkanGamesEngine.exe`: `winmm.dll` is delay-loaded (`build.rs`),
-//!   so it is loaded here, first, by its full path, instead of while Windows starts the process.
-//! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while mods load.
+//! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   Non-proxy `.dll` and `.asi` plugins load after the title image is ready. When an optional
+//!   delegated plugin host (`LARP_PLUGIN_HOST=<dll>`) loads successfully, it owns neighboring
+//!   `.asi` plugins; if the host fails to load, larp still tries those plugins itself.
+//! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
+//!   loaded here, first, by its full path, instead of while Windows starts the process (the
+//!   log and the run summary say which `winmm.dll` was loaded and from where).
+//! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
+//!   the above load, for mods that only start in a host program they know.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Non-system `winmm.dll` proxy loaded beside `DukkanGamesEngine.exe` by [`load_winmm`].
+/// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
@@ -148,6 +148,10 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
 
 /// Whether an external MFG Unlocker DLL was loaded.
 #[allow(dead_code)]
+pub fn winmm_proxy_loaded() -> bool {
+    WINMM_PROXY.get().is_some()
+}
+
 pub fn mfg_loaded() -> bool {
     larp_hle::mfg::external_loaded()
 }
@@ -166,13 +170,27 @@ fn mfg_asked_with(explicit_dll: bool, mode: larp_hle::mfg::Mode) -> bool {
     explicit_dll || mode == larp_hle::mfg::Mode::On
 }
 
+static SKODAR_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_skodar_at_start(on: bool) {
+    SKODAR_AT_START.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn unlocker_yields_to_skodar(skodar: bool, explicit_dll: bool) -> bool {
+    skodar && !explicit_dll
+}
+
+fn unlocker_yields_to_framewarp(framewarp: bool, explicit_dll: bool) -> bool {
+    framewarp && !explicit_dll
+}
+
 fn proxy_stands_down_builtin(is_system: bool, external_loaded: bool) -> bool {
     !is_system && !external_loaded
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders, falling back to a `winmm.dll` proxy beside `DukkanGamesEngine.exe`.
+/// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
@@ -192,8 +210,6 @@ fn mfg_candidates() -> Vec<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("DukkanGames").join("Port").join("mfg"));
-        dirs.push(local.join("DukkanGames").join("Port").join("mfg-unlocker"));
         dirs.push(local.join("larp").join("mfg"));
         dirs.push(local.join("larp").join("mfg-unlocker"));
     }
@@ -228,7 +244,7 @@ struct FgChoice {
 }
 
 /// The frame generation backend with MFG Unlocker. The unlocker lets DLSS
-/// frame generation through only once Streamline has started; on the engine's own
+/// frame generation through only once Streamline has started; on larp's own
 /// NGX path it refuses every creation (`0xBAD00001`). So with the unlocker
 /// asked for (`unlocker`), no backend named by the user (`backend_named`:
 /// `LARP_FG_BACKEND` is set), Streamline's files found (`streamline`) and
@@ -268,7 +284,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
             "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
             folders(proxy)
         ));
-        lines.push("put it in the mfg folder beside DukkanGamesEngine.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
+        lines.push("put it in the mfg folder beside larp.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
@@ -280,7 +296,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
         ));
         lines.push(
             "put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline \
-             folder beside DukkanGamesEngine.exe, or set LARP_STREAMLINE_DIR to their folder"
+             folder beside larp.exe, or set LARP_STREAMLINE_DIR to their folder"
                 .to_owned(),
         );
     }
@@ -338,13 +354,27 @@ pub fn load_mfg() {
         }
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside DukkanGamesEngine.exe (Backspace opens its menu)"
+            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
         return;
     }
     let Some(dll) = dll else { return };
+    if unlocker_yields_to_skodar(SKODAR_AT_START.load(std::sync::atomic::Ordering::Relaxed), explicit_dll) {
+        tracing::warn!(
+            path = %dll.display(),
+            "MFG Unlocker DLL not loaded because Skodar frame generation is chosen (LARP_MFG_UNLOCKER_DLL loads it anyway)"
+        );
+        return;
+    }
+    if unlocker_yields_to_framewarp(larp_hle::framewarp::wanted(), explicit_dll) {
+        tracing::warn!(
+            path = %dll.display(),
+            "MFG Unlocker DLL not loaded because Reflex 2 Frame Warp requires the native host-paced presenter (external proxy requires Streamline and fails NGX with 0xBAD00001; LARP_MFG_UNLOCKER_DLL loads it anyway)"
+        );
+        return;
+    }
     if streamline.is_err() && !backend_named {
         tracing::warn!(
             path = %dll.display(),
@@ -375,7 +405,7 @@ pub fn load_mfg() {
     }
 }
 
-/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks the engine's
+/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
 /// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
 /// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
 fn warn_ampere_external_unlocker_dlss() {
@@ -383,7 +413,7 @@ fn warn_ampere_external_unlocker_dlss() {
         return;
     }
     tracing::warn!(
-        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make the engine's DLSS \
+        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS \
          upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
          SuperSampling without that error, unset LARP_MFG_UNLOCKER or remove the unlocker DLL \
          (see #818 / #1080)."
@@ -399,28 +429,11 @@ struct ModPlan {
 }
 
 #[derive(Default)]
-pub(crate) struct DeferredMods {
-    arabic_kept: bool,
-    off_marker: Option<PathBuf>,
-    user: Vec<DeferredMod>,
-    disabled: Vec<PathBuf>,
-    env_off: bool,
-}
+pub(crate) struct DeferredMods(Vec<DeferredMod>);
 
 enum DeferredMod {
     Library(PathBuf),
     PluginHost { dll: PathBuf, plugins: Vec<PathBuf> },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ModEvent {
-    Loaded(PathBuf),
-    Failed(PathBuf, u32),
-    LeftToHost { asi: PathBuf, host: PathBuf },
-    Disabled(PathBuf),
-    AllOff { marker: PathBuf, arabic_kept: bool },
-    EnvOff,
-    Summary { loaded: usize, failed: usize, disabled: usize },
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -468,11 +481,9 @@ fn is_plugin_host_forwarder(path: &Path, host_dll: Option<&str>) -> bool {
     std::fs::read(path).is_ok_and(|bytes| is_plugin_host_xinput_proxy(&bytes, host, &log))
 }
 
-#[derive(Default)]
-struct FolderInput {
-    arabic: Vec<PathBuf>,
-    user: Vec<PathBuf>,
-    disabled: Vec<PathBuf>,
+fn plan_mods(folders: impl IntoIterator<Item = Vec<PathBuf>>) -> ModPlan {
+    let host = configured_plugin_host();
+    plan_mods_with(folders, host.as_deref(), |p| is_plugin_host_forwarder(p, host.as_deref()))
 }
 
 fn plan_mods_with(
@@ -480,119 +491,43 @@ fn plan_mods_with(
     plugin_host: Option<&str>,
     forwards_host: impl Fn(&Path) -> bool,
 ) -> ModPlan {
-    let inputs = folders.into_iter().map(|mut files| {
-        files.sort();
-        FolderInput {
-            arabic: Vec::new(),
-            user: files,
-            disabled: Vec::new(),
-        }
-    });
-    plan_mod_inputs(inputs, None, false, plugin_host, forwards_host)
-}
-
-fn plan_mod_inputs(
-    folders: impl IntoIterator<Item = FolderInput>,
-    off_marker: Option<PathBuf>,
-    env_off: bool,
-    plugin_host: Option<&str>,
-    forwards_host: impl Fn(&Path) -> bool,
-) -> ModPlan {
     let mut plan = ModPlan::default();
-    if env_off {
-        plan.late.env_off = true;
-        return plan;
-    }
-
-    let mut seen_arabic = HashSet::new();
-    let mut seen_user = HashSet::new();
-    let mut folder_list = Vec::new();
-    for input in folders {
-        for path in &input.arabic {
-            if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
-                && seen_arabic.insert(name)
-            {
-                // Arabic localization DLLs install LdrRegisterDllNotification in DllMain to
-                // hook larp-image-* before entry execution, so they must load before larp_loader::load.
-                plan.early.push(path.clone());
-            }
-        }
-        folder_list.push(input);
-    }
-    plan.late.arabic_kept = !seen_arabic.is_empty();
-
-    if let Some(marker) = off_marker {
-        plan.late.off_marker = Some(marker);
-        return plan;
-    }
-
-    for input in folder_list {
-        plan.late.disabled.extend(input.disabled);
-        let unique: Vec<_> = input
-            .user
+    let mut seen = HashSet::new();
+    for mut files in folders {
+        files.sort();
+        let unique: Vec<_> = files
             .into_iter()
             .filter_map(|path| {
                 let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-                if larp_modman::is_arabic_managed(&name) {
-                    return None;
-                }
                 if is_xinput_proxy(&name) && forwards_host(&path) {
                     plan.skipped.push(path);
                     return None;
                 }
-                seen_user.insert(name.clone()).then_some((path, name))
+                seen.insert(name.clone()).then_some((path, name))
             })
             .collect();
-
-        let effective_host: Option<String> = plugin_host
-            .and_then(|h| {
-                unique
-                    .iter()
-                    .any(|(_, name)| name == h)
-                    .then(|| h.to_owned())
-            })
-            .or_else(|| {
-                unique
-                    .iter()
-                    .find(|(_, name)| {
-                        larp_modman::ASI_HOSTS
-                            .iter()
-                            .any(|host| host.eq_ignore_ascii_case(name))
-                    })
-                    .map(|(_, name)| name.clone())
-            });
-
-        if let Some(host_name) = effective_host {
-            let mut host_path = None;
-            let mut asi_plugins = Vec::new();
-            let mut remaining_dlls = Vec::new();
-            for (path, name) in unique {
-                if name == host_name {
-                    host_path = Some(path);
-                } else if has_ext(&path, "asi") {
-                    asi_plugins.push(path);
-                } else if is_proxy_dll(&name) {
-                    plan.early.push(path);
-                } else {
-                    remaining_dlls.push(path);
-                }
-            }
-            if let Some(dll) = host_path {
-                plan.late.user.push(DeferredMod::PluginHost {
-                    dll,
-                    plugins: asi_plugins,
-                });
-            }
-            for dll in remaining_dlls {
-                plan.late.user.push(DeferredMod::Library(dll));
-            }
+        let has_host = plugin_host.is_some_and(|h| unique.iter().any(|(_, name)| name == h));
+        let mut plugins: Vec<_> = if has_host {
+            unique
+                .iter()
+                .filter(|(path, _)| has_ext(path, "asi"))
+                .map(|(path, _)| path.clone())
+                .collect()
         } else {
-            for (path, name) in unique {
-                if is_proxy_dll(&name) {
-                    plan.early.push(path);
-                } else {
-                    plan.late.user.push(DeferredMod::Library(path));
-                }
+            Vec::new()
+        };
+        for (path, name) in unique {
+            if plugin_host.is_some_and(|h| name == h) {
+                plan.late.0.push(DeferredMod::PluginHost {
+                    dll: path,
+                    plugins: std::mem::take(&mut plugins),
+                });
+            } else if has_host && has_ext(&path, "asi") {
+                // Delegated to the sibling plugin host DLL.
+            } else if is_proxy_dll(&name) {
+                plan.early.push(path);
+            } else {
+                plan.late.0.push(DeferredMod::Library(path));
             }
         }
     }
@@ -604,7 +539,7 @@ fn is_mod_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| !name.as_encoded_bytes().starts_with(b"._")) && path.is_file()
 }
 
-#[cfg(test)]
+/// Only include the native plugins that the mod loader can load.
 fn read_dir_mods(dir: PathBuf) -> Option<Vec<PathBuf>> {
     let entries = std::fs::read_dir(dir).ok()?;
     Some(
@@ -630,291 +565,147 @@ fn bin_plugin_host_files(bin_dir: &Path, host_dll: &str) -> Option<Vec<PathBuf>>
     if !has_host {
         return None;
     }
-    let mut files: Vec<PathBuf> = entries
-        .into_iter()
-        .filter(|p| {
-            p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host_dll))
-                || has_ext(p, "asi")
-        })
-        .collect();
-    files.sort();
-    Some(files)
-}
-
-fn error_meaning(code: u32) -> Option<&'static str> {
-    match code {
-        126 => Some("a DLL it depends on was not found"),
-        127 => Some("a function it needs is missing from a DLL it depends on"),
-        193 => Some("not a valid 64-bit Windows DLL"),
-        _ => None,
-    }
-}
-
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn report(event: ModEvent) {
-    match event {
-        ModEvent::EnvOff => {
-            tracing::info!("mods: skipped (LARP_NO_MODS=1)");
-        }
-        ModEvent::AllOff { marker, arabic_kept } => {
-            if arabic_kept {
-                tracing::info!(
-                    marker = %marker.display(),
-                    "mods: user mods disabled via all-off.txt (Arabic kept active)"
-                );
-                eprintln!(
-                    "mods: user mods disabled via all-off.txt ({}; Arabic kept active).",
-                    marker.display()
-                );
-            } else {
-                tracing::info!(marker = %marker.display(), "mods: off");
-                eprintln!("mods: off ({} exists)", marker.display());
-            }
-        }
-        ModEvent::Loaded(dll) => {
-            let name = file_stem(&dll);
-            tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-            eprintln!("Mod {name} loaded ({}).", dll.display());
-        }
-        ModEvent::Failed(dll, code) => {
-            let name = file_stem(&dll);
-            let meaning = error_meaning(code)
-                .map(|m| format!(": {m}"))
-                .unwrap_or_default();
-            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}{meaning}): running without it.");
-        }
-        ModEvent::LeftToHost { asi, host } => {
-            let name = file_stem(&asi);
-            let host_file = host.file_name().unwrap_or_default().to_string_lossy();
-            tracing::info!(
-                mod_name = %name,
-                path = %asi.display(),
-                host = %host.display(),
-                "mod left to its plugin host"
-            );
-            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
-        }
-        ModEvent::Disabled(dll) => {
-            let name = file_stem(&dll);
-            tracing::info!(mod_name = %name, path = %dll.display(), "mod skipped (disabled)");
-            eprintln!("Mod {name}: skipped (disabled).");
-        }
-        ModEvent::Summary { loaded, failed, disabled } => {
-            tracing::info!(loaded, failed, disabled, "mods summary");
-            eprintln!("mods: {loaded} loaded, {failed} failed, {disabled} disabled");
-        }
-    }
+    Some(
+        entries
+            .into_iter()
+            .filter(|p| {
+                p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host_dll))
+                    || has_ext(p, "asi")
+            })
+            .collect(),
+    )
 }
 
 fn load_mod(path: &Path) -> bool {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
     match load_library(path) {
         Ok(()) => {
-            report(ModEvent::Loaded(path.to_path_buf()));
+            tracing::info!(mod_name = %name, path = %path.display(), "mod loaded");
+            eprintln!("Mod {name} loaded ({}).", path.display());
             true
         }
         Err(code) => {
-            report(ModEvent::Failed(path.to_path_buf(), code));
+            tracing::warn!(mod_name = %name, path = %path.display(), error = code, "mod failed to load");
+            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
             false
         }
     }
 }
 
-impl DeferredMods {
-    #[cfg(test)]
-    fn load_with(&self, mut load: impl FnMut(&Path) -> bool) {
-        self.load_with_events(
-            |path| if load(path) { Ok(()) } else { Err(126) },
-            |_| {},
-        );
-    }
+const EXTERNAL_ACHIEVEMENT_DLLS: &[&str] = &[
+    "achievements.dll",
+    "achievements-with-graphics.dll",
+    "local_achievements.dll",
+    "vicetrack.dll",
+    "rage9_ach_notifier.dll",
+    "meritline.dll",
+];
 
-    fn load_with_events(&self, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
-        if self.env_off {
-            event(ModEvent::EnvOff);
-            return;
+fn is_external_achievement_dll(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        EXTERNAL_ACHIEVEMENT_DLLS
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+    })
+}
+
+fn detect_external_achievement_mod(plan: &ModPlan) -> Option<String> {
+    for path in &plan.early {
+        if is_external_achievement_dll(path) {
+            return path.file_name().map(|n| n.to_string_lossy().into_owned());
         }
-        let (mut loaded, mut failed, mut left, mut disabled) = (0usize, 0usize, 0usize, 0usize);
-        let mut try_load = |path: &Path, event: &mut dyn FnMut(ModEvent)| -> bool {
-            match load(path) {
-                Ok(()) => {
-                    loaded += 1;
-                    event(ModEvent::Loaded(path.to_path_buf()));
-                    true
-                }
-                Err(code) => {
-                    failed += 1;
-                    event(ModEvent::Failed(path.to_path_buf(), code));
-                    false
+    }
+    for module in &plan.late.0 {
+        match module {
+            DeferredMod::Library(path) => {
+                if is_external_achievement_dll(path) {
+                    return path.file_name().map(|n| n.to_string_lossy().into_owned());
                 }
             }
-        };
-
-        if let Some(marker) = &self.off_marker {
-            event(ModEvent::AllOff {
-                marker: marker.clone(),
-                arabic_kept: self.arabic_kept,
-            });
-            return;
+            DeferredMod::PluginHost { dll, plugins } => {
+                for path in std::iter::once(dll).chain(plugins.iter()) {
+                    if is_external_achievement_dll(path) {
+                        return path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    }
+                }
+            }
         }
+    }
+    None
+}
 
-        for module in &self.user {
+impl DeferredMods {
+    pub(crate) fn contains_library(&self, name: &str) -> bool {
+        self.0.iter().any(|module| {
+            let path = match module {
+                DeferredMod::Library(path) | DeferredMod::PluginHost { dll: path, .. } => path,
+            };
+            path.file_name().is_some_and(|filename| filename.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn load_with(self, mut load: impl FnMut(&Path) -> bool) {
+        for module in self.0 {
             match module {
                 DeferredMod::Library(path) => {
-                    try_load(path, &mut event);
+                    load(&path);
                 }
                 DeferredMod::PluginHost { dll, plugins } => {
-                    let host_ok = try_load(dll, &mut event);
+                    let loaded = load(&dll);
                     for plugin in plugins {
-                        if host_ok {
-                            left += 1;
-                            event(ModEvent::LeftToHost {
-                                asi: plugin.clone(),
-                                host: dll.clone(),
-                            });
+                        if loaded {
+                            tracing::info!(path = %plugin.display(), host = %dll.display(), "plugin left to delegated host");
                         } else {
-                            try_load(plugin, &mut event);
+                            load(&plugin);
                         }
                     }
                 }
             }
         }
-
-        for path in &self.disabled {
-            disabled += 1;
-            event(ModEvent::Disabled(path.clone()));
-        }
-
-        if loaded + failed + left + disabled > 0 {
-            event(ModEvent::Summary {
-                loaded,
-                failed,
-                disabled,
-            });
-        }
     }
 
-    /// Load user mods after image writes, preserving host alias.
+    /// Load title patching mods after image writes, while preserving the optional host alias.
     pub(crate) fn load(self) {
-        let has_work = self.env_off
-            || self.off_marker.is_some()
-            || !self.user.is_empty()
-            || !self.disabled.is_empty();
-        if has_work {
+        if !self.0.is_empty() {
             let _host = crate::host_name::apply();
-            self.load_with_events(load_library, report);
+            self.load_with(load_mod);
         }
     }
-}
-
-fn mod_dirs_from(
-    env_mods_dir: Option<PathBuf>,
-    bin_dir: Option<&Path>,
-    local_appdata: Option<PathBuf>,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    };
-    if let Some(dir) = env_mods_dir.filter(|p| !p.as_os_str().is_empty()) {
-        push_unique(dir);
-    }
-    if let Some(bin) = bin_dir {
-        push_unique(bin.join("mods"));
-        if let Some(root) = bin.parent() {
-            push_unique(root.join("mods"));
-        }
-    }
-    if let Some(local) = local_appdata {
-        push_unique(local.join("DukkanGames").join("Port").join("mods"));
-        push_unique(local.join("larp").join("mods"));
-    }
-    dirs
-}
-
-fn plan_from_dirs(
-    dirs: &[PathBuf],
-    bin_dir: Option<&Path>,
-    env_off: bool,
-    plugin_host: Option<&str>,
-    forwards_host: impl Fn(&Path) -> bool,
-) -> ModPlan {
-    if env_off {
-        return ModPlan {
-            early: Vec::new(),
-            late: DeferredMods {
-                env_off: true,
-                ..Default::default()
-            },
-            skipped: Vec::new(),
-        };
-    }
-
-    let off_marker = dirs
-        .iter()
-        .find(|dir| larp_modman::is_all_off(dir))
-        .map(|dir| dir.join(larp_modman::OFF_MARKER));
-
-    let mut inputs: Vec<FolderInput> = dirs
-        .iter()
-        .map(|dir| {
-            let arabic = larp_modman::active_arabic_mods(dir).unwrap_or_default();
-            let user = larp_modman::resolve_load_order(dir).unwrap_or_default();
-            let mut disabled = larp_modman::mod_files(&dir.join(larp_modman::DISABLED_DIR))
-                .unwrap_or_default();
-            disabled.sort();
-            FolderInput {
-                arabic,
-                user,
-                disabled,
-            }
-        })
-        .collect();
-
-    if let (Some(bin), Some(host_dll)) = (bin_dir, plugin_host) {
-        let already_has_host = inputs.iter().any(|input| {
-            input.user.iter().any(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(host_dll))
-            })
-        });
-        if !already_has_host
-            && let Some(beside) = bin_plugin_host_files(bin, host_dll)
-        {
-            inputs.push(FolderInput {
-                arabic: Vec::new(),
-                user: beside,
-                disabled: Vec::new(),
-            });
-        }
-    }
-
-    plan_mod_inputs(inputs, off_marker, false, plugin_host, forwards_host)
 }
 
 fn plan_installed_mods() -> ModPlan {
-    let exe = std::env::current_exe().ok();
-    let bin_dir = exe.as_deref().and_then(Path::parent);
-    let dirs = mod_dirs_from(
-        std::env::var_os("LARP_MODS_DIR").map(PathBuf::from),
-        bin_dir,
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-    );
-    let host = configured_plugin_host();
-    plan_from_dirs(
-        &dirs,
-        bin_dir,
-        larp_modman::env_off(),
-        host.as_deref(),
-        |p| is_plugin_host_forwarder(p, host.as_deref()),
-    )
+    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return ModPlan::default();
+    }
+    let mut folders: Vec<Vec<PathBuf>> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        if let Some(root) = bin_dir.parent()
+            && let Some(files) = read_dir_mods(root.join("mods"))
+        {
+            folders.push(files);
+        }
+        if let Some(files) = read_dir_mods(bin_dir.join("mods")) {
+            folders.push(files);
+        }
+        if let Some(host_dll) = configured_plugin_host() {
+            let already_has_host = folders.iter().flatten().any(|p| {
+                p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&host_dll))
+            });
+            if !already_has_host
+                && let Some(beside) = bin_plugin_host_files(bin_dir, &host_dll)
+            {
+                folders.push(beside);
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && let Some(files) = read_dir_mods(PathBuf::from(local).join("larp").join("mods"))
+    {
+        folders.push(files);
+    }
+    plan_mods(folders)
 }
 
 /// Load early proxies and mods under the host alias. Return title patching mods
@@ -923,6 +714,15 @@ pub(crate) fn load_early(host: crate::host_name::Guard) -> DeferredMods {
     load_mfg();
     load_winmm(host.shown_as());
     let plan = plan_installed_mods();
+    if let Some(mod_dll) = detect_external_achievement_mod(&plan) {
+        tracing::info!(
+            mod_dll = %mod_dll,
+            "external achievement mod detected; built-in toasts and chime yield under toasts=auto while local tracking stays active"
+        );
+        larp_hle::achievements::set_external_mod_detected(Some(mod_dll));
+    } else {
+        larp_hle::achievements::set_external_mod_detected(None);
+    }
     for path in &plan.skipped {
         tracing::info!(path = %path.display(), "skipping the plugin-host XInput forwarder; the native plugin loader starts it");
     }
@@ -933,118 +733,8 @@ pub(crate) fn load_early(host: crate::host_name::Guard) -> DeferredMods {
     plan.late
 }
 
-/// Runs `DukkanGamesEngine.exe mods <subcommand>`.
-pub(crate) fn run_cli(dir: Option<PathBuf>, action: crate::ModsAction) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let mods_dir = match dir {
-        Some(dir) => dir,
-        None => std::env::current_exe()
-            .context("locating DukkanGamesEngine.exe")?
-            .parent()
-            .context("resolving engine directory")?
-            .join("mods"),
-    };
-    let mut stdout = std::io::stdout().lock();
-    run_cli_with(&mods_dir, action, larp_modman::env_off(), &mut stdout)
-}
-
-fn run_cli_with(
-    dir: &Path,
-    action: crate::ModsAction,
-    env_off: bool,
-    out: &mut dyn std::io::Write,
-) -> anyhow::Result<()> {
-    use crate::ModsAction;
-    match action {
-        ModsAction::List => {
-            let mods = larp_modman::list(dir)?;
-            writeln!(out, "Mods folder: {}", dir.display())?;
-            if larp_modman::is_all_off(dir) {
-                writeln!(out, "All user mods are OFF ({}).", larp_modman::OFF_MARKER)?;
-            }
-            if env_off {
-                writeln!(out, "All mods are OFF here (LARP_NO_MODS=1).")?;
-            }
-            if mods.is_empty() {
-                writeln!(out, "No mods.")?;
-                return Ok(());
-            }
-            writeln!(
-                out,
-                "{:>3}  {:<10}  {:<4}  {:>10}  name",
-                "#", "state", "kind", "bytes"
-            )?;
-            for m in mods {
-                let pos = match (m.managed_by, m.position) {
-                    (Some(larp_modman::ManagedOwner::ArabicLocalization), _) => "ar".to_owned(),
-                    (None, Some(p)) => p.to_string(),
-                    (None, None) => "-".to_owned(),
-                };
-                let state = if m.managed_by.is_some() {
-                    "arabic"
-                } else if m.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                };
-                writeln!(
-                    out,
-                    "{pos:>3}  {state:<10}  {:<4}  {:>10}  {}",
-                    m.kind.as_str(),
-                    m.size,
-                    m.name
-                )?;
-            }
-        }
-        ModsAction::Enable { name } => {
-            larp_modman::enable(dir, &name)?;
-            writeln!(out, "{name} is enabled.")?;
-        }
-        ModsAction::Disable { name } => {
-            larp_modman::disable(dir, &name)?;
-            writeln!(out, "{name} is disabled.")?;
-        }
-        ModsAction::Add { file, overwrite } => match larp_modman::add(dir, &file, overwrite) {
-            Ok(path) => {
-                writeln!(
-                    out,
-                    "Added {}.\nMods are native code with full access to your PC. Only install mods from sources you trust.",
-                    path.display()
-                )?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                anyhow::bail!("{error}. Add --overwrite to replace it.");
-            }
-            Err(error) => return Err(error.into()),
-        },
-        ModsAction::Remove { name } => {
-            larp_modman::remove(dir, &name)?;
-            writeln!(out, "Moved {name} to {}.", larp_modman::REMOVED_DIR)?;
-        }
-        ModsAction::Order { name, position } => {
-            larp_modman::set_order(dir, &name, position)?;
-            run_cli_with(dir, ModsAction::List, env_off, out)?;
-        }
-        ModsAction::Off => {
-            larp_modman::set_all_off(dir, true)?;
-            writeln!(out, "All user mods are off (Arabic localization stays active).")?;
-        }
-        ModsAction::On => {
-            larp_modman::set_all_off(dir, false)?;
-            writeln!(out, "User mods are on.")?;
-            if env_off {
-                writeln!(
-                    out,
-                    "LARP_NO_MODS=1 is still set here, which turns all mods off."
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
-/// `DukkanGamesEngine.exe`, loaded by its full path, or Windows' own. Skips loading if
+/// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
@@ -1105,7 +795,7 @@ fn load_winmm(host_name: Option<&str>) {
     if proxy_stands_down_builtin(is_system, larp_hle::mfg::external_loaded()) {
         larp_hle::mfg::set_winmm_proxy_loaded(true);
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside engine" };
+    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
@@ -1116,129 +806,17 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside DukkanGamesEngine.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside DukkanGamesEngine.exe NOT in use: Windows' own was loaded first");
+        tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
+        println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
     }
 }
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
 
-/// Starts the built-in VI-Ultrawide fallback (`larp-ultrawide`) only when LMB's native
-/// ultrawide output (`larp_core::NATIVE_OUTPUT`) is inactive, and either `LARP_ULTRAWIDE=1`
-/// or an unlisted non-standard resolution is configured via env.
-pub(crate) fn start_ultrawide(game_dir: Option<&Path>) {
-    if larp_core::NATIVE_OUTPUT.get().is_some() {
-        return;
-    }
-    let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
-    if !toggled && custom.is_none() {
-        return;
-    }
-    let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("ultrawide")))
-    else {
-        return;
-    };
-    let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
-    let res = started
-        .res
-        .map_or_else(|| "the title's own".to_owned(), |(w, h)| format!("{w}x{h}"));
-    tracing::info!(
-        res = %res,
-        patching = started.patching,
-        toggled,
-        hosted = started.hosted,
-        "ultrawide fallback on"
-    );
-    match custom {
-        Some(_) => eprintln!(
-            "Resolution {res} requests the built-in VI-Ultrawide patches by outcome. This preset ignores uw-options.ini."
-        ),
-        None => eprintln!(
-            "Ultrawide on (VI-Ultrawide by outcome): {res} resolution; options in {}.",
-            started.ini.display()
-        ),
-    }
-}
-
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))?;
-    unlisted_resolution_from(&text)
-}
-
-fn unlisted_resolution_from(text: &str) -> Option<(u32, u32)> {
-    let (w, h) = parse_resolution_pair(text)?;
-    (!is_title_listed_resolution(w, h)).then_some((w, h))
-}
-
-fn parse_resolution_pair(text: &str) -> Option<(u32, u32)> {
-    let trimmed = text.trim();
-    let (w, h) = trimmed.split_once(['x', 'X'])?;
-    let w = w.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
-    let h = h.trim().parse::<u32>().ok().filter(|&v| v > 0)?;
-    Some((w, h))
-}
-
-fn is_title_listed_resolution(w: u32, h: u32) -> bool {
-    matches!(
-        (w, h),
-        (5120, 2160)
-            | (3840, 2160)
-            | (5120, 1440)
-            | (3440, 1440)
-            | (2560, 1440)
-            | (1920, 1080)
-            | (1664, 936)
-            | (1280, 720)
-    )
-}
-
-#[cfg(test)]
-mod ultrawide_fallback_tests {
-    use super::{is_title_listed_resolution, parse_resolution_pair, unlisted_resolution_from};
-
-    #[test]
-    fn native_and_standard_resolutions_stay_on_lmb_native_path() {
-        for s in [
-            "5120x2160",
-            "3840x2160",
-            "5120x1440",
-            "3440x1440",
-            "2560x1440",
-            "1920x1080",
-            "1664x936",
-            "1280x720",
-        ] {
-            let pair = parse_resolution_pair(s).unwrap();
-            assert!(is_title_listed_resolution(pair.0, pair.1));
-            assert_eq!(unlisted_resolution_from(s), None, "{s}");
-        }
-    }
-
-    #[test]
-    fn unlisted_resolutions_trigger_fallback_and_bad_values_are_ignored() {
-        assert_eq!(unlisted_resolution_from(" 2560x1600 "), Some((2560, 1600)));
-        assert_eq!(unlisted_resolution_from("1920X1200"), Some((1920, 1200)));
-        assert_eq!(unlisted_resolution_from("2560x1080"), Some((2560, 1080)));
-        for bad in ["", "0x1080", "1920x0", "auto", "1920"] {
-            assert_eq!(unlisted_resolution_from(bad), None, "{bad}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod mod_phase_tests {
     use super::*;
-
-    fn plan_mods(folders: impl IntoIterator<Item = Vec<PathBuf>>) -> ModPlan {
-        let host = configured_plugin_host();
-        plan_mods_with(folders, host.as_deref(), |p| is_plugin_host_forwarder(p, host.as_deref()))
-    }
 
     fn folder(dir: &str, files: &[&str]) -> Vec<PathBuf> {
         files.iter().map(|name| Path::new(dir).join(name)).collect()
@@ -1270,7 +848,7 @@ mod mod_phase_tests {
             called.push(path.to_owned());
             true
         });
-        assert_eq!(called, folder("mods", &["pluginhost.DLL", "helper.dll"]));
+        assert_eq!(called, folder("mods", &["helper.dll", "pluginhost.DLL"]));
     }
 
     #[test]
@@ -1286,6 +864,13 @@ mod mod_phase_tests {
             true
         });
         assert_eq!(called, folder("mods", &["ModMee.dll", "Trainer.asi", "winmm.dll.bak.asi"]));
+    }
+
+    #[test]
+    fn standalone_spawn_spot_is_present_in_deferred_mods() {
+        let plan = plan_mods([folder("mods", &["Spawn_Spot.DLL", "winmm.dll"])]);
+        assert!(plan.late.contains_library("spawn_spot.dll"));
+        assert!(!plan.late.contains_library("winmm.dll"));
     }
 
     fn late_paths(plan: ModPlan) -> Vec<PathBuf> {
@@ -1413,118 +998,6 @@ mod mod_phase_tests {
         expected.extend(folder("bin", &["Standalone.asi"]));
         assert_eq!(called, expected);
     }
-
-    struct TempModTree(PathBuf);
-
-    impl TempModTree {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("larp-mod-tree-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn write(&self, rel: &str, contents: &str) -> PathBuf {
-            let path = self.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, contents).unwrap();
-            path
-        }
-    }
-
-    impl Drop for TempModTree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn arabic_loads_first_and_survives_all_off_while_no_mods_skips_everything() {
-        let tree = TempModTree::new("arabic-coexist");
-        let mods = tree.0.join("mods");
-        let arabic = tree.write("mods/gta6_arabic_fr.dll", "ar");
-        let proxy = tree.write("mods/dinput8.dll", "proxy");
-        let host = tree.write("mods/vicehook.dll", "host");
-        let asi = tree.write("mods/trainer.asi", "asi");
-        let zmod = tree.write("mods/z.dll", "z");
-        let amod = tree.write("mods/a.dll", "a");
-        let off_mod = tree.write("mods/disabled/off.dll", "off");
-        tree.write("mods/removed/old.dll", "old");
-        tree.write("mods/arabic_data/ignored.dll", "ignored");
-        tree.write("mods/load-order.txt", "z.dll\n");
-
-        // 1. Normal run: Arabic FIRST and early proxy in plan.early; vicehook.dll -> defer .asi -> z.dll -> a.dll -> disabled summary in late.
-        let plan = plan_from_dirs(&[mods.clone()], None, false, None, |_| false);
-        assert_eq!(plan.early, vec![arabic.clone(), proxy.clone()]);
-        let mut events = Vec::new();
-        plan.late.load_with_events(|_| Ok(()), |e| events.push(e));
-        assert_eq!(
-            events,
-            vec![
-                ModEvent::Loaded(host.clone()),
-                ModEvent::LeftToHost { asi: asi.clone(), host: host.clone() },
-                ModEvent::Loaded(zmod.clone()),
-                ModEvent::Loaded(amod.clone()),
-                ModEvent::Disabled(off_mod.clone()),
-                ModEvent::Summary { loaded: 3, failed: 0, disabled: 1 },
-            ]
-        );
-
-        // 2. If vicehook.dll fails to load, .asi loads directly after it before remaining .dlls.
-        let plan = plan_from_dirs(&[mods.clone()], None, false, None, |_| false);
-        let mut failed_host_events = Vec::new();
-        plan.late.load_with_events(
-            |p| if p == host { Err(126) } else { Ok(()) },
-            |e| failed_host_events.push(e),
-        );
-        assert_eq!(
-            failed_host_events,
-            vec![
-                ModEvent::Failed(host.clone(), 126),
-                ModEvent::Loaded(asi.clone()),
-                ModEvent::Loaded(zmod.clone()),
-                ModEvent::Loaded(amod.clone()),
-                ModEvent::Disabled(off_mod.clone()),
-                ModEvent::Summary { loaded: 3, failed: 1, disabled: 1 },
-            ]
-        );
-
-        // 3. mods\all-off.txt: skips early proxy + vicehook.dll + user .dll/.asi, keeps Arabic active in plan.early.
-        let marker = tree.write("mods/all-off.txt", "off");
-        let plan = plan_from_dirs(&[mods.clone()], None, false, None, |_| false);
-        assert_eq!(plan.early, vec![arabic.clone()]);
-        let mut all_off_events = Vec::new();
-        plan.late.load_with_events(|_| Ok(()), |e| all_off_events.push(e));
-        assert_eq!(
-            all_off_events,
-            vec![
-                ModEvent::AllOff { marker, arabic_kept: true },
-            ]
-        );
-
-        // 4. LARP_NO_MODS=1: skips 100% of mods including Arabic.
-        let plan = plan_from_dirs(&[mods], None, true, None, |_| false);
-        assert!(plan.early.is_empty());
-        let mut env_off_events = Vec::new();
-        plan.late.load_with_events(|_| Ok(()), |e| env_off_events.push(e));
-        assert_eq!(env_off_events, vec![ModEvent::EnvOff]);
-    }
-
-    #[test]
-    fn mods_cli_commands_operate_through_larp_modman() {
-        let tree = TempModTree::new("engine-cli");
-        let mods = tree.0.join("mods");
-        let src = tree.write("dl/sample.dll", "payload");
-        let mut out = Vec::new();
-        run_cli_with(&mods, crate::ModsAction::Add { file: src, overwrite: false }, false, &mut out).unwrap();
-        assert!(mods.join("sample.dll").is_file());
-        run_cli_with(&mods, crate::ModsAction::Off, false, &mut out).unwrap();
-        assert!(larp_modman::is_all_off(&mods));
-        run_cli_with(&mods, crate::ModsAction::On, false, &mut out).unwrap();
-        assert!(!larp_modman::is_all_off(&mods));
-        run_cli_with(&mods, crate::ModsAction::Remove { name: "sample.dll".into() }, false, &mut out).unwrap();
-        assert!(mods.join("removed/sample.dll").is_file());
-    }
 }
 
 #[cfg(test)]
@@ -1639,6 +1112,22 @@ mod fg_choice_tests {
     }
 
     #[test]
+    fn a_found_unlocker_yields_to_skodar_unless_its_dll_is_named() {
+        assert!(unlocker_yields_to_skodar(true, false));
+        assert!(!unlocker_yields_to_skodar(true, true));
+        assert!(!unlocker_yields_to_skodar(false, false));
+        assert!(!unlocker_yields_to_skodar(false, true));
+    }
+
+    #[test]
+    fn a_found_unlocker_yields_to_framewarp_unless_its_dll_is_named() {
+        assert!(unlocker_yields_to_framewarp(true, false));
+        assert!(!unlocker_yields_to_framewarp(true, true));
+        assert!(!unlocker_yields_to_framewarp(false, false));
+        assert!(!unlocker_yields_to_framewarp(false, true));
+    }
+
+    #[test]
     fn a_proxy_beside_larp_stands_the_builtin_down_unless_an_external_unlocker_loaded() {
         assert!(proxy_stands_down_builtin(false, false));
         assert!(!proxy_stands_down_builtin(false, true));
@@ -1729,5 +1218,35 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+
+    #[test]
+    fn detects_known_external_achievement_dlls_case_insensitively() {
+        for dll in [
+            "Achievements.dll",
+            "achievements-with-graphics.DLL",
+            "LOCAL_ACHIEVEMENTS.dll",
+            "ViceTrack.dll",
+            "rage9_ach_notifier.dll",
+            "Meritline.dll",
+        ] {
+            let plan = plan_mods_with(
+                vec![vec![PathBuf::from(format!(r"mods\{dll}"))]],
+                None,
+                |_| false,
+            );
+            assert_eq!(
+                detect_external_achievement_mod(&plan).as_deref(),
+                Some(dll),
+                "expected detection for {dll}"
+            );
+        }
+
+        let unrelated = plan_mods_with(
+            vec![vec![PathBuf::from(r"mods\spawn_spot.dll"), PathBuf::from(r"mods\trainer.asi")]],
+            None,
+            |_| false,
+        );
+        assert_eq!(detect_external_achievement_mod(&unrelated), None);
     }
 }

@@ -2,18 +2,24 @@ use larp_ui::blur::ui_scale;
 use larp_ui::hits::{HitMap, MAX_HITS, Part};
 use larp_ui::primitives::{FramePacket, MAX_OUTPUT_DIM, OutputSpec, PacketError, Stamp};
 use larp_ui::text::TextSystem;
-use larp_ui::theme::{SPRING_FOCUS, SPRING_GENTLE, SPRING_SHEET, SPRING_SNAP, SPRING_TOAST};
+use larp_ui::theme::{SPRING_FOCUS, SPRING_SHEET, SPRING_SNAP, SPRING_TOAST};
 use larp_ui::views::Painter;
 
+use crate::achievements::{
+    ACHIEVEMENT_TOAST_FADE_S, ACHIEVEMENT_TOAST_HOLD_S, ACHIEVEMENT_TOAST_QUEUE_CAP,
+    AchievementFilter, AchievementNotice, AchievementSettingsView, AchievementsSnapshot,
+    MAX_ACHIEVEMENTS,
+};
 use crate::anim::Anim;
 use crate::bundle;
 use crate::conflict::{Conflict, ConflictSet};
 use crate::host::{DisplayInfo, GamePauseState, HostError, OverlayHost, ToastKind};
-use crate::input::{Action, Device, Dir, InputController, InputEvent, Replays, RouteCtx, Routed};
+use crate::input::{Action, Device, Dir, InputController, InputEvent, InputKind, Replays, RouteCtx, Routed};
 use crate::paint::{self, ROW_H, View};
+use crate::prewarm::{Prewarm, PrewarmReport};
 use crate::restart::{PendingSet, RestartTracker};
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, value};
-use crate::telemetry::{FrameSample, PerfStatus, SPARK_FRAMES, Telemetry};
+use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
+use crate::telemetry::{FrameSample, PerfStatus, Telemetry};
 
 pub const HINT_SECONDS: f64 = 4.0;
 pub const UNDO_SECONDS: f64 = 5.0;
@@ -30,16 +36,29 @@ pub mod node {
     pub const SHEET: u32 = 2;
     pub const MODE_SIMPLE: u32 = 3;
     pub const MODE_ADVANCED: u32 = 4;
-    pub const LANG_EN: u32 = 5;
-    pub const LANG_AR: u32 = 6;
     pub const TAB_BASE: u32 = 10;
     pub const ROW_BASE: u32 = 20;
-    pub const FIX: u32 = 60;
-    pub const LATER: u32 = 61;
-    pub const UNDO: u32 = 62;
-    pub const FULL_MENU: u32 = 63;
-    pub const BUG_BUNDLE: u32 = 64;
+    pub const FIX: u32 = 100;
+    pub const LATER: u32 = 101;
+    pub const UNDO: u32 = 102;
+    pub const FULL_MENU: u32 = 103;
+    pub const BUG_BUNDLE: u32 = 104;
+    pub const EXIT_GAME: u32 = 105;
+    pub const ACH_FILTER_ALL: u32 = 120;
+    pub const ACH_FILTER_UNLOCKED: u32 = 121;
+    pub const ACH_FILTER_LOCKED: u32 = 122;
+    pub const ACH_CTRL_TOASTS: u32 = 124;
+    pub const ACH_CTRL_SOUND: u32 = 125;
+    pub const ACH_CTRL_VOLUME: u32 = 126;
+    pub const ACH_CTRL_POSITION: u32 = 127;
+    pub const ACH_CTRL_SECRETS: u32 = 128;
+    pub const ACH_CTRL_TEST_TOAST: u32 = 129;
+    pub const ACH_ROW_BASE: u32 = 200;
 }
+
+const ACH_CTRL_COUNT: usize = 6;
+
+const _: () = assert!(node::ROW_BASE + SETTING_COUNT as u32 <= node::FIX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetState {
@@ -138,6 +157,108 @@ impl Toast {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AchToastQueue {
+    items: [Option<AchievementNotice>; ACHIEVEMENT_TOAST_QUEUE_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl Default for AchToastQueue {
+    fn default() -> Self {
+        Self {
+            items: [None; ACHIEVEMENT_TOAST_QUEUE_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl AchToastQueue {
+    fn push(&mut self, notice: AchievementNotice) {
+        if self.len == ACHIEVEMENT_TOAST_QUEUE_CAP {
+            self.head = (self.head + 1) % ACHIEVEMENT_TOAST_QUEUE_CAP;
+            self.len -= 1;
+        }
+        let tail = (self.head + self.len) % ACHIEVEMENT_TOAST_QUEUE_CAP;
+        self.items[tail] = Some(notice);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<AchievementNotice> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.items[self.head].take();
+        self.head = (self.head + 1) % ACHIEVEMENT_TOAST_QUEUE_CAP;
+        self.len -= 1;
+        item
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AchToastState {
+    current: Option<AchievementNotice>,
+    until: f64,
+    fade_until: f64,
+    anim: Anim,
+    queue: AchToastQueue,
+}
+
+impl AchToastState {
+    fn new(t: f64) -> Self {
+        Self {
+            current: None,
+            until: f64::NEG_INFINITY,
+            fade_until: f64::NEG_INFINITY,
+            anim: Anim::unit(0.0, SPRING_TOAST, t),
+            queue: AchToastQueue::default(),
+        }
+    }
+
+    fn push(&mut self, notice: AchievementNotice) {
+        self.queue.push(notice);
+    }
+
+    fn tick(&mut self, t: f64, reduce_motion: bool, host: &mut dyn OverlayHost) {
+        if self.current.is_some() {
+            if t >= self.until && self.anim.target() != 0.0 {
+                self.anim.set(0.0, self.until, reduce_motion);
+            }
+            if (reduce_motion && t >= self.until)
+                || (t >= self.fade_until && self.anim.resting_at(0.0, t))
+            {
+                self.current = None;
+            }
+        }
+        if self.current.is_none()
+            && let Some(next) = self.queue.pop()
+        {
+            self.current = Some(next);
+            self.until = t + ACHIEVEMENT_TOAST_HOLD_S;
+            self.fade_until = self.until + ACHIEVEMENT_TOAST_FADE_S;
+            self.anim.set(1.0, t, reduce_motion);
+            host.trigger_toast(ToastKind::Achievement(next));
+        }
+    }
+
+    fn level(&self, t: f64) -> f32 {
+        if self.current.is_some() {
+            self.anim.value(t).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn active(&self, t: f64) -> bool {
+        self.current.is_some() || !self.queue.is_empty() || !self.anim.resting_at(0.0, t)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UndoRecord {
     changes: [(u8, u8, u8); UNDO_MAX],
@@ -193,6 +314,7 @@ pub struct OverlayShell {
     pause: GamePauseState,
     now: f64,
     sheet_open: bool,
+    exit_confirm: bool,
     sheet: Anim,
     hud_hidden: bool,
     hud_vis: Anim,
@@ -203,7 +325,6 @@ pub struct OverlayShell {
     tab_pos: Anim,
     focus: usize,
     focus_y: Anim,
-    badge: Anim,
     hint: Toast,
     notice: Toast,
     hint_shown: bool,
@@ -220,8 +341,17 @@ pub struct OverlayShell {
     hover: Option<usize>,
     focus_visible: bool,
     fps_base: Option<(f32, f64)>,
-    locked: u32,
+    locked: u64,
+    lock_reasons: [Option<crate::host::LockReason>; crate::settings::SETTING_COUNT],
+    clamped: u64,
     bundle_since: Option<f64>,
+    prewarm: Prewarm,
+    prewarm_only: bool,
+    ach_toast: AchToastState,
+    achievements: AchievementsSnapshot,
+    ach_filter: AchievementFilter,
+    ach_scroll_px: f32,
+    ach_scroll_manual: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +375,7 @@ impl OverlayShell {
             pause: GamePauseState::Playing,
             now: t,
             sheet_open: false,
+            exit_confirm: false,
             sheet: Anim::unit(0.0, SPRING_SHEET, t),
             hud_hidden: false,
             hud_vis: Anim::unit(on(hud != HudMode::Off), SPRING_SHEET, t),
@@ -255,7 +386,6 @@ impl OverlayShell {
             tab_pos: Anim::unit(0.0, SPRING_FOCUS, t),
             focus: 0,
             focus_y: Anim::px(0.0, SPRING_FOCUS, t),
-            badge: Anim::unit(0.0, SPRING_GENTLE, t),
             hint: Toast::new(t),
             notice: Toast::new(t),
             hint_shown: false,
@@ -273,7 +403,16 @@ impl OverlayShell {
             focus_visible: true,
             fps_base: None,
             locked: 0,
+            lock_reasons: [None; crate::settings::SETTING_COUNT],
+            clamped: 0,
             bundle_since: None,
+            prewarm: Prewarm::new(t),
+            prewarm_only: false,
+            ach_toast: AchToastState::new(t),
+            achievements: AchievementsSnapshot::default(),
+            ach_filter: AchievementFilter::All,
+            ach_scroll_px: 0.0,
+            ach_scroll_manual: false,
         }
     }
 
@@ -281,9 +420,49 @@ impl OverlayShell {
         &self.settings
     }
 
+    pub fn running_settings(&self, host: &dyn OverlayHost) -> Settings {
+        self.restart.running(host.snapshot().unwrap_or(self.settings), |id| self.effective(id))
+    }
+
     /// Takes each row's restart timing from the host instead of the catalog.
     pub fn adopt_timing(&mut self, host: &dyn OverlayHost) {
         self.effective = SettingId::ALL.map(|id| host.timing(id));
+        if let Some(snap) = host.achievements_snapshot() {
+            self.achievements = snap;
+        }
+    }
+
+    /// Opens the sheet directly onto the Achievements tab when enabled.
+    pub fn open_achievements_tab(&mut self, t: f64, host: &dyn OverlayHost) {
+        let t = t.max(self.now);
+        self.focus_visible = true;
+        self.sync_host(t, host);
+        if !self.achievements_enabled() {
+            return;
+        }
+        self.open_sheet(t);
+        if self.sheet_open {
+            self.set_tab(Tab::Achievements, t);
+            self.tab_pos.set(Tab::Achievements.index() as f32, t, true);
+        }
+    }
+
+    pub fn achievements_enabled(&self) -> bool {
+        self.achievements.settings.enabled
+    }
+
+    pub fn achievement_filter(&self) -> AchievementFilter {
+        self.ach_filter
+    }
+
+    pub fn achievement_toast(&self) -> Option<AchievementNotice> {
+        self.ach_toast.current
+    }
+
+    pub fn push_achievement_toast(&mut self, notice: AchievementNotice, t: f64) {
+        let t = t.max(self.now);
+        self.now = t;
+        self.ach_toast.push(notice);
     }
 
     /// Closes the sheet without touching any setting.
@@ -318,7 +497,10 @@ impl OverlayShell {
     }
 
     pub fn toast_state(&self) -> ToastState {
-        if self.hint.active(self.now) || self.notice.active(self.now) {
+        if self.hint.active(self.now)
+            || self.notice.active(self.now)
+            || self.ach_toast.active(self.now)
+        {
             ToastState::Visible
         } else {
             ToastState::Hidden
@@ -380,10 +562,6 @@ impl OverlayShell {
 
     pub fn hint_visible(&self) -> bool {
         self.hint.shown(self.now)
-    }
-
-    pub fn badge_visible(&self) -> bool {
-        self.pause == GamePauseState::NativePauseMenu && !self.sheet_open
     }
 
     pub fn hit_map(&self) -> &HitMap {
@@ -450,9 +628,17 @@ impl OverlayShell {
         }
     }
 
+    pub fn accepts_pointer(&self, kind: InputKind) -> bool {
+        self.sheet_open || matches!(kind, InputKind::PointerButton { down: false, .. })
+    }
+
     pub fn handle(&mut self, ev: InputEvent, host: &mut dyn OverlayHost) -> Routed {
         let t = ev.t.max(self.now);
-        let (routed, actions) = self.input.route(ev, self.ctx());
+        let ctx = self.ctx();
+        let (routed, actions) = self.input.route(ev, ctx);
+        if ev.kind == InputKind::FocusLost {
+            self.close_sheet(t);
+        }
         for a in actions.as_slice() {
             self.apply(*a, t, host);
         }
@@ -472,12 +658,32 @@ impl OverlayShell {
             host.trigger_toast(ToastKind::BootHint);
         }
         self.poll_bundle(t, host);
+        if let Some(notice) = host.poll_screenshot_toast() {
+            self.notify(ToastKind::Screenshot(notice), bundle::TOAST_S, t, host);
+        }
+        self.poll_achievements(t, host);
         self.hint.tick(t);
         self.notice.tick(t);
         if !self.notice.shown(t) {
             self.undo = None;
         }
         replays
+    }
+
+    fn poll_achievements(&mut self, t: f64, host: &mut dyn OverlayHost) {
+        let mut got_new = false;
+        while let Some(notice) = host.poll_achievement_toast() {
+            self.ach_toast.push(notice);
+            got_new = true;
+        }
+        if got_new
+            && self.sheet_open
+            && self.tab == Tab::Achievements
+            && let Some(snap) = host.achievements_snapshot()
+        {
+            self.achievements = snap;
+        }
+        self.ach_toast.tick(t, self.reduce_motion(), host);
     }
 
     pub fn set_pause_state(&mut self, pause: GamePauseState, t: f64) {
@@ -494,12 +700,6 @@ impl OverlayShell {
             }
             self.hint.dismiss(t);
         }
-        self.sync_badge(t);
-    }
-
-    fn sync_badge(&mut self, t: f64) {
-        let v = if self.badge_visible() { 1.0 } else { 0.0 };
-        self.badge.set(v, t, false);
     }
 
     /// Enter from the full settings menu without synthesizing a key press.
@@ -514,22 +714,43 @@ impl OverlayShell {
             return;
         }
         self.sheet_open = true;
+        if self.pause == GamePauseState::NativePauseMenu && self.tab == Tab::Quick {
+            self.set_tab(Tab::Display, t);
+            self.tab_pos.set(Tab::Display.index() as f32, t, true);
+        }
         self.input.reset_held();
         self.relayout();
         self.sheet.set(1.0, t, false);
         self.hint.dismiss(t);
         self.clamp_focus(t, true);
-        if self.focus == self.bundle_slot() {
+        if self.focus == self.bundle_slot() || self.focus == self.exit_game_slot() {
             self.set_focus(0, t, true);
         }
-        self.sync_badge(t);
     }
 
     fn sync_host(&mut self, t: f64, host: &dyn OverlayHost) {
+        self.effective[SettingId::FrameGen.index()] = host.timing(SettingId::FrameGen);
+        self.lock_reasons = SettingId::ALL.map(|id| host.lock_reason(id));
         self.locked = SettingId::ALL
             .into_iter()
-            .filter(|&id| host.fixed(id))
+            .filter(|&id| self.lock_reasons[id.index()].is_some())
             .fold(0, |mask, id| mask | 1 << id.index());
+        self.clamped = SettingId::ALL
+            .into_iter()
+            .filter(|&id| host.clamped(id))
+            .fold(0, |mask, id| mask | 1 << id.index());
+        if let Some(snap) = host.achievements_snapshot() {
+            self.achievements = snap;
+            if !self.achievements_enabled() && self.tab == Tab::Achievements {
+                let fallback = if self.pause == GamePauseState::NativePauseMenu {
+                    Tab::Display
+                } else {
+                    Tab::Quick
+                };
+                self.tab = fallback;
+                self.tab_pos.set(fallback.index() as f32, t, true);
+            }
+        }
         let Some(held) = host.snapshot() else {
             return;
         };
@@ -551,21 +772,50 @@ impl OverlayShell {
             return;
         }
         self.sheet_open = false;
+        self.exit_confirm = false;
         self.fps_base = None;
         self.input.reset_held();
         self.relayout();
         self.sheet.set(0.0, t, false);
-        self.sync_badge(t);
+    }
+
+    fn ach_filtered_count(&self) -> usize {
+        self.achievements.filtered_count(self.ach_filter)
+    }
+
+    fn ach_ctrl_base(&self) -> usize {
+        1 + self.ach_filtered_count()
+    }
+
+    fn footer_slot_base(&self) -> usize {
+        if self.tab == Tab::Achievements {
+            self.ach_ctrl_base() + ACH_CTRL_COUNT
+        } else {
+            self.rows().len() + self.restart_banner_visible() as usize
+        }
     }
 
     fn focus_slots(&self) -> usize {
-        self.rows().len() + self.restart_banner_visible() as usize + 2
+        self.footer_slot_base() + 3
     }
 
     fn set_focus(&mut self, i: usize, t: f64, instant: bool) {
+        self.exit_confirm &= i == self.exit_game_slot();
         self.focus = i;
         let instant = instant || self.reduce_motion();
         self.focus_y.set(i as f32 * ROW_H, t, instant);
+        if self.tab == Tab::Achievements && i >= 1 && i <= self.ach_filtered_count() {
+            self.ach_scroll_manual = false;
+            let row_idx = i - 1;
+            let row_top = row_idx as f32 * paint::ACH_ROW_H;
+            let row_bottom = row_top + paint::ACH_ROW_H - 6.0;
+            let est_view_h = 384.0;
+            if row_top < self.ach_scroll_px {
+                self.ach_scroll_px = row_top;
+            } else if row_bottom > self.ach_scroll_px + est_view_h {
+                self.ach_scroll_px = row_bottom - est_view_h;
+            }
+        }
     }
 
     fn clamp_focus(&mut self, t: f64, instant: bool) {
@@ -573,8 +823,29 @@ impl OverlayShell {
         self.set_focus(self.focus.min(max), t, instant);
     }
 
+    fn tab_allowed(&self, tab: Tab) -> bool {
+        if self.pause == GamePauseState::NativePauseMenu && tab == Tab::Quick {
+            return false;
+        }
+        if tab == Tab::Achievements && !self.achievements_enabled() {
+            return false;
+        }
+        true
+    }
+
+    fn step_tab(&mut self, delta: i32, t: f64) {
+        let mut next = self.tab.step(delta);
+        for _ in 0..Tab::ALL.len() {
+            if self.tab_allowed(next) {
+                break;
+            }
+            next = next.step(delta);
+        }
+        self.set_tab(next, t);
+    }
+
     fn set_tab(&mut self, tab: Tab, t: f64) {
-        if tab == self.tab {
+        if tab == self.tab || !self.tab_allowed(tab) {
             return;
         }
         self.tab = tab;
@@ -582,6 +853,8 @@ impl OverlayShell {
         self.relayout();
         self.tab_pos
             .set(tab.index() as f32, t, self.reduce_motion());
+        self.ach_scroll_px = 0.0;
+        self.ach_scroll_manual = false;
         self.set_focus(0, t, true);
     }
 
@@ -599,6 +872,12 @@ impl OverlayShell {
             .and_then(|id| self.rows().as_slice().iter().position(|&r| r == id))
             .unwrap_or(0);
         self.set_focus(i, t, true);
+    }
+
+    pub fn set_hud_mode(&mut self, mode: u8, t: f64) {
+        self.settings.set(SettingId::PerfHud, mode);
+        self.restart.mark_applied(SettingId::PerfHud, mode);
+        self.sync_hud(t);
     }
 
     fn sync_hud(&mut self, t: f64) {
@@ -621,6 +900,7 @@ impl OverlayShell {
         &mut self,
         id: SettingId,
         v: u8,
+        show_feedback: bool,
         t: f64,
         host: &mut dyn OverlayHost,
     ) -> Result<bool, HostError> {
@@ -650,8 +930,13 @@ impl OverlayShell {
         if host.persist_setting(id, v).is_err() {
             self.undo = None;
             self.notify(ToastKind::SaveFailed(id), FAILED_SECONDS, t, host);
+        } else if show_feedback && self.sheet_open {
+            self.notify(ToastKind::SettingSaved(id, when), 2.5, t, host);
         }
         self.refresh_linked(id, live, host);
+        if id == SettingId::FrameGen {
+            self.effective[id.index()] = host.timing(id);
+        }
         if live {
             match id {
                 SettingId::PerfHud => self.sync_hud(t),
@@ -681,7 +966,7 @@ impl OverlayShell {
     }
 
     fn edit(&mut self, id: SettingId, v: u8, t: f64, host: &mut dyn OverlayHost) {
-        if let Ok(true) = self.write(id, v, t, host) {
+        if let Ok(true) = self.write(id, v, true, t, host) {
             self.undo = None;
             if id == SettingId::MenuStyle && v == value::STYLE_CLASSIC {
                 self.full_menu(t, host);
@@ -697,15 +982,36 @@ impl OverlayShell {
     }
 
     fn full_menu_slot(&self) -> usize {
-        self.focus_slots() - 2
+        self.focus_slots() - 3
     }
 
     fn bundle_slot(&self) -> usize {
+        self.focus_slots() - 2
+    }
+
+    fn exit_game_slot(&self) -> usize {
         self.focus_slots() - 1
     }
 
     pub fn bundle_focused(&self) -> bool {
         self.sheet_open && self.focus == self.bundle_slot()
+    }
+
+    pub fn exit_game_focused(&self) -> bool {
+        self.sheet_open && self.focus == self.exit_game_slot()
+    }
+
+    fn exit_game(&mut self, t: f64, host: &mut dyn OverlayHost) {
+        if !self.exit_confirm {
+            self.set_focus(self.exit_game_slot(), t, true);
+            self.exit_confirm = true;
+            return;
+        }
+        self.exit_confirm = false;
+        if host.exit_game() {
+            self.close_sheet(t);
+            self.sheet.set(0.0, t, true);
+        }
     }
 
     /// Asks the host for a bug bundle (the Quick panel's button or Ctrl+F12) and says so in a toast.
@@ -735,6 +1041,18 @@ impl OverlayShell {
     }
 
     fn scroll(&mut self, notches: i8, t: f64) {
+        if self.tab == Tab::Achievements {
+            let count = self.ach_filtered_count();
+            if count == 0 {
+                return;
+            }
+            let content = count as f32 * paint::ACH_ROW_H;
+            let max_scroll = (content - 240.0).max(0.0);
+            self.ach_scroll_px = (self.ach_scroll_px - f32::from(notches) * paint::ACH_ROW_H)
+                .clamp(0.0, max_scroll);
+            self.ach_scroll_manual = true;
+            return;
+        }
         let n = self.rows().len();
         if n == 0 {
             return;
@@ -743,12 +1061,66 @@ impl OverlayShell {
         self.set_focus(at.clamp(0, n as i32 - 1) as usize, t, false);
     }
 
+    fn set_ach_filter(&mut self, filter: AchievementFilter, t: f64) {
+        if self.ach_filter == filter {
+            return;
+        }
+        self.ach_filter = filter;
+        self.ach_scroll_px = 0.0;
+        self.ach_scroll_manual = false;
+        self.relayout();
+        self.clamp_focus(t, true);
+    }
+
+    fn edit_ach_settings(
+        &mut self,
+        t: f64,
+        host: &mut dyn OverlayHost,
+        mutate: impl FnOnce(&mut AchievementSettingsView),
+    ) {
+        let mut next = self.achievements.settings;
+        mutate(&mut next);
+        next.volume = next.volume.min(100);
+        if next == self.achievements.settings {
+            return;
+        }
+        self.achievements.settings = next;
+        let _ = host.set_achievement_settings(next);
+        self.relayout();
+        self.clamp_focus(t, true);
+    }
+
+    fn ach_step_control(&mut self, ctrl_idx: usize, delta: i32, wrap: bool, t: f64, host: &mut dyn OverlayHost) {
+        match ctrl_idx {
+            0 => self.edit_ach_settings(t, host, |s| s.toasts = s.toasts.step(delta)),
+            1 => self.edit_ach_settings(t, host, |s| s.sound = !s.sound),
+            2 => self.edit_ach_settings(t, host, |s| {
+                let cur = i32::from(s.volume);
+                let next = if wrap {
+                    let stepped = ((cur / 10) * 10) + delta * 10;
+                    if stepped > 100 { 0 } else if stepped < 0 { 100 } else { stepped }
+                } else {
+                    (cur + delta * 10).clamp(0, 100)
+                };
+                s.volume = next as u8;
+            }),
+            3 => self.edit_ach_settings(t, host, |s| s.position = s.position.step(delta)),
+            4 => self.edit_ach_settings(t, host, |s| s.hide_secrets = !s.hide_secrets),
+            5 => {
+                if host.trigger_test_achievement_toast().is_ok() {
+                    self.poll_achievements(t, host);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn full_menu_focused(&self) -> bool {
         self.sheet_open && self.focus == self.full_menu_slot()
     }
 
     fn step(&mut self, id: SettingId, delta: i32, wrap: bool, t: f64, host: &mut dyn OverlayHost) {
-        if self.is_locked(id) {
+        if self.is_locked(id) || row_disabled_reason(&self.settings, id).is_some() {
             return;
         }
         let toggle = id.spec().control == Control::Toggle;
@@ -764,7 +1136,7 @@ impl OverlayShell {
             };
             let (id, v) = c.fix();
             let old = self.settings.get(id);
-            match self.write(id, v, t, host) {
+            match self.write(id, v, false, t, host) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => return,
@@ -794,7 +1166,7 @@ impl OverlayShell {
             let Some((id, old, _)) = record.get(i) else {
                 continue;
             };
-            if self.write(id, old, t, host).is_err() {
+            if self.write(id, old, false, t, host).is_err() {
                 failed = true;
                 break;
             }
@@ -853,18 +1225,38 @@ impl OverlayShell {
             _ if !self.sheet_open => {}
             Action::Nav(dir) => self.nav(dir, t, host),
             Action::Scroll(notches) => self.scroll(notches, t),
-            Action::Activate => match self.focused() {
-                Some(id) => self.step(id, 1, true, t, host),
-                None if self.bundle_focused() => {
-                    self.request_bug_bundle(t, host);
+            Action::Activate => {
+                if self.tab == Tab::Achievements {
+                    if self.focus == 0 {
+                        self.set_ach_filter(self.ach_filter.step(1), t);
+                    } else if self.focus >= self.ach_ctrl_base()
+                        && self.focus < self.ach_ctrl_base() + ACH_CTRL_COUNT
+                    {
+                        let idx = self.focus - self.ach_ctrl_base();
+                        self.ach_step_control(idx, 1, true, t, host);
+                    } else if self.exit_game_focused() {
+                        self.exit_game(t, host);
+                    } else if self.bundle_focused() {
+                        self.request_bug_bundle(t, host);
+                    } else if self.full_menu_focused() {
+                        self.full_menu(t, host);
+                    }
+                } else {
+                    match self.focused() {
+                        Some(id) => self.step(id, 1, true, t, host),
+                        None if self.exit_game_focused() => self.exit_game(t, host),
+                        None if self.bundle_focused() => {
+                            self.request_bug_bundle(t, host);
+                        }
+                        None if self.full_menu_focused() => self.full_menu(t, host),
+                        None if self.restart_banner_visible() => self.later(t),
+                        None => {}
+                    }
                 }
-                None if self.full_menu_focused() => self.full_menu(t, host),
-                None if self.restart_banner_visible() => self.later(t),
-                None => {}
-            },
+            }
             Action::Back => self.close_sheet(t),
-            Action::PrevTab => self.set_tab(self.tab.step(-1), t),
-            Action::NextTab => self.set_tab(self.tab.step(1), t),
+            Action::PrevTab => self.step_tab(-1, t),
+            Action::NextTab => self.step_tab(1, t),
             Action::FixOrUndo => {
                 if !self.conflicts().is_empty() {
                     self.auto_fix(t, host);
@@ -889,10 +1281,23 @@ impl OverlayShell {
             Dir::Up if slots > 0 => self.set_focus((self.focus + slots - 1) % slots, t, false),
             Dir::Down if slots > 0 => self.set_focus((self.focus + 1) % slots, t, false),
             Dir::Right if self.full_menu_focused() => self.set_focus(self.bundle_slot(), t, false),
+            Dir::Right if self.bundle_focused() => self.set_focus(self.exit_game_slot(), t, false),
+            Dir::Left if self.exit_game_focused() => self.set_focus(self.bundle_slot(), t, false),
             Dir::Left if self.bundle_focused() => self.set_focus(self.full_menu_slot(), t, false),
             Dir::Left | Dir::Right => {
-                if let Some(id) = self.focused() {
-                    let delta = if dir == Dir::Left { -1 } else { 1 };
+                let delta = if dir == Dir::Left { -1 } else { 1 };
+                if self.tab == Tab::Achievements {
+                    if self.focus == 0 {
+                        self.set_ach_filter(self.ach_filter.step(delta), t);
+                    } else if self.focus >= self.ach_ctrl_base()
+                        && self.focus < self.ach_ctrl_base() + ACH_CTRL_COUNT
+                    {
+                        let idx = self.focus - self.ach_ctrl_base();
+                        if idx < 5 {
+                            self.ach_step_control(idx, delta, idx != 2, t, host);
+                        }
+                    }
+                } else if let Some(id) = self.focused() {
                     self.step(id, delta, id.spec().control != Control::Slider, t, host);
                 }
             }
@@ -947,8 +1352,6 @@ impl OverlayShell {
             node::SCRIM => self.close_sheet(t),
             node::MODE_SIMPLE => self.set_view_mode(ViewMode::Simple, t),
             node::MODE_ADVANCED => self.set_view_mode(ViewMode::Advanced, t),
-            node::LANG_EN => self.edit(SettingId::Language, value::LANG_EN, t, host),
-            node::LANG_AR => self.edit(SettingId::Language, value::LANG_AR, t, host),
             node::FIX if !self.conflicts().is_empty() => self.auto_fix(t, host),
             node::LATER if self.restart_banner_visible() => self.later(t),
             node::UNDO if self.undo_available() => self.undo_fix(t, host),
@@ -956,8 +1359,58 @@ impl OverlayShell {
             node::BUG_BUNDLE => {
                 self.request_bug_bundle(t, host);
             }
+            node::EXIT_GAME => self.exit_game(t, host),
+            node::ACH_FILTER_ALL => {
+                self.set_focus(0, t, false);
+                self.set_ach_filter(AchievementFilter::All, t);
+            }
+            node::ACH_FILTER_UNLOCKED => {
+                self.set_focus(0, t, false);
+                self.set_ach_filter(AchievementFilter::Unlocked, t);
+            }
+            node::ACH_FILTER_LOCKED => {
+                self.set_focus(0, t, false);
+                self.set_ach_filter(AchievementFilter::Locked, t);
+            }
+            node::ACH_CTRL_TOASTS => {
+                self.set_focus(self.ach_ctrl_base(), t, false);
+                let delta = if hit.part == Part::StepLeft { -1 } else { 1 };
+                self.ach_step_control(0, delta, true, t, host);
+            }
+            node::ACH_CTRL_SOUND => {
+                self.set_focus(self.ach_ctrl_base() + 1, t, false);
+                self.ach_step_control(1, 1, true, t, host);
+            }
+            node::ACH_CTRL_VOLUME => {
+                self.set_focus(self.ach_ctrl_base() + 2, t, false);
+                match hit.part {
+                    Part::StepLeft => self.ach_step_control(2, -1, false, t, host),
+                    Part::StepRight => self.ach_step_control(2, 1, false, t, host),
+                    _ => self.ach_step_control(2, 1, true, t, host),
+                }
+            }
+            node::ACH_CTRL_POSITION => {
+                self.set_focus(self.ach_ctrl_base() + 3, t, false);
+                let delta = if hit.part == Part::StepLeft { -1 } else { 1 };
+                self.ach_step_control(3, delta, true, t, host);
+            }
+            node::ACH_CTRL_SECRETS => {
+                self.set_focus(self.ach_ctrl_base() + 4, t, false);
+                self.ach_step_control(4, 1, true, t, host);
+            }
+            node::ACH_CTRL_TEST_TOAST => {
+                self.set_focus(self.ach_ctrl_base() + 5, t, false);
+                self.ach_step_control(5, 1, true, t, host);
+            }
+            n if (node::ACH_ROW_BASE..node::ACH_ROW_BASE + MAX_ACHIEVEMENTS as u32).contains(&n) => {
+                let row_idx = (n - node::ACH_ROW_BASE) as usize;
+                if row_idx < self.ach_filtered_count() {
+                    self.set_focus(1 + row_idx, t, false);
+                }
+            }
             n if (node::TAB_BASE..tab_end).contains(&n) => {
-                self.set_tab(Tab::ALL[(n - node::TAB_BASE) as usize], t)
+                let tab = Tab::ALL[(n - node::TAB_BASE) as usize];
+                self.set_tab(tab, t);
             }
             n if (node::ROW_BASE..row_end).contains(&n) => {
                 let id = SettingId::ALL[(n - node::ROW_BASE) as usize];
@@ -989,12 +1442,18 @@ impl OverlayShell {
 
     pub fn is_idle(&self) -> bool {
         let t = self.now;
+        if !self.prewarm.idle(t) {
+            return false;
+        }
+        if self.prewarm_only {
+            return true;
+        }
         !self.sheet_open
             && self.sheet.resting_at(0.0, t)
             && (self.hud_hidden || self.hud_vis.resting_at(0.0, t))
             && !self.hint.active(t)
             && !self.notice.active(t)
-            && self.badge.resting_at(0.0, t)
+            && !self.ach_toast.active(t)
             && self.bundle_since.is_none()
     }
 
@@ -1011,26 +1470,45 @@ impl OverlayShell {
         self.hud_hidden = hidden;
     }
 
+    pub fn set_prewarm(&mut self, report: PrewarmReport, t: f64) {
+        let t = t.max(self.now);
+        self.now = t;
+        let instant = self.reduce_motion();
+        self.prewarm.set(report, t, instant);
+    }
+
+    pub fn set_prewarm_titles(&mut self, compiling: &str, loading: &str) {
+        self.prewarm.set_titles(compiling, loading);
+    }
+
+    pub fn set_prewarm_only(&mut self, only: bool) {
+        self.prewarm_only = only;
+    }
+
+    pub fn prewarm_report(&self) -> PrewarmReport {
+        self.prewarm.latest()
+    }
+
+    pub fn prewarm_visible(&self) -> bool {
+        !self.prewarm.idle(self.now)
+    }
+
     pub fn view(&self) -> View {
         let t = self.now;
-        let mut spark = [0.0; SPARK_FRAMES];
-        let spark_n = self.telemetry.spark(&mut spark);
         let pending = self.pending_restart();
-        let locale = if self.settings.get(SettingId::Language) == value::LANG_AR {
-            crate::settings::UiLocale::Ar
-        } else {
-            crate::settings::UiLocale::En
-        };
         View {
             t,
-            locale,
             reduce_motion: self.reduce_motion(),
             settings: self.settings,
             effective: self.effective,
             locked: self.locked,
+            lock_reasons: self.lock_reasons,
+            clamped: self.clamped,
             display: self.display,
-            sheet: self.sheet.value(t),
-            sheet_open: self.sheet_open,
+            sheet: if self.prewarm_only { 0.0 } else { self.sheet.value(t) },
+            sheet_open: self.sheet_open && !self.prewarm_only,
+            native_pause: self.pause == GamePauseState::NativePauseMenu,
+            exit_confirm: self.exit_confirm,
             tab: self.tab,
             tab_pos: self.tab_pos.value(t),
             mode: self.view_mode,
@@ -1045,19 +1523,24 @@ impl OverlayShell {
             conflicts: self.conflicts(),
             pending,
             banner: self.restart_banner_visible(),
-            hud_vis: if self.hud_hidden { 0.0 } else { self.hud_vis.value(t).clamp(0.0, 1.0) },
+            hud_vis: if self.hud_hidden || self.prewarm_only { 0.0 } else { self.hud_vis.value(t).clamp(0.0, 1.0) },
             hud_morph: self.hud_morph.value(t),
             stats: self.telemetry.stats(),
-            spark,
-            spark_n,
             status: self.status,
-            hint: self.hint.level(t),
-            notice: self.notice.level(t),
+            hint: if self.prewarm_only { 0.0 } else { self.hint.level(t) },
+            notice: if self.prewarm_only { 0.0 } else { self.notice.level(t) },
             notice_kind: self.notice.kind,
             undo_live: self.undo_available(),
             fixed: self.fixed,
-            badge: self.badge.value(t).clamp(0.0, 1.0),
             device: self.device(),
+            prewarm: self.prewarm.view(t, self.reduce_motion()),
+            achievements_enabled: self.achievements_enabled(),
+            ach_filter: self.ach_filter,
+            ach_scroll_px: self.ach_scroll_px,
+            ach_scroll_manual: self.ach_scroll_manual,
+            ach_toast: self.ach_toast.current,
+            ach_toast_level: if self.prewarm_only { 0.0 } else { self.ach_toast.level(t) },
+            footer_slot_base: self.footer_slot_base(),
         }
     }
 
@@ -1079,7 +1562,7 @@ impl OverlayShell {
             text.set_scale(ui_scale(spec.width, spec.height));
             let view = self.view();
             let mut p = Painter::new(packet, text);
-            paint::overlay(&mut p, &view);
+            paint::overlay_with_achievements(&mut p, &view, Some(&self.achievements));
             error = p
                 .error()
                 .or((p.depth() != 0).then_some(PacketError::ClipDepth));
@@ -1325,7 +1808,7 @@ mod tests {
         r.shell.scroll(1, r.t);
         assert_eq!(r.shell.focus, 0);
         r.key(Key::Up);
-        assert_eq!(r.shell.focus, r.shell.bundle_slot());
+        assert_eq!(r.shell.focus, r.shell.exit_game_slot());
         r.key(Key::Down);
         assert_eq!(r.shell.focus, 0);
         r.pad(PadButton::DpadUp);
@@ -1400,25 +1883,60 @@ mod tests {
     }
 
     #[test]
-    fn the_native_pause_menu_takes_over_from_the_sheet_and_shows_the_badge() {
+    fn the_native_pause_menu_takes_over_from_the_sheet_without_a_panel() {
         let mut r = Rig::quiet();
         r.key(Key::F10);
         assert_eq!(r.shell.sheet_state(), SheetState::Open);
         r.shell
             .set_pause_state(GamePauseState::NativePauseMenu, r.t);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
-        assert!(r.shell.badge_visible());
         r.advance(1.5);
-        assert_ne!(r.build(), 0);
+        assert_eq!(r.build(), 0);
         assert_eq!(r.key(Key::Escape), Verdict::Pass);
         assert_eq!(r.key(Key::Enter), Verdict::Pass);
         r.key(Key::F10);
         assert_eq!(r.shell.sheet_state(), SheetState::Open);
-        assert!(!r.shell.badge_visible());
         r.shell.set_pause_state(GamePauseState::Cutscene, r.t);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
         assert_eq!(r.key(Key::F10), Verdict::Pass);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+    }
+
+    #[test]
+    fn f10_opens_the_fallback_and_esc_and_b_return_to_native_pause() {
+        let mut r = Rig::quiet();
+        r.shell.set_pause_state(GamePauseState::NativePauseMenu, r.t);
+        r.advance(2.0);
+        assert_eq!(r.build(), 0);
+        let shown = r.packet.stamp();
+        assert_eq!(r.click((5.0, 5.0), shown), Verdict::Pass);
+        assert_eq!(r.key(Key::F10), Verdict::Consume);
+        assert_eq!(r.shell.sheet_state(), SheetState::Open);
+        assert_eq!(r.shell.pause_state(), GamePauseState::NativePauseMenu);
+        assert!(r.shell.view().native_pause);
+        assert_eq!(r.shell.tab(), Tab::Display);
+        assert_eq!(r.key(Key::Escape), Verdict::Consume);
+        assert_eq!(r.key(Key::F10), Verdict::Consume);
+        r.pad(PadButton::B);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+        r.key(Key::F10);
+        r.send(InputKind::FocusLost);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+    }
+
+    #[test]
+    fn screenshot_completion_toasts_with_the_sheet_closed() {
+        use crate::{host::ScreenshotNotice, line::Line};
+
+        let mut r = Rig::quiet();
+        let notice = ScreenshotNotice::Saved(Line::format(format_args!("screenshots/example.png")));
+        r.host.shot_done = Some(notice);
+        r.advance(0.2);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+        assert_eq!(r.shell.view().notice_kind, ToastKind::Screenshot(notice));
+        assert_eq!(r.host.toasts, [ToastKind::Screenshot(notice)]);
+        r.advance(bundle::TOAST_S + 1.0);
+        r.assert_closed_gate();
     }
 
     #[test]
@@ -1520,7 +2038,7 @@ mod tests {
         assert_eq!(r.shell.settings().get(SettingId::FrameGen), value::FG_OFF);
         assert_eq!(r.host.undone.len(), undone);
         let v = r.shell.view();
-        assert_eq!(v.notice_kind, ToastKind::AutoFixed);
+        assert_eq!(v.notice_kind, ToastKind::SettingSaved(SettingId::FrameGen, When::Reset));
         assert_eq!(
             v.fixed.get(0),
             Some((SettingId::FrameGen, value::FG_3X, value::FG_2X))
@@ -1923,7 +2441,7 @@ mod tests {
     fn clicking_the_dimmed_game_closes_the_sheet() {
         let mut r = Rig::quiet();
         let stamp = r.open_settled();
-        r.click((1400.0, 500.0), stamp);
+        r.click((40.0, 500.0), stamp);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
     }
 
@@ -2041,7 +2559,7 @@ mod tests {
     }
 
     fn frames(r: &mut Rig, ms: f32) {
-        for _ in 0..SPARK_FRAMES {
+        for _ in 0..crate::telemetry::SPARK_FRAMES {
             r.shell.push_frame_sample(FrameSample {
                 frame_ms: ms,
                 gpu_ms: Some(ms * 0.8),
@@ -2087,10 +2605,11 @@ mod tests {
     fn restart_badges_start_from_the_host_timing_not_the_catalog() {
         let mut r = Rig::quiet();
         let glyphs = SettingId::Prompts;
-        r.host.timing = vec![(SettingId::Hdr, When::Start), (glyphs, When::Start)];
-        assert_eq!(r.shell.effective(SettingId::Hdr), When::Reset);
-        r.shell.adopt_timing(&r.host);
         assert_eq!(r.shell.effective(SettingId::Hdr), When::Start);
+        r.host.timing = vec![(SettingId::FrameGen, When::Start), (glyphs, When::Start)];
+        assert_eq!(r.shell.effective(SettingId::FrameGen), When::Reset);
+        r.shell.adopt_timing(&r.host);
+        assert_eq!(r.shell.effective(SettingId::FrameGen), When::Start);
         assert_eq!(r.shell.effective(glyphs), When::Start);
         assert_eq!(r.shell.view().effective[glyphs.index()], When::Start);
         assert_eq!(r.shell.effective(SettingId::Sharpening), When::Now);
@@ -2240,20 +2759,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_language_pills_toggle_locale_live() {
-        let mut r = Rig::quiet();
-        let stamp = r.open_settled();
-        let id = SettingId::Language;
-        r.click(r.hit_center(node::LANG_AR, Some(Part::Button)), stamp);
-        assert_eq!(r.shell.settings().get(id), value::LANG_AR);
-        assert_eq!(r.shell.view().locale, crate::settings::UiLocale::Ar);
-        let _ = r.build();
-        r.click(r.hit_center(node::LANG_EN, Some(Part::Button)), r.packet.stamp());
-        assert_eq!(r.shell.settings().get(id), value::LANG_EN);
-        assert_eq!(r.shell.view().locale, crate::settings::UiLocale::En);
-    }
-
-    #[test]
     fn a_row_fixed_at_launch_is_drawn_locked_and_never_changes() {
         let id = SettingId::StreamlineFg;
         let actionable = |r: &Rig| {
@@ -2364,43 +2869,13 @@ mod tests {
     fn the_open_settings_leave_most_of_the_game_undimmed() {
         let mut r = Rig::quiet();
         r.open_settled();
-        let max_right = paint::box_width(SPEC.width as f32) + paint::BOX_MARGIN + 2.0;
+        let left = SPEC.width as f32 * 0.68;
         for q in r.packet.quads() {
-            assert!(q.rect[2] <= max_right, "LTR deck reaches past dock at {:?}", q.rect);
+            assert!(q.rect[0] >= left, "a quad reaches into the game at {:?}", q.rect);
         }
         for g in r.packet.glass() {
-            assert!(g.rect[2] as f32 <= max_right, "LTR deck glass reaches past dock at {:?}", g.rect);
+            assert!(g.rect[0] as f32 >= left, "glass reaches into the game at {:?}", g.rect);
         }
-
-        r.shell.close(r.t);
-        r.advance(1.0);
-        r.shell = OverlayShell::new(
-            Rig::quiet_boot().with(SettingId::Language, value::LANG_AR),
-            display_4k(),
-            0.0,
-        );
-        r.open_settled();
-        let min_left = SPEC.width as f32 - paint::box_width(SPEC.width as f32) - paint::BOX_MARGIN - 2.0;
-        for q in r.packet.quads() {
-            assert!(q.rect[0] >= min_left, "RTL deck reaches past right dock at {:?}", q.rect);
-        }
-        for g in r.packet.glass() {
-            assert!(g.rect[0] as f32 >= min_left, "RTL deck glass reaches past right dock at {:?}", g.rect);
-        }
-    }
-
-    #[test]
-    fn an_oversized_spark_count_is_clamped_before_slicing() {
-        let mut text = TextSystem::new();
-        let mut packet = FramePacket::with_capacity();
-        let expanded = crate::showcase::states(SPEC_4K).unwrap().remove(2).1;
-        let mut v = expanded.view();
-        v.spark_n = usize::MAX;
-        text.set_scale(ui_scale(SPEC_4K.width, SPEC_4K.height));
-        packet.reset(SPEC_4K, 1);
-        let mut p = Painter::new(&mut packet, &mut text);
-        paint::overlay(&mut p, &v);
-        assert!(p.error().is_none());
     }
 
     #[test]
@@ -2490,7 +2965,7 @@ mod tests {
         r.advance(1.0);
         assert_eq!(r.shell.view().notice_kind, ToastKind::BundleCapturing);
 
-        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
+        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -2516,7 +2991,7 @@ mod tests {
         r.advance(FAILED_SECONDS + 2.0);
         assert_eq!(r.shell.view().notice, 0.0);
         assert!(!r.shell.is_idle(), "the bundle is still waited on");
-        let saved = BundleNotice::saved("dukkan-bug-20261215-192500.zip");
+        let saved = BundleNotice::saved("bug-repro-20261215-192500.zip");
         r.host.bundle_done = Some(saved);
         r.advance(0.05);
         assert_eq!(r.shell.view().notice_kind, ToastKind::Bundle(saved));
@@ -2575,13 +3050,17 @@ mod tests {
         assert!(r.shell.full_menu_focused());
         r.key(Key::Right);
         assert!(r.shell.bundle_focused() && !r.shell.full_menu_focused());
-        r.key(Key::Right);
-        assert!(r.shell.bundle_focused());
         r.key(Key::Enter);
         assert_eq!(r.host.bundles, 1);
         r.advance(bundle::COOLDOWN_S);
         r.pad(PadButton::A);
         assert_eq!(r.host.bundles, 2);
+        r.key(Key::Right);
+        assert!(r.shell.exit_game_focused());
+        r.key(Key::Right);
+        assert!(r.shell.exit_game_focused());
+        r.key(Key::Left);
+        assert!(r.shell.bundle_focused());
         r.key(Key::Left);
         assert!(r.shell.full_menu_focused());
         assert_eq!(r.host.full_menus, 0);
@@ -2648,7 +3127,7 @@ mod tests {
             let mut r = Rig::with_spec(Rig::quiet_boot(), spec);
             r.open_settled();
             let rows = r.shell.rows().as_slice().to_vec();
-            assert_eq!(rows.len(), 7);
+            assert_eq!(rows.len(), 10);
             for &focus in &rows {
                 r.focus(focus);
                 r.advance(1.0);
@@ -2668,11 +3147,6 @@ mod tests {
             .with(SettingId::Upscaler, 1);
         let mut r = Rig::new(boot);
         r.open_settled();
-        r.shell.set_tab(Tab::Upscaling, r.t);
-        r.key(Key::M);
-        r.focus(SettingId::StreamlineFg);
-        r.key(Key::Right);
-        assert!(r.shell.restart_banner_visible());
         assert!(!r.shell.conflicts().is_empty());
         let rows = r.shell.rows().as_slice().to_vec();
         let (first, last) = (rows[0], rows[rows.len() - 1]);
@@ -2682,7 +3156,7 @@ mod tests {
         assert!(row_label(&r, last).is_some_and(|h| shows_whole(&h)));
         assert!(
             row_label(&r, first).is_none_or(|h| !shows_whole(&h)),
-            "advanced upscaling rows, the blurb, the conflict card and the restart banner overflow at 1080p"
+            "ten rows, the blurb and the conflict card overflow at 1080p"
         );
         let (cut, h) = rows
             .iter()
@@ -2698,5 +3172,218 @@ mod tests {
         r.build();
         assert!(row_label(&r, first).is_some_and(|h| shows_whole(&h)));
         assert!(row_label(&r, last).is_none_or(|h| !shows_whole(&h)));
+    }
+
+    #[test]
+    fn v070_exit_game_clamped_and_dlss_rr_dimming_work_in_quick_panel() {
+        use crate::settings::row_disabled_reason;
+
+        // DLSS-RR dimming: RrMode disabled when not RR, DlssPreset disabled under RR.
+        let mut s = Settings::defaults();
+        s.set(SettingId::Upscaler, value::UPSCALER_DLSS);
+        s.set(SettingId::RayReconstruction, value::OFF);
+        assert_eq!(row_disabled_reason(&s, SettingId::RrMode), Some("Needs DLSS RR"));
+        assert_eq!(row_disabled_reason(&s, SettingId::DlssPreset), None);
+
+        s.set(SettingId::Upscaler, value::UPSCALER_DLSS_RR);
+        assert_eq!(row_disabled_reason(&s, SettingId::RrMode), None);
+        assert_eq!(row_disabled_reason(&s, SettingId::DlssPreset), Some("DLSS only"));
+
+        // Clamped bitmask propagated from host to view, and Exit Game activates host.exit_game().
+        let mut r = Rig::quiet();
+        r.host.clamped = vec![SettingId::RtQuality];
+        r.open_settled();
+        assert!((r.shell.view().clamped & (1u64 << SettingId::RtQuality.index())) != 0);
+        assert!((r.shell.view().clamped & (1u64 << SettingId::Upscaler.index())) == 0);
+
+        // Unchanged Start setting is NOT pending restart; changing it marks it pending.
+        assert!(!r.shell.pending_restart().contains(SettingId::Hdr));
+        r.shell.set_tab(Tab::Display, r.t);
+        r.focus(SettingId::Hdr);
+        r.key(Key::Right);
+        assert!(r.shell.pending_restart().contains(SettingId::Hdr));
+
+        // Navigate to Exit Game footer button and press Enter.
+        r.shell.set_focus(r.shell.exit_game_slot(), r.t, true);
+        assert!(r.shell.exit_game_focused());
+        r.key(Key::Enter);
+        assert!(r.shell.view().exit_confirm);
+        assert_eq!(r.host.exits, 0);
+        r.key(Key::Enter);
+        assert_eq!(r.host.exits, 1);
+    }
+
+    #[test]
+    fn achievement_toasts_queue_fifo_and_animate_sequentially() {
+        use crate::achievements::{AchievementNotice, AchievementTier, AchievementToastPosition};
+        use crate::line::Line;
+
+        let mut r = Rig::quiet();
+        let n1 = AchievementNotice {
+            id: 1,
+            title: Line::format(format_args!("Keys Arrival")),
+            subtitle: Line::format(format_args!("Achievement Unlocked · 10G")),
+            gamerscore: 10,
+            tier: AchievementTier::Bronze,
+            secret: false,
+            progress_only: false,
+            position: AchievementToastPosition::TopCenter,
+        };
+        let n2 = AchievementNotice {
+            id: 1000,
+            title: Line::format(format_args!("King of Leonida")),
+            subtitle: Line::format(format_args!("All Achievements Unlocked · Mythic")),
+            gamerscore: 0,
+            tier: AchievementTier::Mythic,
+            secret: false,
+            progress_only: false,
+            position: AchievementToastPosition::BottomRight,
+        };
+        r.host.ach_toasts.push(n1);
+        r.host.ach_toasts.push(n2);
+
+        r.advance(0.05);
+        assert_eq!(r.shell.achievement_toast(), Some(n1));
+        assert!(!r.shell.is_idle());
+        assert_eq!(r.shell.toast_state(), ToastState::Visible);
+        r.advance(1.0 / 60.0);
+        assert!(r.build() != 0);
+
+        // Hold across 4.5s + fade out -> second toast advances cleanly in FIFO order.
+        for _ in 0..360 {
+            r.advance(1.0 / 60.0);
+            if r.shell.achievement_toast() == Some(n2) {
+                break;
+            }
+        }
+        assert_eq!(r.shell.achievement_toast(), Some(n2));
+        r.advance(1.0 / 60.0);
+        assert!(r.build() != 0);
+
+        // Let second toast finish and settle back to idle.
+        for _ in 0..420 {
+            r.advance(1.0 / 60.0);
+        }
+        assert_eq!(r.shell.achievement_toast(), None);
+        assert!(r.shell.is_idle());
+    }
+
+    #[test]
+    fn achievements_tab_respects_enabled_filters_settings_and_test_toast() {
+        use crate::achievements::{
+            AchievementFilter, AchievementRowView, AchievementSettingsView, AchievementTier,
+            AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
+        };
+        use crate::line::Line;
+
+        let mut snap = AchievementsSnapshot::default();
+        snap.settings = AchievementSettingsView {
+            enabled: true,
+            toasts: AchievementToastsMode::Auto,
+            sound: true,
+            volume: 50,
+            position: AchievementToastPosition::TopCenter,
+            hide_secrets: true,
+            progress_toasts: false,
+        };
+        snap.unlocked_base = 1;
+        snap.total_base = 54;
+        snap.earned_gamerscore = 10;
+        snap.total_gamerscore = 1000;
+        snap.external_mod = Line::format(format_args!("Achievements.dll"));
+        snap.rows[0] = AchievementRowView {
+            id: 1,
+            title: Line::format(format_args!("Keys Arrival")),
+            description: Line::format(format_args!("Complete the opening story sequence.")),
+            gamerscore: 10,
+            tier: AchievementTier::Bronze,
+            percent: 100,
+            max_value: 1,
+            hidden: true,
+            imported: false,
+            unlocked_date: Line::format(format_args!("2026-12-17")),
+        };
+        snap.rows[1] = AchievementRowView {
+            id: 14,
+            title: Line::format(format_args!("Daredevil Circuit")),
+            description: Line::format(format_args!("Complete all 250 stunt challenges.")),
+            gamerscore: 40,
+            tier: AchievementTier::Silver,
+            percent: 48,
+            max_value: 250,
+            hidden: false,
+            imported: false,
+            unlocked_date: Line::new(),
+        };
+        snap.rows[2] = AchievementRowView {
+            id: 12,
+            title: Line::format(format_args!("Sunset Over Vice")),
+            description: Line::format(format_args!("Complete the main story finale.")),
+            gamerscore: 100,
+            tier: AchievementTier::Gold,
+            percent: 0,
+            max_value: 1,
+            hidden: true,
+            imported: false,
+            unlocked_date: Line::new(),
+        };
+        snap.len = 3;
+
+        let mut r = Rig::quiet();
+        r.host.achievements = Some(snap);
+        r.open_settled();
+        r.shell.open_achievements_tab(r.t, &r.host);
+        assert_eq!(r.shell.tab(), Tab::Achievements);
+        r.build();
+
+        // Filter bar starts at focus 0: Right cycles All -> Unlocked -> Locked -> All.
+        assert_eq!(r.shell.achievement_filter(), AchievementFilter::All);
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.shell.achievement_filter(), AchievementFilter::Unlocked);
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.shell.achievement_filter(), AchievementFilter::Locked);
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.shell.achievement_filter(), AchievementFilter::All);
+
+        // Navigate down past 3 rows into settings strip: Toasts, Sound, Volume, Position, Secrets, Test Toast.
+        for _ in 0..4 {
+            r.pad(PadButton::DpadDown);
+        }
+        // Toasts: Auto -> On
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.host.ach_settings_saved.last().unwrap().toasts, AchievementToastsMode::On);
+        // Sound: On -> Off
+        r.pad(PadButton::DpadDown);
+        r.pad(PadButton::A);
+        assert!(!r.host.ach_settings_saved.last().unwrap().sound);
+        // Volume: 50 -> 60
+        r.pad(PadButton::DpadDown);
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.host.ach_settings_saved.last().unwrap().volume, 60);
+        // Position: TopCenter -> BottomCenter
+        r.pad(PadButton::DpadDown);
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.host.ach_settings_saved.last().unwrap().position, AchievementToastPosition::BottomCenter);
+        // Hide Secrets: true -> false
+        r.pad(PadButton::DpadDown);
+        r.pad(PadButton::A);
+        assert!(!r.host.ach_settings_saved.last().unwrap().hide_secrets);
+        // Test Toast button
+        r.pad(PadButton::DpadDown);
+        r.pad(PadButton::A);
+        assert_eq!(r.host.ach_test_toasts, 1);
+        assert!(r.shell.achievement_toast().is_some());
+        assert!(r.build() != 0);
+
+        // When disabled, Achievements tab is hidden and skipped by LB/RB.
+        r.host.achievements.as_mut().unwrap().settings.enabled = false;
+        r.shell.close(r.t);
+        r.open_settled();
+        assert!(!r.shell.achievements_enabled());
+        assert_ne!(r.shell.tab(), Tab::Achievements);
+        for _ in 0..Tab::ALL.len() {
+            r.pad(PadButton::Rb);
+            assert_ne!(r.shell.tab(), Tab::Achievements);
+        }
     }
 }

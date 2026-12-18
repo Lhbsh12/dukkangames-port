@@ -37,6 +37,8 @@ const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
+/// A structure view is tracked separately from ordinary shader views.
+const SLOT_KIND_STRUCTURE: u8 = 7;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -90,17 +92,25 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    made_epoch: Box<[std::sync::atomic::AtomicU32]>,
     /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
     /// shader-visible `(slot_index, key)` pairs written from that entry (#2640).
     by_table_entry: Mutex<crate::host::FastMap<u32, Vec<(u32, u64)>>>,
-    /// Deduplicated `(slot_index, expected_key)` pairs whose view has ended
-    /// but whose unmake was deferred because `texevents::linger_over` was false.
+    /// Deduplicated `(slot_index, expected_key)` pairs waiting for their
+    /// readers or texture linger to finish.
     deferred_ended: Mutex<Vec<(u32, u64)>>,
+    /// Last end log entry examined for this heap. Busy heaps retain their
+    /// cursor without copying or rechecking any candidates.
+    ended_through: std::sync::atomic::AtomicU64,
+    /// Last submission on each queue that can index the title slots. A
+    /// bindless list can compute any index, so each slot inherits these
+    /// stamps. A submission that uses other heaps leaves them alone.
+    readers: [std::sync::atomic::AtomicU64; 2],
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// Per-slot null descriptor kind recorded when a non-null view is mirrored
-    /// so `unmake()` on an ended `VIEWS` entry (whose `view_at` already returns
+    /// so `unmake_displaced()` on an ended `VIEWS` entry (whose `view_at` already returns
     /// `None`) writes the exact matching CBV/buffer SRV/buffer UAV null instead
     /// of a mismatched 2D texture SRV null (AMD TDR hazard, larp-rdna2 75e58a00f).
     slot_null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -109,6 +119,8 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    preserved: Box<[AtomicU64]>,
+    preserved_nulls: Mutex<crate::host::FastMap<u32, (NullDesc, u8)>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -151,6 +163,89 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    pub(super) sampler_registration: Option<crate::sampler::Registration>,
+}
+
+/// Called with the submission lock held, before either queue can execute
+/// these recordings. Title bind paths keep every shader-visible heap they
+/// bound, even if a later command replaced it.
+#[inline(never)]
+pub(crate) fn stamp_view_heap_readers(runs: &[&crate::host::HostList], queue: usize, stamp: u64) {
+    let heaps = super::SHADER_HEAPS.read();
+    for &(_, _, address) in heaps.iter() {
+        // SAFETY: a registered heap remains live under SHADER_HEAPS.
+        let title = unsafe { &*(address as *const super::Heap) };
+        if let Some(Some(host)) = title.host.get() {
+            host.stamp_readers(runs, queue, stamp);
+        }
+    }
+}
+
+fn ended_slot_readers_finished(current: u64, expected: u64, readers: [u64; 2], finished: u64) -> Option<bool> {
+    (current == expected).then(|| readers.into_iter().all(|stamp| stamp <= finished))
+}
+
+/// A title release can end a view after the maker looked it up but before
+/// the reverse index contains the slot. A second stream wakes the sweep
+/// for any such late publications.
+static LATE_ENDED_PUBLICATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn late_ended_publications() -> u64 {
+    LATE_ENDED_PUBLICATIONS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Called at the same submission boundary as the ended-view pass. A raw title
+/// record can go away without another write reaching the host descriptor.
+pub(crate) fn sweep_stale_structure_slots(candidates: &[(u64, u64, u64, u64)]) {
+    if candidates.is_empty() {
+        return;
+    }
+    let (started, finished) = crate::host::submissions();
+    let per_slot = crate::host::per_slot_view_sweep();
+    if !per_slot && started > finished {
+        return;
+    }
+    let retired = {
+        let heaps = super::SHADER_HEAPS.read();
+        candidates.iter().filter_map(|&(heap_id, handle, title, token)| {
+            let &(_, _, address) = heaps.iter().find(|&&(lo, hi, _)| (lo..hi).contains(&handle))?;
+            // SAFETY: a registered heap remains live under SHADER_HEAPS.
+            let heap = unsafe { &*(address as *const super::Heap) };
+            let index = heap.index(handle)?;
+            let host = heap.host.get()?.as_ref()?;
+            if host.paging_id != heap_id || index >= host.count
+                || host.last_readers().into_iter().any(|stamp| stamp > finished)
+            {
+                return None;
+            }
+            let _stripe = host.made_locks[host.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let [tag, entry, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG && view_at(entry, generation).as_ref().and_then(super::structure_address).is_some() {
+                return None;
+            }
+            if !crate::texevents::linger_over(handle) {
+                return None;
+            }
+            let shown = crate::rt::take_stale_shown(heap_id, handle, title, token)?;
+            let displaced = if host.is_structure_slot(index) {
+                host.unmake_displaced(index)
+            } else {
+                None
+            };
+            (shown.is_some() || displaced.is_some()).then_some((shown, displaced))
+        }).collect::<Vec<_>>()
+    };
+    for old in retired {
+        crate::host::reap_now(0, old);
+    }
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // The title heap has left the registry and retired through the host
+        // fence queue. Check heap identity in case its handles were reused.
+        crate::rt::drop_heap_shown(self.paging_id);
+    }
 }
 
 
@@ -418,6 +513,18 @@ struct PendingSlot {
 }
 
 pub(crate) static PAGING_COUNT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static PAGING_BLOCKED_KEPT_PRESERVED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PAGING_BLOCKED_COLD_NULL: AtomicU64 = AtomicU64::new(0);
+
+fn note_paging_cold_null() {
+    PAGING_BLOCKED_COLD_NULL.fetch_add(1, Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "views: a slot whose texture is still paging in, with no resident view of the same record to keep, reads null until the texture lands (said once)"
+        );
+    });
+}
 static PAGING_SLOTS: LazyLock<Mutex<HashMap<PagingKey, PendingSlot>>> = LazyLock::new(Mutex::default);
 
 #[inline(never)]
@@ -448,19 +555,46 @@ fn remove_paging_slot(key: PagingKey, ticket: u64) -> bool {
     true
 }
 
+/// Max `Publication::Ready` paging retries processed per submission so a
+/// streaming residency spike does not stall a single `Host::texture_send`
+/// while holding `SHADER_HEAPS.read()`. `Publication::Lost` entries are
+/// always drained immediately.
+const RETRY_PAGING_CAP: usize = 64;
+
+fn select_paging_entries<'a, K: Copy, V: Clone + 'a>(
+    entries: impl IntoIterator<Item = (K, &'a V, Publication)>,
+    ready_cap: usize,
+) -> Vec<(K, V, Publication)> {
+    let mut selected = Vec::new();
+    let mut ready_count = 0usize;
+    for (key, value, status) in entries {
+        match status {
+            Publication::Waiting => {}
+            Publication::Lost => selected.push((key, value.clone(), status)),
+            Publication::Ready => {
+                if ready_count < ready_cap {
+                    ready_count += 1;
+                    selected.push((key, value.clone(), status));
+                }
+            }
+        }
+    }
+    selected
+}
+
 #[inline(never)]
 pub(crate) fn retry_paging_slots() {
     let ready: Vec<_> = {
         let slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        slots.iter().filter_map(|(&key, pending)| {
-            let status = pending.fence.status();
-            (status != Publication::Waiting).then(|| (key, pending.clone(), status))
-        }).collect()
+        select_paging_entries(
+            slots.iter().map(|(&key, pending)| (key, pending, pending.fence.status())),
+            RETRY_PAGING_CAP,
+        )
     };
     if ready.is_empty() {
         return;
     }
-    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = super::SHADER_HEAPS.read();
     for (key @ (id, index), pending, status) in ready {
         if status == Publication::Ready
             && let Some(&(_, _, heap)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&pending.handle))
@@ -496,6 +630,7 @@ impl PagingAttempt {
                 self.blocked = true;
                 self.fence = fence;
                 self.source = source;
+                crate::flicker::binding_event("residency_null_fallback", source.unwrap_or(0) as u64);
                 false
             }
         }
@@ -794,6 +929,7 @@ impl HostHeap {
         } else {
             larp_shader::emit::view_heap_limit()
         };
+        let mut sampler_registration = None;
         let (heap, count, size) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
@@ -825,7 +961,7 @@ impl HostHeap {
                                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
                             );
                         }
-                        crate::sampler::note_heap(&heap, start, size as usize * step);
+                        sampler_registration = Some(crate::sampler::note_heap(&heap, start, size as usize * step));
                     }
                     (heap, count, size)
                 }
@@ -945,8 +1081,13 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            made_epoch: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             by_table_entry: Mutex::new(crate::host::FastMap::default()),
             deferred_ended: Mutex::new(Vec::new()),
+            ended_through: std::sync::atomic::AtomicU64::new(super::ended_count()),
+            readers: Default::default(),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -954,6 +1095,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            preserved: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            preserved_nulls: Mutex::new(crate::host::FastMap::default()),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -979,6 +1122,7 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            sampler_registration,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1574,6 +1718,12 @@ impl HostHeap {
         self.dynamic_base - 1
     }
 
+    /// Monotonic identifier of this host heap allocation (guards against title heap pointer ABA).
+    #[inline]
+    pub(crate) fn paging_id(&self) -> u64 {
+        self.paging_id
+    }
+
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
@@ -1658,7 +1808,11 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
-        self.unmake(index);
+        let displaced = self.unmake_displaced(index);
+        drop(_stripe);
+        if let Some(old) = displaced {
+            crate::host::retire_release(0, old);
+        }
         true
     }
 
@@ -1749,8 +1903,11 @@ impl HostHeap {
         if prev_key == new_key {
             return;
         }
-        let prev_tracked = prev_key != 0 && super::is_table_generation((prev_key >> 32) as u32);
-        let new_tracked = new_key != 0 && super::is_table_generation((new_key >> 32) as u32);
+        let tracked = |key: u64| {
+            key != 0 && key != REMADE_AWAY && super::is_table_generation((key >> 32) as u32)
+        };
+        let prev_tracked = tracked(prev_key);
+        let new_tracked = tracked(new_key);
         if !prev_tracked && !new_tracked {
             return;
         }
@@ -1806,25 +1963,7 @@ impl HostHeap {
         if tracked.is_empty() {
             return Vec::new();
         }
-        let ended = filter(&tracked);
-        if ended.is_empty() {
-            return Vec::new();
-        }
-        let mut by_bucket: crate::host::FastMap<u32, crate::host::FastSet<(u32, u64)>> =
-            crate::host::FastMap::default();
-        for &(slot, key) in &ended {
-            by_bucket.entry(key as u32).or_default().insert((slot, key));
-        }
-        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-        for (bucket_key, remove_set) in by_bucket {
-            if let Some(slots) = map.get_mut(&bucket_key) {
-                slots.retain(|pair| !remove_set.contains(pair));
-                if slots.is_empty() {
-                    map.remove(&bucket_key);
-                }
-            }
-        }
-        ended
+        filter(&tracked)
     }
 
     fn process_ended_candidates(
@@ -1870,26 +2009,69 @@ impl HostHeap {
     }
 
     pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> (usize, bool) {
+        if self.sampler {
+            return (0, false);
+        }
+        let finished = crate::host::finished();
+        if crate::host::per_slot_view_sweep() {
+            self.sweep_ended_heap(base, step, finished, super::ended_count(), super::ended_in)
+        } else {
+            self.sweep_ended_slots(base, step, ended_entries, finished)
+        }
+    }
+
+    /// Run under the submission lock. On overflow `ended_in` returns None
+    /// and only this heap falls back to a scan of its reverse index.
+    fn sweep_ended_heap(
+        &self, base: u64, step: u64, finished: u64, ended_now: u64,
+        ended_in: impl FnOnce(u64, u64) -> Option<Vec<u32>>,
+    ) -> (usize, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let after = self.ended_through.load(Relaxed);
+        if self.last_readers().into_iter().any(|stamp| stamp > finished) {
+            let needs_sweep = after < ended_now
+                || !self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            return (0, needs_sweep);
+        }
+        let entries = ended_in(after, ended_now);
+        let result = self.sweep_ended_slots(base, step, entries.as_deref(), finished);
+        self.ended_through.store(ended_now, Relaxed);
+        result
+    }
+
+    fn sweep_ended_slots(&self, base: u64, step: u64, ended_entries: Option<&[u32]>, finished: u64) -> (usize, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // The submission lock keeps these stamps fixed until all candidate
+        // checks and writes finish. FINISHED covers both queues.
+        let readers = self.last_readers();
         let newly_ended = Self::take_ended_candidates(&self.by_table_entry, ended_entries, super::filter_ended_entries);
         Self::process_ended_candidates(&self.deferred_ended, newly_ended, |index, expected_key| {
+            let slot = self.made.get(index as usize)?;
+            if !ended_slot_readers_finished(slot.load(Relaxed), expected_key, readers, finished)? {
+                return Some(false);
+            }
             let handle = base + u64::from(index) * step;
             let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !self
-                .made
-                .get(index as usize)
-                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key)
-            {
+            if slot.load(Relaxed) != expected_key {
                 return None;
             }
             if !crate::texevents::linger_over(handle) {
                 return Some(false);
             }
-            self.unmake(index);
+            let shown = self.is_structure_slot(index);
+            let displaced = self.unmake_displaced(index);
+            let shown = shown.then(|| crate::rt::displaced_shown(self.paging_id, handle)).flatten();
             crate::texevents::not_shown(handle);
             crate::texevents::nulled();
+            drop(_stripe);
+            // The slot's last readers finished. Newer flights using other
+            // heaps should not prolong either hold.
+            if displaced.is_some() || shown.is_some() {
+                crate::host::reap_now(0, (displaced, shown));
+            }
             Some(true)
         })
     }
@@ -1913,13 +2095,11 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, index: u32) {
-        let Some(slot) = self.made.get(index as usize) else {
-            return;
-        };
+    fn unmake_displaced(&self, index: u32) -> Option<ID3D12Resource> {
+        let slot = self.made.get(index as usize)?;
         let key = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
         if key == 0 {
-            return;
+            return None;
         }
         Self::update_reverse_index(&self.by_table_entry, index, key, 0);
         let saved_kind = self
@@ -1942,7 +2122,34 @@ impl HostHeap {
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        self.keep(index, None);
+        self.set_shift(index, 0);
+        self.note_buffer(index, None);
+        self.replace_kept(index, None)
+    }
+
+    fn is_structure_slot(&self, index: u32) -> bool {
+        self.slot_null_kind.get(index as usize).is_some_and(|kind| {
+            kind.load(std::sync::atomic::Ordering::Relaxed) == SLOT_KIND_STRUCTURE
+        })
+    }
+
+    fn last_readers(&self) -> [u64; 2] {
+        self.readers.each_ref().map(|stamp| stamp.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn stamp_readers(&self, runs: &[&crate::host::HostList], queue: usize, stamp: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.sampler && runs.iter().any(|list| list.keeps_view_heap(&self.heap)) {
+            if self.last_readers() == [0; 2]
+                && (self.ended_through.load(Relaxed) < super::ended_count()
+                    || !self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+            {
+                // A new heap can have pending writes replayed just before the
+                // title publishes it. A prior pass could not yet see it.
+                super::HAS_DEFERRED_ENDED.store(true, Relaxed);
+            }
+            self.readers[queue].store(stamp, Relaxed);
+        }
     }
 
     #[inline]
@@ -2094,23 +2301,20 @@ impl HostHeap {
                     }
                 }
             });
-            for prev in &mut inline[..inline_len] {
-                if let Some(old) = prev.take() {
-                    crate::host::retire(old);
-                }
-            }
-            for old in spilled {
-                crate::host::retire(old);
-            }
+            crate::host::retire_release_many(
+                inline[..inline_len]
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .chain(spilled)
+                    .map(|old| (0, old)),
+            );
             return;
         }
         let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
-        for old in old {
-            crate::host::retire(old);
-        }
+        crate::host::retire_release_many(old.into_iter().map(|old| (0, old)));
     }
 
     /// Why slot `index` reads nothing although made from a placed texture
@@ -2128,14 +2332,62 @@ impl HostHeap {
         }
     }
 
+    fn forget_preserved(&self, index: u32) {
+        if let Some(preserved) = self.preserved.get(index as usize)
+            && preserved.load(Ordering::Relaxed) != 0
+            && preserved.swap(0, Ordering::Relaxed) != 0
+        {
+            self.take_preserved_null(index);
+        }
+    }
+
+    fn preserve(&self, index: u32, key: u64, view: &View) {
+        let null = (null_desc_for(view), null_kind_for(view));
+        self.preserved_nulls.lock().unwrap_or_else(|e| e.into_inner()).insert(index, null);
+        self.preserved[index as usize].store(key, Ordering::Relaxed);
+    }
+
+    fn take_preserved_null(&self, index: u32) -> Option<(NullDesc, u8)> {
+        self.preserved_nulls.lock().unwrap_or_else(|e| e.into_inner()).remove(&index)
+    }
+
+    fn drop_preserved(&self, index: u32) -> Option<ID3D12Resource> {
+        if self.preserved.get(index as usize)?.swap(0, Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let (null, kind) = self
+            .take_preserved_null(index)
+            .unwrap_or((NullDesc::Shader(null_view_desc()), NULL_KIND_DEFAULT_SRV));
+        self.null_kind[index as usize].store(kind, Ordering::Relaxed);
+        self.make_null_displaced_as(index, &null)
+    }
+
+    fn give_up_preserved(&self, index: u32, stripe: std::sync::MutexGuard<'_, ()>) -> Option<View> {
+        let displaced = self.drop_preserved(index);
+        drop(stripe);
+        if let Some(old) = displaced {
+            crate::host::retire_release(0, old);
+        }
+        None
+    }
+
+    fn keeps_resident(&self, index: u32) -> bool {
+        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        kept.is_some_and(|kept| crate::residency::settle(&kept, true).is_ok())
+    }
+
     /// Makes slot `index` read nothing (a null view, or a plain sampler) and
     /// returns any displaced resource so callers holding a descriptor stripe
     /// lock can retire it after releasing the lock.
     fn make_null_displaced(&self, index: u32) -> Option<ID3D12Resource> {
+        self.make_null_displaced_as(index, &NullDesc::Shader(null_view_desc()))
+    }
+
+    fn make_null_displaced_as(&self, index: u32, null: &NullDesc) -> Option<ID3D12Resource> {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            write_null(null, self.cpu(index));
             if let Some(sk) = self.slot_null_kind.get(index as usize) {
                 sk.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2199,7 +2451,7 @@ impl HostHeap {
     /// [`keep_shown`]) and drops the slot lock before `retire`.
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         if let Some(old) = self.replace_kept(index, resource) {
-            crate::host::retire(old);
+            crate::host::retire_release(0, old);
         }
     }
 
@@ -2208,6 +2460,7 @@ impl HostHeap {
     /// (preferably after dropping any descriptor stripe lock).
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         use windows::core::Interface;
+        self.forget_preserved(index);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -2237,6 +2490,7 @@ impl HostHeap {
     /// holding a descriptor stripe lock can retire it after releasing the lock.
     fn replace_kept_shown(&self, index: u32, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
         use windows::core::Interface;
+        self.forget_preserved(index);
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
@@ -2261,7 +2515,7 @@ impl HostHeap {
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         if let Some(old) = self.replace_kept_shown(index, resource) {
-            crate::host::retire(old);
+            crate::host::retire_release(0, old);
         }
     }
 
@@ -2270,6 +2524,10 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_fast(index, buffer, offset, len, true);
+    }
+
+    pub(crate) fn raw_at_fast(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, keep_in_slot: bool) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2287,7 +2545,11 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if keep_in_slot {
+            self.keep_shown(index, buffer);
+        } else {
+            self.forget_preserved(index);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2453,6 +2715,8 @@ impl HostHeap {
                 if tag == VIEW_TAG && prev_made == key
                     && let Some(view) = view_at(i, generation)
                     && made.load(Acquire) == key
+                    && (!matches!(view, View::Placed(..))
+                        || self.made_epoch[index as usize].load(Acquire) == placed_epoch_of(&view))
                 {
                     #[cfg(feature = "diagnostics")]
                     drawstat::add(drawstat::LOOKED, 1);
@@ -2481,6 +2745,7 @@ impl HostHeap {
             })
         };
         let prev_made = self.made[index as usize].load(Ordering::Relaxed);
+        let prev_was_structure = self.is_structure_slot(index);
         let retry = match again {
             Again::Paging(pending) => {
                 if !remove_paging_slot((self.paging_id, index), pending.ticket) || prev_made != 0 {
@@ -2490,28 +2755,43 @@ impl HostHeap {
             }
             _ => None,
         };
-        let _record_guard = retry.map(|_| super::writing(handle));
-        let record = if retry.is_some() { super::read_words::<3>(handle) } else { super::read_record::<3>(handle) };
+        // Read the title record without holding `super::writing(handle)` across
+        // D3D12 COM calls (which previously stalled unrelated Subrender threads
+        // sharing the descriptor seqlock stripe for hundreds of microseconds).
+        // `_made_guard` already serializes concurrent title overwrites (`mirror`
+        // / `apart_from_makings`) and `slotfree` return-time cleanup; a free
+        // landing mid-retry must keep the published view until `slotfree::send`
+        // (`freed_held` / `NULLED_WAITING == 0`).
+        let record = super::read_record::<3>(handle);
         if retry.is_some_and(|pending| pending.record != record) {
             return None;
         }
         let [tag, i, generation] = record;
+        let end_before_lookup = (tag == VIEW_TAG && super::is_table_generation(generation)).then(super::ended_count);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let placed_epoch = view.as_ref().map_or(0, placed_epoch_of);
         let retry_event = retry.map(|_| view.as_ref().is_some_and(crate::texevents::takes));
         let (resolved, source_guard) = if let Some(pending) = retry {
-            let view = view.as_ref()?;
+            let Some(view) = view.as_ref() else {
+                return self.give_up_preserved(index, _made_guard);
+            };
             if unsafe { host()?.device.GetDeviceRemovedReason() }.is_err() {
                 return None;
             }
             match view {
                 View::Placed(false, resource, _) if resource[0] != 1 && retry_event == Some(false) => {
-                    let (resolved, guard) = resolve_placed_retry(view)?;
+                    let Some((resolved, guard)) = resolve_placed_retry(view) else {
+                        return self.give_up_preserved(index, _made_guard);
+                    };
                     (Some(resolved), guard)
                 }
                 View::Shader(..) | View::Unordered(..) if let Some(source) = pending.source => {
-                    (None, Some(crate::resource::lock_live_texture(source)?))
+                    let Some(guard) = crate::resource::lock_live_texture(source) else {
+                        return self.give_up_preserved(index, _made_guard);
+                    };
+                    (None, Some(guard))
                 }
                 _ => (None, None),
             }
@@ -2531,7 +2811,6 @@ impl HostHeap {
         }
         // (The pass after a replaced pool: no draw or write of the title's
         // stands behind it, so what it says names no object of the title's.)
-        #[cfg(feature = "diagnostics")]
         let pass = matches!(again, Again::Placed(_));
         let again = !matches!(again, Again::No);
         // A slot the title freed while it showed a texture of
@@ -2630,12 +2909,20 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 let displaced = self.make_null_displaced(index);
+                let shown = prev_was_structure.then(|| crate::rt::displaced_shown(self.paging_id, handle)).flatten();
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
                 drop(_made_guard);
-                if let Some(old) = displaced {
+                if let Some(old) = shown {
                     crate::host::retire(old);
                 }
+                if let Some(old) = displaced {
+                    crate::host::retire_release(0, old);
+                }
+            } else if let Some(old) = self.drop_preserved(index) {
+                crate::texevents::not_shown(handle);
+                drop(_made_guard);
+                crate::host::retire_release(0, old);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
@@ -2646,11 +2933,19 @@ impl HostHeap {
             }
             return None;
         };
-        if !again && prev_made == key {
+        let made_epoch = self.made_epoch[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let placed_stale = prev_made == key
+            && made_epoch != placed_epoch
+            && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1)
+            && !crate::texevents::takes(&view);
+        if !again && prev_made == key && !placed_stale {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
                 crate::texevents::record_as_made(handle);
+            }
+            if made_epoch != placed_epoch {
+                self.made_epoch[index as usize].store(placed_epoch, std::sync::atomic::Ordering::Release);
             }
         } else {
             // A record of `crate::texevents` whose texture's copy may not
@@ -2670,6 +2965,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
+                            Self::update_reverse_index(&self.by_table_entry, index, prev_made, REMADE_AWAY);
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2693,6 +2989,10 @@ impl HostHeap {
             }
             // Withdraw the publication before touching its descriptor metadata.
             let prev_key = self.made[index as usize].swap(0, std::sync::atomic::Ordering::AcqRel);
+            let preserved_key = self.preserved[index as usize].swap(0, Ordering::Relaxed);
+            if preserved_key != 0 {
+                self.take_preserved_null(index);
+            }
             let stride_val = self.note_buffer_tracking(index, Some(&view));
             // When transitioning to a non-buffer/non-CBV slot (e.g. a live
             // Texture T# or RT structure), clear SLOT_STRIDES to 0 BEFORE
@@ -2766,13 +3066,14 @@ impl HostHeap {
                 ..Default::default()
             };
             // With the bytes a raw buffer view begins early by.
+            let structure = super::structure_address(&view);
             let kept = if later {
                 None
-            } else if let Some(title) = super::structure_address(&view) {
+            } else if let Some(title) = structure {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
-                crate::rt::show(handle, title, self.cpu(index))
+                crate::rt::show(self.paging_id, handle, title, self.cpu(index))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
@@ -2803,8 +3104,21 @@ impl HostHeap {
                 make_into(resolved.as_ref().unwrap_or(&view), self.cpu(index), KeepSink::Heap(self, index, &mut displaced), &mut paging)
                     .map(|shift| (None, shift))
             };
-            let mut skip_keep_none = false;
-            if kept.is_none() && !self.sampler {
+            let preserve = kept.is_none()
+                && kept_in_slot
+                && !self.sampler
+                && !pass
+                && paging.blocked
+                && paging.fence.is_some()
+                && (prev_key == key || preserved_key == key)
+                && self.keeps_resident(index);
+            let mut skip_keep_none = preserve;
+            if preserve {
+                PAGING_BLOCKED_KEPT_PRESERVED.fetch_add(1, Ordering::Relaxed);
+            } else if kept.is_none() && !self.sampler {
+                if paging.blocked {
+                    note_paging_cold_null();
+                }
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -2819,9 +3133,11 @@ impl HostHeap {
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
             }
-            if let Some(sk) = self.slot_null_kind.get(index as usize) {
+            if !preserve && let Some(sk) = self.slot_null_kind.get(index as usize) {
                 sk.store(
-                    if kept.is_some() { null_kind_for(&view) } else { NULL_KIND_OTHER },
+                    if structure.is_some() { SLOT_KIND_STRUCTURE }
+                    else if kept.is_some() { null_kind_for(&view) }
+                    else { NULL_KIND_OTHER },
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
@@ -2835,7 +3151,14 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            if !preserve {
+                self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            }
+            let retired_shown = if prev_was_structure && structure.is_none() {
+                crate::rt::displaced_shown(self.paging_id, handle)
+            } else {
+                None
+            };
             // When transitioning to a buffer or CBV slot, publish its non-zero
             // SLOT_STRIDES word ONLY AFTER the buffer/CBV/null descriptor has
             // overwritten any prior live Texture T# in the heap slot.
@@ -2853,28 +3176,48 @@ impl HostHeap {
                     if let Some(prev) = displaced.replace(old) {
                         // Should never happen (kept_in_slot didn't populate on None),
                         // but preserve safety by retiring immediately if it ever did.
-                        crate::host::retire(prev);
+                        crate::host::retire_release(0, prev);
                     }
                 }
             }
+            if preserve {
+                self.preserve(index, key, &view);
+            }
             if let Some(fence) = paging.fence {
-                queue_paging_slot(
-                    (self.paging_id, index), handle, record, fence, paging.source,
-                );
+                let still_same = retry.is_none_or(|pending| {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    super::read_record::<3>(handle) == pending.record
+                });
+                if still_same {
+                    queue_paging_slot(
+                        (self.paging_id, index), handle, record, fence, paging.source,
+                    );
+                }
             }
             let final_made = if later || event_unshown || paging.blocked { 0 } else { key };
             Self::update_reverse_index(&self.by_table_entry, index, prev_key, final_made);
             if final_made != 0 {
+                self.made_epoch[index as usize].store(placed_epoch, std::sync::atomic::Ordering::Release);
                 self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
             }
             // The descriptor and its hold are now published. Drop the stripe
             // lock before retiring the displaced resource so neither the
             // retirement mutex nor a final COM release blocks this stripe.
             drop(source_guard);
-            drop(_record_guard);
+            if final_made != 0
+                && let Some(before) = end_before_lookup
+                && before != super::ended_count()
+                && view_at(i, generation).is_none()
+            {
+                self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).push((index, final_made));
+                LATE_ENDED_PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             drop(_made_guard);
-            if let Some(old) = displaced {
+            if let Some(old) = retired_shown {
                 crate::host::retire(old);
+            }
+            if let Some(old) = displaced {
+                crate::host::retire_release(0, old);
             }
         }
         Some(view)
@@ -3915,7 +4258,7 @@ impl KeepSink<'_> {
             KeepSink::Heap(heap, index, displaced) => {
                 if let Some(old) = heap.replace_kept_shown(index, resource) {
                     if let Some(prev) = displaced.replace(old) {
-                        crate::host::retire(prev);
+                        crate::host::retire_release(0, prev);
                     }
                 }
             }
@@ -3928,7 +4271,7 @@ impl KeepSink<'_> {
             KeepSink::Heap(heap, index, displaced) => {
                 if let Some(old) = heap.replace_kept(index, resource) {
                     if let Some(prev) = displaced.replace(old) {
-                        crate::host::retire(prev);
+                        crate::host::retire_release(0, prev);
                     }
                 }
             }
@@ -4035,7 +4378,7 @@ fn buffer_srv_on(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
-    let offset = shadow.offset(address);
+    let offset = shadow.descriptor_offset(address);
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // A structured view, or the title's raw view, as a raw view from the
@@ -4209,7 +4552,7 @@ fn buffer_uav_into(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let offset = shadow.descriptor_offset(address);
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     let untyped = match () {
@@ -4558,18 +4901,19 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// Buffer range `[address, address + len)` that `LARP_BUFFER_AHEAD` pre-creates
 /// when the title writes a buffer view record (`By::Write`).
 fn ahead_range(view: &View) -> Option<(u64, u64)> {
-    match view {
-        &View::Constant(address, size) => Some((address, u64::from(size))),
+    let (address, len) = match view {
+        &View::Constant(address, size) => (address, u64::from(size)),
         View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
             let r = *r as crate::object::This;
             if crate::resource::host_resource(r).is_some() {
                 return None;
             }
-            crate::resource::buffer_bytes(r).map(|(data, len)| (data as u64, len))
+            crate::resource::buffer_bytes(r).map(|(data, len)| (data as u64, len))?
         }
-        View::Placed(_, resource, _) if resource[0] == 1 => buffer_extent(view),
-        _ => None,
-    }
+        View::Placed(_, resource, _) if resource[0] == 1 => buffer_extent(view)?,
+        _ => return None,
+    };
+    (!crate::heapfeed::holds(address, len)).then_some((address, len))
 }
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
@@ -4833,6 +5177,13 @@ fn make_event_found(
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
+}
+
+fn placed_epoch_of(view: &View) -> u32 {
+    match view {
+        View::Placed(_, _, desc) => crate::resource::placed_epoch_at(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        _ => 0,
+    }
 }
 
 #[inline(never)]
@@ -5112,7 +5463,17 @@ fn null_of_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+    write_null(&null_desc_for(view), at);
+}
+
+#[derive(Clone, Copy)]
+enum NullDesc {
+    Shader(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Unordered(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    Constant,
+}
+
+fn null_desc_for(view: &View) -> NullDesc {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
@@ -5126,38 +5487,55 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.as_ref().is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return NullDesc::Shader(null_buffer_view_desc());
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return NullDesc::Shader(null_buffer_view_desc()),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(_, Some(desc)) => return NullDesc::Shader(null_like_desc(desc).unwrap_or_else(null_view_desc)),
         View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+            let words = desc[..10].try_into().unwrap_or(&[0; 10]);
+            return NullDesc::Shader(null_like_desc(words).unwrap_or_else(null_view_desc));
         }
-        View::Constant(..) => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
-            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
-            return crate::shows::wrote(at, None, "null");
-        }
-        _ => return null_view(at),
+        View::Constant(..) => return NullDesc::Constant,
+        _ => return NullDesc::Shader(null_view_desc()),
     };
-    let desc = if buffer {
+    NullDesc::Unordered(if buffer {
         null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension, unordered_format(view))
-    };
+    })
+}
+
+fn write_null(desc: &NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
+        match desc {
+            NullDesc::Shader(desc) => {
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at)
+            }
+            NullDesc::Unordered(desc) => {
+                host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(desc), at)
+            }
+            NullDesc::Constant => {
+                host.device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC::default()), at)
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        if let NullDesc::Shader(desc) = desc {
+            NULL_SRV_DIMENSIONS.with_borrow_mut(|written| written.push((at.ptr, desc.ViewDimension)));
+        }
+    }
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+thread_local! {
+    static NULL_SRV_DIMENSIONS: std::cell::RefCell<Vec<(usize, D3D12_SRV_DIMENSION)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// How a shader takes the channels of a view's format.
@@ -5301,14 +5679,7 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_buffer_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null(&NullDesc::Shader(null_buffer_view_desc()), at);
 }
 
 /// [`null_buffer_view`]'s description.
@@ -5325,21 +5696,6 @@ fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
             },
         },
     }
-}
-
-/// A texture view that reads zeros with the dimension (and mip and array
-/// counts) of the title's description `words`; 2D if it names none.
-fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(desc) = null_like_desc(words) else {
-        return null_view(at);
-    };
-    let Some(host) = host() else { return };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
 }
 
 /// [`null_like`]'s description; `None` if `words` names no texture
@@ -5370,14 +5726,7 @@ fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> 
 /// view; null buffer views there did not stop the world's low-address
 /// page faults, so they are not the cause.
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null(&NullDesc::Shader(null_view_desc()), at);
 }
 
 /// [`null_view`]'s description.
@@ -5462,6 +5811,75 @@ fn descriptor_stripes_mode() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ended_slot_requires_matching_generation_and_both_readers() {
+        assert_eq!(ended_slot_readers_finished(23, 22, [1, 2], 100), None);
+        assert_eq!(ended_slot_readers_finished(22, 22, [4, 2], 3), Some(false));
+        assert_eq!(ended_slot_readers_finished(22, 22, [2, 4], 3), Some(false));
+        assert_eq!(ended_slot_readers_finished(22, 22, [2, 4], 4), Some(true));
+    }
+
+    #[test]
+    fn remade_away_clears_the_view_reverse_index() {
+        let index = Mutex::new(crate::host::FastMap::default());
+        let key = (1 << 32) | 12;
+        HostHeap::update_reverse_index(&index, 4, 0, key);
+        assert_eq!(index.lock().unwrap()[&12], [(4, key)]);
+        HostHeap::update_reverse_index(&index, 4, key, REMADE_AWAY);
+        assert!(index.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn ended_slots_clear_with_newer_unrelated_submissions_in_flight() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let device = host().expect("D3D12 host");
+        let old = HostHeap::new(false, 64).expect("old view heap");
+        let new = HostHeap::new(false, 64).expect("new view heap");
+        let first = device.new_list().expect("first list");
+        let second = device.new_list().expect("second list");
+        first.keep(&old.heap);
+        second.keep(&new.heap);
+
+        let entries = [u32::MAX - 1, u32::MAX];
+        let (resource, _) = device.upload_buffer(crate::hostmem::Pool::Bind, 4096).expect("buffer");
+        for (index, &entry) in entries.iter().enumerate() {
+            let key = (1 << 32) | u64::from(entry);
+            old.made[index].store(key, Relaxed);
+            HostHeap::update_reverse_index(&old.by_table_entry, index as u32, 0, key);
+            old.keep(index as u32, Some(resource.clone()));
+        }
+        let title_records = [0u64; 8];
+        let base = title_records.as_ptr() as u64;
+        old.stamp_readers(&[&first], GRAPHICS, 2);
+        old.stamp_readers(&[&first], COMPUTE, 3);
+        old.stamp_readers(&[&second], GRAPHICS, 4);
+        new.stamp_readers(&[&second], GRAPHICS, 4);
+        old.ended_through.store(5, Relaxed);
+        assert_eq!(old.sweep_ended_heap(base, 32, 2, 6, |_, _| panic!("busy heap scanned its history")), (0, true));
+        assert_eq!(old.ended_through.load(Relaxed), 5);
+        assert!(old.keeps(0) && old.keeps(1));
+
+        // A candidate previously kept by linger must be rejected if that
+        // slot has been made again while the reader finished.
+        let old_key = (1 << 32) | u64::from(entries[1]);
+        old.deferred_ended.lock().unwrap().push((1, old_key));
+        let new_generation = (2 << 32) | 10;
+        old.made[1].store(new_generation, Relaxed);
+        HostHeap::update_reverse_index(&old.by_table_entry, 1, old_key, new_generation);
+        assert_eq!(old.sweep_ended_heap(base, 32, 3, 6, |after, upto| {
+            assert_eq!((after, upto), (5, 6));
+            Some(entries.to_vec())
+        }), (1, false));
+        assert_eq!(old.ended_through.load(Relaxed), 6);
+        assert!(!old.keeps(0));
+        assert!(old.keeps(1));
+        assert_eq!(old.made[1].load(Relaxed), new_generation);
+        assert_eq!(new.last_readers(), [4, 0]);
+    }
 
     #[test]
     #[ignore = "requires D3D12"]
@@ -6885,7 +7303,7 @@ mod paging_retry_tests {
 
     #[inline(never)]
     fn title_heap() -> Box<super::super::Heap> {
-        use super::super::{Heap, HeapDesc, Memory, FUNCTIONS, shader_heaps_change};
+        use super::super::{Heap, HeapDesc, Memory, FUNCTIONS, SHADER_HEAPS};
 
         let memory = Memory::zeroed(32 * 8, 64).unwrap();
         let heap = Box::new(Heap {
@@ -6897,7 +7315,7 @@ mod paging_retry_tests {
             pending: Default::default(),
         });
         let ptr = std::ptr::from_ref(heap.as_ref()) as usize;
-        shader_heaps_change(|heaps| heaps.push((heap.start, heap.end(), ptr)));
+        SHADER_HEAPS.change(|heaps| heaps.push((heap.start, heap.end(), ptr)));
         assert!(heap.host().is_some());
         heap
     }
@@ -6933,6 +7351,237 @@ mod paging_retry_tests {
         assert_eq!(host_heap.made[0].load(Ordering::Acquire), u64::from(record[2]) << 32 | u64::from(record[1]));
         assert_eq!(*host_heap.kept[0].lock().unwrap(), Some(copy.texture.clone()));
         crate::resource::release_paging_test_texture(resource);
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_fast_draw_of_a_slot_made_before_an_eviction_shows_the_texture_made_again_at_its_address() {
+        if in_child(
+            "descriptor::host::paging_retry_tests::a_fast_draw_of_a_slot_made_before_an_eviction_shows_the_texture_made_again_at_its_address",
+        ) {
+            a_slot_made_before_an_eviction_shows_the_texture_made_again(true);
+        }
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_slow_draw_of_a_slot_made_before_an_eviction_shows_the_texture_made_again_at_its_address() {
+        if in_child(
+            "descriptor::host::paging_retry_tests::a_slow_draw_of_a_slot_made_before_an_eviction_shows_the_texture_made_again_at_its_address",
+        ) {
+            a_slot_made_before_an_eviction_shows_the_texture_made_again(false);
+        }
+    }
+
+    fn a_slot_made_before_an_eviction_shows_the_texture_made_again(fast: bool) {
+        let heap = title_heap();
+        let host_heap = heap.host().unwrap();
+        let memory = super::super::Memory::zeroed(1 << 16, 1 << 16).unwrap();
+        let address = memory.address();
+        let key = [3, 0, 0, 0, 16, 0, 16, 0x10001, 28, 1, 0, 2, 0, 0];
+        let title = crate::resource::addressed_for_paging_test(address, &key);
+        let host_texture_at = || {
+            crate::resource::host_copy(crate::resource::texture_at(address, &key).unwrap()).unwrap().texture.clone()
+        };
+        let first = host_texture_at();
+        let handle = heap.handle(0).unwrap();
+        let mut words = [0u32; 16];
+        words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, address as u32, (address >> 32) as u32]);
+        super::super::record(handle, View::placed(false, key, words));
+        let _fast = super::super::v2_fast::DescFastOverride::new(fast);
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert_eq!(host_heap.kept_by(0), Some(first.clone()));
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert_eq!(host_heap.kept_by(0), Some(first.clone()));
+
+        let elsewhere = crate::resource::placed_epoch_at(address + (1 << 16));
+        assert_eq!(crate::resource::evict_idle_placed_for_test(), 1);
+        assert_eq!(crate::resource::placed_epoch_at(address + (1 << 16)), elsewhere);
+        let again = host_texture_at();
+        assert_ne!(again, first);
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert_eq!(host_heap.kept_by(0), Some(again.clone()));
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert_eq!(host_heap.kept_by(0), Some(again));
+        crate::resource::release_paging_test_texture(title);
+    }
+
+    struct PagingAgain {
+        heap: Box<super::super::Heap>,
+        _memory: crate::resource::Memory,
+        title: crate::object::This,
+        handle: u64,
+        made: u64,
+        first: ID3D12Resource,
+        again: ID3D12Resource,
+        earlier: ID3D12Fence,
+        later: ID3D12Fence,
+        _fast: super::super::v2_fast::DescFastOverride,
+    }
+
+    const TEXTURE2D_SRV: [u32; 10] = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+
+    fn a_slot_made_again_while_its_texture_pages_in(fast: bool) -> PagingAgain {
+        a_slot_of_view_made_again_while_its_texture_pages_in(fast, TEXTURE2D_SRV, super::super::record)
+    }
+
+    #[inline(never)]
+    fn a_slot_of_view_made_again_while_its_texture_pages_in(fast: bool, srv: [u32; 10], record: fn(u64, View)) -> PagingAgain {
+        let heap = title_heap();
+        let host_heap = heap.host().unwrap();
+        let memory = super::super::Memory::zeroed(1 << 16, 1 << 16).unwrap();
+        let address = memory.address();
+        let key = [3, 0, 0, 0, 16, 0, 16, 0x10001, 28, 1, 0, 2, 0, 0];
+        let title = crate::resource::addressed_for_paging_test(address, &key);
+        let host_texture_at = || {
+            crate::resource::host_copy(crate::resource::texture_at(address, &key).unwrap()).unwrap().texture.clone()
+        };
+        let first = host_texture_at();
+        let handle = heap.handle(0).unwrap();
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&srv);
+        (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+        record(handle, View::placed(false, key, words));
+        let _fast = super::super::v2_fast::DescFastOverride::new(fast);
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert_eq!(host_heap.kept_by(0), Some(first.clone()));
+        let made = host_heap.made[0].load(Ordering::Acquire);
+        assert_ne!(made, 0);
+
+        assert_eq!(crate::resource::evict_idle_placed_for_test(), 1);
+        let again = host_texture_at();
+        assert_ne!(again, first);
+        let earlier = crate::residency::delay_for_test(&host().unwrap().device, &again);
+        let later = crate::residency::delay_for_test(&host().unwrap().device, &again);
+        let preserved = PAGING_BLOCKED_KEPT_PRESERVED.load(Ordering::Relaxed);
+        let _ = host_heap.mirror(0, handle, true);
+        assert_eq!(PAGING_BLOCKED_KEPT_PRESERVED.load(Ordering::Relaxed), preserved + 1);
+        assert_eq!(host_heap.kept_by(0), Some(first.clone()));
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 1);
+        PagingAgain { heap, _memory: memory, title, handle, made, first, again, earlier, later, _fast }
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_fast_draw_of_a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands() {
+        if in_child(
+            "descriptor::host::paging_retry_tests::a_fast_draw_of_a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands",
+        ) {
+            a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands(true);
+        }
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_slow_draw_of_a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands() {
+        if in_child(
+            "descriptor::host::paging_retry_tests::a_slow_draw_of_a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands",
+        ) {
+            a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands(false);
+        }
+    }
+
+    fn a_slot_made_again_while_its_texture_pages_in_keeps_showing_the_resident_texture_until_it_lands(fast: bool) {
+        let PagingAgain { heap, _memory, title, handle, made, first, again, earlier, later, _fast } = a_slot_made_again_while_its_texture_pages_in(fast);
+        let host_heap = heap.host().unwrap();
+        let _ = host_heap.mirror(0, handle, true);
+        assert_eq!(host_heap.kept_by(0), Some(first.clone()));
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 1);
+
+        unsafe { earlier.Signal(1) }.unwrap();
+        retry_paging_slots();
+        assert_eq!(host_heap.kept_by(0), Some(first));
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 1);
+
+        unsafe { later.Signal(1) }.unwrap();
+        retry_paging_slots();
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(host_heap.kept_by(0), Some(again));
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), made);
+        crate::resource::release_paging_test_texture(title);
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_freed_slot_keeping_a_resident_texture_for_paging_reads_null_once_it_returns_to_the_pool() {
+        if !in_child(
+            "descriptor::host::paging_retry_tests::a_freed_slot_keeping_a_resident_texture_for_paging_reads_null_once_it_returns_to_the_pool",
+        ) {
+            return;
+        }
+        let PagingAgain { heap, _memory, title, handle, first, earlier, later, _fast, .. } = a_slot_made_again_while_its_texture_pages_in(false);
+        let host_heap = heap.host().unwrap();
+        crate::slotfree::defer(handle);
+        unsafe { earlier.Signal(1) }.unwrap();
+        unsafe { later.Signal(1) }.unwrap();
+        retry_paging_slots();
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(host_heap.kept_by(0), Some(first));
+
+        super::super::view_slot_returning(handle);
+        assert_eq!(host_heap.kept_by(0), None);
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
+        crate::resource::release_paging_test_texture(title);
+    }
+
+    fn record_as_ownerless_entry(handle: u64, view: View) {
+        let [i, generation] = super::super::VIEWS.write().unwrap().entry(view);
+        assert!(super::super::is_table_generation(generation));
+        super::super::write_words(handle, i, generation, Some([0; 5]));
+        super::super::mirror(handle, By::Write);
+    }
+
+    #[test]
+    #[inline(never)]
+    fn an_array_slot_kept_for_paging_whose_ownerless_view_expires_reads_a_null_array_view() {
+        if !in_child(
+            "descriptor::host::paging_retry_tests::an_array_slot_kept_for_paging_whose_ownerless_view_expires_reads_a_null_array_view",
+        ) {
+            return;
+        }
+        let texture2d_array_srv = [28, D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32, 0x1688, 0, 0, 1, 0, 1, 0, 0];
+        let PagingAgain { heap, _memory, title, handle, earlier, later, _fast, .. } =
+            a_slot_of_view_made_again_while_its_texture_pages_in(false, texture2d_array_srv, record_as_ownerless_entry);
+        let host_heap = heap.host().unwrap();
+        let [_, i, generation] = super::super::read_record::<3>(handle);
+        assert!(view_at(i, generation).is_some());
+        super::super::VIEWS.write().unwrap().entry_kept(View::Constant(0x10_0000, 256), 1);
+        assert!(view_at(i, generation).is_none());
+
+        NULL_SRV_DIMENSIONS.with_borrow_mut(Vec::clear);
+        unsafe { earlier.Signal(1) }.unwrap();
+        unsafe { later.Signal(1) }.unwrap();
+        retry_paging_slots();
+        assert_eq!(PAGING_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(host_heap.kept_by(0), None);
+        assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
+        assert_eq!(host_heap.preserved[0].load(Ordering::Relaxed), 0);
+        assert!(host_heap.preserved_nulls.lock().unwrap().is_empty());
+        assert_eq!(
+            NULL_SRV_DIMENSIONS.with_borrow(Clone::clone),
+            [(host_heap.cpu(0).ptr, D3D12_SRV_DIMENSION_TEXTURE2DARRAY)]
+        );
+        crate::resource::release_paging_test_texture(title);
+    }
+
+    #[test]
+    #[inline(never)]
+    fn dynamic_slots_go_back_only_to_the_host_heap_that_gave_them() {
+        if !in_child("descriptor::host::paging_retry_tests::dynamic_slots_go_back_only_to_the_host_heap_that_gave_them") {
+            return;
+        }
+        let heap = title_heap();
+        let host_heap = heap.host().unwrap();
+        let at = std::ptr::from_ref(heap.as_ref()) as usize;
+        let first = host_heap.dynamic(4).unwrap();
+        let free = host_heap.free.load(Ordering::Relaxed);
+        super::super::release_dynamic((at, host_heap.paging_id() + 1), first, 4);
+        assert_eq!(host_heap.free.load(Ordering::Relaxed), free);
+        super::super::release_dynamic((at, host_heap.paging_id()), first, 4);
+        assert_eq!(host_heap.free.load(Ordering::Relaxed), free + 4);
     }
 
     #[test]
@@ -7010,6 +7659,40 @@ mod paging_retry_tests {
 
         crate::resource::release_paging_test_texture(delayed);
         crate::resource::release_paging_test_texture(replacement);
+    }
+
+    #[test]
+    fn select_paging_entries_caps_ready_and_drains_all_lost() {
+        use std::sync::atomic::AtomicUsize;
+        struct CountClone<'a>(u32, &'a AtomicUsize);
+        impl Clone for CountClone<'_> {
+            fn clone(&self) -> Self {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Self(self.0, self.1)
+            }
+        }
+        let clones = AtomicUsize::new(0);
+        let mut entries = Vec::new();
+        for i in 0..200u32 {
+            entries.push(((1u64, i), CountClone(i, &clones), Publication::Ready));
+        }
+        for i in 200..215u32 {
+            entries.push(((1u64, i), CountClone(i, &clones), Publication::Lost));
+        }
+        for i in 215..250u32 {
+            entries.push(((1u64, i), CountClone(i, &clones), Publication::Waiting));
+        }
+        let selected = select_paging_entries(
+            entries.iter().map(|(k, v, s)| (*k, v, *s)),
+            RETRY_PAGING_CAP,
+        );
+        let ready = selected.iter().filter(|(_, _, s)| *s == Publication::Ready).count();
+        let lost = selected.iter().filter(|(_, _, s)| *s == Publication::Lost).count();
+        let waiting = selected.iter().filter(|(_, _, s)| *s == Publication::Waiting).count();
+        assert_eq!(ready, RETRY_PAGING_CAP);
+        assert_eq!(lost, 15);
+        assert_eq!(waiting, 0);
+        assert_eq!(clones.load(Ordering::Relaxed), RETRY_PAGING_CAP + 15);
     }
 }
 

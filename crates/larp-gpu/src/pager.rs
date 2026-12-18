@@ -247,16 +247,30 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 const AUTO_FLOOR: u64 = 2880 << 20;
 const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
+/// Lower ceiling on <=8 GiB cards when frame generation is active at >=1440p,
+/// leaving ~800 MiB VRAM headroom for FG optical-flow & backbuffer surfaces.
+const EIGHT_GB_FG_HIGHRES_AUTO_CEIL: u64 = 3200 << 20;
+/// Nominal 8 GiB VRAM upper bound (covers 8192 MiB cards with minor driver variance).
+const EIGHT_GB_VRAM_MAX: u64 = (8 << 30) + (512 << 20);
+/// Minimum host physical RAM required before `LARP_STREAM_POOL_12G=1` may raise
+/// the stream pool budget above stock (prevents pagefile thrash on 16 GiB RAM PCs).
+const STREAM_POOL_12G_MIN_RAM: u64 = 24 << 30;
 
 /// The pool budget to lower the title's to. An explicit budget takes precedence.
 /// Without one, cards under 7 GiB start at a third of the available budget.
-/// Cards from 7 to under 10 GiB start at three fifths, limited to 4000 MiB.
+/// Cards from 7 to under 10 GiB start at three fifths, limited to 4000 MiB
+/// (or 3200 MiB on <=8 GiB cards when frame generation is active at >=1440p).
 /// Both tiers target a 2880 MiB floor, capped at half the process budget.
 /// The 7 to under 10 GiB tier also caps the result at two thirds of the
 /// process budget. On larger cards the title's own budget stands.
 /// Available budget is the smaller of dedicated memory and process budget.
 /// [`lower_budget`] only applies a result below the title's own budget.
+#[cfg(test)]
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    auto_stream_budget_for(asked, process_budget, physical, false)
+}
+
+fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, fg_highres: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -267,9 +281,95 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical < crate::heaps::TINY_CARD {
         return (process_budget.min(physical) / 3).max(floor) & !0xFFFF;
     }
+    let ceil = if fg_highres && physical <= EIGHT_GB_VRAM_MAX {
+        EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+    } else {
+        EIGHT_GB_AUTO_CEIL
+    };
     let avail = process_budget.min(physical);
-    let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL);
+    let target = (avail * 3 / 5).min(ceil);
     cap_eight_gb_budget(target.max(floor), process_budget) & !0xFFFF
+}
+
+#[inline]
+fn stream_pool_12g_ram_allowed(total_ram: u64) -> bool {
+    total_ram == 0 || total_ram >= STREAM_POOL_12G_MIN_RAM
+}
+
+fn host_total_physical_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data filled by GlobalMemoryStatusEx.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        mem.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+fn is_highres_for_fg(size: Option<[u32; 2]>) -> bool {
+    size.is_some_and(|[w, h]| h >= 1440 || w >= 2560)
+}
+
+fn fg_requested(dlss_count: u32, skodar_chosen: bool, xess_asked: bool, presenting: bool) -> bool {
+    dlss_count != 0 || skodar_chosen || xess_asked || presenting
+}
+
+fn fg_or_framewarp_requested(
+    dlss_count: u32,
+    skodar_chosen: bool,
+    xess_asked: bool,
+     presenting: bool,
+    framewarp_wanted: bool,
+) -> bool {
+    fg_requested(dlss_count, skodar_chosen, xess_asked, presenting) || framewarp_wanted
+}
+
+static REQUESTED_OUTPUT: OnceLock<[u32; 2]> = OnceLock::new();
+
+pub fn output_requested(size: Option<(u32, u32)>) {
+    if let Some((w, h)) = size.filter(|&(w, h)| w > 0 && h > 0) {
+        let _ = REQUESTED_OUTPUT.set([w, h]);
+    }
+}
+
+fn configured_output_size() -> Option<[u32; 2]> {
+    larp_core::NATIVE_OUTPUT.get().map(|&(w, h)| [w, h]).or_else(|| REQUESTED_OUTPUT.get().copied())
+}
+
+fn fg_output_size(
+    shown: Option<[u32; 2]>,
+    configured: Option<[u32; 2]>,
+    live: Option<[u32; 2]>,
+    display: impl FnOnce() -> Option<[u32; 2]>,
+) -> Option<[u32; 2]> {
+    shown.or(configured).or(live).or_else(display)
+}
+
+fn fg_highres_active() -> bool {
+    let fg_on = fg_or_framewarp_requested(
+        crate::dlssfg::asked_count(),
+        crate::dlssfg::skodar_asked(),
+        crate::xefg::on(),
+        crate::slfg::live() || crate::skodar::ready() || crate::xefg::presents(),
+        crate::framewarp::wanted(),
+    );
+    if !fg_on {
+        return false;
+    }
+    let size = fg_output_size(
+        crate::host::shown_client_size(),
+        configured_output_size(),
+        crate::dlss::live_sizes().map(|(_, out)| out),
+        || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            // SAFETY: plain display metric queries.
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            (w > 0 && h > 0).then_some([w as u32, h as u32])
+        },
+    );
+    is_highres_for_fg(size)
 }
 
 fn cap_eight_gb_budget(target: u64, process_budget: u64) -> u64 {
@@ -322,8 +422,9 @@ pub const MIP_JOB_FREE_PAGES_MAX: i32 = 0x7FFF;
 
 const STREAM_POOL_12G_DEFAULT: u64 = 12 << 30;
 const STREAM_POOL_UNLOCK_MAX: u64 = 16 << 30;
-/// Matches `sparse.rs` (>= 14 GiB dedicated VRAM covers nominal 16 GB, 24 GB, and 32 GB cards).
+/// Covers nominal 16 GB, 24 GB, and 32 GB cards.
 const STREAM_POOL_MIN_VRAM: u64 = 14 << 30;
+const STREAM_POOL_16G_CAP: u64 = 8 << 30;
 
 static MIP_JOB_CLAMP_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STREAM_POOL_UNLOCK_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -371,7 +472,14 @@ pub fn clamp_mip_job_free_bytes(free_bytes: i64) -> u64 {
     }
 }
 
-fn resolve_unlocked_stream_budget(asked: u64, own: u64, reserved_arena: usize, physical: u64) -> Option<u64> {
+fn stream_pool_16g_cap_enabled() -> bool {
+    static CAP: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&CAP, "LARP_STREAM_POOL_16G_CAP", "cap the mid-tier stream pool at 8 GiB")
+}
+
+fn resolve_unlocked_stream_budget(
+    asked: u64, own: u64, reserved_arena: usize, physical: u64, cap_16g: bool,
+) -> Option<u64> {
     if own == 0 || physical < STREAM_POOL_MIN_VRAM {
         return None;
     }
@@ -381,6 +489,11 @@ fn resolve_unlocked_stream_budget(asked: u64, own: u64, reserved_arena: usize, p
     } else {
         STREAM_POOL_12G_DEFAULT.min(vram_cap)
     };
+    // This is a tier ceiling for both automatic unlocks and explicit
+    // requests, like the existing arena and dedicated-memory ceilings.
+    if cap_16g && !crate::heaps::large_card(physical) {
+        target = target.min(STREAM_POOL_16G_CAP);
+    }
     if reserved_arena > 0 {
         let arena_cap = ((reserved_arena as u64) * 3 / 4) & !0xFFFF;
         target = target.min(arena_cap);
@@ -410,6 +523,15 @@ fn lower_budget() {
         // SAFETY: the title's pool budget, eight bytes in its mapped image.
         let own = unsafe { (t.budget as *const u64).read_volatile() };
         if asked == 0 || asked > own {
+            let total_ram = host_total_physical_ram();
+            if !stream_pool_12g_ram_allowed(total_ram) {
+                tracing::info!(
+                    total_ram_mib = total_ram >> 20,
+                    title_budget_mib = own >> 20,
+                    "streamed memory: keeping title stream pool budget on <=16 GiB system RAM to prevent pagefile thrash (refusing LARP_STREAM_POOL_12G=1)"
+                );
+                return;
+            }
             if !MIP_JOB_CLAMP_INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
                 tracing::error!(
                     "streamed memory: refusing LARP_STREAM_POOL_12G=1 unlock because the mandatory 0x20CF700 0x7FFF clamp detour is not installed; keeping title budget ({} MB)",
@@ -418,7 +540,7 @@ fn lower_budget() {
                 return;
             }
             let reserved = RESERVED.load(Relaxed);
-            match resolve_unlocked_stream_budget(asked, own, reserved, physical) {
+            match resolve_unlocked_stream_budget(asked, own, reserved, physical, stream_pool_16g_cap_enabled()) {
                 Some(target) => {
                     STREAM_POOL_UNLOCK_APPLIED.store(true, std::sync::atomic::Ordering::Release);
                     let mut categories = [[0u64; 2]; CATEGORIES];
@@ -462,7 +584,8 @@ fn lower_budget() {
             }
         }
     }
-    let asked = auto_stream_budget(asked, process, physical);
+    let fg_highres = fg_highres_active();
+    let asked = auto_stream_budget_for(asked, process, physical, fg_highres);
     if asked == 0 {
         return;
     }
@@ -1471,24 +1594,8 @@ impl RefusalKind {
 /// (e.g. probing candidate LOD/mip sizes) return
 /// immediately with zero wait.
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-const REFUSAL_YIELD_THRESHOLD: u32 = 64;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
-
-#[derive(Debug, PartialEq, Eq)]
-enum RefusalBackoff {
-    Spin,
-    Yield,
-    Sleep(Duration),
-}
-
-fn refusal_backoff(streak: u32) -> RefusalBackoff {
-    match streak {
-        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
-        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
-        _ => RefusalBackoff::Sleep(REFUSAL_BACKOFF),
-    }
-}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1524,11 +1631,11 @@ fn reset_refusal_spin() {
     REFUSAL_SPIN.set(0);
 }
 
-fn note_refusal_streak() -> u32 {
+fn note_refusal_streak() -> bool {
     REFUSAL_SPIN.with(|spin| {
         let streak = spin.get().saturating_add(1);
         spin.set(streak);
-        streak
+        streak > REFUSAL_SPIN_THRESHOLD
     })
 }
 
@@ -1546,22 +1653,17 @@ fn refusal_park() -> bool {
 /// Called after releasing the title lock and arena state. The epoch is
 /// captured with the refusal so a concurrent free before the wait is seen.
 fn backoff_refusal(kind: RefusalKind, epoch: u64, timeout: Duration, on_wait: impl FnOnce()) -> Option<WaitEnd> {
-    (note_refusal_streak() > REFUSAL_SPIN_THRESHOLD)
-        .then(|| kind.wait_timeout_with_hook(epoch, timeout, on_wait))
+    note_refusal_streak().then(|| kind.wait_timeout_with_hook(epoch, timeout, on_wait))
 }
 
-/// Default refusal backoff: keep the short spin burst and yield, and sleep
-/// only on sustained pressure (after releasing both locks), unless
-/// `LARP_REFUSAL_PARK=1` opts into Condvar parking.
+/// Default refusal backoff: past the burst threshold, yield the core via
+/// `std::thread::yield_now()` instead of parking (which rounds up to the OS
+/// timer tick on Windows), unless `LARP_REFUSAL_PARK=1` opts into Condvar parking.
 fn backoff_refusal_in_game(kind: RefusalKind, epoch: u64) {
     if refusal_park() {
         let _ = backoff_refusal(kind, epoch, REFUSAL_BACKOFF, || {});
-    } else {
-        match refusal_backoff(note_refusal_streak()) {
-            RefusalBackoff::Spin => {}
-            RefusalBackoff::Yield => std::thread::yield_now(),
-            RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
-        }
+    } else if note_refusal_streak() {
+        std::thread::yield_now();
     }
 }
 
@@ -1672,6 +1774,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Option<RefusalKind> {
         // out of it (`settle` keeps a loan through the pause).
         t.unlend(before);
         add(REFUSED_MAPS, 1);
+        REFUSED_TOTAL.fetch_add(1, Relaxed);
         return Some(RefusalKind::for_failed_chunk(size(done), done >= virtuals));
     }
     for i in 0..count {
@@ -1865,6 +1968,7 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
 
@@ -2003,7 +2107,10 @@ static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The title's streamed pool's use and budget, in bytes.
 fn title_use() -> (u64, u64) {
-    let t = title();
+    stream_usage(title())
+}
+
+fn stream_usage(t: &Title) -> (u64, u64) {
     // SAFETY: the title's counters, eight bytes each in its image; read
     // without its lock, for the log.
     unsafe {
@@ -2014,6 +2121,54 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+static REFUSALS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Hand-outs refused since the start, for any reason, counted as they are
+/// refused and never reset: the streaming pressure takes differences
+/// (`crate::cardmem` `pressure_tick`).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pressure_sample() -> Option<u64> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    TITLE.get()?;
+    Some(REFUSED_TOTAL.load(Relaxed))
+}
+static LOWER_CAPS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LOWER_CAPS_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Called before the title runs, after installing its cap observation hook.
+pub fn lower_caps_hooked() {
+    LOWER_CAPS_HOOKED.store(true, Relaxed);
+}
+
+/// Count a call that requested a change to the title's caps.
+pub fn note_lower_caps(shortfall: u64) {
+    if shortfall != 0 {
+        LOWER_CAPS_TOTAL.fetch_add(1, Relaxed);
+    }
+}
+
+pub fn vram_telemetry_enabled() -> bool {
+    crate::hostmem::telemetry_enabled()
+}
+
+#[derive(Default)]
+pub(crate) struct VramSnapshot {
+    pub(crate) stream: Option<(u64, u64)>,
+    pub(crate) refusals: u64,
+    pub(crate) lower_caps: Option<u64>,
+}
+
+pub(crate) fn vram_snapshot() -> VramSnapshot {
+    VramSnapshot {
+        stream: TITLE.get().map(stream_usage),
+        refusals: REFUSALS_TOTAL.load(Relaxed),
+        lower_caps: LOWER_CAPS_HOOKED.load(Relaxed).then(|| LOWER_CAPS_TOTAL.load(Relaxed)),
+    }
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -2021,6 +2176,10 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let refusals = n[REFUSED_BUDGET] + n[REFUSED_MAPS] + n[REFUSED_ROOM];
+    if refusals != 0 {
+        REFUSALS_TOTAL.fetch_add(refusals, Relaxed);
+    }
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let refused = Refused {
@@ -2102,6 +2261,87 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unlocked_stream_budget_caps_the_mid_tier_and_respects_arena_size() {
+        let own = 6236 << 20;
+        let room = 24usize << 30;
+        let cap = crate::perf_flags::flag_on_default_on;
+        for physical in [14 << 30, 16 << 30, (19_968 << 20) - 1] {
+            assert_eq!(resolve_unlocked_stream_budget(0, own, room, physical, cap(None)), Some(8 << 30));
+            assert_eq!(resolve_unlocked_stream_budget(10 << 30, own, room, physical, true), Some(8 << 30));
+        }
+        for value in ["0", "off", "false", "no"] {
+            assert_eq!(resolve_unlocked_stream_budget(10 << 30, own, room, 16 << 30, cap(Some(value))), Some(10 << 30));
+        }
+        for physical in [19_968 << 20, 24 << 30, 32 << 30] {
+            let expected = (physical * 3 / 5).min(12 << 30) & !0xFFFF;
+            assert_eq!(resolve_unlocked_stream_budget(0, own, room, physical, true), Some(expected));
+        }
+        assert_eq!(resolve_unlocked_stream_budget(0, own, 10 << 30, 16 << 30, true), Some(7680 << 20));
+        assert_eq!(resolve_unlocked_stream_budget(0, own, 8 << 30, 16 << 30, true), None);
+        assert_eq!(resolve_unlocked_stream_budget(0, own, room, (14 << 30) - 1, true), None);
+    }
+
+    #[test]
+    fn stream_pool_12g_requires_at_least_24_gib_host_ram() {
+        assert!(!stream_pool_12g_ram_allowed(16 << 30));
+        assert!(!stream_pool_12g_ram_allowed((24 << 30) - 1));
+        assert!(stream_pool_12g_ram_allowed(24 << 30));
+        assert!(stream_pool_12g_ram_allowed(32 << 30));
+        // Unknown / query failure (0) does not artificially block unlock.
+        assert!(stream_pool_12g_ram_allowed(0));
+    }
+
+    #[test]
+    fn eight_gb_with_fg_at_1440p_caps_auto_stream_budget_to_3200_mib() {
+        const MIB: u64 = 1 << 20;
+        let normal = auto_stream_budget_for(0, 7200 * MIB, 8192 * MIB, false);
+        let fg_1440p = auto_stream_budget_for(0, 7200 * MIB, 8192 * MIB, true);
+        assert_eq!(normal, EIGHT_GB_AUTO_CEIL);
+        assert_eq!(fg_1440p, EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
+        // 10 GiB card is unaffected (still returns 0 -> title budget stands).
+        assert_eq!(auto_stream_budget_for(0, 9 << 30, 10 << 30, true), 0);
+        // Explicit user budget always wins.
+        assert_eq!(auto_stream_budget_for(3500 * MIB, 7200 * MIB, 8192 * MIB, true), 3500 * MIB);
+        // Resolution gate helper.
+        assert!(is_highres_for_fg(Some([2560, 1440])));
+        assert!(is_highres_for_fg(Some([3840, 2160])));
+        assert!(!is_highres_for_fg(Some([1920, 1080])));
+        assert!(!is_highres_for_fg(None));
+    }
+
+    #[test]
+    fn xess_fg_2x_at_a_configured_1440p_caps_an_eight_gb_card_before_the_first_present() {
+        const MIB: u64 = 1 << 20;
+        let xess_fg_2 = fg_requested(0, false, true, false);
+        assert!(xess_fg_2, "LARP_XESS_FG=2 is known at open, before Intel's swap chain presents");
+        assert!(!fg_requested(0, false, false, false));
+        let size = fg_output_size(None, Some([2560, 1440]), None, || Some([1920, 1080]));
+        assert_eq!(size, Some([2560, 1440]), "the configured size wins over the display before a present");
+        let fg_highres = xess_fg_2 && is_highres_for_fg(size);
+        assert_eq!(auto_stream_budget_for(0, 7200 * MIB, 8192 * MIB, fg_highres), EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
+        let display_only = fg_output_size(None, None, None, || Some([2560, 1440]));
+        assert!(is_highres_for_fg(display_only));
+        let configured_1080p = fg_output_size(None, Some([1920, 1080]), None, || Some([2560, 1440]));
+        assert!(!is_highres_for_fg(configured_1080p), "a configured 1080p is not lifted by a 1440p display");
+        let shown = fg_output_size(Some([3840, 2160]), Some([1920, 1080]), None, || None);
+        assert_eq!(shown, Some([3840, 2160]), "once shown, the real client size wins");
+    }
+
+    #[test]
+    fn framewarp_at_1440p_caps_an_eight_gb_card_to_3200_mib() {
+        const MIB: u64 = 1 << 20;
+        assert!(!fg_or_framewarp_requested(0, false, false, false, false));
+        let warp_only = fg_or_framewarp_requested(0, false, false, false, true);
+        assert!(warp_only);
+        let size = fg_output_size(None, Some([2560, 1440]), None, || None);
+        let highres = warp_only && is_highres_for_fg(size);
+        assert_eq!(
+            auto_stream_budget_for(0, 7200 * MIB, 8192 * MIB, highres),
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        );
+    }
 
     #[test]
     fn auto_stream_budget_preserves_explicit_budgets_and_other_card_tiers() {
@@ -2221,22 +2461,11 @@ mod tests {
 
         // Default yield path returns immediately past the spin threshold without parking.
         reset_refusal_spin();
-        for i in 0..REFUSAL_SPIN_THRESHOLD {
-            assert_eq!(refusal_backoff(note_refusal_streak()), RefusalBackoff::Spin, "streak {}", i + 1);
+        for i in 0..=REFUSAL_SPIN_THRESHOLD + 2 {
+            let past = note_refusal_streak();
+            assert_eq!(past, i >= REFUSAL_SPIN_THRESHOLD);
         }
-        assert_eq!(refusal_backoff(note_refusal_streak()), RefusalBackoff::Yield);
         reset_refusal_spin();
-    }
-
-    #[test]
-    fn sustained_refusal_sleep_is_bounded() {
-        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
-        for count in [17, 64] {
-            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
-        }
-        for count in [65, 100_000, u32::MAX] {
-            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(Duration::from_millis(1)));
-        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

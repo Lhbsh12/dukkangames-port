@@ -180,18 +180,6 @@ pub fn char_width(c: char) -> usize {
     let cp = c as u32;
     if matches!(
         cp,
-        0x064B..=0x065F
-            | 0x0670
-            | 0x061C
-            | 0x200E
-            | 0x200F
-            | 0x202A..=0x202E
-            | 0x2066..=0x2069
-            | 0xFEFF
-    ) {
-        0
-    } else if matches!(
-        cp,
         0x1100..=0x115F
             | 0x2E80..=0x303E
             | 0x3040..=0xA4CF
@@ -293,18 +281,9 @@ mod tests {
     }
 
     #[test]
-    fn arabic_tags_and_tashkeel_widths_work() {
-        assert_eq!(language_tag("ar"), Some("ar"));
-        assert_eq!(language_tag("ar-SA"), Some("ar"));
-        assert_eq!(language_tag("ar_JO.UTF-8"), Some("ar"));
-        assert_eq!(language_tag("ar-EG"), Some("ar"));
-        assert_eq!(display_width("دُكَّان"), 4);
-    }
-
-    #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
+        assert_eq!(CATALOGS.len(), 10, "expected 10 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

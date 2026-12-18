@@ -11,7 +11,7 @@ const MEETING: &str = "call void @dx.op.barrier(i32 80, i32 9)";
 const FIXED: [(&str, usize); 7] = [
     ("002e93a6cc2aa355", 1),
     ("0e64f14fae060d04", 1),
-    ("559d9f0184e15fe3", 2),
+    ("559d9f0184e15fe3", 3),
     ("96ccb14ef981fd85", 1),
     ("d3c330847c597f3c", 1),
     ("dbdbf36298727135", 1),

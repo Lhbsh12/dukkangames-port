@@ -259,7 +259,16 @@ fn heap() -> Option<&'static Heap> {
 /// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    numbered_in(heap.base, heap.slots, index)
+}
+
+pub(crate) fn region() -> Option<(u32, u32)> {
+    heap().map(|heap| (heap.base, heap.slots))
+}
+
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.
@@ -392,6 +401,11 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        if inner.slots.is_empty() && inner.framed.is_empty() && inner.resources.is_empty() {
+            count(N::EndedSets);
+            drop(Ended::Set(inner));
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -445,7 +459,7 @@ impl Order {
         let stamp = self.serial;
         for ended in ended {
             count(match ended {
-                Ended::Kept(_) => N::EndedViews,
+                Ended::Kept(_) | Ended::Later(_) => N::EndedViews,
                 Ended::Set(_) => N::EndedSets,
             });
             self.ended.push_back((stamp, ended));
@@ -475,6 +489,7 @@ impl Order {
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
+    Later(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
@@ -515,6 +530,37 @@ impl Drop for Ended {
 /// finds it is let go here and nowhere else.
 fn retire(ended: Ended) {
     retire_all(std::iter::once(ended));
+}
+
+pub(crate) fn retire_after_lists(thing: Box<dyn std::any::Any + Send>) {
+    retire(Ended::Later(thing));
+}
+
+#[inline(never)]
+pub(crate) fn retire_released(released: &[(u32, u32)]) {
+    let mut retired = Vec::new();
+    for &(i, generation) in released {
+        let Some(e) = entry_made(i) else { continue };
+        let Ok(mut held) = e.kept.try_lock() else { continue };
+        let words = u64::from(generation) << 32 | u64::from(i);
+        if !held.as_ref().is_some_and(|kept| kept.key == words) || answers(e.key.load(Acquire), generation) {
+            continue;
+        }
+        e.used.store(0, Relaxed);
+        e.view.store(std::ptr::null_mut(), Release);
+        if let Some(kept) = held.take() {
+            count(N::LetGo);
+            if kept.range.is_some()
+                && let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            {
+                ranged.remove(i);
+            }
+            retired.push(Ended::Kept(kept));
+        }
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
+    }
 }
 
 /// [`retire`] of each of `ended`, under one lock.
@@ -632,6 +678,18 @@ fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
 
+static PLACED_MIP_VERSIONS: [AtomicU64; 1 << 12] = [const { AtomicU64::new(0) }; 1 << 12];
+
+fn placed_mip_version(address: u64) -> &'static AtomicU64 {
+    let mut h = KeyHasher::default();
+    h.write_u64(address);
+    &PLACED_MIP_VERSIONS[(h.finish() >> 40) as usize % PLACED_MIP_VERSIONS.len()]
+}
+
+fn making_version(start: u64) -> &'static AtomicU64 {
+    if crate::mips::is_handle(start) { mip_version(start) } else { placed_mip_version(start) }
+}
+
 /// After a registry transaction, once per distinct changed handle. Publish
 /// all stamps first, then take each index once, never nested. A making
 /// either sees the exchange, fails its stamp check under the index lock,
@@ -664,6 +722,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    moved_now();
 }
 
 fn clear_answer(entry: Option<&Entry>, generation: u32) {
@@ -702,8 +761,36 @@ pub(crate) fn placed_texture_changed(address: u64) {
 
 #[inline(never)]
 pub(crate) fn placed_mip_changed(address: u64) {
-    placed_texture_changed(address);
-    left(address, address.saturating_add(1));
+    let end = address.saturating_add(1);
+    placed_mip_version(address).fetch_add(1, SeqCst);
+    count(N::MipChanges);
+    meet_ranged(address, end);
+    left(address, end);
+    if crate::mini_pix::active() {
+        crate::mini_pix::record_global_op(
+            0,
+            crate::mini_pix::OpKind::Invalidate {
+                kind: "placed_mip",
+                addr: address,
+                seq_after: seq(),
+            },
+        );
+    }
+    moved_now();
+}
+
+/// Targeted range invalidation when a cold title texture's host copy is
+/// proactively trimmed (`crate::resource::trim_let_go`). Clears only views
+/// overlapping `[start, end)` via the placed-mip version stripe, ranged
+/// index, and named placed table — never bumping global `SEQ`, `BUFFER_SEQ`,
+/// or `ALL_RING` (preserving ADS zero-hitch behavior).
+#[inline(never)]
+pub(crate) fn texture_trimmed(start: u64, end: u64) {
+    let end = end.max(start.saturating_add(1));
+    placed_mip_version(start).fetch_add(1, SeqCst);
+    meet_ranged(start, end);
+    left(start, end);
+    moved_now();
 }
 
 fn invalidate(start: u64, end: u64, buffer: bool) {
@@ -732,6 +819,41 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         }
         log.push_back((seq, start, end));
     }
+    if crate::mini_pix::active() {
+        crate::mini_pix::record_global_op(
+            0,
+            crate::mini_pix::OpKind::Invalidate {
+                kind: "all_ring",
+                addr: start,
+                seq_after: seq(),
+            },
+        );
+    }
+    meet_ranged(start, end);
+    // The views of per-frame memory it meets: their slots are their sets'
+    // no more. None lies outside the memory the sets' views have lain in.
+    // (Read after the count: a view made there meanwhile sees the change
+    // in the log, [`FrameSet::add`].)
+    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
+        count(N::PastFrames);
+        return;
+    }
+    let Some(heap) = heap() else { return };
+    let sets: Vec<Arc<FrameSet>> =
+        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    for set in sets {
+        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        count_n(N::LookedFramed, inner.framed.len() as u64);
+        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
+            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+                moved_now();
+                count(N::Cleared);
+            }
+        }
+    }
+}
+
+fn meet_ranged(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
@@ -761,27 +883,6 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
-    }
-    // The views of per-frame memory it meets: their slots are their sets'
-    // no more. None lies outside the memory the sets' views have lain in.
-    // (Read after the count: a view made there meanwhile sees the change
-    // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
-        count(N::PastFrames);
-        return;
-    }
-    let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
-        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
-                moved_now();
-                count(N::Cleared);
-            }
-        }
     }
 }
 
@@ -936,7 +1037,12 @@ pub(crate) struct Kept {
 enum KeptTarget {
     None,
     Buffer(Resolved),
-    Texture(Box<super::host::TextureUse>),
+    Texture(Box<KeptTexture>),
+}
+
+struct KeptTexture {
+    texture: super::host::TextureUse,
+    _pin: Option<crate::resource::PlacedPin>,
 }
 
 impl KeptTarget {
@@ -951,7 +1057,7 @@ impl KeptTarget {
     #[inline]
     fn texture(&self) -> Option<&super::host::TextureUse> {
         match self {
-            Self::Texture(t) => Some(t),
+            Self::Texture(t) => Some(&t.texture),
             _ => None,
         }
     }
@@ -1003,9 +1109,20 @@ struct Table([OnceLock<Box<[Entry]>>; PAGES]);
 
 impl Table {
     /// Entry `i`, its page made now if it is not yet; none past the table.
+    #[inline]
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let slot = self.0.get(i as usize / PAGE)?;
+        let page = match slot.get() {
+            Some(page) => page,
+            None => Self::init_page(slot),
+        };
         page.get(i as usize % PAGE)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_page(slot: &OnceLock<Box<[Entry]>>) -> &[Entry] {
+        slot.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect())
     }
 
     /// Entry `i`, if its page is made.
@@ -1229,6 +1346,7 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
+    crate::resource::placed_left(start, end);
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
@@ -1959,7 +2077,7 @@ fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
 }
 
 fn mip_moved(range: (u64, u64), mip_stamp: u64) -> bool {
-    crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp
+    making_version(range.0).load(SeqCst) != mip_stamp
 }
 
 fn met_while_making(kept: &Kept, range: (u64, u64), mip_stamp: u64) -> bool {
@@ -1986,10 +2104,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     let range = range(&view);
     // Before the making: a change it does not see comes after.
     let stamp = seq();
-    let mip_stamp = match range {
-        Some((handle, _)) if crate::mips::is_handle(handle) => mip_version(handle).load(SeqCst),
-        _ => 0,
-    };
+    let mip_stamp = range.map_or(0, |(start, _)| making_version(start).load(SeqCst));
     let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     let buf_stamp = if buffer && super::v2_fast::env_enabled() { BUFFER_RING.seq() } else { 0 };
     let null = of_nothing(&view);
@@ -2076,7 +2191,13 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     };
     let target = match (resolved, texture) {
         (Some(r), _) => KeptTarget::Buffer(r),
-        (None, Some(t)) => KeptTarget::Texture(Box::new(t)),
+        (None, Some(t)) => {
+            let pin = match t.placed.as_deref() {
+                Some(View::Shader(placed, _)) => crate::resource::pin_placed(*placed as crate::object::This),
+                _ => None,
+            };
+            KeptTarget::Texture(Box::new(KeptTexture { texture: t, _pin: pin }))
+        }
         (None, None) => KeptTarget::None,
     };
     let kept = Arc::new(Kept {
@@ -2590,6 +2711,7 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     sweep_mines(frame);
+    crate::resource::sweep_placed();
 }
 
 /// A dead producer's last set has entered normal list retirement. While a
@@ -2666,6 +2788,31 @@ mod mine_sweep_tests {
     use super::*;
 
     #[test]
+    fn empty_frame_set_queues_nothing_behind_a_live_list() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::empty_frame_set_queues_nothing_behind_a_live_list"),
+            None,
+            check_empty_frame_set_retirement,
+        );
+    }
+
+    fn check_empty_frame_set_retirement() {
+        let mut list = Live::default();
+        list.begin();
+        let ended_sets = SETS[2].load(Relaxed);
+        drop(FrameSet::new());
+        let queued = ORDER
+            .lock()
+            .unwrap()
+            .ended
+            .iter()
+            .any(|(_, ended)| matches!(ended, Ended::Set(inner) if inner.slots.is_empty()));
+        assert!(!queued);
+        assert_eq!(SETS[2].load(Relaxed), ended_sets + 1);
+        list.end();
+    }
+
+    #[test]
     fn dead_producer_is_pruned_after_its_last_set_retires() {
         // Other libtest cases can hold process-global Live list serials.
         crate::cardmem::isolated_gpu_test(
@@ -2712,6 +2859,132 @@ mod mine_sweep_tests {
         assert_eq!(view.strong_count(), 0);
         assert!(!registered(&dead));
         assert!(registered(&live));
+    }
+}
+
+#[cfg(test)]
+mod released_retire_tests {
+    use super::*;
+
+    struct Flag(Arc<AtomicBool>);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    fn kept_with(key: u64) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                _direct_lease: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Constant(0, 0),
+            key,
+            range: None,
+            stamp: 0,
+            buf_stamp: 0,
+            is_buffer: false,
+            met: AtomicBool::new(false),
+            target: KeptTarget::None,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn hold(i: u32, generation: u32) -> Weak<Kept> {
+        let e = entry(i).expect("entry");
+        let kept = kept_with(u64::from(generation) << 32 | u64::from(i));
+        let weak = Arc::downgrade(&kept);
+        e.key.store(u64::from(generation) << 32 | 1, SeqCst);
+        e.used.store(1, SeqCst);
+        e.view.store(Arc::as_ptr(&kept).cast_mut(), SeqCst);
+        *e.kept.lock().unwrap() = Some(kept);
+        weak
+    }
+
+    #[test]
+    fn a_released_entry_lets_go_of_its_kept_view_behind_live_lists() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_released_entry_lets_go_of_its_kept_view_behind_live_lists"),
+            None,
+            check_released_entry,
+        );
+    }
+
+    fn check_released_entry() {
+        let (i, generation) = (3 * PAGE as u32 + 5, 7);
+        let weak = hold(i, generation);
+        let mut list = Live::default();
+        list.begin();
+        forgot(i, generation);
+        retire_released(&[(i, generation)]);
+        let e = entry_made(i).unwrap();
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(e.view.load(SeqCst).is_null());
+        assert_eq!(e.used.load(SeqCst), 0);
+        assert!(weak.upgrade().is_some(), "a live list may still name it");
+        list.end();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_reused_or_still_answering_entry_is_left_alone() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_reused_or_still_answering_entry_is_left_alone"),
+            None,
+            check_left_alone,
+        );
+    }
+
+    fn check_left_alone() {
+        let reused = 3 * PAGE as u32 + 6;
+        let weak_reused = hold(reused, 9);
+        forgot(reused, 8);
+        retire_released(&[(reused, 8)]);
+        assert!(entry_made(reused).unwrap().kept.lock().unwrap().is_some());
+        assert!(weak_reused.upgrade().is_some());
+
+        let answering = 3 * PAGE as u32 + 7;
+        let weak_answering = hold(answering, 4);
+        retire_released(&[(answering, 4)]);
+        assert!(entry_made(answering).unwrap().kept.lock().unwrap().is_some());
+        assert!(weak_answering.upgrade().is_some());
+
+        retire_released(&[(PAGES as u32 * PAGE as u32 + 1, 1)]);
+    }
+
+    #[test]
+    fn a_thing_retired_after_lists_waits_for_every_list_live_now() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_thing_retired_after_lists_waits_for_every_list_live_now"),
+            None,
+            check_after_lists,
+        );
+    }
+
+    fn check_after_lists() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut first = Live::default();
+        let mut second = Live::default();
+        first.begin();
+        second.begin();
+        retire_after_lists(Box::new(Flag(gone.clone())));
+        let mut later = Live::default();
+        later.begin();
+        first.end();
+        assert!(!gone.load(SeqCst));
+        second.end();
+        assert!(gone.load(SeqCst), "a list begun after the retirement does not hold it");
+        later.end();
+
+        let at_once = Arc::new(AtomicBool::new(false));
+        retire_after_lists(Box::new(Flag(at_once.clone())));
+        assert!(at_once.load(SeqCst));
     }
 }
 
@@ -3096,6 +3369,54 @@ mod mip_change_tests {
     use super::*;
 
     #[test]
+    fn mip_and_trim_notifications_always_advance_moved() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::mip_and_trim_notifications_always_advance_moved"),
+            None,
+            check_mip_and_trim_notifications_advance_moved,
+        );
+    }
+
+    fn check_mip_and_trim_notifications_advance_moved() {
+        let address = 0x0000_7272_0080_0000u64;
+        let before = moved();
+        texture_trimmed(address, address + 0x1000);
+        assert_eq!(moved(), before + 1, "texture_trimmed");
+        placed_mip_changed(address + 0x2000);
+        assert_eq!(moved(), before + 2, "placed_mip_changed");
+        mips_changed(&[crate::mips::HANDLE | (1 << 24) | 93]);
+        assert_eq!(moved(), before + 3, "mips_changed");
+        mips_changed(&[]);
+        assert_eq!(moved(), before + 3, "no handles");
+    }
+
+    #[test]
+    fn numbered_in_counts_only_inside_the_region() {
+        assert_eq!(numbered_in(10, 4, 9), None);
+        assert_eq!(numbered_in(10, 4, 10), Some(0));
+        assert_eq!(numbered_in(10, 4, 13), Some(3));
+        assert_eq!(numbered_in(10, 4, 14), None);
+        assert_eq!(numbered_in(0, 0, 0), None);
+    }
+
+    #[test]
+    fn texture_trimmed_clears_placed_entry_without_bumping_seq_or_buffer_seq() {
+        let addr = 0x0000_6666_0080_0000u64;
+        let rec = test_placed_record(addr);
+        let idx = rec.carried[0];
+        let entry = PLACED_TABLE.made(idx).expect("installed placed entry");
+        assert_ne!(entry.key.load(Acquire), 0, "placed entry must be live before trim");
+
+        let seq_before = seq();
+        let bseq_before = buffer_seq();
+        texture_trimmed(addr, addr + 1);
+
+        assert_eq!(entry.key.load(Acquire), 0, "texture_trimmed must clear overlapping placed view");
+        assert_eq!(seq(), seq_before, "texture_trimmed must NOT bump global SEQ");
+        assert_eq!(buffer_seq(), bseq_before, "texture_trimmed must NOT bump BUFFER_SEQ");
+    }
+
+    #[test]
     fn batched_mip_index_matches_point_changes_for_sparse_and_reused_handles() {
         let base = crate::mips::HANDLE | (1 << 24);
         let next_generation = base + (1 << 24);
@@ -3131,6 +3452,43 @@ mod mip_change_tests {
         assert!(!met_while_made((handle + 1, handle + 2), stamp, neighbor));
         let after = mip_version(handle).load(SeqCst);
         assert!(!met_while_made((handle, handle + 1), stamp, after));
+    }
+
+    #[test]
+    fn placed_mip_fill_ends_its_views_without_moving_the_shared_history() {
+        const CHILD: &str = "LARP_TEST_PLACED_MIP_FILL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "descriptor::stage::mip_change_tests::placed_mip_fill_ends_its_views_without_moving_the_shared_history"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let memory = vec![0u32; 16384];
+        let at = memory.as_ptr() as u64;
+        let record = test_placed_record(at);
+        assert!(quick(&record).is_some());
+        let stamp = seq();
+        let buffer = BUFFER_SEQ.load(SeqCst);
+        let ring = BUFFER_RING.seq();
+        let moved_before = moved();
+        let making = making_version(at).load(SeqCst);
+        placed_mip_changed(at);
+        assert!(quick(&record).is_none());
+        assert!(moved() > moved_before);
+        assert_eq!(seq(), stamp);
+        assert_eq!(BUFFER_SEQ.load(SeqCst), buffer);
+        assert_eq!(BUFFER_RING.seq(), ring);
+        assert_eq!(changes_in(stamp, seq()), Some(Vec::new()));
+        assert!(!met_since(stamp, (at, at + 1)));
+        assert!(met_while_made((at, at + 1), stamp, making));
+        assert!(!met_while_made((at, at + 1), stamp, making_version(at).load(SeqCst)));
+        placed_texture_changed(at);
+        assert!(seq() > stamp);
+        assert!(met_since(stamp, (at, at + 1)));
     }
 }
 

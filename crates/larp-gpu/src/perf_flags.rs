@@ -6,6 +6,15 @@ use std::sync::OnceLock;
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    env_bool_init(cell, var, label)
+}
+
+#[cold]
+#[inline(never)]
+fn env_bool_init(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
@@ -49,6 +58,13 @@ pub(crate) const PRECISE_COPY_WAIT: &str = "LARP_PRECISE_COPY_WAIT";
 pub(crate) const FAST_VALUE_WATCH: &str = "LARP_FAST_VALUE_WATCH";
 pub(crate) const INLINE_GFX_PIECES: &str = "LARP_INLINE_GFX_PIECES";
 pub(crate) const PLANE_MAIN_HEAP: &str = "LARP_PLANE_MAIN_HEAP";
+pub(crate) const BIND_PLAN: &str = "LARP_BIND_PLAN";
+pub(crate) const STAGED_MEMO: &str = "LARP_STAGED_MEMO";
+pub(crate) const DESC_BATCH_32: &str = "LARP_DESC_BATCH_32";
+pub(crate) const CONST_RAW_SRV_CACHE: &str = "LARP_CONST_RAW_SRV_CACHE";
+pub(crate) const PLACED_WORDS_FAST: &str = "LARP_PLACED_WORDS_FAST";
+pub(crate) const RT_NVAPI_NATIVE: &str = "LARP_RT_NVAPI_NATIVE";
+pub(crate) const RT_NVAPI_ELIDE_COPIES: &str = "LARP_RT_NVAPI_ELIDE_COPIES";
 
 #[cfg(test)]
 thread_local! {
@@ -93,6 +109,15 @@ pub(crate) fn env_bool_default_on(cell: &OnceLock<bool>, var: &'static str, labe
     if let Some(on) = forced_flag(var) {
         return on;
     }
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    env_bool_default_on_init(cell, var, label)
+}
+
+#[cold]
+#[inline(never)]
+fn env_bool_default_on_init(cell: &OnceLock<bool>, var: &'static str, label: &str) -> bool {
     *cell.get_or_init(|| {
         let on = flag_on_default_on(std::env::var(var).ok().as_deref());
         tracing::info!(on, "perf: {label} ({var}, default on)");
@@ -106,6 +131,15 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &'static str, lab
     if let Some(on) = forced_flag(var) {
         return on;
     }
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    env_bool_default_off_init(cell, var, label)
+}
+
+#[cold]
+#[inline(never)]
+fn env_bool_default_off_init(cell: &OnceLock<bool>, var: &'static str, label: &str) -> bool {
     *cell.get_or_init(|| {
         let on = flag_on_default_off(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var}, default off)");
@@ -116,7 +150,7 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &'static str, lab
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+    env_bool_default_on(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
 #[inline]
@@ -271,7 +305,7 @@ pub(crate) fn copy_batch_barriers() -> bool {
 #[inline]
 pub(crate) fn smart_split() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_off(
         &ON,
         "LARP_SMART_SPLIT",
         "resolution-aware indirect split & clamp elision (Loom C53)",
@@ -506,6 +540,8 @@ mod tests {
             ("LARP_HEAP_PASS_CLAIM", super::heap_pass_claim),
             ("LARP_DEEP_BARRIERS", super::deep_barriers),
             ("LARP_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
+            ("LARP_SMART_SPLIT", super::smart_split),
+            (super::STAGED_MEMO, super::staged_memo),
         ] {
             let raw = std::env::var_os(var);
             assert_eq!(enabled(), super::flag_on_default_off(raw.as_deref()), "{var}");
@@ -526,6 +562,53 @@ mod tests {
             assert!(super::plane_main_heap());
         }
         super::with_forced(super::PLANE_MAIN_HEAP, false, || assert!(!super::plane_main_heap()));
+    }
+
+    #[test]
+    fn fast_heap_tables_uses_the_default_on_parser() {
+        let raw = std::env::var("LARP_FAST_HEAP_TABLES").ok();
+        assert_eq!(
+            super::fast_heap_tables(),
+            super::flag_on_default_on(raw.as_deref())
+        );
+    }
+
+    #[test]
+    fn rt_nvapi_flags_default_on_and_honor_opt_out() {
+        for (var, getter) in [
+            (super::RT_NVAPI_NATIVE, super::rt_nvapi_native as fn() -> bool),
+            (super::RT_NVAPI_ELIDE_COPIES, super::rt_nvapi_elide_copies as fn() -> bool),
+        ] {
+            let raw = std::env::var(var).ok();
+            assert_eq!(getter(), super::flag_on_default_on(raw.as_deref()), "{var}");
+            if raw.is_none() {
+                assert!(getter(), "{var} must default ON when unset");
+            }
+            super::with_forced(var, false, || assert!(!getter(), "{var} forced off"));
+            super::with_forced(var, true, || assert!(getter(), "{var} forced on"));
+        }
+    }
+
+    #[test]
+    fn pack4_subrender_flags_default_on_and_honor_opt_out() {
+        for (var, getter) in [
+            (super::BIND_PLAN, super::bind_plan as fn() -> bool),
+            (super::DESC_BATCH_32, super::desc_batch_32 as fn() -> bool),
+            (super::CONST_RAW_SRV_CACHE, super::const_raw_srv_cache as fn() -> bool),
+            (super::PLACED_WORDS_FAST, super::placed_words_fast as fn() -> bool),
+        ] {
+            let raw = std::env::var(var).ok();
+            assert_eq!(getter(), super::flag_on_default_on(raw.as_deref()), "{var}");
+            if raw.is_none() {
+                assert!(getter(), "{var} must default ON when unset");
+            }
+            super::with_forced(var, false, || assert!(!getter(), "{var} forced off"));
+            super::with_forced(var, true, || assert!(getter(), "{var} forced on"));
+        }
+        // Explicitly keep STAGED_MEMO default-OFF.
+        if std::env::var_os(super::STAGED_MEMO).is_none() {
+            assert!(!super::staged_memo(), "LARP_STAGED_MEMO must stay default OFF");
+        }
     }
 
     #[test]
@@ -586,4 +669,138 @@ pub(crate) fn texheap_fast_search() -> bool {
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
+}
+
+#[inline]
+pub(crate) fn bind_plan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, BIND_PLAN, "bind from hoisted stage plan metadata")
+}
+
+#[inline]
+pub(crate) fn staged_memo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, STAGED_MEMO, "per-list staged slot memo")
+}
+
+#[inline]
+pub(crate) fn desc_batch_32() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, DESC_BATCH_32, "batched 32-slot descriptor record reads")
+}
+
+#[inline]
+pub(crate) fn const_raw_srv_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, CONST_RAW_SRV_CACHE, "per-list constant raw SRV dedup cache")
+}
+
+#[inline]
+pub(crate) fn placed_words_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, PLACED_WORDS_FAST, "single-hash placed view record words")
+}
+
+/// Native NVAPI op98 RT triangle-vertex fetch (`LARP_RT_NVAPI_NATIVE`, default ON;
+/// auto-gated in `nvapi::qualify_rt_positions` on native NVIDIA D3D12 + RT + 0-ULP probe).
+#[inline]
+pub(crate) fn rt_nvapi_native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, RT_NVAPI_NATIVE, "native NVAPI op98 RT triangle-vertex fetch")
+}
+
+/// Elide BLAS triangle-position copies when NVAPI op98 is active and shader replacements are off
+/// (`LARP_RT_NVAPI_ELIDE_COPIES`, default ON; still requires active op98 + `LARP_SHADER_REPLACE=0`).
+#[inline]
+pub(crate) fn rt_nvapi_elide_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, RT_NVAPI_ELIDE_COPIES, "elide BLAS position copies under NVAPI op98")
+}
+
+/// Snapshot entry for `state/runtime_truth.json` describing every `perf_flags` toggle.
+#[derive(Clone, Debug)]
+pub(crate) struct PerfFlagEntry {
+    pub(crate) name: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) default_on: bool,
+    pub(crate) value: bool,
+}
+
+/// Evaluates all `perf_flags` switches without mutating any runtime state.
+pub(crate) fn snapshot() -> Vec<PerfFlagEntry> {
+    vec![
+        PerfFlagEntry { name: "LARP_FAST_HEAP_TABLES", label: "fast heap table cache", default_on: true, value: fast_heap_tables() },
+        PerfFlagEntry { name: "LARP_OPT_COPY_BATCH", label: "copy-upload batching & coalescing", default_on: true, value: opt_copy_batch() },
+        PerfFlagEntry { name: "LARP_OPT_VIEW_MIRROR", label: "descriptor view mirror fast path", default_on: true, value: opt_view_mirror() },
+        PerfFlagEntry { name: "LARP_OPT_LIST_REUSE", label: "command-list reset/recycle fast path", default_on: true, value: opt_list_reuse() },
+        PerfFlagEntry { name: "LARP_OPT_RELEASE_HELD", label: "non-blocking release_held + bounded COM reaper", default_on: true, value: opt_release_held() },
+        PerfFlagEntry { name: "LARP_HOST_BOUNDED_REAP", label: "bounded completion reaping", default_on: true, value: host_bounded_reap() },
+        PerfFlagEntry { name: "LARP_HOST_OFFLOCK_PREP", label: "immutable submission planning before host lock", default_on: false, value: host_offlock_prep() },
+        PerfFlagEntry { name: "LARP_SUBMIT_PHASE_CLOCKS", label: "host submit phase timings", default_on: false, value: submit_phase_clocks_enabled() },
+        PerfFlagEntry { name: "LARP_NATIVE_FENCE_WAIT", label: "GPU ordering for queue fence waits", default_on: false, value: native_fence_wait() },
+        PerfFlagEntry { name: "LARP_OPT_FENCE_WAIT", label: "title fence wait", default_on: false, value: opt_fence_wait() },
+        PerfFlagEntry { name: "LARP_BUFOBJ_DIRTY_UPLOAD", label: "write-watch partial dirty-page uploads", default_on: true, value: opt_bufobj_dirty_upload() },
+        PerfFlagEntry { name: "LARP_HEAP_PASS_CLAIM", label: "atomic heap-pass frame claim", default_on: false, value: heap_pass_claim() },
+        PerfFlagEntry { name: "LARP_WDDM_BATCH", label: "batch graphics prelude lists", default_on: true, value: wddm_batch() },
+        PerfFlagEntry { name: "LARP_UPLOAD_POOL", label: "per-bucket pooled upload arenas", default_on: true, value: upload_pool() },
+        PerfFlagEntry { name: "LARP_RT_LIVE_CACHE", label: "cached GPU_UPLOAD LiveBuffer for RT", default_on: true, value: rt_live_cache() },
+        PerfFlagEntry { name: "LARP_RT_PARALLEL_BLAS", label: "parallel BLAS/TLAS batches & deferred RT barriers", default_on: true, value: rt_parallel_blas() },
+        PerfFlagEntry { name: "LARP_STORE_PROVENANCE", label: "shader store provenance for UAV tracking", default_on: false, value: store_provenance() },
+        PerfFlagEntry { name: "LARP_DEEP_BARRIERS", label: "narrowed Enhanced Barriers sync/access scopes", default_on: false, value: deep_barriers() },
+        PerfFlagEntry { name: "LARP_COPY_BATCH_BARRIERS", label: "collapsed copy-after batch barriers", default_on: false, value: copy_batch_barriers() },
+        PerfFlagEntry { name: "LARP_SMART_SPLIT", label: "resolution-aware indirect split & clamp elision", default_on: false, value: smart_split() },
+        PerfFlagEntry { name: "LARP_RT_FAST_READ", label: "VEH-protected in-place reads for RT descriptors", default_on: true, value: rt_fast_read() },
+        PerfFlagEntry { name: "LARP_RT_TRANSIENT_POOL", label: "transient pool for RT scratch/instance buffers", default_on: true, value: rt_transient_pool() },
+        PerfFlagEntry { name: "LARP_RT_LIVE_CHUNKED", label: "chunked RT live buffer uploads", default_on: true, value: rt_live_chunked() },
+        PerfFlagEntry { name: "LARP_BARRIERS_SORTED_RT", label: "sorted RT barrier coalescing", default_on: true, value: barriers_sorted_rt() },
+        PerfFlagEntry { name: "LARP_WHOLE_ATOMIC", label: "per-shadow atomic whole-frame claim", default_on: false, value: whole_atomic() },
+        PerfFlagEntry { name: "LARP_SHADOW_FAST_LOOKUP", label: "1-descent shadow BTree lookup", default_on: false, value: shadow_fast_lookup() },
+        PerfFlagEntry { name: "LARP_DESC_READ_YIELD", label: "short yield_now backoff before 1 ms sleep", default_on: true, value: desc_read_yield() },
+        PerfFlagEntry { name: "LARP_ASYNC_METER", label: "async 5-second frame-meter writer thread", default_on: false, value: async_meter() },
+        PerfFlagEntry { name: "LARP_FIX_BOUND_SPLIT_RENDER_RES", label: "live DLSS internal render res for smart_split", default_on: false, value: fix_bound_split_render_res() },
+        PerfFlagEntry { name: PRECISE_COPY_WAIT, label: "precise copy queue wait", default_on: false, value: precise_copy_wait() },
+        PerfFlagEntry { name: FAST_VALUE_WATCH, label: "spin-poll memory value watch", default_on: false, value: fast_value_watch() },
+        PerfFlagEntry { name: INLINE_GFX_PIECES, label: "pieces copies on graphics queue", default_on: false, value: inline_gfx_pieces() },
+        PerfFlagEntry { name: PLANE_MAIN_HEAP, label: "depth plane pass views in bound view heap", default_on: true, value: plane_main_heap() },
+        PerfFlagEntry { name: "LARP_ECL_COALESCE", label: "ExecuteCommandLists coalescing", default_on: false, value: ecl_coalesce() },
+        PerfFlagEntry { name: "LARP_SENDPREP", label: "send-prep fast path", default_on: false, value: sendprep() },
+        PerfFlagEntry { name: "LARP_SUBMIT_POST_OFFLOAD", label: "submit post offload", default_on: false, value: submit_post_offload() },
+        PerfFlagEntry { name: "LARP_SUBMIT_SPARE_PREFILL", label: "submit spare prefill", default_on: false, value: submit_spare_prefill() },
+        PerfFlagEntry { name: "LARP_MIPS_READ_POOL", label: "mips read pool", default_on: true, value: mips_read_pool() },
+        PerfFlagEntry { name: "LARP_TEXHEAP_FAST_SEARCH", label: "texheap fast search", default_on: true, value: texheap_fast_search() },
+        PerfFlagEntry { name: "LARP_ASYNC_RESIDENT", label: "async MakeResident", default_on: true, value: async_resident() },
+        PerfFlagEntry { name: BIND_PLAN, label: "bind from hoisted stage plan metadata", default_on: true, value: bind_plan() },
+        PerfFlagEntry { name: STAGED_MEMO, label: "per-list staged slot memo", default_on: false, value: staged_memo() },
+        PerfFlagEntry { name: DESC_BATCH_32, label: "batched 32-slot descriptor record reads", default_on: true, value: desc_batch_32() },
+        PerfFlagEntry { name: CONST_RAW_SRV_CACHE, label: "per-list constant raw SRV dedup cache", default_on: true, value: const_raw_srv_cache() },
+        PerfFlagEntry { name: PLACED_WORDS_FAST, label: "single-hash placed view record words", default_on: true, value: placed_words_fast() },
+        PerfFlagEntry { name: RT_NVAPI_NATIVE, label: "native NVAPI op98 RT triangle-vertex fetch", default_on: true, value: rt_nvapi_native() },
+        PerfFlagEntry { name: RT_NVAPI_ELIDE_COPIES, label: "elide BLAS position copies under NVAPI op98", default_on: true, value: rt_nvapi_elide_copies() },
+    ]
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    #[test]
+    fn every_snapshot_default_matches_its_getter_default() {
+        const CHILD: &str = "LARP_TEST_PERF_FLAG_DEFAULTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "perf_flags::snapshot_tests::every_snapshot_default_matches_its_getter_default"]).env(CHILD, "1");
+            for (name, _) in std::env::vars_os() {
+                if name.to_str().is_some_and(|n| n.starts_with("LARP_")) {
+                    child.env_remove(name);
+                }
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let wrong: Vec<String> = super::snapshot()
+            .into_iter()
+            .filter(|e| e.value != e.default_on)
+            .map(|e| format!("{} default_on={} getter={}", e.name, e.default_on, e.value))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

@@ -1137,7 +1137,7 @@ impl Module {
                 let r = if all_known {
                     acc.unwrap_or_else(|| URange::full(bits))
                 } else {
-                    URange::full(bits)
+                    self.counted_range(p, b, bits).unwrap_or_else(|| URange::full(bits))
                 };
                 set_range(&mut ranges, V::Inst(p), r);
             }
@@ -1210,6 +1210,51 @@ impl Module {
             self.apply_rewrites(&repl, &removed);
         }
         changed
+    }
+
+    fn counted_range(&self, p: u32, header: usize, bits: u32) -> Option<URange> {
+        let Op::Phi(inc) = &self.insts[p as usize].op else {
+            return None;
+        };
+        let &[x, y] = &inc[..] else {
+            return None;
+        };
+        [(x, y), (y, x)].into_iter().find_map(|((start, _), (next, latch))| {
+            let (_, first) = self.int_k(start)?;
+            let V::Inst(n) = next else {
+                return None;
+            };
+            let Op::Bin(Bin::Add, a, k, _) = self.insts[n as usize].op else {
+                return None;
+            };
+            let step = if a == V::Inst(p) {
+                self.int_k(k)?.1
+            } else if k == V::Inst(p) {
+                self.int_k(a)?.1
+            } else {
+                return None;
+            };
+            let Some(Term::CondBr(V::Inst(c), taken, not_taken)) = self.blocks[latch].term else {
+                return None;
+            };
+            let Op::Cmp(pr, l, r) = self.insts[c as usize].op else {
+                return None;
+            };
+            let (_, end) = self.int_k(r)?;
+            let leaves_when = match pr {
+                pred::EQ => true,
+                pred::NE => false,
+                _ => return None,
+            };
+            let (leaves, stays) = if leaves_when { (taken, not_taken) } else { (not_taken, taken) };
+            let counts = l == next
+                && stays == header
+                && leaves != header
+                && step > 0
+                && end > first
+                && (end - first).is_multiple_of(step);
+            counts.then(|| URange::interval(bits, first, end - step))
+        })
     }
 
     fn range_of(&self, v: V, ranges: &HashMap<V, URange>) -> Option<URange> {
@@ -3489,6 +3534,174 @@ mod tests {
             "proven clamp & zero-select removed; dynamic clamp preserved"
         );
         m.write();
+    }
+
+    fn clamps_left_in_a_counted_loop(end: u32) -> usize {
+        let (mut m, pre) = base_module();
+        let i32t = m.int(32);
+        let arr = m.array(64, i32t);
+        let lds = m.global("lds", arr, 3);
+        let fty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(fty);
+        let flat = m.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+        let op96 = m.i32(96);
+        let tid = m.call(pre, flat, vec![op96]);
+        let seven = m.i32(7);
+        let low = m.bin(pre, Bin::And, tid, seven);
+        let head = m.new_block();
+        let exit = m.new_block();
+        m.terminate(pre, Term::Br(head));
+        let iv = m.phi(head, i32t);
+        let (zero, two, three) = (m.i32(0), m.i32(2), m.i32(3));
+        let row = m.bin(head, Bin::Shl, iv, three);
+        let idx = m.bin(head, Bin::Add, row, low);
+        let limit = m.i32(64);
+        let inside = m.cmp(head, pred::IULT, idx, limit);
+        let clamped = m.select(head, inside, idx, zero);
+        let p = m.element(head, lds, clamped);
+        m.store(head, p, zero);
+        let next = m.bin(head, Bin::Add, iv, two);
+        m.set_phi(iv, vec![(zero, pre), (next, head)]);
+        let end = m.i32(end);
+        let done = m.cmp(head, pred::EQ, next, end);
+        m.terminate(head, Term::CondBr(done, exit, head));
+        m.terminate(exit, Term::Ret);
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        m.optimise_with(BASE_OPTS | LDSRANGE, &ctx);
+        m.write();
+        m.insts
+            .iter()
+            .enumerate()
+            .filter(|(i, inst)| {
+                matches!(inst.op, Op::Select(..)) && m.blocks.iter().any(|b| b.body.contains(&(*i as u32)))
+            })
+            .count()
+    }
+
+    #[test]
+    fn ldsrange_drops_a_clamp_whose_index_a_counted_loop_keeps_inside() {
+        assert_eq!(clamps_left_in_a_counted_loop(8), 0);
+    }
+
+    #[test]
+    fn ldsrange_keeps_a_clamp_when_the_loop_count_can_pass_its_end_or_the_array() {
+        assert_eq!(clamps_left_in_a_counted_loop(7), 1);
+        assert_eq!(clamps_left_in_a_counted_loop(10), 1);
+    }
+
+    fn query_calls_left(drop: bool) -> Vec<String> {
+        let (mut m, b) = base_module();
+        let (i32t, i1t, void) = (m.int(32), m.int(1), m.void());
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let state_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(state_ty);
+        let state = m.function("dx.op.rayQuery_StateScalar.i32", state_ty, Some(Attr::NoUnwind), false);
+        let proceed_ty = m.func_ty(i1t, vec![i32t, i32t]);
+        m.ptr(proceed_ty);
+        let proceed = m.function("dx.op.rayQuery_Proceed.i1", proceed_ty, Some(Attr::NoUnwind), false);
+        let abort_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(abort_ty);
+        let abort = m.function("dx.op.rayQuery_Abort", abort_ty, Some(Attr::NoUnwind), false);
+        let (rq, zero) = (m.i32(7), m.i32(0));
+        let (op_proceed, op_abort, op_read, op_unread) = (m.i32(180), m.i32(181), m.i32(209), m.i32(210));
+        m.call(b, proceed, vec![op_proceed, rq]);
+        let read = m.call(b, state, vec![op_read, rq]);
+        m.call(b, state, vec![op_unread, rq]);
+        m.call(b, abort, vec![op_abort, rq]);
+        let p = m.element(b, lds, zero);
+        m.store(b, p, read);
+        m.terminate(b, Term::Ret);
+        crate::emit::with_unread_query_state_drop(drop, || m.drop_dead());
+        m.write();
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) => Some(format!("{} {:?}", m.dx_name(*f), m.call_opcode(args))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ray_query_state_read_nothing_uses_is_dropped_and_the_rest_of_the_query_stays() {
+        let kept = ["rayQuery_Proceed.i1 Some(180)", "rayQuery_StateScalar.i32 Some(209)", "rayQuery_Abort Some(181)"];
+        assert_eq!(query_calls_left(true), kept);
+        let mut whole = kept.to_vec();
+        whole.insert(2, "rayQuery_StateScalar.i32 Some(210)");
+        assert_eq!(query_calls_left(false), whole);
+    }
+
+    fn two_guarded_stores(same_test: bool, read_between: bool) -> (Module, [usize; 4]) {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let arr = m.array(8, i32t);
+        let lds = m.global("lds", arr, 3);
+        let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(gid_ty);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+        let (op, zero, one, two) = (m.i32(94), m.i32(0), m.i32(1), m.i32(2));
+        let gid = m.call(b, gid_fn, vec![op, zero]);
+        let first = m.cmp(b, pred::IULT, gid, one);
+        let other = m.cmp(b, pred::IULT, gid, two);
+        let (arm, join, next_arm, end) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(first, arm, join));
+        let p = m.element(arm, lds, one);
+        m.store(arm, p, zero);
+        m.terminate(arm, Term::Br(join));
+        let q = m.element(join, lds, two);
+        let x = if read_between { m.load(join, p) } else { m.bin(join, Bin::Add, gid, two) };
+        m.terminate(join, Term::CondBr(if same_test { first } else { other }, next_arm, end));
+        m.store(next_arm, q, x);
+        m.terminate(next_arm, Term::Br(end));
+        m.terminate(end, Term::Ret);
+        (m, [b, arm, join, next_arm])
+    }
+
+    fn stores_in(m: &Module, block: usize) -> usize {
+        m.blocks[block].body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Store(..))).count()
+    }
+
+    #[test]
+    fn stores_under_one_test_gather_in_the_last_arm_when_nothing_between_them_reads_memory() {
+        let (mut m, [b, arm, join, next_arm]) = two_guarded_stores(true, false);
+        assert!(m.gather_guarded_stores());
+        assert!(matches!(m.blocks[b].term, Some(Term::Br(to)) if to == join));
+        assert_eq!((stores_in(&m, arm), stores_in(&m, next_arm)), (0, 2));
+        let Op::Store(_, first_stored) = m.insts[m.blocks[next_arm].body[1] as usize].op else { unreachable!() };
+        assert_eq!(m.int_k(first_stored).map(|(_, k)| k), Some(0));
+        for (same_test, read_between) in [(false, false), (true, true)] {
+            let (mut m, [b, arm, _, next_arm]) = two_guarded_stores(same_test, read_between);
+            assert!(!m.gather_guarded_stores());
+            assert!(matches!(m.blocks[b].term, Some(Term::CondBr(..))));
+            assert_eq!((stores_in(&m, arm), stores_in(&m, next_arm)), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_value_set_under_a_test_is_fixed_where_that_test_holds_and_nowhere_else() {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(gid_ty);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+        let (op, zero, one, base, step) = (m.i32(94), m.i32(0), m.i32(1), m.i32(2048), m.i32(64));
+        let gid = m.call(b, gid_fn, vec![op, zero]);
+        let (p, q) = (m.cmp(b, pred::IULT, gid, one), m.cmp(b, pred::IULT, gid, base));
+        let set_under = m.bin(b, Bin::And, p, q);
+        let asked_under = m.bin(b, Bin::And, p, q);
+        let elsewhere = m.bin(b, Bin::And, q, q);
+        let at = m.select(b, set_under, base, gid);
+        let by = m.select(b, set_under, step, gid);
+        let sum = m.bin(b, Bin::Add, at, by);
+        let moved = m.select(b, asked_under, sum, gid);
+        assert_eq!(m.fixed_when(asked_under, at), Some(2048));
+        assert_eq!(m.fixed_when(asked_under, moved), Some(2112));
+        assert_eq!(m.fixed_when(elsewhere, at), None);
+        assert_eq!(m.fixed_when(asked_under, gid), None);
+        let loose = m.bin(b, Bin::Add, at, gid);
+        assert_eq!(m.fixed_when(asked_under, loose), None);
     }
 
     #[test]

@@ -1634,14 +1634,23 @@ fn rt_phase_boost_enabled() -> bool {
     })
 }
 
+/// Pure parser for `LARP_P11_SPLIT`.
+///
+/// Defaults OFF (opt-in via `1`/`true`/`on`/`yes`): splitting `phase=11`
+/// (`0x1258ad0`) lets `P11-B` (`0x6d..0x6f`) skip 21 markers (`0x58..0x6c`) on
+/// a separate worker `gctx`/TLS while executing concurrently with `P11-A`
+/// (signaled at entry before `0x58..0x6c` runs), causing sky black-spec/block
+/// corruption with DLSS RR + upscaling on RTX 50-series GPUs.
+fn parse_p11_split(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+        None => false,
+    }
+}
+
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_p11_split(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 fn parity_phase_id() -> u32 {
@@ -3330,11 +3339,22 @@ fn worker_setting(name: &str, most: usize) -> Option<usize> {
     }
 }
 
-fn worker_count(requested: Option<usize>, cap: Option<usize>, most: usize, logical: Option<usize>) -> usize {
+fn worker_count_for_topology(
+    requested: Option<usize>,
+    cap: Option<usize>,
+    most: usize,
+    logical: Option<usize>,
+    hybrid: Option<&larp_core::thread_policy::HybridTopology>,
+) -> usize {
     let default = logical.map_or(most, |logical| {
-        most.min(larp_core::thread_policy::recommended_subrender_workers(logical))
+        most.min(larp_core::thread_policy::recommended_subrender_workers_for_topology(logical, hybrid))
     });
     requested.unwrap_or(default).min(cap.unwrap_or(most))
+}
+
+#[cfg(test)]
+fn worker_count(requested: Option<usize>, cap: Option<usize>, most: usize, logical: Option<usize>) -> usize {
+    worker_count_for_topology(requested, cap, most, logical, None)
 }
 
 fn asked(most: usize) -> usize {
@@ -3343,11 +3363,12 @@ fn asked(most: usize) -> usize {
     } else {
         worker_setting("LARP_RECORDER_WORKERS", most)
     };
-    worker_count(
+    worker_count_for_topology(
         count,
         worker_setting("LARP_SUBRENDER_CAP", most),
         most,
         std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
+        larp_core::thread_policy::hybrid_topology(),
     )
 }
 
@@ -3374,9 +3395,17 @@ fn lower_count(site: &larp_game::subrender::Site, base: usize, count: usize) -> 
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
+    let active_workers = recording_threads_inner(blake3_hex, base);
+    larp_core::thread_policy::log_startup_cpu_topology(
+        larp_hle::modules::placement::active_placement_mode(),
+        active_workers,
+    );
+}
+
+fn recording_threads_inner(blake3_hex: &str, base: usize) -> usize {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return BUILT;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let threads = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8));
@@ -3396,12 +3425,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         larp_hle::spin_floor::set_recorders(actual as u32, track_native_phases(base, s));
         install_lpt_scheduler(s, base, actual);
         tracing::info!(threads = actual, "recording thread count");
-        return;
+        return actual;
     }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        return BUILT;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -3417,7 +3446,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return BUILT;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
@@ -3437,11 +3466,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
+            threads
         }
         Err(e) => {
             let tracked = RUN_PHASES.load(Ordering::Acquire) != 0 || track_native_phases(base, s);
             larp_hle::spin_floor::set_recorders(BUILT as u32, tracked);
             tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            BUILT
         }
     }
 }
@@ -3797,5 +3828,39 @@ mod tests {
         assert_eq!(blend.0[8], (-0.25_f32).exp());
         assert_eq!(blend.0[9], (-1.0_f32).exp());
         assert_eq!(&blend.0[10..], &[0.0; 2]);
+    }
+
+    #[test]
+    fn p11_split_defaults_off_and_accepts_explicit_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("auto")] {
+            assert!(!parse_p11_split(off), "{off:?}");
+        }
+        for on in ["1", " 1 ", "true", "TRUE", "on", "yes"] {
+            assert!(parse_p11_split(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn worker_count_for_topology_uses_p_cores_on_hybrids_and_honors_override() {
+        use larp_core::thread_policy::HybridTopology;
+
+        // Core Ultra 9 285K/275HX: 8P/8T + 16E = 24 LPs -> 6 workers (not 8!).
+        let mut cores_285k: Vec<(u8, u64)> = (0..8).map(|i| (1, 1u64 << i)).collect();
+        cores_285k.extend((8..24).map(|lp| (0, 1u64 << lp)));
+        let topo_285k = HybridTopology::from_masks(&cores_285k, &[(36 << 20, (1u64 << 24) - 1)], (1u64 << 24) - 1).unwrap();
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(24), Some(&topo_285k)), 6);
+        assert_eq!(worker_count_for_topology(Some(8), None, 8, Some(24), Some(&topo_285k)), 8);
+
+        // Core Ultra 9 185H: 6P/12T + 8E + 2LP-E = 22 LPs -> 5 workers (not 8!).
+        let mut cores_185h: Vec<(u8, u64)> = (0..6).map(|i| (1, 0b11u64 << (i * 2))).collect();
+        cores_185h.extend((12..22).map(|lp| (0, 1u64 << lp)));
+        let topo_185h = HybridTopology::from_masks(&cores_185h, &[(24 << 20, 0x000F_FFFF)], 0x003F_FFFF).unwrap();
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(22), Some(&topo_185h)), 5);
+        assert_eq!(worker_count_for_topology(Some(7), None, 8, Some(22), Some(&topo_185h)), 7);
+
+        // Ryzen 7 9800X3D: 8C/16T uniform -> 8 workers unchanged.
+        let cores_9800: Vec<(u8, u64)> = (0..8).map(|i| (0, 0b11u64 << (i * 2))).collect();
+        let topo_9800 = HybridTopology::from_masks(&cores_9800, &[(96 << 20, 0xFFFF)], 0xFFFF).unwrap();
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_9800)), 8);
     }
 }

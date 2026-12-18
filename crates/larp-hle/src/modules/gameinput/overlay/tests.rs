@@ -147,9 +147,10 @@ fn focus_sampling_is_idle_until_an_open_sheet_or_input_needs_it() {
 
 #[test]
 fn with_the_chord_off_by_default_start_and_select_reach_the_game_in_the_same_poll() {
+    assert!(Settings::defaults().is_on(SettingId::PadChord), "PadChord stays on by default in catalog");
     for pause in [GamePauseState::Playing, GamePauseState::NativePauseMenu, GamePauseState::Frontend] {
         let mut g = Game::booted(pause, false, false);
-        assert!(!g.chord_on(), "the chord is off out of the box");
+        assert!(!g.chord_on(), "the chord is off when disabled");
         assert_eq!(g.game_buttons(1.00, MENU), MENU, "{pause:?}: Start is not held back");
         assert_eq!(g.game_buttons(1.05, MENU | VIEW), MENU | VIEW, "{pause:?}: Start+Select is the game's");
         assert!(!g.open(), "{pause:?}: and opens nothing");
@@ -196,10 +197,11 @@ fn the_controls_toggle_turns_the_chord_on_and_off_live() {
     let t = g.tap(t, 0, B);
     assert!(!g.open());
 
-    assert_eq!(g.game_buttons(t, MENU), 0, "with the chord on Start waits for a possible Select");
-    assert_eq!(g.game_buttons(t + 0.05, MENU | VIEW), 0);
+    assert_eq!(g.game_buttons(t, MENU), MENU, "solo Start passes immediately with 0 ms lag even with chord on");
+    assert_eq!(g.game_buttons(t + 0.05, 0), 0);
+    assert_eq!(g.game_buttons(t + 0.1, MENU | VIEW), 0, "simultaneous Start+Select suppresses both buttons");
     assert!(g.open(), "Start+Select opens the sheet without a restart");
-    assert_eq!(g.game_buttons(t + 0.1, 0), 0);
+    assert_eq!(g.game_buttons(t + 0.15, 0), 0);
 
     let t = g.flip_pad_chord(t + 0.2, 0);
     assert!(!g.chord_on(), "A again turns it off");
@@ -229,18 +231,20 @@ fn start_held_while_the_chord_is_turned_off_is_released_and_never_sticks() {
 }
 
 #[test]
-fn a_lone_start_while_playing_reaches_the_game_after_the_chord_window_and_never_sticks() {
+fn a_lone_start_while_playing_passes_immediately_and_select_replays_after_window() {
     let mut g = Game::new(GamePauseState::Playing, true);
-    assert_eq!(g.game_buttons(1.00, MENU), 0, "Start waits for a possible Select");
-    assert_eq!(g.game_buttons(1.10, MENU), 0);
-    assert_eq!(g.game_buttons(1.25, MENU), MENU, "Start is handed back once the window passes");
-    assert_eq!(g.game_buttons(1.40, MENU), MENU, "and stays held while held");
-    assert_eq!(g.game_buttons(1.50, 0), 0, "released with the button");
+    assert_eq!(g.game_buttons(1.00, MENU), MENU, "solo Start reaches the game on the exact same poll");
+    assert_eq!(g.game_buttons(1.10, MENU), MENU, "and stays held while held");
+    assert_eq!(g.game_buttons(1.20, 0), 0, "released with the button");
 
-    assert_eq!(g.game_buttons(2.00, MENU), 0);
-    assert_eq!(g.game_buttons(2.05, 0), MENU, "a quick tap is replayed for one poll");
-    assert_eq!(g.game_buttons(2.10, 0), 0, "and is not left held");
-    assert_eq!(g.game_buttons(2.50, 0), 0);
+    assert_eq!(g.game_buttons(2.00, VIEW), 0, "Select waits up to 80 ms for Start");
+    assert_eq!(g.game_buttons(2.05, VIEW), 0);
+    assert_eq!(g.game_buttons(2.10, VIEW), VIEW, "Select is handed back once the 80 ms window passes");
+    assert_eq!(g.game_buttons(2.20, 0), 0);
+
+    assert_eq!(g.game_buttons(3.00, VIEW), 0);
+    assert_eq!(g.game_buttons(3.04, 0), VIEW, "a quick Select tap is replayed immediately on release");
+    assert_eq!(g.game_buttons(3.10, 0), 0, "and is not left held");
     assert!(!g.open());
 }
 
@@ -264,7 +268,7 @@ fn pause_then_sheet_then_a_lone_start_goes_straight_back_to_the_pause_menu() {
 #[test]
 fn the_chord_while_playing_opens_the_sheet_and_the_game_sees_neither_button() {
     let mut g = Game::new(GamePauseState::Playing, true);
-    assert_eq!(g.game_buttons(1.00, MENU), 0);
+    assert_eq!(g.game_buttons(1.00, VIEW), 0);
     assert_eq!(g.game_buttons(1.05, MENU | VIEW), 0);
     assert!(g.open());
     assert_eq!(g.game_buttons(1.40, MENU | VIEW), 0, "held chord buttons stay the overlay's");
@@ -306,16 +310,16 @@ fn a_bench_run_passes_start_untouched() {
 
 
 #[test]
-fn a_second_pad_dropping_out_keeps_the_first_pads_start_waiting_and_then_delivered() {
+fn a_second_pad_dropping_out_keeps_the_first_pads_select_waiting_and_then_delivered() {
     let mut g = Game::new(GamePauseState::Playing, true);
-    assert_eq!(g.poll_pads(1.00, &[Some(MENU), Some(0)], &[]).0[0], Some(0), "Start waits for a possible Select");
-    assert_eq!(g.poll_pads(1.10, &[Some(MENU), None], &[]).0[0], Some(0), "pad 1 leaving does not drop it");
-    assert_eq!(g.poll_pads(1.25, &[Some(MENU), None], &[]).0[0], Some(MENU), "pad 0 gets its Start");
-    assert_eq!(g.poll_pads(1.30, &[Some(0), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(1.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0), "Select waits for a possible Start");
+    assert_eq!(g.poll_pads(1.04, &[Some(VIEW), None], &[]).0[0], Some(0), "pad 1 leaving does not drop it");
+    assert_eq!(g.poll_pads(1.10, &[Some(VIEW), None], &[]).0[0], Some(VIEW), "pad 0 gets its Select");
+    assert_eq!(g.poll_pads(1.15, &[Some(0), None], &[]).0[0], Some(0));
 
-    assert_eq!(g.poll_pads(2.00, &[Some(MENU), Some(0)], &[]).0[0], Some(0));
-    assert_eq!(g.poll_pads(2.02, &[Some(MENU), None], &[]).0[0], Some(0));
-    assert_eq!(g.poll_pads(2.05, &[Some(0), None], &[]).0[0], Some(MENU), "a tap is replayed to the pad that made it");
+    assert_eq!(g.poll_pads(2.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(2.02, &[Some(VIEW), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(2.05, &[Some(0), None], &[]).0[0], Some(VIEW), "a tap is replayed to the pad that made it");
     assert_eq!(g.poll_pads(2.10, &[Some(0), None], &[]).0[0], Some(0));
     assert!(!g.open());
 }
@@ -323,14 +327,14 @@ fn a_second_pad_dropping_out_keeps_the_first_pads_start_waiting_and_then_deliver
 #[test]
 fn two_pads_never_make_one_chord() {
     let mut g = Game::new(GamePauseState::Playing, true);
-    assert_eq!(g.poll_pads(1.00, &[Some(MENU), Some(0)], &[]).0, [Some(0), Some(0), None, None]);
-    let (pads, _) = g.poll_pads(1.05, &[Some(MENU), Some(VIEW)], &[]);
-    assert_eq!(pads[1], Some(VIEW), "pad 1's Select is the game's while pad 0 owns the overlay");
-    assert!(!g.open(), "Start on one pad and Select on another is no chord");
-    assert_eq!(g.poll_pads(1.25, &[Some(MENU), Some(VIEW)], &[]).0[0], Some(MENU));
-    g.poll_pads(1.30, &[Some(0), Some(0)], &[]);
+    assert_eq!(g.poll_pads(1.00, &[Some(VIEW), Some(0)], &[]).0, [Some(0), Some(0), None, None]);
+    let (pads, _) = g.poll_pads(1.05, &[Some(VIEW), Some(MENU)], &[]);
+    assert_eq!(pads[1], Some(MENU), "pad 1's Start is the game's while pad 0 owns the overlay");
+    assert!(!g.open(), "Select on one pad and Start on another is no chord");
+    assert_eq!(g.poll_pads(1.10, &[Some(VIEW), Some(MENU)], &[]).0[0], Some(VIEW));
+    g.poll_pads(1.15, &[Some(0), Some(0)], &[]);
 
-    g.poll_pads(2.00, &[Some(0), Some(MENU)], &[]);
+    g.poll_pads(2.00, &[Some(0), Some(VIEW)], &[]);
     g.poll_pads(2.05, &[Some(0), Some(MENU | VIEW)], &[]);
     assert!(g.open(), "pad 1 alone makes the chord once pad 0 let go");
 }

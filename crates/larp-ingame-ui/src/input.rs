@@ -2,7 +2,7 @@ use larp_ui::primitives::Stamp;
 
 use crate::host::GamePauseState;
 
-pub const CHORD_WINDOW_S: f64 = 0.180;
+pub const CHORD_WINDOW_S: f64 = 0.080;
 pub const REPEAT_DELAY_S: f64 = 0.320;
 pub const REPEAT_SLOW_S: f64 = 0.095;
 pub const REPEAT_FAST_S: f64 = 0.045;
@@ -782,7 +782,13 @@ impl InputController {
     ) -> (Verdict, Replays) {
         let partner_t = self.held[chord_slot(partner)];
         self.held[chord_slot(button)] = Some(t);
-        let chord = partner_t.is_some_and(|p| t - p <= CHORD_WINDOW_S);
+        let chord = match button {
+            // Holding Select and pressing Start triggers the chord at any hold duration.
+            PadButton::Start => partner_t.is_some(),
+            // Pressing Select shortly after Start still triggers if within CHORD_WINDOW_S.
+            PadButton::Select => partner_t.is_some_and(|p| t - p <= CHORD_WINDOW_S),
+            _ => false,
+        };
         if ctx.sheet_open {
             if chord {
                 out.push(Action::ToggleSheet);
@@ -800,19 +806,32 @@ impl InputController {
             }
             return (Verdict::Pass, replays);
         }
-        match self.pending {
-            Some(p) if p.button == partner && t - p.t <= CHORD_WINDOW_S => {
+        // Reclaim a pending partner (Select pressed simultaneously or <= CHORD_WINDOW_S ago)
+        // so neither button leaks to the game.
+        if let Some(p) = self.pending {
+            if p.button == partner && t - p.t <= CHORD_WINDOW_S {
                 self.pending = None;
                 self.pads.claim(partner.index(), Verdict::Consume);
                 out.push(Action::ToggleSheet);
-                (Verdict::Consume, Replays::default())
-            }
-            _ => {
-                let replays = self.flush_pending();
-                self.pending = Some(Pending { button, family, t });
-                (Verdict::Defer, replays)
+                return (Verdict::Consume, Replays::default());
             }
         }
+        // Partner already held (e.g. Select held > CHORD_WINDOW_S + Start tap): toggle cleanly
+        // while keeping the forwarded partner owned by the game for its eventual release.
+        if chord {
+            let replays = self.flush_pending();
+            out.push(Action::ToggleSheet);
+            return (Verdict::Consume, replays);
+        }
+        // Never defer solo Start: pass straight to the title with 0 ms latency.
+        if button == PadButton::Start {
+            return (Verdict::Pass, self.flush_pending());
+        }
+        // Solo Select defers briefly (<= CHORD_WINDOW_S = 80 ms) so simultaneous Start+Select
+        // or Select+Start suppresses both buttons cleanly.
+        let replays = self.flush_pending();
+        self.pending = Some(Pending { button, family, t });
+        (Verdict::Defer, replays)
     }
 
     fn route_stick(&mut self, x: f32, y: f32, t: f64, ctx: RouteCtx, out: &mut Actions) -> Verdict {
@@ -923,82 +942,131 @@ mod tests {
     }
 
     #[test]
-    fn chord_inside_the_window_toggles_in_both_orders() {
-        for (first, second) in [
-            (PadButton::Start, PadButton::Select),
-            (PadButton::Select, PadButton::Start),
-        ] {
+    fn solo_start_passes_with_zero_deferral_while_pad_chord_stays_on_by_default() {
+        let defaults = crate::settings::Settings::defaults();
+        assert!(
+            defaults.is_on(crate::settings::SettingId::PadChord),
+            "PadChord stays ON by default for Start+Select"
+        );
+        for ctx in [PLAYING, PAUSED] {
             let mut c = InputController::new();
-            assert_eq!(
-                verdict(&mut c, pad(1.0, first, true), PLAYING),
-                Verdict::Defer
-            );
-            let (r, a) = c.route(pad(1.179, second, true), PLAYING);
-            assert_eq!(r.verdict, Verdict::Consume);
+            let (r, a) = c.route(pad(1.0, PadButton::Start, true), ctx);
+            assert_eq!(r.verdict, Verdict::Pass, "{ctx:?}: solo Start must never defer");
             assert!(r.replays.is_empty());
-            assert_eq!(toggles(&a), 1);
-            assert!(c.tick(2.0, OPEN).1.is_empty());
-            assert_eq!(
-                verdict(&mut c, pad(1.3, first, false), OPEN),
-                Verdict::Consume
-            );
-            assert_eq!(
-                verdict(&mut c, pad(1.3, second, false), OPEN),
-                Verdict::Consume
-            );
+            assert_eq!(toggles(&a), 0);
+            assert_eq!(c.pending_deadline(), None);
+            let (r_rel, _) = c.route(pad(1.05, PadButton::Start, false), ctx);
+            assert_eq!(r_rel.verdict, Verdict::Pass);
+            assert!(r_rel.replays.is_empty());
             assert!(!c.game_holds_anything());
         }
     }
 
     #[test]
-    fn a_late_partner_is_two_native_presses_not_a_chord() {
-        for (first, second) in [
-            (PadButton::Start, PadButton::Select),
-            (PadButton::Select, PadButton::Start),
-        ] {
+    fn chord_opens_cleanly_on_simultaneous_or_select_held_plus_start() {
+        // Simultaneous Start+Select (Select routed first at identical timestamp)
+        // and Select followed by Start within CHORD_WINDOW_S suppress both buttons.
+        for dt in [0.0, 0.05, 0.079] {
             let mut c = InputController::new();
             assert_eq!(
-                verdict(&mut c, pad(1.0, first, true), PLAYING),
+                verdict(&mut c, pad(1.0, PadButton::Select, true), PLAYING),
                 Verdict::Defer
             );
-            let (a, r) = c.tick(1.18, PLAYING);
-            assert!(a.as_slice().is_empty() && r.is_empty());
-            let (_, r) = c.tick(1.181, PLAYING);
-            assert_eq!(replayed(&r), [first]);
-            assert_eq!(c.pad_owner(first), Some(Owner::Game));
-            let (r, a) = c.route(pad(1.181, second, true), PLAYING);
-            assert_eq!(r.verdict, Verdict::Defer);
-            assert_eq!(toggles(&a), 0);
+            let (r, a) = c.route(pad(1.0 + dt, PadButton::Start, true), PLAYING);
+            assert_eq!(r.verdict, Verdict::Consume);
+            assert!(r.replays.is_empty());
+            assert_eq!(toggles(&a), 1);
+            assert!(c.tick(2.0, OPEN).1.is_empty());
+            assert_eq!(
+                verdict(&mut c, pad(1.3, PadButton::Select, false), OPEN),
+                Verdict::Consume
+            );
+            assert_eq!(
+                verdict(&mut c, pad(1.3, PadButton::Start, false), OPEN),
+                Verdict::Consume
+            );
+            assert!(!c.game_holds_anything());
         }
+
+        // Hold Select past CHORD_WINDOW_S, then tap Start while Select stays held.
+        let mut c = InputController::new();
+        assert_eq!(
+            verdict(&mut c, pad(1.0, PadButton::Select, true), PLAYING),
+            Verdict::Defer
+        );
+        let (_, rep) = c.tick(1.081, PLAYING);
+        assert_eq!(replayed(&rep), [PadButton::Select]);
+        let (r, a) = c.route(pad(1.25, PadButton::Start, true), PLAYING);
+        assert_eq!(r.verdict, Verdict::Consume);
+        assert_eq!(toggles(&a), 1);
+        assert_eq!(
+            verdict(&mut c, pad(1.30, PadButton::Start, false), OPEN),
+            Verdict::Consume
+        );
+        assert_eq!(
+            verdict(&mut c, pad(1.35, PadButton::Select, false), OPEN),
+            Verdict::Pass,
+            "forwarded Select still releases to the game"
+        );
+        assert!(!c.game_holds_anything());
     }
 
     #[test]
-    fn a_lone_start_tap_replays_its_press_ahead_of_its_release() {
+    fn a_late_partner_after_release_is_two_native_presses_not_a_chord() {
+        // Start pressed alone passes immediately; Select arriving after CHORD_WINDOW_S defers alone.
         let mut c = InputController::new();
         assert_eq!(
-            verdict(&mut c, pad(2.0, PadButton::Start, true), PLAYING),
+            verdict(&mut c, pad(1.0, PadButton::Start, true), PLAYING),
+            Verdict::Pass
+        );
+        assert_eq!(c.pad_owner(PadButton::Start), Some(Owner::Game));
+        let (r, a) = c.route(pad(1.081, PadButton::Select, true), PLAYING);
+        assert_eq!(r.verdict, Verdict::Defer);
+        assert_eq!(toggles(&a), 0);
+
+        // Select pressed and released past CHORD_WINDOW_S followed by Start is two native presses.
+        let mut c = InputController::new();
+        assert_eq!(
+            verdict(&mut c, pad(1.0, PadButton::Select, true), PLAYING),
             Verdict::Defer
         );
-        let (r, _) = c.route(pad(2.06, PadButton::Start, false), PLAYING);
+        let (a, r) = c.tick(1.079, PLAYING);
+        assert!(a.as_slice().is_empty() && r.is_empty());
+        let (_, r) = c.tick(1.081, PLAYING);
+        assert_eq!(replayed(&r), [PadButton::Select]);
+        assert_eq!(verdict(&mut c, pad(1.082, PadButton::Select, false), PLAYING), Verdict::Pass);
+        let (r, a) = c.route(pad(1.085, PadButton::Start, true), PLAYING);
         assert_eq!(r.verdict, Verdict::Pass);
-        assert_eq!(replayed(&r.replays), [PadButton::Start]);
+        assert_eq!(toggles(&a), 0);
+    }
+
+    #[test]
+    fn a_lone_select_tap_replays_its_press_ahead_of_its_release() {
+        let mut c = InputController::new();
+        assert_eq!(
+            verdict(&mut c, pad(2.0, PadButton::Select, true), PLAYING),
+            Verdict::Defer
+        );
+        let (r, _) = c.route(pad(2.05, PadButton::Select, false), PLAYING);
+        assert_eq!(r.verdict, Verdict::Pass);
+        assert_eq!(replayed(&r.replays), [PadButton::Select]);
         assert_eq!(c.pending_deadline(), None);
         assert!(c.tick(3.0, PLAYING).1.is_empty());
         assert!(!c.game_holds_anything());
     }
 
     #[test]
-    fn another_button_replays_a_deferred_start_ahead_of_itself() {
+    fn another_button_replays_a_deferred_select_ahead_of_itself() {
         let mut c = InputController::new();
-        c.route(pad(0.0, PadButton::Start, true), PLAYING);
+        c.route(pad(0.0, PadButton::Select, true), PLAYING);
         let (r, _) = c.route(pad(0.05, PadButton::A, true), PLAYING);
         assert_eq!(r.verdict, Verdict::Pass);
-        assert_eq!(replayed(&r.replays), [PadButton::Start]);
-        assert_eq!(c.pad_owner(PadButton::Start), Some(Owner::Game));
+        assert_eq!(replayed(&r.replays), [PadButton::Select]);
+        assert_eq!(c.pad_owner(PadButton::Select), Some(Owner::Game));
     }
 
     #[test]
-    fn repeated_lone_taps_each_replay_exactly_once() {
+    fn repeated_lone_taps_deliver_start_immediately_and_replay_select_once() {
         let mut c = InputController::new();
         let mut t = 0.0;
         let mut downs = 0;
@@ -1009,8 +1077,13 @@ mod tests {
                 PadButton::Select
             };
             let (r, _) = c.route(pad(t, b, true), PLAYING);
-            downs += r.replays.as_slice().len();
-            assert_eq!(r.verdict, Verdict::Defer);
+            if b == PadButton::Start {
+                assert_eq!(r.verdict, Verdict::Pass);
+                downs += 1;
+            } else {
+                assert_eq!(r.verdict, Verdict::Defer);
+                downs += r.replays.as_slice().len();
+            }
             t += 0.3;
             let (_, rep) = c.tick(t, PLAYING);
             downs += rep.as_slice().len();
@@ -1122,8 +1195,8 @@ mod tests {
             Verdict::Pass
         );
         assert_eq!(verdict(&mut c, pointer(0.0, true), PLAYING), Verdict::Pass);
-        c.route(pad(0.1, PadButton::Start, true), PLAYING);
-        let (r, a) = c.route(pad(0.15, PadButton::Select, true), PLAYING);
+        c.route(pad(0.1, PadButton::Select, true), PLAYING);
+        let (r, a) = c.route(pad(0.15, PadButton::Start, true), PLAYING);
         assert_eq!((r.verdict, toggles(&a)), (Verdict::Consume, 1));
         assert_eq!(
             verdict(&mut c, pad(0.3, PadButton::A, false), OPEN),
@@ -1206,17 +1279,17 @@ mod tests {
     }
 
     #[test]
-    fn release_all_forgets_every_owner_and_returns_a_deferred_start_to_the_game() {
+    fn release_all_forgets_every_owner_and_returns_a_deferred_select_to_the_game() {
         let mut c = InputController::new();
         assert_eq!(verdict(&mut c, key(0.0, Key::Escape, true), OPEN), Verdict::Consume);
         assert_eq!(verdict(&mut c, pointer(0.0, true), OPEN), Verdict::Consume);
         assert_eq!(verdict(&mut c, pad(0.0, PadButton::A, true), OPEN), Verdict::Consume);
-        assert_eq!(verdict(&mut c, pad(0.1, PadButton::Start, true), PLAYING), Verdict::Defer);
+        assert_eq!(verdict(&mut c, pad(0.1, PadButton::Select, true), PLAYING), Verdict::Defer);
         let replays = c.release_all();
-        assert_eq!(replayed(&replays), vec![PadButton::Start]);
+        assert_eq!(replayed(&replays), vec![PadButton::Select]);
         assert_eq!(c.key_owner(Key::Escape), None);
         assert_eq!(c.pad_owner(PadButton::A), None);
-        assert_eq!(c.pad_owner(PadButton::Start), None);
+        assert_eq!(c.pad_owner(PadButton::Select), None);
         assert_eq!(c.pending_deadline(), None);
         assert_eq!(verdict(&mut c, key(0.2, Key::Escape, true), PLAYING), Verdict::Pass);
         assert_eq!(verdict(&mut c, pointer(0.2, true), PLAYING), Verdict::Pass);
@@ -1311,14 +1384,14 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_start_lost_to_focus_never_reaches_the_game_on_either_edge() {
+    fn a_deferred_select_lost_to_focus_never_reaches_the_game_on_either_edge() {
         let mut c = InputController::new();
-        c.route(pad(0.0, PadButton::Start, true), PLAYING);
+        c.route(pad(0.0, PadButton::Select, true), PLAYING);
         let (r, _) = c.route(InputEvent::focus_lost(0.05), PLAYING);
         assert!(r.replays.is_empty());
         assert!(c.tick(1.0, PLAYING).1.is_empty());
         assert_eq!(
-            verdict(&mut c, pad(1.1, PadButton::Start, false), PLAYING),
+            verdict(&mut c, pad(1.1, PadButton::Select, false), PLAYING),
             Verdict::Consume
         );
         assert!(!c.game_holds_anything());

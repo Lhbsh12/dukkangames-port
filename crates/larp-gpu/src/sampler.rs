@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -79,13 +79,18 @@ impl Fields {
 /// secondary LOD bias (word 12). When the secondary bias is negative (marked by the title for its
 /// upscaler), `offset` eases it toward `0.0` (never past `0.0`) so textures stay sharp under
 /// DLSS/FSR without fine-pattern moire.
-fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
+#[doc(hidden)]
+pub fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
     let second = number(second).clamp(SECOND.0, SECOND.1);
     let second = if second < 0.0 {
-        (second + offset).min(0.0)
+        if offset < 0.0 {
+            (second + offset).clamp(-3.0, 0.0)
+        } else {
+            (second + offset).min(0.0)
+        }
     } else {
         second
     };
@@ -106,12 +111,26 @@ fn level_bias(first: f32, second: f32) -> f32 {
 
 /// Auto by default (`-1.0f32`).
 static OFFSET_BITS: AtomicU32 = AtomicU32::new(0xBF80_0000);
+static NVIDIA_CURVE: AtomicBool = AtomicBool::new(false);
+
+fn parse_nvidia_curve(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("nvidia"))
+}
+
+fn nvidia_curve() -> bool {
+    let _ = upscaler_bias_offset();
+    NVIDIA_CURVE.load(Ordering::Relaxed)
+}
 
 fn upscaler_bias_offset() -> f32 {
     static FROM_ENV: std::sync::Once = std::sync::Once::new();
     FROM_ENV.call_once(|| {
         let v = std::env::var("LARP_TEXTURE_BIAS").ok();
         let v = v.as_deref().map(str::trim);
+        if parse_nvidia_curve(v) {
+            NVIDIA_CURVE.store(true, Ordering::Relaxed);
+            tracing::info!("samplers: NVIDIA DLSS guide auto mip LOD bias curve active (LARP_TEXTURE_BIAS=nvidia)");
+        }
         if let Some(n) = v
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
@@ -122,7 +141,34 @@ fn upscaler_bias_offset() -> f32 {
     f32::from_bits(OFFSET_BITS.load(Ordering::Relaxed))
 }
 
+/// Optional explicit secondary mip bias override (`LARP_SECONDARY_MIP_BIAS`):
+/// - `"raw"` / `"native"` -> `Some(0.0)` (restores console's full negative secondary mip bias without softening)
+/// - finite float in `[-2.0, 2.0]` -> `Some(v)` (negative values deepen negative secondary mip bias for sharper DLSS textures)
+/// - unset / empty -> `None` (follows `LARP_TEXTURE_BIAS` / `auto`)
+#[doc(hidden)]
+pub fn parse_secondary_mip_bias(raw: Option<&str>) -> Option<f32> {
+    let v = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if v.eq_ignore_ascii_case("raw") || v.eq_ignore_ascii_case("native") {
+        return Some(0.0);
+    }
+    v.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-2.0, 2.0))
+}
+
+fn secondary_mip_bias_override() -> Option<f32> {
+    static OVERRIDE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_secondary_mip_bias(std::env::var("LARP_SECONDARY_MIP_BIAS").ok().as_deref());
+        if let Some(v) = parsed {
+            tracing::info!(offset = v, "samplers: secondary mip LOD bias override active (LARP_SECONDARY_MIP_BIAS)");
+        }
+        parsed
+    })
+}
+
 fn offset_for(second: f32) -> f32 {
+    if let Some(explicit) = secondary_mip_bias_override() {
+        return explicit;
+    }
     let set = upscaler_bias_offset();
     if set >= 0.0 {
         set
@@ -131,39 +177,118 @@ fn offset_for(second: f32) -> f32 {
     }
 }
 
-const QUALITY_OFFSET: f32 = 0.58;
+#[doc(hidden)]
+pub const DLSS_MIP_BIAS_EPSILON: f32 = 0.05;
+const DLAA_SCALE: f32 = 0.99;
+const FULL_BIAS_SCALE: f32 = 0.85;
+#[doc(hidden)]
+pub const AUTO_BIAS_FLOOR: f32 = -1.0;
 
-pub(crate) fn auto_offset_for_scale(scale: f32, second: f32) -> f32 {
-    let x = if scale > 0.2 && scale <= 1.0 {
-        -scale.log2()
+#[doc(hidden)]
+pub fn auto_offset_for_scale(scale: f32, second: f32) -> f32 {
+    offset_for_curve(scale, second, AUTO_BIAS_FLOOR)
+}
+
+#[doc(hidden)]
+pub fn nvidia_offset_for_scale(scale: f32, second: f32) -> f32 {
+    offset_for_curve(scale, second, f32::NEG_INFINITY)
+}
+
+fn offset_for_curve(scale: f32, second: f32, floor: f32) -> f32 {
+    let effective_scale = if scale.is_finite() && scale > 0.2 {
+        scale
+    } else if second.is_finite() {
+        2.0f32.powf((second.clamp(-2.0, 0.0) + 1.0).min(0.0))
     } else {
-        (-(second + 1.0)).max(0.0)
-    }
-    .max(0.0);
-    let v = if x <= 1.0 {
-        x
-    } else {
-        1.0 + (x - 1.0) * (0.25 / 0.585)
+        1.0
     };
-    ((v * 100.0).round() / 100.0).max(QUALITY_OFFSET)
+    if effective_scale >= DLAA_SCALE {
+        return 1.0;
+    }
+    let log2_s = effective_scale.log2();
+    let ramp = ((DLAA_SCALE - effective_scale) / (DLAA_SCALE - FULL_BIAS_SCALE)).clamp(0.0, 1.0);
+    let target = (log2_s - ramp * (1.0 - DLSS_MIP_BIAS_EPSILON)).max(floor);
+    let console_sec = (log2_s - 1.0).clamp(-2.0, 0.0);
+    (target - console_sec).clamp(-1.0, 1.0)
 }
 
 pub(crate) fn auto_offset(second: f32) -> f32 {
-    auto_offset_for_scale(crate::dlss::render_scale(), second)
+    let scale = crate::dlss::render_scale();
+    if nvidia_curve() { nvidia_offset_for_scale(scale, second) } else { auto_offset_for_scale(scale, second) }
+}
+
+/// The secondary mip LOD bias the auto offset gives a sampler the console biased for `scale`.
+#[doc(hidden)]
+pub fn auto_effective_bias(scale: f32) -> f32 {
+    effective_bias_for_curve(scale, auto_offset_for_scale)
+}
+
+#[doc(hidden)]
+pub fn nvidia_effective_bias(scale: f32) -> f32 {
+    effective_bias_for_curve(scale, nvidia_offset_for_scale)
+}
+
+fn effective_bias_for_curve(scale: f32, offset: fn(f32, f32) -> f32) -> f32 {
+    let second = if scale.is_finite() && scale > 0.0 {
+        (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0)
+    } else {
+        -1.0
+    };
+    level_bias_with_offset(0.0, second, offset(scale, second))
 }
 
 /// Upscaler-marked host sampler slots and their console descriptions, for live rewriting when
 /// `texture_bias` or render scale changes.
 static MARKED: Mutex<Option<HashMap<usize, [u32; 27]>>> = Mutex::new(None);
 /// Active host sampler heaps (start, end, kept alive) so live rewrites stay within valid heaps.
-static HEAPS: Mutex<Vec<(usize, usize, ID3D12DescriptorHeap)>> = Mutex::new(Vec::new());
+static HEAPS: Mutex<Vec<Noted<ID3D12DescriptorHeap>>> = Mutex::new(Vec::new());
+static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+
+struct Noted<H> {
+    token: u64,
+    start: usize,
+    end: usize,
+    heap: H,
+}
+
+#[must_use]
+pub(crate) struct Registration(u64);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unregister(&HEAPS, &MARKED, self.0, crate::host::retire);
+    }
+}
+
+fn unregister<H>(heaps: &Mutex<Vec<Noted<H>>>, marked: &Mutex<Option<HashMap<usize, [u32; 27]>>>, token: u64, retire: impl FnOnce(H)) {
+    if let Some(heap) = forget(heaps, marked, token) {
+        retire(heap);
+    }
+}
 
 /// Records a host sampler heap of `bytes` starting at CPU descriptor handle `start`.
-pub(crate) fn note_heap(heap: &ID3D12DescriptorHeap, start: usize, bytes: usize) {
-    HEAPS
+pub(crate) fn note_heap(heap: &ID3D12DescriptorHeap, start: usize, bytes: usize) -> Registration {
+    Registration(note(&HEAPS, heap.clone(), start, bytes))
+}
+
+fn note<H>(heaps: &Mutex<Vec<Noted<H>>>, heap: H, start: usize, bytes: usize) -> u64 {
+    let token = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+    heaps
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((start, start + bytes, heap.clone()));
+        .push(Noted { token, start, end: start + bytes, heap });
+    token
+}
+
+fn forget<H>(heaps: &Mutex<Vec<Noted<H>>>, marked: &Mutex<Option<HashMap<usize, [u32; 27]>>>, token: u64) -> Option<H> {
+    let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
+    let at = heaps.iter().position(|noted| noted.token == token)?;
+    let gone = heaps.swap_remove(at);
+    let still_noted = |slot: usize| heaps.iter().any(|noted| (noted.start..noted.end).contains(&slot));
+    if let Some(marked) = marked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        marked.retain(|&slot, _| !(gone.start..gone.end).contains(&slot) || still_noted(slot));
+    }
+    Some(gone.heap)
 }
 
 /// Records or clears an upscaler-marked console sampler at CPU descriptor handle `at`.
@@ -209,7 +334,7 @@ fn remake(v: f32) {
     let marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
     let mut made = 0;
     for (&at, words) in marked.iter().flatten() {
-        if !heaps.iter().any(|(start, end, _)| (*start..*end).contains(&at)) {
+        if !heaps.iter().any(|noted| (noted.start..noted.end).contains(&at)) {
             continue;
         }
         // SAFETY: slot lies inside a live host sampler heap held in `HEAPS`.
@@ -219,11 +344,23 @@ fn remake(v: f32) {
         }
         made += 1;
     }
-    tracing::info!(
-        offset = v,
-        samplers = made,
-        "samplers: upscaler texture mip LOD bias updated live"
-    );
+    if v < 0.0 {
+        let scale = crate::dlss::render_scale();
+        let nvidia = nvidia_curve();
+        tracing::info!(
+            mode = if nvidia { "nvidia" } else { "auto" },
+            scale,
+            bias = if nvidia { nvidia_effective_bias(scale) } else { auto_effective_bias(scale) },
+            samplers = made,
+            "samplers: upscaler texture mip LOD bias updated live"
+        );
+    } else {
+        tracing::info!(
+            offset = v,
+            samplers = made,
+            "samplers: upscaler texture mip LOD bias updated live"
+        );
+    }
 }
 
 /// The console's sampler description (27 words).
@@ -246,8 +383,164 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 }
 
 #[cfg(test)]
+mod registration_tests {
+    use super::{HashMap, Mutex, Noted, forget, note, unregister};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct HeapClone(&'static str, Rc<Cell<u32>>);
+
+    impl Drop for HeapClone {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    type Marked = Mutex<Option<HashMap<usize, [u32; 27]>>>;
+
+    fn marked_at(slots: &[usize]) -> Marked {
+        Mutex::new(Some(slots.iter().map(|&slot| (slot, [0; 27])).collect()))
+    }
+
+    fn marked_slots(marked: &Marked) -> Vec<usize> {
+        let mut slots: Vec<usize> = marked.lock().unwrap().as_ref().unwrap().keys().copied().collect();
+        slots.sort_unstable();
+        slots
+    }
+
+    fn left(heaps: &Mutex<Vec<Noted<HeapClone>>>) -> Vec<&'static str> {
+        let mut names: Vec<&str> = heaps.lock().unwrap().iter().map(|noted| noted.heap.0).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn forgetting_a_token_leaves_a_heap_noted_again_over_the_same_range() {
+        let dropped = Rc::new(Cell::new(0));
+        let heaps: Mutex<Vec<Noted<HeapClone>>> = Mutex::new(Vec::new());
+        let marked = marked_at(&[0x1010, 0x1200, 0x2010]);
+        let first = note(&heaps, HeapClone("first", dropped.clone()), 0x1000, 0x100);
+        let again = note(&heaps, HeapClone("again", dropped.clone()), 0x1000, 0x100);
+        let other = note(&heaps, HeapClone("other", dropped.clone()), 0x2000, 0x100);
+        assert!(first != again && again != other && first != other);
+
+        let gone = forget(&heaps, &marked, again).expect("again is noted");
+        assert_eq!(gone.0, "again");
+        assert_eq!(dropped.get(), 0, "the removed clone is handed out for retirement, not dropped under the lock");
+        drop(gone);
+        assert_eq!(dropped.get(), 1);
+        assert_eq!(left(&heaps), ["first", "other"]);
+        assert_eq!(marked_slots(&marked), [0x1010, 0x1200, 0x2010]);
+        assert!(forget(&heaps, &marked, again).is_none());
+
+        let third = note(&heaps, HeapClone("third", dropped.clone()), 0x1000, 0x100);
+        assert_eq!(forget(&heaps, &marked, first).expect("first is noted").0, "first");
+        assert_eq!(left(&heaps), ["other", "third"]);
+        assert_eq!(marked_slots(&marked), [0x1010, 0x1200, 0x2010]);
+        assert!(forget(&heaps, &marked, first).is_none());
+
+        assert_eq!(forget(&heaps, &marked, third).expect("third is noted").0, "third");
+        assert_eq!(marked_slots(&marked), [0x1200, 0x2010]);
+        assert_eq!(forget(&heaps, &marked, other).expect("other is noted").0, "other");
+        assert_eq!(marked_slots(&marked), [0x1200]);
+        assert!(heaps.lock().unwrap().is_empty());
+        assert_eq!(dropped.get(), 4);
+    }
+
+    #[test]
+    fn an_unknown_token_removes_nothing() {
+        let dropped = Rc::new(Cell::new(0));
+        let heaps: Mutex<Vec<Noted<HeapClone>>> = Mutex::new(Vec::new());
+        let marked = marked_at(&[0x3008]);
+        let token = note(&heaps, HeapClone("kept", dropped.clone()), 0x3000, 0x40);
+        assert!(forget(&heaps, &marked, token + 1_000_000).is_none());
+        assert_eq!(heaps.lock().unwrap().len(), 1);
+        assert_eq!(marked_slots(&marked), [0x3008]);
+        assert_eq!(dropped.get(), 0);
+    }
+
+    #[test]
+    fn an_unregistered_heap_is_handed_to_retirement_with_both_locks_free() {
+        let dropped = Rc::new(Cell::new(0));
+        let heaps: Mutex<Vec<Noted<HeapClone>>> = Mutex::new(Vec::new());
+        let marked = marked_at(&[0x4010]);
+        let token = note(&heaps, HeapClone("retired", dropped.clone()), 0x4000, 0x40);
+        let mut retired = Vec::new();
+        unregister(&heaps, &marked, token, |heap: HeapClone| {
+            assert!(heaps.try_lock().is_ok() && marked.try_lock().is_ok());
+            retired.push(heap);
+        });
+        assert_eq!(retired.iter().map(|heap| heap.0).collect::<Vec<_>>(), ["retired"]);
+        assert_eq!(dropped.get(), 0);
+        assert!(heaps.lock().unwrap().is_empty());
+        assert!(marked_slots(&marked).is_empty());
+        unregister(&heaps, &marked, token, |_: HeapClone| panic!("a token is unregistered once"));
+    }
+
+    fn noted(heap: &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap) -> usize {
+        super::HEAPS.lock().unwrap().iter().filter(|noted| noted.heap == *heap).count()
+    }
+
+    fn host_sampler_heap() -> crate::descriptor::host::HostHeap {
+        larp_core::logging::init();
+        crate::host::host().expect("software D3D12 device");
+        crate::descriptor::host::HostHeap::new(true, 16).expect("host sampler heap")
+    }
+
+    #[test]
+    fn a_dropped_host_sampler_heap_leaves_the_live_rewrite_set() {
+        let host = host_sampler_heap();
+        let kept = host.heap.clone();
+        assert_eq!(noted(&kept), 1);
+        drop(host);
+        assert_eq!(noted(&kept), 0);
+    }
+
+    #[test]
+    fn a_retired_host_sampler_heap_leaves_the_live_rewrite_set_before_its_fence() {
+        let host = host_sampler_heap();
+        let kept = host.heap.clone();
+        assert_eq!(noted(&kept), 1);
+        let mut waiting = Vec::new();
+        crate::descriptor::retire_host_heap(Box::new(host), |host| waiting.push(host));
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(noted(&kept), 0);
+        drop(waiting);
+        assert_eq!(noted(&kept), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{QUALITY_OFFSET, auto_offset_for_scale, level_bias_with_offset};
+    use super::{
+        auto_effective_bias, auto_offset_for_scale, level_bias_with_offset, nvidia_effective_bias, parse_nvidia_curve,
+    };
+
+    #[test]
+    fn the_live_auto_bias_line_reports_the_bias_samplers_get_at_the_render_scale() {
+        assert!((auto_effective_bias(0.5) - -1.0).abs() < 1e-4);
+        assert!((auto_effective_bias(0.58) - -1.0).abs() < 1e-4);
+        assert!((auto_effective_bias(2.0 / 3.0) - -1.0).abs() < 1e-4);
+        assert_eq!(auto_effective_bias(1.0), 0.0);
+        assert_eq!(auto_effective_bias(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn the_nvidia_curve_keeps_the_guide_bias_below_the_auto_floor_and_zero_at_dlaa() {
+        for (scale, guide) in [(0.5_f32, -1.95_f32), (0.58, -1.736), (2.0 / 3.0, -1.535), (1.0 / 3.0, -2.535)] {
+            let eff = nvidia_effective_bias(scale);
+            assert!((eff - guide).abs() < 2e-3, "scale={scale}: eff={eff} vs guide={guide}");
+            assert!(eff < auto_effective_bias(scale), "scale={scale}");
+        }
+        assert_eq!(nvidia_effective_bias(1.0), 0.0);
+        assert_eq!(nvidia_effective_bias(f32::NAN), 0.0);
+        for on in [Some("nvidia"), Some(" NVIDIA "), Some("Nvidia\r\n")] {
+            assert!(parse_nvidia_curve(on), "{on:?}");
+        }
+        for off in [None, Some(""), Some("auto"), Some("0.5"), Some("nv")] {
+            assert!(!parse_nvidia_curve(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn the_secondary_bias_reaches_the_host_sampler() {
@@ -270,36 +563,72 @@ mod tests {
     }
 
     #[test]
-    fn auto_mip_bias_tracks_upscaler_render_scale() {
-        assert_eq!(auto_offset_for_scale(1.0, -1.0), 0.58);
-        assert_eq!(auto_offset_for_scale(2.0 / 3.0, -1.585), 0.58);
-        assert_eq!(auto_offset_for_scale(0.58, -1.79), 0.79);
-        assert_eq!(auto_offset_for_scale(0.5, -2.0), 1.0);
-        assert_eq!(auto_offset_for_scale(1.0 / 3.0, -2.0), 1.25);
+    fn auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
+        let console_second = |scale: f32| (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
+        let effective = |scale: f32| {
+            let second = console_second(scale);
+            level_bias_with_offset(0.0, second, auto_offset_for_scale(scale, second))
+        };
+
+        // DLAA (1.0x): +1.0 offset yields 0.0 effective secondary bias.
+        assert_eq!(auto_offset_for_scale(1.0, -1.0), 1.0);
+        assert_eq!(auto_offset_for_scale(0.99, console_second(0.99)), 1.0);
+        assert_eq!(effective(1.0), 0.0);
+
+        for scale in [0.85_f32, 0.77, 2.0 / 3.0, 0.67, 0.58, 0.50, 1.0 / 3.0, 0.33] {
+            let eff = effective(scale);
+            assert!((eff - super::AUTO_BIAS_FLOOR).abs() < 1e-4, "scale={scale}: eff={eff}");
+        }
+
+        let ramp = effective(0.9);
+        assert!(ramp < 0.0 && ramp > super::AUTO_BIAS_FLOOR, "scale=0.9: eff={ramp}");
         // Offset eases negative secondary bias without pushing it past 0.0.
-        assert!((level_bias_with_offset(0.0, -1.585, 0.58) - -1.005).abs() < 1e-5);
-        assert_eq!(level_bias_with_offset(0.0, -0.5, 1.25), 0.0);
+        assert_eq!(level_bias_with_offset(0.0, -0.5, 1.0), 0.0);
     }
 
     #[test]
-    fn dlaa_and_ultra_quality_sample_no_sharper_than_quality() {
-        let on_screen = |scale: f32| {
-            let second = scale.log2() - 1.0;
-            level_bias_with_offset(0.0, second, auto_offset_for_scale(scale, second)) - scale.log2()
-        };
-        let quality = on_screen(2.0 / 3.0);
-        assert!((quality - -0.42).abs() < 0.01, "{quality}");
-        for scale in [1.0, 0.77, 0.7] {
-            let bias = on_screen(scale);
-            assert!((bias - quality).abs() < 0.01, "{scale}: {bias} vs {quality}");
+    fn auto_mip_bias_remains_monotonic_and_handles_out_of_range_scales() {
+        let console_second = |scale: f32| (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
+        let mut prev = 0.0_f32;
+        for step in (330..=1000).rev() {
+            let scale = step as f32 / 1000.0;
+            let second = console_second(scale);
+            let eff = level_bias_with_offset(0.0, second, auto_offset_for_scale(scale, second));
+            if scale < 0.99 {
+                let ceiling = scale.log2().max(super::AUTO_BIAS_FLOOR);
+                assert!(eff <= ceiling + 1e-4, "scale={scale}: eff={eff} > {ceiling}");
+            }
+            assert!(eff >= super::AUTO_BIAS_FLOOR - 1e-4, "scale={scale}: eff={eff} under the floor");
+            assert!(eff <= prev + 1e-4, "non-monotonic at scale={scale}: {eff} > {prev}");
+            prev = eff;
         }
-        assert!(on_screen(0.5) > quality);
-        assert!(on_screen(1.0 / 3.0) > quality);
 
-        assert_eq!(auto_offset_for_scale(0.0, -1.0), QUALITY_OFFSET);
-        assert_eq!(auto_offset_for_scale(1.5, -1.0), QUALITY_OFFSET);
+        // Fallback when scale is 0.0 or > 1.0 derives implied scale from console word 12.
+        assert_eq!(auto_offset_for_scale(0.0, -1.0), 1.0);
+        assert_eq!(auto_offset_for_scale(1.5, -1.0), 1.0);
+        assert!((auto_offset_for_scale(0.0, -1.585) - 0.585).abs() < 1e-3);
         assert_eq!(level_bias_with_offset(0.0, -1.0, 0.0), -1.0);
-        assert!((level_bias_with_offset(0.0, -1.0, auto_offset_for_scale(1.0, -1.0)) - -0.42).abs() < 1e-5);
+        assert_eq!(level_bias_with_offset(0.0, -1.0, auto_offset_for_scale(1.0, -1.0)), 0.0);
+    }
+
+    #[test]
+    fn secondary_mip_bias_override_restores_raw_or_applies_negative_boost() {
+        use super::parse_secondary_mip_bias;
+        assert_eq!(parse_secondary_mip_bias(None), None);
+        assert_eq!(parse_secondary_mip_bias(Some("  ")), None);
+        assert_eq!(parse_secondary_mip_bias(Some("raw")), Some(0.0));
+        assert_eq!(parse_secondary_mip_bias(Some("NATIVE")), Some(0.0));
+        assert_eq!(parse_secondary_mip_bias(Some("-0.5")), Some(-0.5));
+        assert_eq!(parse_secondary_mip_bias(Some("-5.0")), Some(-2.0));
+        assert_eq!(parse_secondary_mip_bias(Some("3.0")), Some(2.0));
+        assert_eq!(parse_secondary_mip_bias(Some("nan")), None);
+
+        // Raw console negative secondary bias preserved with offset 0.0.
+        assert_eq!(level_bias_with_offset(0.0, -1.585, 0.0), -1.585);
+        // Negative override deepens negative secondary bias without affecting non-negative samplers.
+        assert!((level_bias_with_offset(0.0, -1.0, -0.5) - -1.5).abs() < 1e-6);
+        assert_eq!(level_bias_with_offset(0.0, -2.0, -2.0), -3.0);
+        assert_eq!(level_bias_with_offset(0.0, 0.0, -0.5), 0.0);
     }
 
     #[test]

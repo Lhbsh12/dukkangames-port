@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_ingame_ui::host::LockReason;
 
 use crate::modules::gameinput::mouse;
 
@@ -137,6 +138,9 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    pub(super) lock_policy: super::extra::LockPolicy,
+    pub(super) startup_switches: Option<super::overlay::StartupSwitches>,
+    pub(super) edited: std::collections::BTreeSet<&'static str>,
     pub(super) open: bool,
     pub(super) open_quick: bool,
     page: usize,
@@ -165,13 +169,45 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    pub(super) preset: Option<super::overlay::Preset>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+}
+
+impl Menu {
+    pub(super) fn at_start() -> Self {
+        Self {
+            lock_policy: super::extra::LockPolicy::startup(),
+            startup_switches: Some(super::overlay::StartupSwitches::read()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_preset(self, preset: Option<super::overlay::Preset>) -> Self {
+        Self { preset, ..self }
+    }
+}
+
+pub(super) fn opt_lock(s: &State, index: usize) -> Option<LockReason> {
+    let opt = &s.opts[index];
+    let var = opt.def.env?;
+    if opt.def.key == "resolution" {
+        for alias in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"] {
+            if let Some(reason) = s.menu.lock_policy.reason(alias, super::extra::launch_seed(alias)) {
+                return Some(reason);
+            }
+        }
+    }
+    s.menu.lock_policy.reason(var, opt.env.is_some())
 }
 
 /// The menu's own file as it stands: read once, then as changed.
 fn values(s: &State) -> std::collections::BTreeMap<String, String> {
     s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
+}
+
+pub(super) fn replace_values(s: &mut State, values: std::collections::BTreeMap<String, String>) {
+    s.menu.values = Some(values);
 }
 
 /// A value of the menu's own file.
@@ -189,14 +225,23 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-pub(super) fn write_value(s: &mut State, key: &str, to: Option<&str>) -> std::io::Result<()> {
+pub(super) fn set_cached_value(s: &mut State, key: &str, to: Option<&str>) {
     let mut v = values(s);
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
-    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
+}
+
+pub(super) fn write_value(s: &mut State, key: &str, to: Option<&str>) -> std::io::Result<()> {
+    set_cached_value(s, key, to);
+    if let Some(lmb_path) = super::lmb_config::active_path() {
+        return super::lmb_config::update_atomic(&lmb_path, |doc| {
+            super::lmb_config::set_menu_value(doc, key, to);
+        });
+    }
+    let text: String = s.menu.values.as_ref().unwrap().iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     save(&super::menu_path(&s.path), &text)
 }
 
@@ -275,7 +320,7 @@ const DOF_ROW: usize = usize::MAX - 3;
 const OVERLAY_STYLE_ROW: usize = usize::MAX - 4;
 
 pub(super) const OVERLAY_STYLE_LABEL: &str = "In-game menu style";
-pub(super) const OVERLAY_STYLE_WORDS: [&str; 2] = ["Quick side panel", "Classic full menu"];
+pub(super) const OVERLAY_STYLE_WORDS: [&str; 2] = ["Quick Panel", "Full Menu"];
 pub(super) const OVERLAY_STYLE_ABOUT: &str =
     "Confirm opens the Quick side panel now. Use left or right to change the style. Shift+F10 opens all settings.";
 
@@ -467,11 +512,8 @@ pub(super) fn step(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> 
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
-    if pressed & FIRST_PERSON != 0
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        // Its choices are off, on.
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+    if pressed & FIRST_PERSON != 0 {
+        toggle_first_person(s);
         if s.menu.open {
             show(s);
         }
@@ -604,7 +646,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].def.env.filter(|_| super::menu::opt_lock(s, o).is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
@@ -624,7 +666,8 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::Profile => mouse::Profile::ALL.len(),
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -810,8 +853,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     }
 }
 
-/// Changes keyboard driving from either menu style. The hook reads this
-/// preference at title startup, so the row is marked as restart-required.
+/// Changes keyboard driving live from either menu style (applies immediately via `vehicle::set_keyboard_driving`).
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
@@ -877,7 +919,7 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &s.opts[o];
-    if opt.wanted == to {
+    if opt_lock(s, o).is_some() || (opt.env.is_none() && opt.wanted == to) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
@@ -901,7 +943,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     );
 }
 
+pub(super) fn toggle_first_person(s: &mut State) {
+    if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+    }
+}
+
 pub(super) fn apply_pick(s: &mut State, o: usize, to: Pick) -> When {
+    if opt_lock(s, o).is_some() {
+        return s.opts[o].when(s.live);
+    }
+    release_seed(&mut s.opts[o]);
     let opt = &mut s.opts[o];
     let def = opt.def;
     opt.wanted = to;
@@ -909,21 +961,46 @@ pub(super) fn apply_pick(s: &mut State, o: usize, to: Pick) -> When {
     match when {
         When::Now | When::Reset if !def.target.in_block() => {
             opt.running = to;
+            opt.launch_value = None;
             super::ours(def.target, to.map(|i| def.choices[i].value));
         }
         When::Now | When::Reset => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
         }
-        When::Start(_) => {}
+        When::Start(_) => super::await_start(def, to),
     }
     when
 }
 
 pub(super) fn persist_pick(s: &mut State, o: usize) -> std::io::Result<()> {
-    let def = s.opts[o].def;
-    let text = s.opts[o].wanted.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
+    persist_picks(s, &[o])
+}
+
+pub(super) fn release_seed(opt: &mut super::Opt) {
+    if let Some((_, value)) = opt.env.take() {
+        opt.launch_value = Some(value);
+        opt.running = super::choice_pick(opt.def, value);
+    }
+}
+
+pub(super) fn persist_picks(s: &mut State, picks: &[usize]) -> std::io::Result<()> {
+    let choices = picks.iter().map(|&o| {
+        let opt = &s.opts[o];
+        let unset = if opt.def.key == "resolution" { "match_monitor" } else { "default" };
+        let text = opt.wanted.map_or(unset, |i| opt.def.choices[i].text);
+        (opt.def, text)
+    });
+    for (def, text) in choices.clone() {
+        s.file.set(def.key, text, def.page);
+    }
+    if let Some(lmb_path) = super::lmb_config::active_path() {
+        return super::lmb_config::update_atomic(&lmb_path, |doc| {
+            for (def, text) in choices {
+                super::lmb_config::set_game_setting(doc, def.key, text);
+            }
+        });
+    }
     save(&s.path, &s.file.text())
 }
 
@@ -1012,21 +1089,10 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let ar = larp_core::i18n::language() == "ar";
-    let mut title = vec![span(
-        1,
-        if ar {
-            "دكّان جيمز (Shift+F10)"
-        } else {
-            "DukkanGames Port (Shift+F10)"
-        },
-        Tone::Heading,
-    )];
-    let controls_page = larp_core::i18n::lookup("menu.page.controls")
-        .unwrap_or(if ar { "التحكم" } else { "Controls" });
+    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
-        controls_page,
+        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
@@ -1049,98 +1115,65 @@ fn title_row(page: usize) -> Row {
 }
 
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let ar = larp_core::i18n::language() == "ar";
-    let on_off = |v: bool| {
-        larp_core::i18n::text(if v { "menu.choice.on" } else { "menu.choice.off" }).to_owned()
-    };
+    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
         ControlRow::Profile => (
-            if ar { "نمط التحكم" } else { "Controls profile" },
+            "Controls profile",
             mouse::profile().label().to_owned(),
             "preset",
-            if ar {
-                "النمط الحديث = التوزيع المدمج، النمط الكلاسيكي = توزيع ألعاب الأكشن التقليدي. أي تعديل يحوّله إلى مخصّص."
-            } else {
-                "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom."
-            },
+            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
         ),
         ControlRow::Enabled => (
-            if ar { "الماوس ولوحة المفاتيح" } else { "Mouse & keyboard" },
+            "Mouse & keyboard",
             on_off(mouse::live_enabled()),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            if ar {
-                "تفعيل إدخال الماوس ولوحة المفاتيح على الحاسوب (تبقى يد التحكم فعّالة)."
-            } else {
-                "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off)."
-            },
+            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
         ),
         ControlRow::MixedInput => (
-            if ar { "الإدخال المشترك" } else { "Mixed input" },
+            "Mixed input",
             on_off(crate::modules::gameinput::mixed_input_enabled()),
             "now",
-            if ar {
-                "يستخدم يد التحكم والماوس ولوحة المفاتيح معاً في الوقت نفسه."
-            } else {
-                "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT=0|1)."
-            },
+            "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT=0|1).",
         ),
         ControlRow::Sensitivity => (
-            if ar { "حساسية الماوس" } else { "Mouse sensitivity" },
+            "Mouse sensitivity",
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            if ar {
-                "معامل سرعة دوران الكاميرا بالماوس ([ و ] للتعديل الفوري)."
-            } else {
-                "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live)."
-            },
+            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
         ),
         ControlRow::InvertY => (
-            if ar { "عكس محور Y للماوس" } else { "Invert mouse Y" },
+            "Invert mouse Y",
             on_off(mouse::look_invert_y()),
             "now",
-            if ar {
-                "عكس اتجاه النظر العمودي بالماوس."
-            } else {
-                "Invert vertical mouse camera look."
-            },
+            "Invert vertical mouse camera look.",
         ),
         ControlRow::WheelInvert => (
-            if ar { "عكس عجلة الماوس" } else { "Invert wheel scroll" },
+            "Invert wheel scroll",
             on_off(mouse::wheel_invert()),
             "now",
-            if ar {
-                "عكس اتجاه التمرير بعجلة الماوس للأسلحة والراديو."
-            } else {
-                "Reverse scroll wheel direction for weapon/radio cycling."
-            },
+            "Reverse scroll wheel direction for weapon/radio cycling.",
         ),
         ControlRow::VehicleAutoCenter => (
-            if ar { "توسيط كاميرا المركبة" } else { "Vehicle auto-center" },
+            "Vehicle auto-center",
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => larp_core::i18n::text("menu.choice.off").to_owned(),
-                mouse::AutoCenterMode::Auto => {
-                    if ar { "تلقائي (1.5s)" } else { "auto (1.5s)" }.to_owned()
-                }
-                mouse::AutoCenterMode::On => larp_core::i18n::text("menu.choice.on").to_owned(),
+                mouse::AutoCenterMode::Off => "off".to_owned(),
+                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
+                mouse::AutoCenterMode::On => "on".to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            if ar {
-                "توسيط الكاميرا خلف المركبة: تشغيل، تلقائي، أو إيقاف (يبدّله F8)."
-            } else {
-                "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked)."
-            },
+            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
-            on_off(mouse::keyboard_driving_wanted()),
+            larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
             if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
                 "now"
             } else {
@@ -1153,20 +1186,15 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             (m.label, mouse::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
-            if ar { "إعادة ضبط / نمط" } else { "Reset / Preset" },
-            if ar { "اختر..." } else { "choose..." }.to_owned(),
+            "Reset / Preset",
+            "choose...".to_owned(),
             "action",
-            if ar {
-                "استعادة الافتراضي أو تطبيق النمط القياسي للتصويب."
-            } else {
-                "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl)."
-            },
+            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
         ),
     }
 }
 
 fn show_controls(s: &State) {
-    let ar = larp_core::i18n::language() == "ar";
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
@@ -1177,11 +1205,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                if ar {
-                    "إعدادات الماوس ولوحة المفاتيح الفورية (تُحفظ في controls.ini)."
-                } else {
-                    "Live Mouse & Keyboard settings (saved to controls.ini)."
-                },
+                "Live Mouse & Keyboard settings (saved to controls.ini).",
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1203,36 +1227,19 @@ fn show_controls(s: &State) {
             "restart" => Tone::Later,
             _ => Tone::Now,
         };
-        let localized_tag = if ar {
-            match tag {
-                "env" => "بيئة",
-                "restart" => "تشغيل تالٍ",
-                "now" => "فوري",
-                "preset" => "نمط",
-                "rebind" => "تعيين",
-                "action" => "إجراء",
-                other => other,
-            }
-        } else {
-            tag
-        };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(
-                VALUE_AT,
-                if ar { "[ اضغط مفتاحاً... ]" } else { "[ Press key... ]" },
-                Tone::Later,
-            ));
-            spans.push(span(WHEN_AT, if ar { "بانتظار" } else { "listening" }, Tone::Later));
+            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
+            spans.push(span(WHEN_AT, "listening", Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, localized_tag, tag_tone));
+            spans.push(span(WHEN_AT, tag, tag_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, localized_tag, tag_tone));
+            spans.push(span(WHEN_AT, tag, tag_tone));
         }
         rows.push(row(
             if selected {
@@ -1256,26 +1263,12 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        if ar {
-            "اضغط أي مفتاح أو Mouse3/4/5 للتعيين. Esc للإلغاء و Delete للمسح."
-        } else {
-            "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding."
-        }
-        .to_owned()
+        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        if ar {
-            format!(
-                "الافتراضي: {}. يُطبّق فوراً ويُحدّث controls.ini (الأيقونات تتحدّث عند إعادة التشغيل).",
-                mouse::CONTROLS[i].default_text
-            )
-        } else {
-            format!(
-                "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-                mouse::CONTROLS[i].default_text
-            )
-        }
-    } else if ar {
-        "يُطبّق فوراً ويُحدّث controls.ini. اختصار الحساسية: [ / ].".to_owned()
+        format!(
+            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
+            mouse::CONTROLS[i].default_text
+        )
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
             .to_owned()
@@ -1302,13 +1295,7 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| {
-            if ar {
-                format!("الملف: {}", mouse::controls_path().display())
-            } else {
-                format!("File: {}", mouse::controls_path().display())
-            }
-        });
+        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -1324,15 +1311,9 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        if ar {
-            "اضغط مفتاحاً أو Mouse3-5   Esc إلغاء   Delete مسح"
-        } else {
-            "Press new key/Mouse3-5   Esc cancel   Delete clear"
-        }
+        "Press new key/Mouse3-5   Esc cancel   Delete clear"
     } else if s.menu.edit.is_some() {
-        larp_core::i18n::text("menu.hints.edit")
-    } else if ar {
-        "فوق/تحت تحرك   يمين/يسار تبويب   Enter تعديل   Esc إغلاق   F10 إخفاء"
+        "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
@@ -1424,14 +1405,11 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    larp_core::i18n::text("menu.when.env"),
-                    Tone::Fixed,
-                ));
+        match (opt_lock(s, o), s.menu.edit.filter(|_| selected)) {
+            (Some(lock_label), _) => {
+                let text = opt.env.as_ref().map_or_else(|| opt.display_text(opt.wanted), |(v, _)| v.clone());
+                spans.push(span(VALUE_AT, text, Tone::Fixed));
+                spans.push(span(WHEN_AT, lock_label.label(), Tone::Fixed));
             }
             (None, Some(e)) => {
                 spans.push(span(
@@ -1439,13 +1417,24 @@ fn show_classic(s: &State) {
                     format!("< {} >", opt.display_text(pick(e))),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_text(opt.when_for(s.live, pick(e)));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                let mut val = opt.env.as_ref().map_or_else(|| opt.display_text(opt.wanted), |(v, _)| v.clone());
+                if opt.is_clamped() {
+                    val.push_str(" (clamped)");
+                }
+                spans.push(span(VALUE_AT, val, Tone::Value));
+                let eff_when = opt.when(s.live);
+                if opt.is_clamped() {
+                    spans.push(span(WHEN_AT, "(clamped)", Tone::Later));
+                } else if matches!(eff_when, When::Start(_)) && opt.wanted == opt.running {
+                    // Only show (next start) when value differs from boot-time value.
+                } else {
+                    let (w, t) = when_text(eff_when);
+                    spans.push(span(WHEN_AT, w, t));
+                }
             }
         }
         // A value longer than its column: the when-column gives way to it.
@@ -1574,17 +1563,5 @@ mod release_tests {
         assert_eq!(persisted_mixed_input_value(false, Pad), None);
         assert_eq!(super::super::parse_dof_value("on"), Some(true));
         assert_eq!(super::super::parse_dof_value("off"), Some(false));
-    }
-
-    #[test]
-    fn classic_title_row_uses_ascii_and_never_overlaps_page_tabs() {
-        for page in 0..PAGE_COUNT {
-            let row = title_row(page);
-            let title = &row.spans[0];
-            assert_eq!(title.text, "DukkanGames Port (Shift+F10)");
-            assert!(title.text.chars().all(|c| (0x20..0x7F).contains(&(c as u32))));
-            let title_end = title.column + larp_core::i18n::display_width(&title.text) as u16;
-            assert!(row.spans[1].column > title_end, "tab 0 collides with title on page {page}");
-        }
     }
 }

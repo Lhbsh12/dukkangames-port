@@ -6,26 +6,22 @@ use larp_ui::text::{ATLAS_SIZE, TextSystem};
 use larp_ui::views::{Scene, SceneState, build};
 use sha2::{Digest, Sha256};
 
-const GOLDENS_1080P: [(Scene, &str); 5] = [
+const GOLDENS_1080P: [(Scene, &str); 4] = [
     (
         Scene::LauncherHome,
-        "7ae99854ba4f2b4a839f946ca1ac0de2275fce5b80b2ce5a8cb7b9f70ccd56d2",
+        "84aacf8ad2b6432eef25796c268c8b633d0e4c62e15dfadf78a8a05c7d57af3f",
     ),
     (
         Scene::LauncherGraphics,
-        "74f7e717f70f940ebfec0a8cba0667f36f0dcb9647e7c0685f8ddc361ab2a98b",
+        "d100e451027929eb6b62986619b1f42b39fca1d98a209812988490eeda2ca0d4",
     ),
     (
         Scene::IngameQuicksheetHud,
-        "f91e806cc53851bca7ba8a71668e35939e132404c5098c5a6d05aa24b9ccca30",
+        "aa7e14184f7e6d7821cd67d902d051b99ee3ecbf2048c933bc737503dc9142f1",
     ),
     (
         Scene::IngameCompactHud,
-        "b3263323b4eb5d99ec1ad0eff7eec47d620aec49341b28569813056ab17edfc6",
-    ),
-    (
-        Scene::IngameQuicksheetArabic,
-        "4b95a0bd43831f673c96d6d9b452fa4fb06c9db0770bcbb27fd6b517778e2d5b",
+        "19491bec5ee22e1d00d801e758cc2d3435d1d144929dabfda60b735484ffbb7b",
     ),
 ];
 
@@ -76,13 +72,5 @@ fn rendering_twice_is_bit_identical() {
     assert_eq!(
         rendered_hash(Scene::IngameQuicksheetHud, 640, 360),
         rendered_hash(Scene::IngameQuicksheetHud, 640, 360)
-    );
-    assert_eq!(
-        rendered_hash(Scene::IngameQuicksheetArabic, 1280, 720),
-        rendered_hash(Scene::IngameQuicksheetArabic, 1280, 720)
-    );
-    assert_ne!(
-        rendered_hash(Scene::IngameQuicksheetArabic, 1920, 1080),
-        rendered_hash(Scene::IngameQuicksheetHud, 1920, 1080)
     );
 }

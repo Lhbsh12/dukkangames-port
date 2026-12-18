@@ -295,144 +295,109 @@ pub const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = RT_OPAQUE[0];
 pub const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = RT_OPAQUE[1];
 pub const RT_OPAQUE_SPATIAL_FILTER: u64 = RT_OPAQUE[2];
 
-/// Parses `LARP_RR_RT_BLEND`:
-/// - `"0"` / `"raw"` / `"bypass"` -> `Some(0.0)` (1-frame raw temporal resolve + spatial filter bypass)
-/// - numeric `0.0..0.999` (e.g. `"0.5"`, `"0.75"`) -> `Some(cap)` (caps temporal history weight)
-/// - unset / `"1"` / `"off"` -> `None` (keeps game's denoiser untouched)
-pub fn parse_rr_rt_blend(value: Option<&str>) -> Option<f32> {
-    let raw = value?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
-        return None;
+/// What `LARP_RR_RT_BLEND` asks of the [`RT_OPAQUE`] programs while DLSS-RR denoises: stock
+/// only, the resolve's history weight capped (spatial filters stripped at full resolution), or all three stripped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RrRtBlend {
+    Off,
+    Strip(f32),
+    Raw,
+}
+
+/// The stripped sibling of one [`RT_OPAQUE`] program ([`super::translate_rr_stripped`]): the
+/// resolve with its history weight capped, or a spatial filter on its no-samples path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RrStrip {
+    Temporal(f32),
+    Spatial,
+}
+
+impl RrStrip {
+    /// Whether a dispatch binds the stripped sibling: only while DLSS-RR denoises, the spatial
+    /// filters only at full-resolution reflections or under [`RrRtBlend::Raw`].
+    pub fn engaged(self, blend: RrRtBlend, rr_denoising: bool, full_res: bool) -> bool {
+        rr_denoising
+            && match self {
+                Self::Temporal(_) => blend != RrRtBlend::Off,
+                Self::Spatial => blend == RrRtBlend::Raw || (blend != RrRtBlend::Off && full_res),
+            }
+    }
+}
+
+pub fn parse_rr_rt_blend(value: Option<&str>) -> RrRtBlend {
+    let Some(raw) = value.map(str::trim) else {
+        return RrRtBlend::Strip(0.0);
+    };
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("stock") {
+        return RrRtBlend::Off;
     }
     if raw.eq_ignore_ascii_case("raw") || raw.eq_ignore_ascii_case("bypass") {
-        return Some(0.0);
+        return RrRtBlend::Raw;
     }
-    raw.parse::<f32>()
-        .ok()
-        .filter(|c| c.is_finite() && *c < 0.999)
-        .map(|c| c.clamp(0.0, 0.99))
-}
-
-struct RrShaderGate(std::sync::OnceLock<bool>);
-
-impl RrShaderGate {
-    const fn new() -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-
-    fn latch(&self, active: bool) -> bool {
-        *self.0.get_or_init(|| active)
-    }
-
-    fn get(&self) -> bool {
-        self.0.get().copied().unwrap_or(false)
+    match raw.parse::<f32>() {
+        Ok(c) if c.is_finite() && c >= 0.999 => RrRtBlend::Off,
+        Ok(c) if c.is_finite() && c <= 0.0 => RrRtBlend::Raw,
+        Ok(c) if c.is_finite() => RrRtBlend::Strip(c.min(0.99)),
+        _ => RrRtBlend::Strip(0.0),
     }
 }
 
-static RR_SHADER_GATE: RrShaderGate = RrShaderGate::new();
-
-pub fn latch_rr_shader_gate(active: bool) -> bool {
-    RR_SHADER_GATE.latch(active)
+/// `LARP_RR_RT_BLEND` as the process started with it.
+pub fn rr_rt_blend() -> RrRtBlend {
+    static BLEND: std::sync::OnceLock<RrRtBlend> = std::sync::OnceLock::new();
+    *BLEND.get_or_init(|| parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()))
 }
 
-pub fn rr_shader_gate() -> bool {
-    RR_SHADER_GATE.get()
+/// The stripped sibling program `h` has under `blend`, if any.
+pub fn rr_strip(h: u64, blend: RrRtBlend) -> Option<RrStrip> {
+    let cap = match blend {
+        RrRtBlend::Off => return None,
+        RrRtBlend::Strip(cap) => cap,
+        RrRtBlend::Raw => 0.0,
+    };
+    match h {
+        RT_OPAQUE_TEMPORAL_RESOLVE => Some(RrStrip::Temporal(cap)),
+        RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER => Some(RrStrip::Spatial),
+        _ => None,
+    }
 }
 
-fn rr_rt_blend_env() -> Option<f32> {
-    static CAP: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()))
+thread_local! {
+    static RR_STRIP_SCOPE: std::cell::Cell<Option<RrRtBlend>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn rr_rt_blend_for(env_cap: Option<f32>, rr_on: bool) -> Option<f32> {
-    if rr_on { env_cap } else { None }
+pub(super) fn with_rr_strip<R>(blend: RrRtBlend, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&RR_STRIP_SCOPE, Some(blend), f)
 }
 
-fn rr_rt_blend() -> Option<f32> {
-    rr_rt_blend_for(rr_rt_blend_env(), rr_shader_gate())
+fn scoped_rr_strip(h: u64) -> Option<RrStrip> {
+    RR_STRIP_SCOPE.get().and_then(|blend| rr_strip(h, blend))
 }
 
 pub(super) fn rt_temporal_blend_cap(c: &Container) -> Option<f32> {
-    rt_temporal_blend_cap_of(hash(c))
-}
-
-fn rt_temporal_blend_cap_for(h: u64, cap: Option<f32>) -> Option<f32> {
-    (h == RT_OPAQUE_TEMPORAL_RESOLVE).then_some(cap).flatten()
-}
-
-fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
-    rt_temporal_blend_cap_for(h, rr_rt_blend())
+    match scoped_rr_strip(hash(c)) {
+        Some(RrStrip::Temporal(cap)) => Some(cap),
+        _ => None,
+    }
 }
 
 pub(super) fn rt_spatial_filter_bypass(c: &Container) -> bool {
-    rt_spatial_filter_bypass_of(hash(c))
+    scoped_rr_strip(hash(c)) == Some(RrStrip::Spatial)
 }
 
-fn rt_spatial_filter_bypass_for(h: u64, cap: Option<f32>) -> bool {
-    matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER)
-        && cap.is_some_and(|c| c <= 0.0)
-}
-
-fn rt_spatial_filter_bypass_of(h: u64) -> bool {
-    rt_spatial_filter_bypass_for(h, rr_rt_blend())
-}
-
-/// Shader hashes that `shader-replace/` MUST skip for a given `LARP_RR_RT_BLEND` cap so the
-/// IR-level denoiser bypass runs instead of any pre-baked non-bypassed replacement `.dxil`.
-pub fn rr_rt_blend_excluded_hashes_for(cap: Option<f32>) -> &'static [&'static str] {
-    match cap {
-        Some(c) if c <= 0.0 => &RT_OPAQUE_HEX,
-        Some(_) => &RT_OPAQUE_HEX[..1],
-        None => &[],
+fn feed_rr_strip(strip: Option<RrStrip>, f: &mut Feed) -> bool {
+    match strip {
+        Some(RrStrip::Temporal(cap)) => {
+            f.u64(RR_TEMPORAL_TAG);
+            f.u32(cap.to_bits());
+            true
+        }
+        Some(RrStrip::Spatial) => {
+            f.u64(RR_SPATIAL_TAG);
+            true
+        }
+        None => false,
     }
-}
-
-const fn hex16(h: u64) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let mut i = 0;
-    while i < 16 {
-        let nibble = ((h >> (60 - 4 * i)) & 0xf) as u8;
-        out[i] = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
-        i += 1;
-    }
-    out
-}
-
-const fn ascii(bytes: &'static [u8; 16]) -> &'static str {
-    match core::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => panic!("hex digits are ascii"),
-    }
-}
-
-static RT_OPAQUE_HEX_BYTES: [[u8; 16]; 3] = [hex16(RT_OPAQUE[0]), hex16(RT_OPAQUE[1]), hex16(RT_OPAQUE[2])];
-static RT_OPAQUE_HEX: [&str; 3] = [
-    ascii(&RT_OPAQUE_HEX_BYTES[0]),
-    ascii(&RT_OPAQUE_HEX_BYTES[1]),
-    ascii(&RT_OPAQUE_HEX_BYTES[2]),
-];
-
-/// Active `shader-replace/` exclusions for the current `LARP_RR_RT_BLEND` setting.
-pub fn rr_rt_blend_excluded_hashes() -> &'static [&'static str] {
-    rr_rt_blend_excluded_hashes_for(rr_rt_blend())
-}
-
-fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
-    let mut any = false;
-    if h == RT_OPAQUE_TEMPORAL_RESOLVE
-        && let Some(c) = cap
-    {
-        f.u64(RR_TEMPORAL_TAG);
-        f.u32(c.to_bits());
-        any = true;
-    }
-    if matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER)
-        && cap.is_some_and(|c| c <= 0.0)
-    {
-        f.u64(RR_SPATIAL_TAG);
-        any = true;
-    }
-    any
 }
 
 /// The programs whose legacy multiplies are translated soundly ([`super::with_sound_legacy_muls`]):
@@ -571,11 +536,13 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
 /// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
-/// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
+/// `1` guards `v_rsq_f32`/`v_sqrt_f32`.
 const DECAL_FINITE_MATH: &[(u64, u8)] = &[
     (0xb968_8048_2a17_f632, 1),
-    (0xc418_3d3c_bee2_8e8e, 2),
+    (0xc418_3d3c_bee2_8e8e, 1),
 ];
+
+const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
 /// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
 pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
@@ -618,8 +585,9 @@ pub(super) struct Lowering {
     pub shadow_atlas: bool,
     /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
     pub submerged_volume_columns: bool,
-    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
+    pub decal_guarded_reciprocals: &'static [usize],
 }
 
 /// The lowering details of the program in `c`.
@@ -649,6 +617,7 @@ fn lowering_of(h: u64) -> Lowering {
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
+        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
     }
 }
 
@@ -671,6 +640,7 @@ thread_local! {
             shadow_atlas: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
+            decal_guarded_reciprocals: &[],
         }) };
 }
 
@@ -944,6 +914,7 @@ const RR_TEMPORAL_TAG: u64 = 0x5252_5f42_4c45_4e44;
 const RR_SPATIAL_TAG: u64 = 0x5252_5f53_5041_5449;
 const RT_PROCEDURAL_TAG: u64 = 44;
 const RT_POSITIONS_6_10_TAG: u64 = 45;
+const RT_NVAPI_OP98_TAG: u64 = 0x4e56_4f50_3938;
 const RT_COMMITTED_GUARD_TAG: u64 = 46;
 const SCOPED_TAG: u64 = 0x7363_6f70_6564_7631;
 const OVERRIDE_TAG: u64 = 0x6f76_6572_7269_6431;
@@ -951,7 +922,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -971,6 +942,7 @@ const TOP_LEVEL_TAGS: &[u64] = &[
     41,
     42,
     43,
+    47,
     WATER_FALLBACK_TAG,
     30,
     WIDE_JOINS_TAG,
@@ -979,6 +951,7 @@ const TOP_LEVEL_TAGS: &[u64] = &[
     RT_PROCEDURAL_TAG,
     RT_POSITIONS_6_10_TAG,
     RT_COMMITTED_GUARD_TAG,
+    RT_NVAPI_OP98_TAG,
     SCOPED_TAG,
     OVERRIDE_TAG,
 ];
@@ -1111,6 +1084,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             shadow_atlas,
             submerged_volume_columns,
             decal_finite_math,
+            decal_guarded_reciprocals,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1153,6 +1127,13 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             f.u32(1);
             f.u8(decal_finite_math);
         }
+        if !decal_guarded_reciprocals.is_empty() {
+            f.u64(22);
+            f.u32(decal_guarded_reciprocals.len() as u32);
+            for &at in decal_guarded_reciprocals {
+                f.u64(at as u64);
+            }
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -1181,6 +1162,9 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         if super::sites::triangle_positions_6_10() && super::sites::has_extended_fields(h) {
             f.u64(RT_POSITIONS_6_10_TAG);
         }
+        if super::sites::nvapi_op98() && super::sites::has_vertex_consumers(h) {
+            f.u64(RT_NVAPI_OP98_TAG);
+        }
         if super::sites::committed_guard() {
             f.u64(RT_COMMITTED_GUARD_TAG);
         }
@@ -1202,7 +1186,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         tv.feed(&mut f);
         any = true;
     }
-    any |= feed_rr_rt_blend(h, rr_rt_blend(), &mut f);
+    any |= feed_rr_strip(scoped_rr_strip(h), &mut f);
     if super::lower::wide_joins_switch() == 1 && super::lower::WIDE_JOIN_PROGRAMS.contains(&h) {
         f.u64(WIDE_JOINS_TAG);
         any = true;
@@ -1402,6 +1386,31 @@ fn feed_translator_toggles(c: &Container, p: &crate::NativeProgram, f: &mut Feed
     if super::w32_cbv_remat_enabled() {
         f.u64(8);
         f.u64(31);
+        any = true;
+    }
+    if p.stage == crate::HwStage::Cs && !super::f1_fast_scan_enabled() {
+        f.u64(8);
+        f.u64(40);
+        any = true;
+    }
+    if !super::fixed_lds_stores_enabled() {
+        f.u64(8);
+        f.u64(43);
+        any = true;
+    }
+    if !super::wave_scalar_tests_enabled() {
+        f.u64(8);
+        f.u64(47);
+        any = true;
+    }
+    if !super::write_only_lds_strip_enabled() && w5_rayquery_dead_lds_applies(p) {
+        f.u64(8);
+        f.u64(41);
+        any = true;
+    }
+    if !super::unread_query_state_drop_enabled() {
+        f.u64(8);
+        f.u64(42);
         any = true;
     }
     any
@@ -1815,112 +1824,119 @@ mod tests {
 mod rr_blend_cache_tests {
     use super::*;
 
-    fn digest_for(h: u64, cap: Option<f32>) -> [u8; 32] {
+    fn digest_for(strip: Option<RrStrip>) -> [u8; 32] {
         let mut f = Feed(blake3::Hasher::new());
-        if feed_rr_rt_blend(h, cap, &mut f) {
+        if feed_rr_strip(strip, &mut f) {
             *f.0.finalize().as_bytes()
         } else {
             NO_RULES
         }
     }
 
+    fn scoped_digest(h: u64) -> [u8; 32] {
+        digest_for(scoped_rr_strip(h))
+    }
+
     #[test]
-    fn rr_rt_blend_cache_digests_are_isolated_per_mode_and_hash() {
-        assert_eq!(parse_rr_rt_blend(None), None);
-        assert_eq!(parse_rr_rt_blend(Some("1")), None);
-        assert_eq!(parse_rr_rt_blend(Some("off")), None);
-        assert_eq!(parse_rr_rt_blend(Some("0")), Some(0.0));
-        assert_eq!(parse_rr_rt_blend(Some("raw")), Some(0.0));
-        assert_eq!(parse_rr_rt_blend(Some("0.5")), Some(0.5));
+    fn parse_rr_rt_blend_defaults_to_a_full_temporal_strip() {
+        for unset in [None, Some(""), Some("auto"), Some("default"), Some("on"), Some("nonsense"), Some("NaN")] {
+            assert_eq!(parse_rr_rt_blend(unset), RrRtBlend::Strip(0.0), "{unset:?}");
+        }
+        for off in ["off", "OFF", "stock", "1", "0.999", "2"] {
+            assert_eq!(parse_rr_rt_blend(Some(off)), RrRtBlend::Off, "{off}");
+        }
+        for raw in ["raw", "bypass", "0", "0.0", "-1"] {
+            assert_eq!(parse_rr_rt_blend(Some(raw)), RrRtBlend::Raw, "{raw}");
+        }
+        assert_eq!(parse_rr_rt_blend(Some(" 0.5 ")), RrRtBlend::Strip(0.5));
+        assert_eq!(parse_rr_rt_blend(Some("0.995")), RrRtBlend::Strip(0.99));
+    }
 
-        // Temporal resolve hash gets distinct digests for off / 0.5 / 0.0
-        let off = digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, None);
-        let half = digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.5));
-        let raw = digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0));
-        assert_eq!(off, NO_RULES);
-        assert_ne!(off, half);
-        assert_ne!(half, raw);
-        assert_ne!(off, raw);
-
-        // Spatial filter hashes only change under raw (cap <= 0.0)
-        for h in [RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_SPATIAL_FILTER] {
-            assert_eq!(digest_for(h, None), NO_RULES);
-            assert_eq!(digest_for(h, Some(0.5)), NO_RULES);
-            assert_ne!(digest_for(h, Some(0.0)), NO_RULES);
+    #[test]
+    fn rr_strip_cache_digests_are_isolated_per_variant_and_hash() {
+        let stock = digest_for(None);
+        let temporal_0 = digest_for(Some(RrStrip::Temporal(0.0)));
+        let temporal_05 = digest_for(Some(RrStrip::Temporal(0.5)));
+        let spatial = digest_for(Some(RrStrip::Spatial));
+        assert_eq!(stock, NO_RULES);
+        let all = [stock, temporal_0, temporal_05, spatial];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
 
-        // Unrelated shaders are never perturbed (Cache: PARTIAL)
-        assert_eq!(digest_for(0x002e_93a6_cc2a_a355, Some(0.0)), NO_RULES);
-
-        // Pack C3 exclusion lists match active bypass scope
-        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.5)), &["71883e40620a567a"]);
-        assert_eq!(
-            rr_rt_blend_excluded_hashes_for(Some(0.0)),
-            &["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]
-        );
-
-        for (env_cap, rr_on) in [
-            (None, false),
-            (None, true),
-            (Some(0.5), false),
-            (Some(0.5), true),
-            (Some(0.0), false),
-            (Some(0.0), true),
+        for h in RT_OPAQUE.into_iter().chain([0x002e_93a6_cc2a_a355]) {
+            assert_eq!(scoped_digest(h), NO_RULES, "{h:016x} outside the strip scope");
+            with_rr_strip(RrRtBlend::Off, || assert_eq!(scoped_digest(h), NO_RULES, "{h:016x} under off"));
+        }
+        for (blend, temporal) in [
+            (RrRtBlend::Strip(0.0), temporal_0),
+            (RrRtBlend::Raw, temporal_0),
+            (RrRtBlend::Strip(0.5), temporal_05),
         ] {
-            let cap = rr_rt_blend_for(env_cap, rr_on);
-            let expected_cap = if rr_on { env_cap } else { None };
-            assert_eq!(cap, expected_cap);
-            assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, cap), expected_cap);
-            assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_SPATIAL_FILTER_STD, cap), None);
-            let expect_spatial = expected_cap.is_some_and(|c| c <= 0.0);
-            assert_eq!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER_STD, cap), expect_spatial);
-            assert_eq!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER, cap), expect_spatial);
-            assert_eq!(rt_spatial_filter_bypass_for(RT_OPAQUE_TEMPORAL_RESOLVE, cap), false);
-            assert_eq!(digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, cap) != NO_RULES, expected_cap.is_some());
-            assert_eq!(digest_for(RT_OPAQUE_SPATIAL_FILTER_STD, cap) != NO_RULES, expect_spatial);
-            assert_eq!(digest_for(RT_OPAQUE_SPATIAL_FILTER, cap) != NO_RULES, expect_spatial);
-            let excl = rr_rt_blend_excluded_hashes_for(cap);
-            assert_eq!(excl.contains(&"71883e40620a567a"), expected_cap.is_some());
-            assert_eq!(excl.contains(&"63381c3250b287fa"), expect_spatial);
-            assert_eq!(excl.contains(&"ff6fdf23ce0b9048"), expect_spatial);
+            with_rr_strip(blend, || {
+                assert_eq!(scoped_digest(RT_OPAQUE_TEMPORAL_RESOLVE), temporal, "{blend:?}");
+                assert_eq!(scoped_digest(RT_OPAQUE_SPATIAL_FILTER_STD), spatial, "{blend:?}");
+                assert_eq!(scoped_digest(RT_OPAQUE_SPATIAL_FILTER), spatial, "{blend:?}");
+                assert_eq!(scoped_digest(0x002e_93a6_cc2a_a355), NO_RULES, "{blend:?}");
+            });
+        }
+        assert_eq!(RT_OPAQUE, [0x7188_3e40_620a_567a, 0x6338_1c32_50b2_87fa, 0xff6f_df23_ce0b_9048]);
+    }
+
+    #[test]
+    fn rr_strip_switches_live_with_rr_denoising_and_reflection_resolution() {
+        let temporal = |blend| rr_strip(RT_OPAQUE_TEMPORAL_RESOLVE, blend);
+        let spatial = |blend| rr_strip(RT_OPAQUE_SPATIAL_FILTER, blend);
+        assert_eq!(temporal(RrRtBlend::Off), None);
+        assert_eq!(spatial(RrRtBlend::Off), None);
+        assert_eq!(rr_strip(RT_OPAQUE_SPATIAL_FILTER_STD, RrRtBlend::Off), None);
+        assert_eq!(temporal(RrRtBlend::Strip(0.0)), Some(RrStrip::Temporal(0.0)));
+        assert_eq!(temporal(RrRtBlend::Strip(0.5)), Some(RrStrip::Temporal(0.5)));
+        assert_eq!(temporal(RrRtBlend::Raw), Some(RrStrip::Temporal(0.0)));
+        for blend in [RrRtBlend::Strip(0.0), RrRtBlend::Strip(0.5), RrRtBlend::Raw] {
+            assert_eq!(spatial(blend), Some(RrStrip::Spatial));
+            assert_eq!(rr_strip(RT_OPAQUE_SPATIAL_FILTER_STD, blend), Some(RrStrip::Spatial));
+            assert_eq!(rr_strip(0x002e_93a6_cc2a_a355, blend), None);
+        }
+
+        let engaged = |blend, rr, full| -> (bool, bool) {
+            let t = temporal(blend).is_some_and(|s| s.engaged(blend, rr, full));
+            let s = spatial(blend).is_some_and(|s| s.engaged(blend, rr, full));
+            (t, s)
+        };
+        for (blend, rr, full, expected) in [
+            (RrRtBlend::Off, false, false, (false, false)),
+            (RrRtBlend::Off, true, false, (false, false)),
+            (RrRtBlend::Off, true, true, (false, false)),
+            (RrRtBlend::Strip(0.0), false, false, (false, false)),
+            (RrRtBlend::Strip(0.0), false, true, (false, false)),
+            (RrRtBlend::Strip(0.0), true, false, (true, false)),
+            (RrRtBlend::Strip(0.0), true, true, (true, true)),
+            (RrRtBlend::Strip(0.5), false, true, (false, false)),
+            (RrRtBlend::Strip(0.5), true, false, (true, false)),
+            (RrRtBlend::Strip(0.5), true, true, (true, true)),
+            (RrRtBlend::Raw, false, false, (false, false)),
+            (RrRtBlend::Raw, false, true, (false, false)),
+            (RrRtBlend::Raw, true, false, (true, true)),
+            (RrRtBlend::Raw, true, true, (true, true)),
+        ] {
+            assert_eq!(engaged(blend, rr, full), expected, "{blend:?} rr_denoising={rr} full_res={full}");
         }
     }
 
     #[test]
-    fn rr_shader_gate_latch_is_immutable_and_all_readers_agree() {
-        let on = RrShaderGate::new();
-        assert!(!on.get());
-        assert!(on.latch(true));
-        assert!(on.latch(false));
-        assert!(on.get());
-
-        let off = RrShaderGate::new();
-        assert!(!off.get());
-        assert!(!off.latch(false));
-        assert!(!off.latch(true));
-        assert!(!off.get());
-
-        let first = latch_rr_shader_gate(true);
-        assert_eq!(latch_rr_shader_gate(!first), first);
-        assert_eq!(rr_shader_gate(), first);
-
-        let cap = rr_rt_blend();
-        assert_eq!(rt_temporal_blend_cap_of(RT_OPAQUE_TEMPORAL_RESOLVE), cap);
-        assert_eq!(rt_spatial_filter_bypass_of(RT_OPAQUE_SPATIAL_FILTER_STD), cap.is_some_and(|c| c <= 0.0));
-        assert_eq!(rt_spatial_filter_bypass_of(RT_OPAQUE_SPATIAL_FILTER), cap.is_some_and(|c| c <= 0.0));
-        assert_eq!(rr_rt_blend_excluded_hashes(), rr_rt_blend_excluded_hashes_for(cap));
-        assert_eq!(digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, cap) != NO_RULES, cap.is_some());
-    }
-
-    #[test]
-    fn the_replacement_exclusions_follow_the_rt_opaque_table() {
-        let table: Vec<String> = RT_OPAQUE.iter().map(|h| format!("{h:016x}")).collect();
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.0)), table);
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(-1.0)), table);
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.5)), [format!("{RT_OPAQUE_TEMPORAL_RESOLVE:016x}")]);
-        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
-        assert_eq!(table, ["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]);
+    fn rr_strip_scope_restores_on_unwind() {
+        assert_eq!(RR_STRIP_SCOPE.get(), None);
+        let unwound = std::panic::catch_unwind(|| {
+            with_rr_strip(RrRtBlend::Raw, || {
+                assert_eq!(RR_STRIP_SCOPE.get(), Some(RrRtBlend::Raw));
+                panic!("translation panicked");
+            })
+        });
+        assert!(unwound.is_err());
+        assert_eq!(RR_STRIP_SCOPE.get(), None);
     }
 }
 
@@ -1999,7 +2015,9 @@ mod scoped_cache_tests {
         }
         assert!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns);
         assert_eq!(lowering_of(0xb968_8048_2a17_f632).decal_finite_math, 1);
-        assert_eq!(lowering_of(0xc418_3d3c_bee2_8e8e).decal_finite_math, 2);
+        assert_eq!(lowering_of(0xc418_3d3c_bee2_8e8e).decal_finite_math, 1);
+        assert_eq!(lowering_of(0xc418_3d3c_bee2_8e8e).decal_guarded_reciprocals, &[0x33c, 0x2e64, 0x2ed0]);
+        assert!(lowering_of(0xb968_8048_2a17_f632).decal_guarded_reciprocals.is_empty());
         assert!(SOUND_LEGACY_MULS.contains(&0xb968_8048_2a17_f632));
         assert!(SOUND_LEGACY_MULS.contains(&0xc418_3d3c_bee2_8e8e));
         assert!(SNAPSHOT_LANE_READS.contains(&0xb1eb_5db3_61c1_0621));

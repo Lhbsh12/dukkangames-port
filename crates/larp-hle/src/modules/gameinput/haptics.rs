@@ -345,7 +345,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 let feedback = super::Feedback::current();
-                if feedback.enabled() {
+                if ENABLED.load(Ordering::Acquire) && feedback.enabled() {
                     take(group, feedback);
                 }
             } else if group != 0 && PAD_GROUP.load(Ordering::Acquire) == group {
@@ -690,13 +690,26 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     });
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(windows)]
+pub(crate) fn set_haptics(on: bool) {
+    ENABLED.store(on, Ordering::Release);
+    if on && HOOKED.load(Ordering::Acquire) && super::playstation::present() {
+        start_player();
+    } else if !on {
+        clear_pending();
+    }
+    wake_player();
+}
+
 /// Called by [`super::playstation`] when a PlayStation pad connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
 /// unplugged at startup, and wakes an already-running player thread immediately
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if ENABLED.load(Ordering::Acquire) && HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
         start_player();
         wake_player();
     }
@@ -736,16 +749,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+    ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
+    if setting != HapticsSetting::ForceOn && super::playstation::mode() == super::playstation::Mode::Off {
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -822,7 +828,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && super::playstation::present()) {
         start_player();
     } else {
         tracing::info!(
@@ -1363,6 +1369,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_saved_haptics_gain_reaches_the_pad_in_decibels() {
+        use crate::settings::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
+        let exported = |gain: i64| {
+            let doc = LmbDocument::parse(&format!("[controls]\nds_haptics_gain = {gain}\n"));
+            build_startup_plan(&doc, false).resolve(|_| false).into_iter().find_map(|change| match change {
+                StartupEnv::Menu("LARP_HAPTICS_GAIN_DB", value) => Some(value),
+                _ => None,
+            })
+        };
+        assert_eq!(gain_from_text(exported(-6).as_deref()), 10f32.powf(-6.0 / 20.0));
+        assert_eq!(gain_from_text(exported(12).as_deref()), 10f32.powf(12.0 / 20.0));
+        assert_eq!(exported(0), None);
+        assert_eq!(gain_from_text(exported(0).as_deref()), 10f32.powf(DEFAULT_GAIN_DB / 20.0));
+    }
+
+    #[test]
     fn ring_keeps_order_and_drops_oldest() {
         let mut r = Ring::new(4);
         r.push(&[1.0, 2.0, 3.0], &[-1.0, -2.0, -3.0]);
@@ -1452,6 +1474,17 @@ mod tests {
             "retry wait should wake promptly on USB reconnect or shutdown"
         );
         waker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabling_and_reenabling_haptics_updates_mixer_capture() {
+        let old = ENABLED.load(Ordering::Acquire);
+        for on in [false, true] {
+            set_haptics(on);
+            assert_eq!(ENABLED.load(Ordering::Acquire), on);
+        }
+        set_haptics(old);
     }
 
     #[test]

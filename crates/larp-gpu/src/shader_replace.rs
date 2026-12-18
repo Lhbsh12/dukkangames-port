@@ -250,6 +250,22 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+static REFUSED_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static EXCLUDED_NVIDIA_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_refused(entry: String) {
+    let mut list = REFUSED_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&entry) && list.len() < 512 {
+        list.push(entry);
+    }
+}
+
+fn record_excluded_nvidia(hash: &str) {
+    let mut list = EXCLUDED_NVIDIA_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|h| h == hash) && list.len() < 128 {
+        list.push(hash.to_owned());
+    }
+}
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
@@ -274,9 +290,6 @@ struct Interface {
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
-    if larp_shader::emit::rr_rt_blend_excluded_hashes().contains(&hash) {
-        return None;
-    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
@@ -503,14 +516,12 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 }
 
 fn joined_variant(name: &str, tonemap: bool, join_tag: impl Fn(u64) -> Option<u64>) -> bool {
-    let tag = |hash| u64::from_str_radix(hash, 16).ok().and_then(&join_tag);
-    if let Some(hash) = name.strip_suffix(".pixel.hdr.dxil") {
-        matches!(tag(hash), Some(41 | 42)) || (!tonemap && tag(hash) == Some(43))
-    } else if let Some(hash) = name.strip_suffix(".pixel.vignette.dxil") {
-        tag(hash).is_some()
-    } else {
-        false
-    }
+    let Some(tag) = name.split('.').next().and_then(|hash| u64::from_str_radix(hash, 16).ok()).and_then(join_tag) else {
+        return false;
+    };
+    let legacy_hdr_composite =
+        name.ends_with(".pixel.hdr.dxil") || name.ends_with(".pixel.views") || name.ends_with(".pixel.interface");
+    tag != 43 || !(tonemap && legacy_hdr_composite)
 }
 
 fn read_with_effects(
@@ -530,7 +541,15 @@ fn read_with_effects(
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
+    let found = paths.len();
     paths.retain(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| joined_variant(n, tonemap, &join_tag)));
+    if paths.len() < found {
+        tracing::info!(
+            left_out = found - paths.len(),
+            "shader replacements: composites the native HDR and vignette join owns are left to it, so the F10 \
+             HDR and vignette settings apply"
+        );
+    }
     if paths.is_empty() {
         return Ok((files, refused));
     }
@@ -538,6 +557,7 @@ fn read_with_effects(
     if nvidia_host() && !keep_all_on_nvidia() {
         for &(hash, what) in NOT_ON_NVIDIA {
             if excluded.insert(hash) {
+                record_excluded_nvidia(hash);
                 tracing::info!(
                     hash,
                     "shader replacement left out on an NVIDIA GPU: {what}; the translation is used \
@@ -1666,6 +1686,7 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
+            record_refused(format!("{hash}.{stage}:views"));
             tracing::warn!(
                 hash,
                 stage,
@@ -1693,6 +1714,7 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
     let undeclared = undeclared_binding(&with, &code.bindings);
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
+        record_refused(format!("{hash}.{stage}:undeclared_binding"));
         tracing::warn!(
             hash,
             stage,
@@ -1705,6 +1727,7 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
     }
     if sig_guard_enabled() && !signatures_compatible(stage, &host.dxil, &code.bytes) {
         REFUSED.fetch_add(1, Relaxed);
+        record_refused(format!("{hash}.{stage}:sig_guard"));
         tracing::warn!(
             hash,
             stage,
@@ -2345,28 +2368,6 @@ strides
 }
 
 #[cfg(test)]
-mod rr_blend_skip_tests {
-    #[test]
-    fn pack_c3_skips_rr_bypassed_denoiser_hashes_only_when_rr_blend_active() {
-        let none = larp_shader::emit::rr_rt_blend_excluded_hashes_for(None);
-        assert!(!none.contains(&"71883e40620a567a"));
-        assert!(!none.contains(&"63381c3250b287fa"));
-        assert!(!none.contains(&"ff6fdf23ce0b9048"));
-
-        let capped = larp_shader::emit::rr_rt_blend_excluded_hashes_for(Some(0.5));
-        assert!(capped.contains(&"71883e40620a567a"));
-        assert!(!capped.contains(&"63381c3250b287fa"));
-        assert!(!capped.contains(&"ff6fdf23ce0b9048"));
-
-        let raw = larp_shader::emit::rr_rt_blend_excluded_hashes_for(Some(0.0));
-        assert!(raw.contains(&"71883e40620a567a"));
-        assert!(raw.contains(&"63381c3250b287fa"));
-        assert!(raw.contains(&"ff6fdf23ce0b9048"));
-        assert!(!raw.contains(&"002e93a6cc2aa355"));
-    }
-}
-
-#[cfg(test)]
 mod hdr_replace_precedence_tests {
     use super::*;
 
@@ -2435,30 +2436,117 @@ mod hdr_replace_precedence_tests {
     }
 
     #[test]
-    fn runtime_variants_are_skipped_and_plain_custom_overrides_are_kept() {
+    fn every_file_of_a_joined_composite_is_left_to_the_join_and_other_replacements_are_kept() {
         let dir = std::env::temp_dir().join(format!("larp-join-replacements-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let hash = "7c649c422f6208e4";
-        let joins = |hash| (hash == 0x7c649c422f6208e4).then_some(41);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let joins = |hash| {
+            if larp_shader::emit::hdr_join::PROGRAMS.contains(&hash) {
+                Some(41)
+            } else {
+                larp_shader::emit::hdr_join::BLITS.contains(&hash).then_some(42)
+            }
+        };
         let read = || read_with_effects(&dir, true, true, true, joins).unwrap();
         assert!(read().0.is_empty());
-        for suffix in ["hdr", "vignette"] {
-            std::fs::write(dir.join(format!("{hash}.pixel.{suffix}.dxil")), b"unused").unwrap();
+        let owned: Vec<String> = larp_shader::emit::hdr_join::PROGRAMS
+            .iter()
+            .chain(larp_shader::emit::hdr_join::BLITS)
+            .map(|hash| format!("{hash:016x}"))
+            .collect();
+        assert_eq!(owned.len(), 14);
+        for hash in &owned {
+            for suffix in ["", ".hdr", ".vignette"] {
+                std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
+                    .unwrap();
+            }
+            std::fs::write(dir.join("heap-2097152").join(format!("{hash}.pixel.dxil")), minimal_pixel_dxil(false))
+                .unwrap();
+            std::fs::write(dir.join(format!("{hash}.pixel.views")), b"unused").unwrap();
+            std::fs::write(dir.join(format!("{hash}.pixel.interface")), b"unused").unwrap();
         }
-        let (files, refused) = read();
-        assert!(files.is_empty());
-        assert_eq!(refused, 0);
-        let plain = dir.join(format!("{hash}.pixel.dxil"));
+        let other = "123456789abcdef0";
+        let plain = dir.join(format!("{other}.pixel.dxil"));
         std::fs::write(&plain, minimal_pixel_dxil(false)).unwrap();
         let (files, refused) = read();
         assert_eq!(refused, 0);
-        assert_eq!(files[&(hash.to_owned(), "pixel")].path, plain);
-        let legacy_hdr = format!("{hash}.pixel.hdr.dxil");
-        let legacy_vignette = format!("{hash}.pixel.vignette.dxil");
-        let vignette_only = |_| Some(43);
-        assert!(!joined_variant(&legacy_hdr, true, vignette_only));
-        assert!(joined_variant(&legacy_hdr, false, vignette_only));
-        assert!(joined_variant(&legacy_vignette, true, vignette_only));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[&(other.to_owned(), "pixel")].path, plain);
+
+        let (_, refused) = read_with_effects(&dir, true, true, true, |_| None).unwrap();
+        assert!(refused > 0, "with the join off the composites' sidecars are read again");
+        for hash in &owned {
+            for sidecar in ["views", "interface"] {
+                std::fs::remove_file(dir.join(format!("{hash}.pixel.{sidecar}"))).unwrap();
+            }
+        }
+        let (files, refused) = read_with_effects(&dir, true, true, true, |_| None).unwrap();
+        assert_eq!(refused, 0);
+        assert_eq!(files.len(), owned.len() + 1);
+        assert!(owned.iter().all(|hash| files.contains_key(&(hash.clone(), "pixel"))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_armed_vignette_on_start_leaves_composites_to_the_translation_and_a_default_start_keeps_them() {
+        let dir = std::env::temp_dir().join(format!("larp-vignette-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let armed = |hash| larp_shader::emit::hdr_join::PROGRAMS.contains(&hash).then_some(43);
+        let composites: Vec<String> =
+            larp_shader::emit::hdr_join::PROGRAMS.iter().map(|hash| format!("{hash:016x}")).collect();
+        for hash in &composites {
+            for suffix in ["", ".hdr", ".vignette"] {
+                std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
+                    .unwrap();
+            }
+        }
+        let other = "123456789abcdef0";
+        let plain = dir.join(format!("{other}.pixel.dxil"));
+        std::fs::write(&plain, minimal_pixel_dxil(false)).unwrap();
+
+        for (what, hdr_output) in [("SDR", false), ("HDR with tone mapping off", true)] {
+            let (files, refused) = read_with_effects(&dir, false, false, hdr_output, armed).unwrap();
+            assert_eq!(refused, 0, "{what}");
+            assert_eq!(files.len(), 1, "{what}: every composite file is left to the hooked translation");
+            assert_eq!(files[&(other.to_owned(), "pixel")].path, plain, "{what}");
+        }
+
+        for (what, hdr_output) in [("SDR", false), ("HDR with tone mapping off", true)] {
+            let (files, refused) = read_with_effects(&dir, false, false, hdr_output, |_| None).unwrap();
+            assert_eq!(refused, 0, "{what}");
+            assert_eq!(files.len(), composites.len() + 1, "{what}: a default start keeps its plain replacements");
+            for hash in &composites {
+                let file = &files[&(hash.clone(), "pixel")];
+                assert_eq!(file.path, dir.join(format!("{hash}.pixel.dxil")), "{what}");
+                assert!(!is_hdr_replacement(file), "{what}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_vignette_only_join_drops_the_plain_and_vignette_composites_but_keeps_a_wanted_hdr_one() {
+        let dir = std::env::temp_dir().join(format!("larp-vignette-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "7c649c422f6208e4";
+        let vignette_only = |h| (h == 0x7c64_9c42_2f62_08e4).then_some(43);
+        for suffix in ["", ".hdr", ".vignette"] {
+            std::fs::write(dir.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(!suffix.is_empty()))
+                .unwrap();
+        }
+        let (sdr, refused) = read_with_effects(&dir, false, true, false, vignette_only).unwrap();
+        assert_eq!(refused, 0);
+        assert!(sdr.is_empty(), "SDR with the vignette off: the joined translation draws the composite");
+        let (hdr, refused) = read_with_effects(&dir, true, true, true, vignette_only).unwrap();
+        assert_eq!(refused, 0);
+        assert!(is_hdr_replacement(&hdr[&(hash.to_owned(), "pixel")]));
+        assert!(!joined_variant(&format!("{hash}.pixel.hdr.dxil"), true, vignette_only));
+        assert!(joined_variant(&format!("{hash}.pixel.hdr.dxil"), false, vignette_only));
+        assert!(joined_variant(&format!("{hash}.pixel.vignette.dxil"), true, vignette_only));
+        assert!(joined_variant(&format!("{hash}.pixel.dxil"), true, vignette_only));
+        assert!(!joined_variant(&format!("{hash}.pixel.dxil"), true, |_| None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2813,5 +2901,82 @@ mod flat_table_space_tests {
             ),
             Err(GfxCanonRefusal::UserData)
         );
+    }
+}
+
+/// Snapshot of `shader-replace` status for `state/runtime_truth.json` and `summary.txt`.
+#[derive(Clone, Debug)]
+pub(crate) struct ShaderReplaceSnapshot {
+    pub(crate) switched_off: bool,
+    pub(crate) dir_exists: bool,
+    pub(crate) identity_hex: String,
+    pub(crate) replaced_count: u64,
+    pub(crate) refused_count: u64,
+    pub(crate) untranslated_count: u64,
+    pub(crate) without_translation_count: u64,
+    pub(crate) loaded: Vec<String>,
+    pub(crate) refused: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) excluded_nvidia: Vec<String>,
+}
+
+/// Returns the replacement file name if `(hash, stage)` has an active loaded replacement.
+pub(crate) fn lookup_replace_file(hash: &str, stage: &str) -> Option<String> {
+    if FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
+        return None;
+    }
+    let f = file(hash, stage)?;
+    f.path.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+pub(crate) fn snapshot() -> ShaderReplaceSnapshot {
+    let off = switched_off();
+    let dir_exists = !off && folder().ok().flatten().is_some_and(|d| d.is_dir());
+    let mut loaded = Vec::new();
+    let identity_hex = if let Some(Ok(map)) = FOLDER.get() {
+        for ((h, stage), f) in map {
+            let fname = f
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("{:016x}.{stage}", h.0));
+            loaded.push(fname);
+        }
+        loaded.sort();
+        let id = identity();
+        let mut hex = String::with_capacity(64);
+        for b in id {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    } else {
+        String::new()
+    };
+    let mut refused = REFUSED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    refused.sort();
+    let mut excluded_nvidia = EXCLUDED_NVIDIA_NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    excluded_nvidia.sort();
+    let mut skipped: Vec<String> = std::env::var("LARP_SHADER_REPLACE_SKIP")
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    skipped.sort();
+    skipped.dedup();
+    ShaderReplaceSnapshot {
+        switched_off: off,
+        dir_exists,
+        identity_hex,
+        replaced_count: REPLACED.load(Relaxed),
+        refused_count: REFUSED.load(Relaxed),
+        untranslated_count: UNTRANSLATED.load(Relaxed),
+        without_translation_count: WITHOUT.load(Relaxed),
+        loaded,
+        refused,
+        skipped,
+        excluded_nvidia,
     }
 }

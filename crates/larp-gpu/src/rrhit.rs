@@ -276,6 +276,10 @@ pub fn set_full_res_reflections(full: bool) {
     FULL_RES_REFL.store(full, Relaxed);
 }
 
+pub(crate) fn full_res_reflections() -> bool {
+    FULL_RES_REFL.load(Relaxed)
+}
+
 /// `LARP_RR_HIT_DISTANCE=0` turns the guide off (on by default while ray reconstruction runs).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

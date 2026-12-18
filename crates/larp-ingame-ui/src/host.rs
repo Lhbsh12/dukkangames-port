@@ -1,4 +1,6 @@
+use crate::achievements::{AchievementNotice, AchievementSettingsView, AchievementsSnapshot};
 use crate::bundle::BundleNotice;
+use crate::line::Line;
 use crate::settings::{SettingId, Settings, When};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,10 +33,19 @@ pub enum ToastKind {
     BootHint,
     AutoFixed,
     Undone,
+    SettingSaved(SettingId, When),
     ApplyFailed(SettingId),
     SaveFailed(SettingId),
     BundleCapturing,
     Bundle(BundleNotice),
+    Screenshot(ScreenshotNotice),
+    Achievement(AchievementNotice),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScreenshotNotice {
+    Saved(Line<192>),
+    Failed(Line<192>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +53,23 @@ pub enum HostError {
     Rejected,
     Unavailable,
     Io,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockReason {
+    Override,
+    Benchmark,
+    Launch,
+}
+
+impl LockReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Override => "Locked by [overrides]",
+            Self::Benchmark => "Locked by benchmark",
+            Self::Launch => "Locked by launch flag",
+        }
+    }
 }
 
 pub trait OverlayHost {
@@ -81,6 +109,10 @@ pub trait OverlayHost {
         false
     }
 
+    fn lock_reason(&self, id: SettingId) -> Option<LockReason> {
+        self.fixed(id).then_some(LockReason::Launch)
+    }
+
     /// Asks the host for a bug bundle: the next frame's picture, the logs, settings and save, zipped.
     fn request_bug_bundle(&mut self) -> Result<(), HostError> {
         Err(HostError::Unavailable)
@@ -89,5 +121,40 @@ pub trait OverlayHost {
     /// How the bundle last asked for ended, once it has; `None` while it is still being made.
     fn poll_bundle_toast(&mut self) -> Option<BundleNotice> {
         None
+    }
+
+    /// Whether `id` is currently clamped by an engine safety guard below the saved choice.
+    fn clamped(&self, _id: SettingId) -> bool {
+        false
+    }
+
+    /// Completion from the screenshot writer or a capture error.
+    fn poll_screenshot_toast(&mut self) -> Option<ScreenshotNotice> {
+        None
+    }
+
+    /// Requests a clean shutdown of the running title from the Quick Panel's Exit Game button.
+    fn exit_game(&mut self) -> bool {
+        false
+    }
+
+    /// Drains the next pending achievement unlock or progress notice for the toast queue.
+    fn poll_achievement_toast(&mut self) -> Option<AchievementNotice> {
+        None
+    }
+
+    /// Current achievements summary, settings, and row snapshot for the F10 Achievements tab.
+    fn achievements_snapshot(&self) -> Option<AchievementsSnapshot> {
+        None
+    }
+
+    /// Applies and persists updated achievement settings from the F10 Achievements tab.
+    fn set_achievement_settings(&mut self, _settings: AchievementSettingsView) -> Result<(), HostError> {
+        Err(HostError::Unavailable)
+    }
+
+    /// Fires a sample achievement toast and chime preview immediately.
+    fn trigger_test_achievement_toast(&mut self) -> Result<(), HostError> {
+        Err(HostError::Unavailable)
     }
 }

@@ -1,7 +1,7 @@
 use crate::settings::{SettingId, Settings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PendingSet(u32);
+pub struct PendingSet(u64);
 
 impl PendingSet {
     pub fn contains(self, id: SettingId) -> bool {
@@ -53,8 +53,21 @@ impl RestartTracker {
         };
     }
 
+    /// Bundle diagnostics report the running choices. A native live edit may be newer than
+    /// the last F10 snapshot, while a saved restart-only edit has not reached the renderer.
+    pub fn running(&self, held: Settings, when: impl Fn(SettingId) -> crate::settings::When) -> Settings {
+        SettingId::ALL.into_iter().fold(held, |settings, id| {
+            if when(id) == crate::settings::When::Start {
+                match self.applied.known(id) {
+                    Some(v) => settings.with(id, v),
+                    None => settings.with_unknown(id),
+                }
+            } else { settings }
+        })
+    }
+
     pub fn pending(&self, current: &Settings) -> PendingSet {
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         for id in SettingId::ALL {
             if current.known(id) != self.applied.known(id) {
                 mask |= 1 << id.index();
@@ -64,7 +77,7 @@ impl RestartTracker {
     }
 
     fn signature(pending: PendingSet, current: &Settings) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ pending.0 as u64;
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ pending.0;
         for id in pending.iter() {
             h = (h ^ ((id.index() as u64) << 8 | current.get(id) as u64))
                 .wrapping_mul(0x0100_0000_01b3);
@@ -85,6 +98,16 @@ impl RestartTracker {
 mod tests {
     use super::*;
     use crate::settings::value;
+
+    #[test]
+    fn bundle_reports_running_start_values_and_live_external_edits() {
+        let boot = Settings::defaults();
+        let tracker = RestartTracker::new(boot);
+        let held = boot.with(SettingId::Hdr, value::ON).with(SettingId::Vsync, value::ON);
+        let runtime = tracker.running(held, |id| id.spec().when);
+        assert_eq!(runtime.known(SettingId::Hdr), Some(value::OFF));
+        assert_eq!(runtime.known(SettingId::Vsync), Some(value::ON));
+    }
 
     #[test]
     fn a_change_put_back_to_the_running_value_is_no_longer_pending() {

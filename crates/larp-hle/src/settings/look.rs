@@ -251,7 +251,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if menu::opt_lock(s, o).is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::OverlayStyle => Some((2, usize::from(super::overlay_style_classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
@@ -271,7 +271,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
+            if s.opts[o].env.is_some() || menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -321,7 +321,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             for item in &list {
                 if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
+                    && menu::opt_lock(s, o).is_none()
                 {
                     menu::change(s, o, None);
                 }
@@ -459,7 +459,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| super::menu::opt_lock(s, o).is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
@@ -624,15 +624,13 @@ fn view(s: &State) -> View {
                 },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
                         value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         control: Control::Switch(on),
                         dim: false,
-                        pending,
+                        pending: false,
                     }
                 }
                 Item::Text => Line::Row {
@@ -705,11 +703,11 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    match menu::opt_lock(s, o) {
+                        Some(_) => Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
+                            value: opt.env.as_ref().map_or_else(|| opt.display_text(opt.wanted), |(v, _)| v.clone()),
+                            values: Vec::new(),
                             control: Control::Choice,
                             dim: true,
                             pending: false,
@@ -726,7 +724,10 @@ fn view(s: &State) -> View {
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let mut value = opt.env.as_ref().map_or_else(|| with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)), |(v, _)| v.clone());
+                            if opt.is_clamped() {
+                                value.push_str(" (clamped)");
+                            }
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -893,7 +894,7 @@ fn view(s: &State) -> View {
                     } else {
                         super::ours_status(opt.def.target)
                     };
-                    // A line after a tab: plain help under the accent note, in white.
+                    // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
@@ -1037,17 +1038,16 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const NAVY_TL: Rgb = (0x07, 0x0B, 0x14);
-const NAVY_BL: Rgb = (0x0B, 0x14, 0x28);
-const NAVY_TR: Rgb = (0x16, 0x3A, 0x7A);
-const NAVY_BR: Rgb = (0x0E, 0x1D, 0x3D);
+const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
+const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
+const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
+const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const ICE: Rgb = (0xF3, 0xF6, 0xFC);
-const SKY_HI: Rgb = (0x83, 0xB6, 0xFF);
-const INK: Rgb = (0x07, 0x0B, 0x14);
-const ACCENT: Rgb = (0x83, 0xB6, 0xFF);
-const ACCENT_DEEP: Rgb = (0x1F, 0x65, 0xF2);
-const DIM: Rgb = (0x8B, 0xA0, 0xBC);
+const IVORY: Rgb = (0xFB, 0xF3, 0xED);
+const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
+const INK: Rgb = (0x24, 0x00, 0x38);
+const PINK: Rgb = (0xFD, 0x74, 0xAF);
+const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1439,11 +1439,11 @@ fn draw_control(
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { ACCENT_DEEP } else if picked { (0x64, 0x84, 0xB2) } else { (0x3B, 0x52, 0x73) };
+            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
-            c.disc(cx, mid, r, ICE);
+            c.disc(cx, mid, r, IVORY);
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
@@ -1517,14 +1517,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the midnight navy gradient (darkest top/bottom left, electric navy top right), see-through.
+    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(NAVY_TL, NAVY_BL, t), mix_rgb(NAVY_TR, NAVY_BR, t));
+            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1677,12 +1677,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), ICE, SKY_HI);
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
                     c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), if picked { ACCENT_DEEP } else { ACCENT });
+                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
                 }
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
@@ -1710,12 +1710,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
     }
 
-    // The help on the right: the title level with the first heading, an electric blue line under it,
+    // The help on the right: the title level with the first heading, a pink line under it,
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
+    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
@@ -1732,18 +1732,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), ACCENT, 0.9, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { ICE } else { WHITE });
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
             hy += 38.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the accent warning, in white.
+            // A line after a tab: plain help under the pink warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, ACCENT, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
                     if hy > 990.0 {
                         break;
@@ -1768,12 +1768,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, ACCENT);
+        c.text(geo.x(33.0), mid, &note, f, PINK);
     }
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, NAVY_BL, 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1781,7 +1781,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), ACCENT, mix_rgb(ACCENT, NAVY_BL, 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
@@ -1878,7 +1878,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "DUKKANGAMES SETTINGS".into(),
+            title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],

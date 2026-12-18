@@ -216,4 +216,9 @@ mod tests {
     fn native_5k2k_output_uses_the_default_centered_hud_stage() {
         assert_eq!(selected_virtual_size((5120, 2160)), Some((3840, 2160)));
     }
+
+    #[test]
+    fn native_3840x1600_output_uses_the_default_centered_hud_stage() {
+        assert_eq!(selected_virtual_size((3840, 1600)), Some((3840, 2160)));
+    }
 }

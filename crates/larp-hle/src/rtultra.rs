@@ -139,26 +139,73 @@ const RAW: Tune = Tune {
     ls: STOCK_LS,
 };
 
+const RR_LIGHT: Tune = Tune {
+    denoise: true,
+    spatial: 1,
+    cap: 1,
+    ramp: 2.0,
+    min_blend: 0.25,
+    min_alpha_scale: 3.0,
+    trace_scale: 1.0,
+    screen_hyst: 0.995,
+    screen_weight: 8.0,
+    hyst: [0.995, 0.95, 0.95],
+    iters: 1,
+    batch: 8,
+    ls: STOCK_LS,
+};
+
 const NAMES: [&str; 5] = ["off", "crisp", "max", "raw", "auto"];
 
-/// Parses `LARP_RT_ULTRA`: 0 off (default when unset), 1 crisp, 2 max, 3 raw/rr, 4 auto (Crisp).
+/// Parses `LARP_RT_ULTRA`: 0 off/stock/keep (default when unset), 1 crisp, 2 max, 3 raw/rr, 4 auto (Crisp).
 pub(crate) fn parse_mode(value: Option<&str>) -> u32 {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("off" | "0" | "false") => 0,
+        None | Some("") | Some("off" | "0" | "false" | "stock" | "keep") => 0,
         Some("auto") => 4,
         Some("crisp") => 1,
         Some("max") => 2,
         Some("raw" | "rr") => 3,
         Some(other) => {
-            tracing::warn!("LARP_RT_ULTRA={other}: expected auto, crisp, max, raw, rr, or off; leaving off");
+            tracing::warn!("LARP_RT_ULTRA={other}: expected auto, crisp, max, raw, rr, stock, keep, or off; leaving off");
             0
         }
     }
 }
 
+pub(crate) fn explicit_env_set(value: Option<&str>) -> bool {
+    value
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| !v.is_empty() && !matches!(v.as_str(), "off" | "0" | "false"))
+}
+
+fn explicit_mode_configured() -> bool {
+    static EXPLICIT: OnceLock<bool> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| explicit_env_set(std::env::var("LARP_RT_ULTRA").ok().as_deref()))
+}
+
 fn mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| parse_mode(std::env::var("LARP_RT_ULTRA").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RrDenoiser {
+    Stock,
+    Light,
+    Raw,
+}
+
+fn parse_rr_denoiser(value: Option<&str>) -> RrDenoiser {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("light") => RrDenoiser::Light,
+        Some("raw") => RrDenoiser::Raw,
+        _ => RrDenoiser::Stock,
+    }
+}
+
+fn rr_denoiser() -> RrDenoiser {
+    static ASKED: OnceLock<RrDenoiser> = OnceLock::new();
+    *ASKED.get_or_init(|| parse_rr_denoiser(std::env::var("LARP_RR_DENOISER").ok().as_deref()))
 }
 
 fn q3_probes() -> (i32, i32, f32) {
@@ -217,6 +264,26 @@ pub fn q3_ready() -> bool {
     Q3_READY.load(Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StockGlobals {
+    denoise: u8,
+    spatial: i32,
+    cap1: i32,
+    cap2: i32,
+    ramp: f32,
+    min_blend: f32,
+    min_alpha2: [f32; 2],
+    trace4: [f32; 4],
+    screen_hyst: f32,
+    screen_weight: f32,
+    hyst: [f32; 3],
+    iters: i32,
+    batch: u32,
+    ls: [f32; 3],
+}
+
+static STOCK_GLOBALS: OnceLock<StockGlobals> = OnceLock::new();
+static STOCK_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TUNING: AtomicBool = AtomicBool::new(false);
 static WROTE: AtomicU32 = AtomicU32::new(0);
@@ -314,9 +381,22 @@ unsafe fn sync_upscale(base: usize) {
     }
 }
 
+/// Opt-in override (`LARP_RT_PROBE_ATLAS_32=1`) for raising the radiance cache
+/// probe atlas from stock 16 to 32. Off by default because 32 breaks interior
+/// mirror reflections (render phase 43 neon pink/blue blowout).
+fn parse_probe_atlas_32(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+fn probe_atlas_32_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_probe_atlas_32(std::env::var("LARP_RT_PROBE_ATLAS_32").ok().as_deref()))
+}
+
 unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     let (spacing, mult, scale) = q3_probes();
-    let (cap, passes) = if tune_now().1.denoise { (2, 2) } else { (1, 0) };
+    let (cap, passes) = if denoise_active_now() { (2, 2) } else { (1, 0) };
     unsafe {
         write(base, Q3_PROBE_SPACING, spacing);
         write(base, Q3_PROBE_MULT, mult);
@@ -324,6 +404,11 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
         write(base, Q3_CAPS[0], cap);
         write(base, Q3_CAPS[1], cap);
         write(base, Q3_CAPS[2], passes);
+        // Clamp Q3 probe atlas (Q3 + 0xF0, natively 32) to stock 16 unless
+        // explicitly opted in so LARP_RT_GI_ULTRA=1 does not break mirrors.
+        if !probe_atlas_32_enabled() {
+            write(base, Q3 + 0xF0, 16i32);
+        }
         if reset_clamp {
             write(base, PROBE_CLAMP, spacing.max(8));
         }
@@ -381,8 +466,9 @@ pub fn install(base: usize) {
         tracing::warn!("RT Ultra: SR_DESTROY hook not placed ({e}); GI Ultra stays held at High");
     }
     let m = mode();
+    let explicit_set = explicit_mode_configured();
     let q2plus = experimental_asked();
-    if m == 0 && !q2plus {
+    if m == 0 && (explicit_set || rr_denoiser() == RrDenoiser::Stock) && !q2plus {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
     }
@@ -391,10 +477,23 @@ pub fn install(base: usize) {
         tracing::warn!("RT Ultra: stock globals mismatch ({}); leaving tuning off", bad.join(", "));
         return;
     }
+    let _ = STOCK_GLOBALS.set(unsafe { read_stock_globals(base) });
+    STOCK_OK.store(true, Relaxed);
+    if m == 0 && !q2plus {
+        tracing::info!(
+            guarded,
+            rr_denoiser = ?rr_denoiser(),
+            "RT Ultra: always-on Q3 guards active; LARP_RR_DENOISER override armed for DLSS Ray Reconstruction"
+        );
+        return;
+    }
     if q2plus {
+        let atlas_32 = probe_atlas_32_enabled();
         unsafe {
             write(base, Q2 + 0x40, 32i32);
-            write(base, Q2 + 0xF0, 32i32);
+            if atlas_32 {
+                write(base, Q2 + 0xF0, 32i32);
+            }
         }
         EXPERIMENTAL.store(true, Relaxed);
         let q3_bad = unsafe { q3_mismatches(base) };
@@ -409,7 +508,9 @@ pub fn install(base: usize) {
             guarded,
             full_res_q3 = q3_ready(),
             q3_probes = spacing,
-            "RT Ultra: experimental RT enabled (Q2+ 32 SSR/32 probes + full-res Q3)"
+            probe_atlas = if atlas_32 { 32 } else { 16 },
+            "RT Ultra: experimental RT enabled (Q2+ 32 SSR steps, probe atlas at {} + full-res Q3)",
+            if atlas_32 { "32 (opt-in)" } else { "stock 16" }
         );
     }
     if m != 0 {
@@ -426,27 +527,54 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
     }
 }
 
-fn tune_now() -> (u32, Tune) {
-    tune_for_mode(mode())
+/// Resolves the active per-frame denoiser preset:
+/// - Explicit `LARP_RT_ULTRA` (`crisp`/`max`/`raw`/`rr`/`auto`, or explicit `stock`/`keep`) always wins.
+fn effective_tune(
+    explicit_mode: u32,
+    explicit_set: bool,
+    rr: RrDenoiser,
+    rr_active: bool,
+) -> Option<(u32, Tune)> {
+    if explicit_mode != 0 {
+        return Some(tune_for_mode(explicit_mode));
+    }
+    if explicit_set || !rr_active {
+        return None;
+    }
+    match rr {
+        RrDenoiser::Stock => None,
+        RrDenoiser::Light => Some((4, RR_LIGHT)),
+        RrDenoiser::Raw => Some((3, RAW)),
+    }
 }
 
-/// Per-frame RT guard and live denoiser update (invoked from `settings::asking` or fallback thread).
-pub fn frame() {
-    let base = BASE.load(Relaxed);
-    if base == 0 {
-        return;
-    }
+fn denoise_active_now() -> bool {
+    effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising())
+        .is_none_or(|(_, t)| t.denoise)
+}
+
+unsafe fn read_stock_globals(base: usize) -> StockGlobals {
     unsafe {
-        let n = guard_q3(base);
-        if n > 0 && LIVE_FIXES.fetch_add(1, Relaxed) < 4 {
-            tracing::info!(n, "RT Ultra: patched degenerate ultra reflection vector to finite range");
+        StockGlobals {
+            denoise: read(base, SR_DENOISE),
+            spatial: read(base, SR_SPATIAL),
+            cap1: read(base, SR_CAP1),
+            cap2: read(base, SR_CAP2),
+            ramp: read(base, SR_RAMP),
+            min_blend: read(base, SR_MIN_BLEND),
+            min_alpha2: read(base, SR_MIN_ALPHA2),
+            trace4: read(base, SR_TRACE4),
+            screen_hyst: read(base, GI_SCREEN_HYST),
+            screen_weight: read(base, GI_SCREEN_WEIGHT),
+            hyst: [read(base, GI_HYST1), read(base, GI_HYST2), read(base, GI_HYST3)],
+            iters: read(base, GI_ITERS),
+            batch: read(base, GI_BATCH),
+            ls: [read(base, LS_BLEND), read(base, LS_BASE1), read(base, LS_BASE2)],
         }
-        sync_upscale(base);
     }
-    if !TUNING.load(Relaxed) {
-        return;
-    }
-    let (which, t) = tune_now();
+}
+
+unsafe fn apply_tune(base: usize, t: Tune) {
     unsafe {
         write(base, SR_DENOISE, u8::from(t.denoise));
         write(base, SR_SPATIAL, if t.denoise { t.spatial } else { 0 });
@@ -468,11 +596,78 @@ pub fn frame() {
         write(base, LS_BASE1, t.ls[1]);
         write(base, LS_BASE2, t.ls[2]);
     }
-    if WROTE.swap(which, Relaxed) != which {
-        tracing::info!(
-            preset = ["", "crisp", "max", "raw (reflection denoisers off)"][which as usize],
-            "RT Ultra: live denoiser preset applied"
-        );
+}
+
+unsafe fn restore_stock_globals(base: usize, s: &StockGlobals) {
+    unsafe {
+        write(base, SR_DENOISE, s.denoise);
+        write(base, SR_SPATIAL, s.spatial);
+        write(base, SR_CAP1, s.cap1);
+        write(base, SR_CAP2, s.cap2);
+        write(base, SR_RAMP, s.ramp);
+        write(base, SR_MIN_BLEND, s.min_blend);
+        write(base, SR_MIN_ALPHA2, s.min_alpha2);
+        write(base, SR_TRACE4, s.trace4);
+        write(base, GI_SCREEN_HYST, s.screen_hyst);
+        write(base, GI_SCREEN_WEIGHT, s.screen_weight);
+        write(base, GI_HYST1, s.hyst[0]);
+        write(base, GI_HYST2, s.hyst[1]);
+        write(base, GI_HYST3, s.hyst[2]);
+        write(base, GI_ITERS, s.iters);
+        write(base, GI_BATCH, s.batch);
+        write(base, LS_BLEND, s.ls[0]);
+        write(base, LS_BASE1, s.ls[1]);
+        write(base, LS_BASE2, s.ls[2]);
+    }
+}
+
+/// Per-frame RT guard and live denoiser update (invoked from `settings::asking` or fallback thread).
+pub fn frame() {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    unsafe {
+        let n = guard_q3(base);
+        if n > 0 && LIVE_FIXES.fetch_add(1, Relaxed) < 4 {
+            tracing::info!(n, "RT Ultra: patched degenerate ultra reflection vector to finite range");
+        }
+        sync_upscale(base);
+    }
+    if !TUNING.load(Relaxed) && !STOCK_OK.load(Relaxed) {
+        return;
+    }
+    match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising()) {
+        Some((which, t)) => {
+            unsafe { apply_tune(base, t) };
+            if WROTE.swap(which, Relaxed) != which {
+                if Q3_READY.load(Relaxed) {
+                    unsafe { write_q3_row(base, false) };
+                }
+                tracing::info!(
+                    preset = [
+                        "",
+                        "crisp",
+                        "max",
+                        "raw (reflection denoisers off)",
+                        "rr light (stock GI, short reflection history)",
+                    ][which as usize],
+                    auto_rr = (mode() == 0),
+                    "RT Ultra: live denoiser preset applied"
+                );
+            }
+        }
+        None => {
+            if WROTE.swap(0, Relaxed) != 0 {
+                if let Some(stock) = STOCK_GLOBALS.get() {
+                    unsafe { restore_stock_globals(base, stock) };
+                }
+                if Q3_READY.load(Relaxed) {
+                    unsafe { write_q3_row(base, false) };
+                }
+                tracing::info!("RT Ultra: restored stock reflection denoiser while DLSS Ray Reconstruction is not denoising");
+            }
+        }
     }
 }
 
@@ -546,5 +741,65 @@ mod tests {
         assert!(experimental_for(Some("1"), Some((0x1002, 8 * gb))));
         assert!(experimental_for(Some("true"), None));
         assert!(experimental_for(Some(" ON "), Some((NVIDIA_VENDOR_ID, 16 * gb))));
+    }
+
+    #[test]
+    fn probe_atlas_32_defaults_off_to_protect_interior_mirrors() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("16")] {
+            assert!(!parse_probe_atlas_32(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" 1 ")] {
+            assert!(parse_probe_atlas_32(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn rr_keeps_the_stock_reflection_denoiser_unless_an_rr_denoiser_or_preset_is_asked() {
+        for unset_or_off in [None, Some(""), Some("   "), Some("off"), Some("OFF"), Some("0"), Some("false")] {
+            let (m, set) = (parse_mode(unset_or_off), explicit_env_set(unset_or_off));
+            assert!(!set, "{unset_or_off:?}");
+            assert_eq!(effective_tune(m, set, RrDenoiser::Stock, false), None);
+            assert_eq!(effective_tune(m, set, RrDenoiser::Stock, true), None);
+            assert_eq!(effective_tune(m, set, RrDenoiser::Light, false), None);
+            assert_eq!(effective_tune(m, set, RrDenoiser::Light, true), Some((4, RR_LIGHT)));
+            assert_eq!(effective_tune(m, set, RrDenoiser::Raw, false), None);
+            assert_eq!(effective_tune(m, set, RrDenoiser::Raw, true), Some((3, RAW)));
+        }
+
+        for keep_stock in [Some("stock"), Some("STOCK"), Some("keep")] {
+            let (m, set) = (parse_mode(keep_stock), explicit_env_set(keep_stock));
+            assert!(set, "{keep_stock:?}");
+            assert_eq!(m, 0);
+            for rr in [RrDenoiser::Stock, RrDenoiser::Light, RrDenoiser::Raw] {
+                assert_eq!(effective_tune(m, set, rr, true), None, "{keep_stock:?} {rr:?}");
+            }
+        }
+
+        let explicit = |v: &str| (parse_mode(Some(v)), explicit_env_set(Some(v)));
+        let (crisp, crisp_set) = explicit("crisp");
+        let (max, max_set) = explicit("max");
+        let (raw, raw_set) = explicit("raw");
+        assert_eq!(effective_tune(crisp, crisp_set, RrDenoiser::Raw, true), Some((1, CRISP)));
+        assert_eq!(effective_tune(max, max_set, RrDenoiser::Stock, false), Some((2, MAX)));
+        assert_eq!(effective_tune(raw, raw_set, RrDenoiser::Stock, false), Some((3, RAW)));
+    }
+
+    #[test]
+    fn rr_denoiser_defaults_to_stock_and_parses_light_and_raw() {
+        for stock in [None, Some(""), Some("stock"), Some("off"), Some("1"), Some("bogus")] {
+            assert_eq!(parse_rr_denoiser(stock), RrDenoiser::Stock, "{stock:?}");
+        }
+        assert_eq!(parse_rr_denoiser(Some(" Light ")), RrDenoiser::Light);
+        assert_eq!(parse_rr_denoiser(Some("RAW")), RrDenoiser::Raw);
+    }
+
+    #[test]
+    fn rr_light_keeps_the_reflection_resolve_running_over_stock_gi_and_local_shadows() {
+        assert!(RR_LIGHT.denoise);
+        assert!(RR_LIGHT.spatial > 0);
+        assert_eq!((RR_LIGHT.screen_hyst, RR_LIGHT.screen_weight), (0.995, 8.0));
+        assert_eq!(RR_LIGHT.hyst, [0.995, 0.95, 0.95]);
+        assert_eq!((RR_LIGHT.iters, RR_LIGHT.batch, RR_LIGHT.trace_scale), (1, 8, 1.0));
+        assert_eq!(RR_LIGHT.ls, STOCK_LS);
     }
 }

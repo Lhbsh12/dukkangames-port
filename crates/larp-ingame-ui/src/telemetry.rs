@@ -1,3 +1,5 @@
+use crate::line::Line;
+
 pub const SPARK_FRAMES: usize = 60;
 pub const LOW_WINDOW: usize = 600;
 const WORST_MAX: usize = LOW_WINDOW / 100;
@@ -28,6 +30,8 @@ pub struct PerfStatus {
     pub reflex_cap_fps: u16,
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
+    pub ram_used_gb: f32,
+    pub specs: Line<128>,
 }
 
 impl Default for PerfStatus {
@@ -42,7 +46,20 @@ impl Default for PerfStatus {
             reflex_cap_fps: 0,
             vram_used_gb: 0.0,
             vram_total_gb: 0.0,
+            ram_used_gb: 0.0,
+            specs: Line::new(),
         }
+    }
+}
+
+/// Returns `Some((base_fps, output_fps))` when frame generation is actively multiplying frames.
+pub fn base_and_output_fps(stats: &PerfStats, status: &PerfStatus) -> Option<(f32, f32)> {
+    if stats.samples > 0 && status.fg == FgHealth::Active && status.fg_factor > 1 && stats.fps.is_finite() && stats.fps > 0.0 {
+        let out = stats.fps;
+        let base = out / f32::from(status.fg_factor);
+        Some((base, out))
+    } else {
+        None
     }
 }
 

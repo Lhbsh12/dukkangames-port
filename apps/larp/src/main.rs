@@ -9,7 +9,6 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
-mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
@@ -27,13 +26,11 @@ mod poolfix;
 mod poolfull;
 #[cfg(windows)]
 mod precompile;
-mod prepare_shaders;
 mod prompt_switch;
-mod rain;
 mod run;
 mod settings_schema;
 mod shader;
-mod shell_identity;
+mod spawn_spot;
 mod subrender;
 mod thread_policy;
 mod title_opt;
@@ -106,14 +103,14 @@ fn wants_low_ram_purge_delay(explicit: Option<&str>, ram_gib: Option<u64>) -> bo
 }
 
 #[cfg(windows)]
-pub(crate) fn total_ram_gib() -> Option<u64> {
+fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys >> 30)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn total_ram_gib() -> Option<u64> {
+fn total_ram_gib() -> Option<u64> {
     None
 }
 
@@ -269,14 +266,9 @@ mod mimalloc_option_tests {
     }
 }
 
-/// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `DUKKAN-PORT-BUILD-ID:<id>;` for the release script to check and logged at start.
-#[used]
-static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD_ID"), ";");
-
 #[derive(Parser)]
 #[command(
-    name = "DukkanGamesEngine",
+    name = "larp",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -353,11 +345,11 @@ enum Command {
     /// where `LARP_SITES_LOCAL` names the folder. From your own copy of the programs; data only.
     Sites {
         paths: Vec<PathBuf>,
-        /// The folder the entries are written to (default: `sites` in the engine's data folder,
+        /// The folder the entries are written to (default: `sites` in larp's data folder,
         /// which the translator reads when explicitly enabled).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Also write entries for the programs the engine's own table lists.
+        /// Also write entries for the programs larp's own table lists.
         #[arg(long)]
         listed: bool,
         /// Only these programs: the starts of their hashes, separated by commas.
@@ -374,7 +366,7 @@ enum Command {
         /// (`RT-LOCAL` says what was read, `RT-HOST` what became of each program).
         #[arg(long)]
         check: bool,
-        /// With --check: the folder's entries alone, the engine's own table set aside (to try an
+        /// With --check: the folder's entries alone, larp's own table set aside (to try an
         /// entry for a program the table lists).
         #[arg(long)]
         alone: bool,
@@ -409,6 +401,12 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
+        /// Unified v0.7.0 `lmb.toml` config file path (fallback: `LARP_CONFIG`).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Atomic JSON startup/prewarm progress file path (fallback: `LARP_PROGRESS_FILE`).
+        #[arg(long, value_name = "PATH")]
+        progress_file: Option<PathBuf>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -432,13 +430,13 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "DukkanGames (shader heap)" profile (requires Administrator).
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
         /// Remove the profile even while `LARP_CACHE_DIR` names a preset cache.
         #[arg(long, requires = "remove")]
         force: bool,
-        /// Extra executable names to include alongside `DukkanGamesEngine.exe`.
+        /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
         /// Additional driver profile settings offered by the launcher (ID=VALUE).
@@ -451,56 +449,11 @@ enum Command {
     #[cfg(windows)]
     #[command(about = "Compile the host pipelines a cache's recipe catalog lists, in worker processes, into its packfile")]
     Precompile(precompile::Args),
-    /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`) and optional D3D12 pipelines.
-    PrepareShaders {
-        paths: Vec<PathBuf>,
-        /// Also warm host D3D12 pipelines when `pipelines/created-pipelines.bin` exists.
-        #[arg(long, conflicts_with = "mode")]
-        pipelines: bool,
-        /// Offline preparation mode (`fast` | `balanced` | `full`).
-        #[arg(long, alias = "prepare-mode", value_enum)]
-        mode: Option<prepare_shaders::PrepareMode>,
-        /// Worker threads for shader translation (default: bounded automatic concurrency).
-        #[arg(long)]
-        jobs: Option<std::num::NonZeroUsize>,
-    },
     #[command(about = "Print every setting the layer reads as canonical JSON")]
     SettingsSchema {
         #[arg(long)]
         json: bool,
     },
-    /// Manage native mods in `mods\` beside DukkanGamesEngine.exe.
-    Mods {
-        /// Mods folder (defaults to `mods` beside DukkanGamesEngine.exe).
-        #[arg(long, global = true, value_name = "DIR")]
-        dir: Option<PathBuf>,
-        #[command(subcommand)]
-        action: ModsAction,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ModsAction {
-    /// Show mods and their load order.
-    List,
-    /// Move a user mod back from `mods\disabled\`.
-    Enable { name: String },
-    /// Move a user mod to `mods\disabled\`.
-    Disable { name: String },
-    /// Copy a `.dll` or `.asi` file into the mods folder.
-    Add {
-        file: PathBuf,
-        #[arg(long)]
-        overwrite: bool,
-    },
-    /// Move a user mod to `mods\removed\`.
-    Remove { name: String },
-    /// Set when an enabled user mod loads (1 = first).
-    Order { name: String, position: usize },
-    /// Turn all third-party user mods off (`mods\all-off.txt`, keeping Arabic active).
-    Off,
-    /// Turn user mods back on.
-    On,
 }
 
 #[derive(Subcommand)]
@@ -578,25 +531,6 @@ fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
     larp_gpu::bug_bundle::set_commit(env!("LARP_SOURCE_COMMIT"));
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-        target_feature = "f16c",
-        target_feature = "fma",
-        target_feature = "lzcnt",
-        target_feature = "movbe",
-        target_feature = "popcnt",
-        target_feature = "sse4.2",
-        target_feature = "cmpxchg16b",
-    ))]
-    std::hint::black_box("DUKKAN-PORT-CPU:x86-64-v3;");
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        build = std::hint::black_box(BUILD_ID),
-        "dukkan-port-engine build"
-    );
     tracing::info!(
         allocator = if cfg!(feature = "diagnostics") {
             "Counting<mimalloc-v3>"
@@ -687,22 +621,31 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            config,
+            progress_file,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
-            // be in place by then, or a patch gated on that name stays off.
+            let active_cfg = larp_hle::settings::lmb_config::resolve_active_path(config.as_deref());
+            larp_gpu::bug_bundle::set_lmb_config_path(active_cfg.clone());
+            larp_gpu::bug_bundle::set_runtime_meta_provider(collect_host_runtime_meta);
+            larp_hle::settings::lmb_config::set_active_path(active_cfg);
+            if let Some(pf) = progress_file.as_deref() {
+                if !pf.as_os_str().is_empty() {
+                    // SAFETY: startup single-threaded before worker threads spawn.
+                    unsafe { std::env::set_var("LARP_PROGRESS_FILE", pf) };
+                }
+            }
+            larp_gpu::progress::init_from_env();
+            larp_gpu::progress::emit("starting", 0, 0, "Starting engine...");
+            // Establish the host name and all configuration seeds before a proxy DLL
+            // or the NVIDIA probe can observe them in its initialization routine.
             let host = execute.then(host_name::apply);
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
-                shell_identity::apply_app_user_model_id();
                 mods::load_xinput()?;
             }
-            // The start options chosen in the settings menu, where the
-            // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            #[cfg(windows)]
+            larp_hle::settings::shader_heap_is(nvprofile::startup_shader_heap(), nvprofile::running_heap_mb);
             let deferred = host.map(|host| {
                 // Load early mods before `advisor::check()` (which pulls in `nvapi64.dll` ->
                 // `winmm.dll` proxies like OptiScaler; loading mods first avoids re-entrant
@@ -750,16 +693,6 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Precompile(args) => precompile::run(&args),
-        Command::PrepareShaders {
-            paths,
-            pipelines,
-            mode,
-            jobs,
-        } => {
-            larp_loader::report_crashes();
-            let effective_mode = prepare_shaders::PrepareMode::resolve(mode, pipelines);
-            prepare_shaders::run(paths, effective_mode, jobs.map(std::num::NonZeroUsize::get))
-        }
         Command::SettingsSchema { json } => {
             if json {
                 print_settings_schema()
@@ -767,7 +700,6 @@ fn main() -> Result<()> {
                 Err(anyhow::anyhow!("settings-schema prints JSON only: pass --json"))
             }
         }
-        Command::Mods { dir, action } => mods::run_cli(dir, action),
     };
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     result
@@ -775,7 +707,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{only_asks_cpu_variant, only_asks_settings_schema, parse_budget_mb, CatalogAction, Cli, Command, ModsAction};
+    use super::{only_asks_cpu_variant, only_asks_settings_schema, parse_budget_mb, CatalogAction, Cli, Command};
     use clap::Parser;
 
     #[test]
@@ -810,30 +742,6 @@ mod tests {
     }
 
     #[test]
-    fn prepare_shaders_accepts_legacy_and_unified_flags() {
-        use crate::prepare_shaders::PrepareMode;
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "prepare-shaders"]).unwrap().command,
-            Command::PrepareShaders { pipelines: false, mode: None, jobs: None, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "prepare-shaders", "--pipelines"]).unwrap().command,
-            Command::PrepareShaders { pipelines: true, mode: None, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "prepare-shaders", "--prepare-mode", "balanced"]).unwrap().command,
-            Command::PrepareShaders { pipelines: false, mode: Some(PrepareMode::Balanced), .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "prepare-shaders", "--mode", "full", "--jobs", "4"]).unwrap().command,
-            Command::PrepareShaders { pipelines: false, mode: Some(PrepareMode::Full), jobs: Some(j), .. }
-                if j.get() == 4
-        ));
-        assert!(Cli::try_parse_from(["larp", "prepare-shaders", "--pipelines", "--mode", "fast"]).is_err());
-        assert!(Cli::try_parse_from(["larp", "prepare-shaders", "--jobs", "0"]).is_err());
-    }
-
-    #[test]
     fn catalog_merge_takes_an_output_and_at_least_one_input() {
         let parsed = Cli::try_parse_from(["larp", "catalog", "merge", "--out", "o", "a", "b"]);
         let Ok(Cli { command: Command::Catalog { action }, .. }) = parsed else {
@@ -844,35 +752,6 @@ mod tests {
         assert_eq!(inputs, ["a", "b"].map(std::path::PathBuf::from));
         assert!(Cli::try_parse_from(["larp", "catalog", "merge", "--out", "o"]).is_err());
         assert!(Cli::try_parse_from(["larp", "catalog", "merge", "a"]).is_err());
-    }
-
-    #[test]
-    fn mods_subcommand_parses_all_actions_and_global_dir() {
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "mods", "list"]).unwrap().command,
-            Command::Mods { dir: None, action: ModsAction::List }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "mods", "--dir", "m", "add", "a.dll", "--overwrite"])
-                .unwrap()
-                .command,
-            Command::Mods { dir: Some(ref d), action: ModsAction::Add { overwrite: true, .. } }
-                if d == std::path::Path::new("m")
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "mods", "order", "a.dll", "2", "--dir", "m"])
-                .unwrap()
-                .command,
-            Command::Mods { dir: Some(_), action: ModsAction::Order { position: 2, .. } }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "mods", "off"]).unwrap().command,
-            Command::Mods { action: ModsAction::Off, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["larp", "mods", "on"]).unwrap().command,
-            Command::Mods { action: ModsAction::On, .. }
-        ));
     }
 
     #[test]
@@ -986,5 +865,28 @@ mod view_limit_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+fn collect_host_runtime_meta() -> larp_gpu::bug_bundle::HostRuntimeMeta {
+    let (gpu_name, driver_version) = match advisor::detected_gpu() {
+        Some((g, d)) => (Some(g), d),
+        None => (None, None),
+    };
+    let driver_outdated = driver_version
+        .as_deref()
+        .and_then(advisor::parse_nvidia_driver_version)
+        .is_some_and(advisor::is_nvidia_driver_outdated);
+    #[cfg(windows)]
+    let nv_heap_mb = nvprofile::running_heap_mb().flatten();
+    #[cfg(not(windows))]
+    let nv_heap_mb = None;
+    larp_gpu::bug_bundle::HostRuntimeMeta {
+        winmm_proxy: mods::winmm_proxy_loaded(),
+        mfg_loaded: mods::mfg_loaded(),
+        gpu_name,
+        driver_version,
+        driver_outdated,
+        nv_heap_mb,
     }
 }

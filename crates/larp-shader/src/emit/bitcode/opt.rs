@@ -665,6 +665,9 @@ impl Module {
                         // become empty trampolines for `simplify_cfg`.
                         p.run(self, "drop_dead_insts", Self::drop_dead_insts);
                     }
+                    if crate::emit::fixed_lds_stores_enabled() {
+                        branched |= p.run(self, "gather_guarded_stores", Self::gather_guarded_stores);
+                    }
                     branched |= p.run(self, "simplify_cfg", Self::simplify_cfg);
                     if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) {
                         branched |= p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
@@ -4561,10 +4564,15 @@ impl Module {
         }
     }
 
+    fn reads_query_state(&self, i: u32) -> bool {
+        matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.rayQuery_State"))
+    }
+
     /// Removes dead instructions and phis from reachable blocks and empties unreachable blocks.
     fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
+        let unread_state = crate::emit::unread_query_state_drop_enabled();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -4580,7 +4588,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(&effects, i) && !(unread_state && self.reads_query_state(i)) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -5534,6 +5542,56 @@ impl Module {
             }
         }
         true
+    }
+
+    pub(super) fn gather_guarded_stores(&mut self) -> bool {
+        let n = self.blocks.len();
+        let reached = self.reached();
+        let effects = self.effects();
+        let mut preds = vec![0usize; n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s] += 1;
+            }
+        }
+        let mut changed = false;
+        for a in (0..n).filter(|&a| reached[a]) {
+            let Some(Term::CondBr(test, arm, join)) = self.blocks[a].term else { continue };
+            let Some(Term::CondBr(again, next_arm, next_join)) = self.blocks[join].term else { continue };
+            let apart = [a, arm, join, next_arm, next_join];
+            if (0..4).any(|i| apart[i + 1..].contains(&apart[i])) || arm == 0 || next_arm == 0 {
+                continue;
+            }
+            let alone = |m: &Self, b: usize, from: usize| {
+                preds[b] == from && m.blocks[b].phis.is_empty()
+            };
+            if again != test
+                || !alone(self, arm, 1)
+                || !alone(self, join, 2)
+                || !alone(self, next_arm, 1)
+                || !matches!(self.blocks[arm].term, Some(Term::Br(to)) if to == join)
+                || self.blocks[arm].body.is_empty()
+                || !self.blocks[arm].body.iter().all(|&i| matches!(self.insts[i as usize].op, Op::Store(..) | Op::Gep(..)))
+            {
+                continue;
+            }
+            let computes = self.blocks[join].body.iter().all(|&i| match &self.insts[i as usize].op {
+                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
+                _ => false,
+            });
+            if !computes {
+                continue;
+            }
+            let mut moved = std::mem::take(&mut self.blocks[arm].body);
+            moved.append(&mut self.blocks[next_arm].body);
+            self.blocks[next_arm].body = moved;
+            self.blocks[a].term = Some(Term::Br(join));
+            preds[arm] = 0;
+            preds[join] = 1;
+            changed = true;
+        }
+        changed
     }
 
     /// Simplifies the CFG in place (`CondBr(_, t, t)` -> `Br(t)`, single-pred

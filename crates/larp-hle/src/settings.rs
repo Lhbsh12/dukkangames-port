@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+pub mod lmb_config;
 mod look;
 mod menu;
 mod overlay;
@@ -30,7 +31,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
 use larp_gpu::overlay::ingame;
 
 pub use menu::{
@@ -38,6 +39,12 @@ pub use menu::{
     full_asked, input_with_keys, is_open, open_asked_full,
 };
 pub use overlay::{OverlaySettings, overlay_boot};
+
+pub(crate) use overlay::{commit_native_preset, commit_native_setting, native_preset};
+
+pub(crate) fn overlay_ready() -> bool {
+    state().is_some()
+}
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -51,6 +58,8 @@ struct Opt {
     /// an option that takes effect at the next start, the last one given to
     /// the title for one that takes effect at once.
     running: Pick,
+    /// Exact running launch value until a queued replacement reaches the title.
+    launch_value: Option<f64>,
     /// A change of an option that takes effect at once, waiting for the
     /// manager's next update.
     queued: Option<Pick>,
@@ -68,13 +77,22 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
+            .or(self.launch_value)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
-        match self.def.when {
+        self.when_for(live, self.wanted)
+    }
+
+    /// When selecting `pick` takes effect in this run (used both at rest and while previewing choices).
+    fn when_for(&self, live: bool, pick: Pick) -> When {
+        let base = pick
+            .and_then(|i| self.def.choices.get(i))
+            .map_or(self.def.when, |c| self.def.when_for_choice(c.text));
+        match base {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -90,22 +108,40 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::RrScale | Target::RrPreset) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
+            When::Now if self.def.target == Target::FrameGeneration
+                && pick.is_some_and(|i| self.def.choices[i].value > 0.0)
+                && frame_generation_needs_streamline_restart() =>
+            {
+                When::Start("restart the game to start Streamline Frame Generation")
+            }
+            When::Now if self.def.target == Target::FrameGeneration
+                && pick.is_some_and(|i| self.def.choices[i].value > 0.0)
+                && frame_generator_awaits_restart() =>
+            {
+                When::Start("the selected frame generator starts with the game")
+            }
             When::Now
                 if self.def.target == Target::FrameGenerator
-                    && (is_startup_generator_pick(self.def, self.wanted) || is_startup_generator_pick(self.def, self.running)) =>
+                    && (is_skodar_pick(self.def, pick) || is_skodar_pick(self.def, self.running)) =>
             {
-                let msg = if is_xess_pick(self.def, self.wanted) || is_xess_pick(self.def, self.running) {
-                    "Intel XeSS frame generation picks its swap chain before the host device is made"
-                } else {
-                    "Streamline MVFG frame generation initializes before the host device is made"
-                };
-                When::Start(msg)
+                When::Start("Skodar hooks Streamline before the host device is made")
+            }
+            When::Now if crosses_presenter(self.def, pick) => {
+                When::Start("Streamline owns this run's swap chain and generates with DLSS only")
             }
             When::Now | When::Reset if TESSELLATION.contains(&self.def.key) => {
                 When::Start("tessellation changes require a restart to avoid geometry corruption")
             }
             w => w,
         }
+    }
+
+    /// Whether `clamp_ultra_setting()` currently clamps this option strictly below the chosen value.
+    pub(super) fn is_clamped(&self) -> bool {
+        let Some(chosen) = self.written() else {
+            return false;
+        };
+        floor(self.def.key, Some(chosen), self.title).is_some_and(|clamped| clamped + 1e-4 < chosen)
     }
 
     fn text(&self, pick: Pick) -> String {
@@ -199,12 +235,48 @@ pub(super) fn set_menu_open(open: bool) {
 }
 
 #[cfg(test)]
+thread_local! {
+    static STREAMLINE_ARMED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn streamline_proxied() -> bool {
+    #[cfg(test)]
+    if let Some(armed) = STREAMLINE_ARMED.get() {
+        return armed;
+    }
+    larp_gpu::slfg::live()
+}
+
+fn frame_generation_needs_streamline_restart() -> bool {
+    larp_gpu::dlssfg::needs_streamline_restart(streamline_proxied())
+}
+
+fn frame_generator_awaits_restart() -> bool {
+    larp_gpu::dlssfg::generator_awaits_restart(streamline_proxied())
+}
+
+fn generator_of(def: &Setting, pick: Pick) -> Option<u32> {
+    pick.and_then(|i| def.choices.get(i)).map(|c| c.value as u32)
+}
+
+fn crosses_presenter(def: &Setting, pick: Pick) -> bool {
+    def.target == Target::FrameGenerator
+        && larp_gpu::dlssfg::generator_crosses_presenter(streamline_proxied(), generator_of(def, pick))
+}
+
+fn await_start(def: &Setting, pick: Pick) {
+    if crosses_presenter(def, pick) {
+        larp_gpu::dlssfg::await_generator(generator_of(def, pick));
+    }
+}
+
+#[cfg(test)]
 pub(crate) struct MenuProbe(State);
 
 #[cfg(test)]
 impl MenuProbe {
     pub(crate) fn new() -> Self {
-        let opts = SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect();
+        let opts = SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None }).collect();
         let path = std::env::temp_dir().join(format!("larp-menu-probe-{}", std::process::id())).join("settings.ini");
         Self(State { path, file: file::File::parse(""), opts, menu: menu::Menu::default(), manager: None, live: true, applied: false })
     }
@@ -459,6 +531,12 @@ fn ensure_dof_init() {
     }
 }
 
+pub(crate) fn toggle_first_person() {
+    if let Some(s) = state().as_mut() {
+        menu::toggle_first_person(s);
+    }
+}
+
 /// Whether Depth of Field rendering is enabled (`on` by default, initialized from `LARP_DOF`).
 pub fn dof_enabled() -> bool {
     ensure_dof_init();
@@ -482,114 +560,28 @@ pub fn set_dof_change_hook(hook: fn(bool)) {
     hook(dof_enabled());
 }
 
-static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
-
-/// Horizontal first-person FOV at 16:9 in degrees, or `None` to keep the game's default.
-pub fn first_person_fov() -> Option<f32> {
-    let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
-    (degrees != 0).then_some(f32::from(degrees))
+fn flicker_note(def: &Setting, pick: Pick, tree_tessellation_allowed: bool) -> Option<&'static str> {
+    (def.key == "tree_tessellation_enabled"
+        && tree_tessellation_allowed
+        && pick.is_some_and(|i| def.choices[i].value != 0.0))
+    .then_some(
+        "tree_tessellation_enabled = on: known to make foliage and ferns flicker; set it to off unless you need it (kept on by LARP_ALLOW_TREE_TESSELLATION=1)",
+    )
 }
 
-static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
-static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
-
-/// Live override of `LARP_RAIN_FIX`: `None` follows the launcher env var.
-pub fn rain_fix() -> Option<bool> {
-    match RAIN_FIX.load(Ordering::Relaxed) {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
-    }
+fn parse_allow_tree_tessellation(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
-/// Called once during startup after `apps/larp/src/rain.rs` installs its weather hook.
-pub fn set_rain_hook_available() {
-    RAIN_HOOK.store(true, Ordering::Relaxed);
+fn tree_tessellation_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        parse_allow_tree_tessellation(std::env::var("LARP_ALLOW_TREE_TESSELLATION").ok().as_deref())
+    })
 }
 
-/// Whether `effect` should remain enabled for pre-launch binary patches (`aim_vignette`).
-pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
-    let guard = state();
-    let Some(s) = guard.as_ref() else { return true };
-    s.opts
-        .iter()
-        .find(|o| o.def.target == Target::ScreenEffect(effect))
-        .and_then(Opt::written)
-        .is_none_or(|v| v >= 0.5)
-}
-
-fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
-    let t = text.trim();
-    let v = if let Some(pct) = t.strip_suffix('%') {
-        pct.trim().parse::<f64>().ok()? / 100.0
-    } else {
-        t.parse::<f64>().ok()?
-    };
-    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
-}
-
-fn is_draw_scale_controlled(key: &str) -> bool {
-    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
-}
-
-fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
-    opts.iter()
-        .find(|o| o.def.target == Target::DrawScale)
-        .and_then(Opt::written)
-}
-
-/// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`, and inverse
-/// `small_cull_threshold` for `< 1.0`) from their captured base `o.title`, or restores
-/// `o.title` when `scale` is `None`.
-///
-/// # Safety
-/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
-unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
-    for o in opts {
-        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
-            continue;
-        }
-        let Some(base) = o.title else {
-            continue;
-        };
-        let val = match scale {
-            None => base,
-            Some(s) => match o.def.key {
-                "lod_scale" => {
-                    let base = lod_default().unwrap_or(base);
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "grass_lod" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.10, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "small_cull_threshold" => {
-                    if s < 1.0 {
-                        if base > 0.0 {
-                            (base / s).min(4.0)
-                        } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
-                        }
-                    } else {
-                        base
-                    }
-                }
-                _ => base,
-            },
-        };
-        if o.def.key == "lod_scale" {
-            lod_want(scale.map(|_| val).or_else(lod_default));
-        }
-        // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
-        unsafe { put(block, o.def.target, val) };
-    }
+fn tree_tessellation_overridden(explicit: Option<f64>, allowed: bool) -> bool {
+    !allowed && explicit.is_some_and(|v| v != 0.0)
 }
 
 fn effective_block_value(
@@ -598,11 +590,19 @@ fn effective_block_value(
     external_upscaler_active: bool,
     keep_taa: bool,
     title: Option<f64>,
+    tree_tessellation_allowed: bool,
 ) -> Option<f64> {
     if key == "tree_tessellation_enabled" && explicit.is_none() {
         static NOTE: std::sync::Once = std::sync::Once::new();
         NOTE.call_once(|| println!(
-            "settings       tree_tessellation_enabled defaulted to off (can cause flickering trees; set tree_tessellation_enabled = on in settings.ini or F10 to enable)"
+            "settings       tree_tessellation_enabled defaulted to off (can cause flickering trees; set LARP_ALLOW_TREE_TESSELLATION=1 and tree_tessellation_enabled = on to enable)"
+        ));
+        return Some(0.0);
+    }
+    if key == "tree_tessellation_enabled" && tree_tessellation_overridden(explicit, tree_tessellation_allowed) {
+        static OVERRIDE: std::sync::Once = std::sync::Once::new();
+        OVERRIDE.call_once(|| tracing::info!(
+            "settings: tree_tessellation_enabled = on overridden to off (makes foliage and ferns flicker); set LARP_ALLOW_TREE_TESSELLATION=1 to keep it on"
         ));
         return Some(0.0);
     }
@@ -643,7 +643,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.is_empty() || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    if value.eq_ignore_ascii_case("default") {
+    if value.eq_ignore_ascii_case("default") || (s.key == "resolution" && value.eq_ignore_ascii_case("match_monitor")) {
         return Some(None);
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
@@ -673,8 +673,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
+            .find_map(|name| (!extra::is_set_by_menu(name)).then(|| std::env::var(name).ok()).flatten())?
     } else {
+        if extra::is_set_by_menu(var) {
+            return None;
+        }
         std::env::var(var).ok()?
     };
     match env_value(s, &text) {
@@ -719,7 +722,6 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" => Some(5.0),
-            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RrPreset => match text.trim().to_ascii_lowercase().as_str() {
@@ -739,7 +741,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::TextureBias => match text.trim() {
-            t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
+            t if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("nvidia") => Some(-1.0),
             t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v)),
         },
         Target::HdrTonemap { field: 0 } => {
@@ -818,14 +820,11 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
-        Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
-        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
-        Target::FirstPersonFov | Target::RainFix => None,
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -852,10 +851,7 @@ pub fn env_takes_every_choice(s: &Setting) -> bool {
 }
 
 pub fn env_locks(s: &Setting) -> bool {
-    !matches!(
-        s.target,
-        Target::HdrTonemap { .. } | Target::TextureBias | Target::Language
-    )
+    !matches!(s.target, Target::HdrTonemap { .. } | Target::TextureBias)
 }
 
 const TESSELLATION: [&str; 3] = ["tessellation", "tree_tessellation_enabled", "water_tessellation_quality"];
@@ -870,14 +866,6 @@ pub fn restarts_title(s: &Setting) -> bool {
 
 fn is_skodar_pick(def: &Setting, pick: Pick) -> bool {
     pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "skodar"))
-}
-
-fn is_xess_pick(def: &Setting, pick: Pick) -> bool {
-    pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "xess"))
-}
-
-fn is_startup_generator_pick(def: &Setting, pick: Pick) -> bool {
-    is_skodar_pick(def, pick) || is_xess_pick(def, pick)
 }
 
 /// Startup application phase for layer options: options that decide how the host
@@ -909,7 +897,7 @@ fn choice_pick(def: &Setting, value: f64) -> Pick {
 /// Returns the exact startup float when seeded (preserving off-grid numeric env values
 /// without quantizing them to `choices`), updating `o.wanted` when an exact choice exists.
 fn seed_unlocked_env_value(o: &mut Opt) -> Option<f64> {
-    if env_locks(o.def) {
+    if env_locks(o.def) || o.def.env.is_some_and(extra::fixed_by_user) {
         return None;
     }
     let (_, v) = o.env.take()?;
@@ -930,15 +918,29 @@ fn seed_unlocked_env_value(o: &mut Opt) -> Option<f64> {
                 None
             }
         }
-        Target::Language => {
-            if o.wanted.is_none() {
-                o.wanted = choice_pick(o.def, v);
-                Some(v)
-            } else {
-                None
-            }
-        }
         _ => None,
+    }
+}
+
+// A restart is the first point at which the player's saved output dimensions can take effect.
+fn use_saved_output(o: &mut Opt, match_monitor: bool) {
+    if (match_monitor || o.wanted.is_some()) && !["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
+        .iter().any(|var| extra::fixed_by_user(var)) {
+        o.env = None;
+    }
+}
+
+/// Streamline decides whether to wrap the device and swap chain once. Publish the
+/// resolved generator before its multiplier, even when startup probes run before
+/// the title settings manager is installed.
+pub fn prime_frame_generation() {
+    for target in [Target::FrameGenerator, Target::FrameGeneration] {
+        let Some(def) = SETTINGS.iter().find(|def| def.target == target) else { continue };
+        if let Some(value) = def.env.and_then(|var| std::env::var(var).ok())
+            .and_then(|text| env_value(def, &text))
+        {
+            ours(target, Some(value));
+        }
     }
 }
 
@@ -988,28 +990,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
-        Target::ScreenEffect(effect) => {
-            let kept = value.is_none_or(|v| v >= 0.5);
-            match effect {
-                ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
-                ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
-                ScreenEffect::AimVignette => {}
-            }
-        }
-        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
-        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
-        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "ar"];
+            const LANG_TAGS: [&str; 10] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::DrawScale | Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 
@@ -1054,30 +1044,11 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::CrowdDensity => crate::population::crowd_status(),
-        Target::TrafficDensity => crate::population::traffic_status(),
-        Target::RainFix => {
-            if RAIN_HOOK.load(Ordering::Relaxed) {
-                String::new()
-            } else {
-                "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".to_owned()
-            }
-        }
-        Target::RrScale
-        | Target::RrPreset
-        | Target::VramLimit
-        | Target::TextureBias
-        | Target::Language
-        | Target::FirstPerson
-        | Target::FirstPersonFov
-        | Target::ScreenEffect(_)
-        | Target::DrawScale
-        | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{record_override, set_by_menu, shader_heap_is};
 
 /// A row the layer takes at its next start, outside the settings file.
 pub struct StartRow {
@@ -1131,7 +1102,7 @@ const OVERLAY_STYLE: &str = "overlay_style";
 fn parse_overlay_style(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "quick" | "default" => Some(false),
-        "classic" => Some(true),
+        "full" | "classic" | "modern" => Some(true),
         _ => None,
     }
 }
@@ -1145,12 +1116,27 @@ fn saved_classic(file: &file::File) -> bool {
 }
 
 fn overlay_style_classic(s: &State) -> bool {
+    if let Some(lmb_path) = lmb_config::active_path() {
+        if let Ok(doc) = lmb_config::LmbDocument::load_file(&lmb_path) {
+            if let Some(style) = doc.get_str("ui", "overlay_style") {
+                if let Some(is_full) = parse_overlay_style(&style) {
+                    return is_full;
+                }
+            }
+        }
+    }
     saved_classic(&s.file)
 }
 
 fn write_overlay_style(s: &mut State, classic: bool) -> std::io::Result<()> {
     ingame::set_style(ingame::classic_style(ingame::legacy_forced(), classic));
+    let val = if classic { "full" } else { "quick" };
     s.file.set(OVERLAY_STYLE, if classic { "classic" } else { "quick" }, Page::Picture);
+    if let Some(lmb_path) = lmb_config::active_path() {
+        return lmb_config::update_atomic(&lmb_path, |doc| {
+            lmb_config::set_menu_value(doc, OVERLAY_STYLE, Some(val));
+        });
+    }
     save(&s.path, &s.file.text())
 }
 
@@ -1168,6 +1154,10 @@ fn menu_path(settings: &Path) -> PathBuf {
 
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
+    if let Some(lmb_path) = lmb_config::active_path() {
+        return lmb_config::LmbDocument::load_file(&lmb_path)
+            .map(|doc| lmb_config::read_menu_values(&doc)).unwrap_or_default();
+    }
     let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
@@ -1195,6 +1185,38 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     layer_value_in(&text, key)
 }
 
+/// Whether the run starts with Skodar frame generation: `LARP_FRAME_GENERATOR` when it names a generator, else the settings file's `frame_generator`, without frame warp.
+pub fn skodar_at_start(settings: &Path) -> bool {
+    let env = std::env::var("LARP_FRAME_GENERATOR").ok();
+    if let Some(lmb_path) = lmb_config::active_path() {
+        if let Ok(doc) = lmb_config::LmbDocument::load_file(&lmb_path) {
+            let chosen = env.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| {
+                doc.get_str("graphics", "frame_generator")
+            });
+            return chosen.is_some_and(|v| v.eq_ignore_ascii_case("skodar") || v == "5")
+                && !larp_gpu::framewarp::wanted();
+        }
+    }
+    let text = std::fs::read_to_string(settings).unwrap_or_default();
+    skodar_chosen_in(env.as_deref(), &text) && !larp_gpu::framewarp::wanted()
+}
+
+fn skodar_chosen_in(env: Option<&str>, text: &str) -> bool {
+    let Some(def) = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator) else {
+        return false;
+    };
+    let value = env.and_then(|t| env_value(def, t)).or_else(|| {
+        file::File::parse(text)
+            .entries()
+            .filter(|e| e.key == def.key)
+            .filter_map(|e| parse(def, e.value))
+            .last()
+            .flatten()
+            .map(|i| def.choices[i].value)
+    });
+    value.is_some_and(|v| def.choices.iter().any(|c| c.text == "skodar" && c.value == v))
+}
+
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let file = file::File::parse(text);
     let mut value = None;
@@ -1208,7 +1230,22 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in, skodar_chosen_in};
+
+    #[test]
+    fn skodar_at_start_follows_the_generator_variable_then_the_files_last_valid_line() {
+        let skodar = "[picture]\nframe_generator = skodar\n";
+        assert!(skodar_chosen_in(None, skodar));
+        assert!(skodar_chosen_in(Some("skodar"), ""));
+        assert!(skodar_chosen_in(Some("5"), "frame_generator = dlss\n"));
+        assert!(!skodar_chosen_in(Some("dlss"), skodar));
+        assert!(skodar_chosen_in(Some("nonsense"), skodar));
+        assert!(skodar_chosen_in(None, "frame_generator = skodar\nframe_generator = nonsense\n"));
+        assert!(!skodar_chosen_in(None, "frame_generator = skodar\nframe_generator = default\n"));
+        assert!(!skodar_chosen_in(None, "frame_generator = fsr\n"));
+        assert!(!skodar_chosen_in(None, ""));
+        assert!(!skodar_chosen_in(None, &file::default_text()));
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -1268,11 +1305,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     for o in &s.opts {
         if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
+            let val = o.written();
             if let Some(v) = val {
                 return Some(size_of(v));
             }
@@ -1282,97 +1315,152 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
-                    "settings: {} not written ({e}), the defaults are used",
-                    path.display()
-                ),
-            }
-            text
-        }
-        Err(e) => {
-            tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
-                path.display()
-            );
-            String::new()
-        }
-    };
-    let file = file::File::parse(&text);
+    let lmb_active = lmb_config::active_path();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
             def,
             wanted: None,
             running: None,
+            launch_value: None,
             queued: None,
             title: None,
             env: env(def),
         })
         .collect();
-    for line in file.strays() {
-        tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
-        );
-    }
     let mut dof_from_file: Option<bool> = None;
-    for e in file.entries() {
-        // Read by `larp run` before the title starts.
-        if LAYER_KEYS.contains(&e.key) {
-            continue;
-        }
-        if e.key.eq_ignore_ascii_case(OVERLAY_STYLE) {
-            if parse_overlay_style(e.value).is_none() {
-                tracing::warn!(
-                    "settings: {} line {}: `{}` is not a value of overlay_style (quick, classic), ignored",
-                    path.display(),
-                    e.line,
-                    e.value,
-                );
+    let mut match_monitor = false;
+    let mut preset_from_file: Option<overlay::Preset> = None;
+    let (file, style_is_classic, display_path) = if let Some(lmb_path) = lmb_active {
+        let doc = match lmb_config::LmbDocument::load_file(&lmb_path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => lmb_config::LmbDocument::new(),
+            Err(e) => {
+                tracing::warn!("settings: {} not read ({e}), the defaults are used", lmb_path.display());
+                lmb_config::LmbDocument::new()
             }
-            continue;
+        };
+        match_monitor = doc.get_str("display", "resolution").is_some_and(|v| v.trim().eq_ignore_ascii_case("match_monitor"));
+        if let Some(dof) = doc.get_bool("graphics", "depth_of_field") {
+            dof_from_file = Some(dof);
         }
-        if e.key.eq_ignore_ascii_case("depth_of_field") {
-            match parse_dof_value(e.value) {
-                Some(on) => dof_from_file = Some(on),
+        preset_from_file = Some(overlay::Preset::read(&doc));
+        for (key, value) in lmb_config::read_game_settings(&doc) {
+            let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+                tracing::warn!("settings: {}: unknown key `{key}`, ignored", lmb_path.display());
+                continue;
+            };
+            match parse(o.def, &value) {
+                Some(pick) => o.wanted = pick,
                 None => tracing::warn!(
-                    "settings: {} line {}: `{}` is not a value of depth_of_field (on, off), ignored",
-                    path.display(),
-                    e.line,
-                    e.value,
+                    "settings: {}: `{value}` is not a value of {key} ({}), ignored",
+                    lmb_path.display(),
+                    file::values(o.def)
                 ),
             }
-            continue;
         }
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
-            continue;
+        // Unified vignette restore: if [graphics] vignette = true, never lose to a stale 0.00 hdr_vignette.
+        if doc.get_bool("graphics", "vignette") == Some(true) {
+            if let Some(v) = opts.iter_mut().find(|o| o.def.key == "hdr_vignette") {
+                if v.wanted.is_some_and(|i| v.def.choices[i].value == 0.0) {
+                    v.wanted = None;
+                }
+            }
+        }
+        let style_classic = doc
+            .get_str("ui", "overlay_style")
+            .as_deref()
+            .and_then(parse_overlay_style)
+            .unwrap_or(false);
+        (file::File::parse(""), style_classic, lmb_path)
+    } else {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let text = file::default_text();
+                match save(&path, &text) {
+                    Ok(()) => println!(
+                        "settings       {} written with its defaults",
+                        path.display()
+                    ),
+                    Err(e) => tracing::warn!(
+                        "settings: {} not written ({e}), the defaults are used",
+                        path.display()
+                    ),
+                }
+                text
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "settings: {} not read ({e}), the defaults are used",
+                    path.display()
+                );
+                String::new()
+            }
         };
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+        let file = file::File::parse(&text);
+        for line in file.strays() {
+            tracing::warn!(
+                "settings: {} line {line}: not a `key = value` line, ignored",
+                path.display()
+            );
         }
+        for e in file.entries() {
+            // Read by `larp run` before the title starts.
+            if LAYER_KEYS.contains(&e.key) {
+                continue;
+            }
+            if e.key.eq_ignore_ascii_case(OVERLAY_STYLE) {
+                if parse_overlay_style(e.value).is_none() {
+                    tracing::warn!(
+                        "settings: {} line {}: `{}` is not a value of overlay_style (quick, full), ignored",
+                        path.display(),
+                        e.line,
+                        e.value,
+                    );
+                }
+                continue;
+            }
+            if e.key.eq_ignore_ascii_case("depth_of_field") {
+                match parse_dof_value(e.value) {
+                    Some(on) => dof_from_file = Some(on),
+                    None => tracing::warn!(
+                        "settings: {} line {}: `{}` is not a value of depth_of_field (on, off), ignored",
+                        path.display(),
+                        e.line,
+                        e.value,
+                    ),
+                }
+                continue;
+            }
+            let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+                tracing::warn!(
+                    "settings: {} line {}: unknown key `{}`, ignored",
+                    path.display(),
+                    e.line,
+                    e.key
+                );
+                continue;
+            };
+            if o.def.key == "resolution" { match_monitor = e.value.trim().eq_ignore_ascii_case("match_monitor"); }
+            match parse(o.def, e.value) {
+                Some(pick) => o.wanted = pick,
+                None => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key,
+                    file::values(o.def)
+                ),
+            }
+        }
+        let style_classic = saved_classic(&file);
+        (file, style_classic, path.clone())
+    };
+    if let Some(note) = opts.iter().find_map(|o| flicker_note(o.def, o.wanted, tree_tessellation_allowed())) {
+        tracing::warn!("settings: {} {note}", display_path.display());
+        larp_gpu::bug_bundle::note_setting(note.to_owned());
     }
     if larp_gpu::tonemap::vignette_off()
         && let Some(vignette) = opts.iter_mut().find(|o| o.def.key == "hdr_vignette")
@@ -1388,16 +1476,16 @@ pub fn load(path: PathBuf) {
         .or(dof_from_file)
         .unwrap_or(true);
     set_dof_enabled(dof_initial);
-    ingame::set_style(ingame::classic_style(ingame::legacy_forced(), saved_classic(&file)));
+    ingame::set_style(ingame::classic_style(ingame::legacy_forced(), style_is_classic));
     if std::env::var_os("LARP_MIXED_INPUT").is_none()
         && let Some(on) = menu_value(&path, "mixed_input").as_deref().and_then(parse_dof_value)
     {
         crate::modules::gameinput::set_mixed_input_enabled(on);
     }
-    apply_startup_with(&mut opts, ours);
-    if let Some(tag) = extra::standalone_arabic_language(&file, None) {
-        larp_core::i18n::set_language(Some(tag));
+    if let Some(output) = opts.iter_mut().find(|o| o.def.key == "resolution") {
+        use_saved_output(output, match_monitor);
     }
+    apply_startup_with(&mut opts, ours);
     if let Some(fps) = opts
         .iter()
         .find(|o| o.def.key == "frame_rate" && o.env.is_none())
@@ -1412,7 +1500,7 @@ pub fn load(path: PathBuf) {
         .filter(|o| o.wanted.is_some())
         .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
         .collect();
-    let fixed: Vec<String> = opts
+    let seeds: Vec<String> = opts
         .iter()
         .filter_map(|o| {
             o.env
@@ -1422,7 +1510,7 @@ pub fn load(path: PathBuf) {
         .collect();
     println!(
         "settings       {}: {}{}",
-        path.display(),
+        display_path.display(),
         if set.is_empty() {
             "every option at default (the title's own values)".to_owned()
         } else {
@@ -1433,10 +1521,10 @@ pub fn load(path: PathBuf) {
                 set.join(", ")
             )
         },
-        if fixed.is_empty() {
+        if seeds.is_empty() {
             String::new()
         } else {
-            format!("; fixed by the environment: {}", fixed.join(", "))
+            format!("; seeded by the environment: {}", seeds.join(", "))
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
@@ -1446,7 +1534,7 @@ pub fn load(path: PathBuf) {
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, display_path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -1457,7 +1545,7 @@ pub fn load(path: PathBuf) {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu: menu::Menu::at_start().with_preset(preset_from_file),
         manager: None,
         live: false,
         applied: false,
@@ -1718,12 +1806,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::ScreenEffect(_)
-            | Target::DrawScale
-            | Target::CrowdDensity
-            | Target::TrafficDensity
-            | Target::RainFix
             | Target::Language => None,
         }
     }
@@ -1775,12 +1857,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::ScreenEffect(_)
-            | Target::DrawScale
-            | Target::CrowdDensity
-            | Target::TrafficDensity
-            | Target::RainFix
             | Target::Language => {}
         }
     }
@@ -1804,7 +1880,6 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     let mut startup_frame_rate: Option<u32> = None;
     let ext_upscaler = larp_gpu::dlss::external_active();
@@ -1814,14 +1889,12 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        if first
-            || (o.written().is_none()
-                && !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)))
-        {
+        if first || o.written().is_none() {
             o.title = Some(was);
         }
         let explicit = o.written();
-        let mut effective = effective_block_value(o.def.key, explicit, ext_upscaler, keep_taa, o.title);
+        let mut effective =
+            effective_block_value(o.def.key, explicit, ext_upscaler, keep_taa, o.title, tree_tessellation_allowed());
         if o.def.key == "lod_scale" && effective.is_none() {
             effective = lod_default();
         }
@@ -1857,13 +1930,6 @@ pub unsafe fn applying(block: *mut u8) {
         if first && o.def.key == "rt_local_shadows" {
             let booted = effective.unwrap_or(was).round().max(0.0) as u32;
             RT_LOCAL_BOOT.store(booted.saturating_add(1), Ordering::Relaxed);
-        }
-    }
-    if let Some(scale) = draw_scale {
-        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
-        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
-        if first {
-            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     drop(guard);
@@ -1945,19 +2011,13 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut live_frame_rate: Option<Option<u32>> = None;
-    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target == Target::DrawScale {
-            recalc_draw_scale = true;
-            given.push(format!(
-                "draw_scale={}",
-                pick.map_or("default", |i| o.def.choices[i].text)
-            ));
-        } else if o.def.target.in_block() {
+        o.launch_value = None;
+        if o.def.target.in_block() {
             let explicit = pick.map(|i| o.def.choices[i].value);
             let mut val = effective_block_value(
                 o.def.key,
@@ -1965,6 +2025,7 @@ pub unsafe fn asking(manager: usize) {
                 larp_gpu::dlss::external_active(),
                 keep_game_taa(),
                 o.title,
+                tree_tessellation_allowed(),
             )
             .or(o.title);
             if o.def.key == "rt_local_shadows" && rt_local_booted_off() && val.is_some_and(|v| v > 0.0) {
@@ -1980,18 +2041,10 @@ pub unsafe fn asking(manager: usize) {
                 if o.def.key == "frame_rate" {
                     live_frame_rate = Some(Some(v.round() as u32));
                 }
-                if is_draw_scale_controlled(o.def.key) && pick.is_none() {
-                    recalc_draw_scale = true;
-                }
             }
         } else if o.def.key == "frame_rate" {
             live_frame_rate = Some(None);
         }
-    }
-    if recalc_draw_scale {
-        let scale = draw_scale_value(&s.opts);
-        // SAFETY: our copy, BLOCK_SIZE bytes.
-        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -2051,12 +2104,42 @@ mod tests {
     };
 
     #[test]
+    fn only_an_allowed_explicit_tree_tessellation_on_is_flagged_as_a_flicker_risk() {
+        let def = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
+        for (raw, flagged) in [("default", false), ("off", false), ("on", true)] {
+            let pick = parse(def, raw).unwrap();
+            assert_eq!(super::flicker_note(def, pick, true).is_some(), flagged, "{raw}");
+            assert!(super::flicker_note(def, pick, false).is_none(), "{raw}");
+        }
+        assert!(super::flicker_note(def, None, true).is_none());
+        let other = SETTINGS.iter().find(|s| s.key == "tessellation").unwrap();
+        let last = Some(other.choices.len() - 1);
+        assert!(super::flicker_note(other, last, true).is_none());
+    }
+
+    #[test]
+    fn a_carried_over_tree_tessellation_on_is_clamped_off_unless_allowed() {
+        let def = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
+        let on = parse(def, "on").unwrap().map(|i| def.choices[i].value);
+        assert_eq!(super::effective_block_value(def.key, on, false, true, Some(1.0), false), Some(0.0));
+        assert_eq!(super::effective_block_value(def.key, on, false, true, Some(1.0), true), Some(1.0));
+        assert!(super::tree_tessellation_overridden(on, false));
+        assert!(!super::tree_tessellation_overridden(on, true));
+        assert!(!super::tree_tessellation_overridden(Some(0.0), false));
+        assert!(!super::tree_tessellation_overridden(None, false));
+        for (raw, allowed) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some("1"), true), (Some(" 1 "), true)] {
+            assert_eq!(super::parse_allow_tree_tessellation(raw), allowed, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn tree_tessellation_requires_an_explicit_opt_in() {
         let def = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
         for (raw, expected) in [(None, 0.0), (Some("default"), 0.0), (Some("off"), 0.0), (Some("on"), 1.0)] {
             let pick = raw.and_then(|text| parse(def, text).unwrap());
-            let opt = Opt { def, wanted: pick, running: pick, queued: None, title: Some(1.0), env: None };
-            assert_eq!(super::effective_block_value(def.key, opt.written(), false, true, opt.title), Some(expected));
+            let opt = Opt { def, wanted: pick, running: pick, launch_value: None, queued: None, title: Some(1.0), env: None };
+            assert_eq!(super::effective_block_value(def.key, opt.written(), false, true, opt.title, true), Some(expected));
+            assert_eq!(super::effective_block_value(def.key, opt.written(), false, true, opt.title, false), Some(0.0));
             assert!(matches!(opt.when(true), super::When::Start(_)));
             if pick.is_none() {
                 assert_eq!(opt.text(None), "default (off)");
@@ -2100,6 +2183,21 @@ mod tests {
     }
 
     #[test]
+    fn a_24_by_10_output_size_is_accepted_and_16_by_10_sizes_are_refused() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let pick = parse(res, "3840x1600").flatten().expect("valid INI resolution");
+        assert_eq!(size_of(res.choices[pick].value), (3840, 1600));
+        assert_eq!(super::env_value(res, "3840x1600").map(size_of), Some((3840, 1600)));
+        let uw1080 = parse(res, "2560x1080").flatten().expect("valid 21:9 1080p INI resolution");
+        assert_eq!(size_of(res.choices[uw1080].value), (2560, 1080));
+        assert_eq!(super::env_value(res, "2560x1080").map(size_of), Some((2560, 1080)));
+        for refused in ["1920x1200", "2560x1600", "2880x1800", "3840x2400"] {
+            assert_eq!(parse(res, refused), None, "{refused}");
+            assert_eq!(super::env_value(res, refused), None, "{refused}");
+        }
+    }
+
+    #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
@@ -2130,6 +2228,7 @@ mod tests {
                     def: taa,
                     wanted: pick,
                     running: pick,
+                    launch_value: None,
                     queued: None,
                     title: None,
                     env: None,
@@ -2274,7 +2373,7 @@ mod tests {
         use larp_game::settings::{Kind, When};
         for key in ["tessellation", "tree_tessellation_enabled", "water_tessellation_quality"] {
             let def = SETTINGS.iter().find(|s| s.key == key).expect("tessellation option exists");
-            let opt = Opt { def, wanted: Some(0), running: None, queued: None, title: None, env: None };
+            let opt = Opt { def, wanted: Some(0), running: None, launch_value: None, queued: None, title: None, env: None };
             assert!(matches!(opt.when(true), When::Start(_)), "{key} must defer to restart");
             assert_eq!(parse(def, "NaN"), None);
             assert_eq!(parse(def, "inf"), None);
@@ -2357,7 +2456,7 @@ mod tests {
         let parsed = file::File::parse("[picture]\nupscaler = dlss\ntexture_bias = auto\nframe_generator = skodar\n");
         let mut opts: Vec<Opt> = SETTINGS
             .iter()
-            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .map(|def| Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None })
             .collect();
         for e in parsed.entries() {
             let o = opts.iter_mut().find(|o| o.def.key == e.key).expect("known key");
@@ -2403,7 +2502,7 @@ mod tests {
         let dlss = parse(fg_def, "dlss").unwrap();
         let fsr = parse(fg_def, "fsr").unwrap();
         let skodar = parse(fg_def, "skodar").unwrap();
-        let mut opt = Opt { def: fg_def, wanted: dlss, running: dlss, queued: None, title: None, env: None };
+        let mut opt = Opt { def: fg_def, wanted: dlss, running: dlss, launch_value: None, queued: None, title: None, env: None };
         assert_eq!(opt.when(true), When::Now);
         opt.wanted = fsr;
         assert_eq!(opt.when(true), When::Now);
@@ -2412,13 +2511,24 @@ mod tests {
         opt.running = skodar;
         opt.wanted = dlss;
         assert!(matches!(opt.when(true), When::Start(_)));
-        let xess = parse(fg_def, "xess").unwrap();
-        opt.running = dlss;
-        opt.wanted = xess;
-        assert!(matches!(opt.when(true), When::Start(_)));
-        opt.running = xess;
-        opt.wanted = dlss;
-        assert!(matches!(opt.when(true), When::Start(_)));
+    }
+
+    #[test]
+    fn only_a_generator_other_than_dlss_waits_for_the_restart_under_the_streamline_proxy() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let dlss = parse(def, "dlss").unwrap();
+        let mut opt = Opt { def, wanted: dlss, running: dlss, launch_value: None, queued: None, title: None, env: None };
+        for proxied in [false, true] {
+            super::STREAMLINE_ARMED.set(Some(proxied));
+            for (i, choice) in def.choices.iter().enumerate() {
+                opt.wanted = Some(i);
+                let waits = matches!(opt.when(true), super::When::Start(_));
+                assert_eq!(waits, choice.text == "skodar" || (proxied && choice.text != "dlss"), "{proxied} {}", choice.text);
+            }
+            opt.wanted = None;
+            assert_eq!(opt.when(true), super::When::Now, "{proxied} default");
+        }
+        super::STREAMLINE_ARMED.set(None);
     }
 
     #[test]
@@ -2437,7 +2547,7 @@ mod tests {
         assert_eq!(restarting.len(), 4, "{restarting:?}");
         assert!(restarting.contains(&"frame_generator"));
         let unlocked: Vec<&str> = SETTINGS.iter().filter(|s| s.env.is_some() && !super::env_locks(s)).map(|s| s.key).collect();
-        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && unlocked.contains(&"language") && !unlocked.contains(&"frame_rate"));
+        assert!(unlocked.contains(&"texture_bias") && unlocked.contains(&"hdr_tonemap") && !unlocked.contains(&"frame_rate"));
     }
 
     #[test]
@@ -2495,6 +2605,7 @@ mod tests {
                 def,
                 wanted: initial_wanted,
                 running: None,
+                launch_value: None,
                 queued: None,
                 title: None,
                 env: env_value(def, "0").map(|v| ("0".to_owned(), v)),
@@ -2514,6 +2625,7 @@ mod tests {
             def,
             wanted: auto_pick,
             running: None,
+            launch_value: None,
             queued: None,
             title: None,
             env: env_value(def, "0.1").map(|v| ("0.1".to_owned(), v)),
@@ -2531,11 +2643,13 @@ mod tests {
 
         let def = SETTINGS.iter().find(|s| s.key == "texture_bias").expect("texture_bias exists");
         let half_pick = parse(def, "0.5").expect("valid choice");
+        assert_eq!(env_value(def, " NVIDIA "), env_value(def, "auto"));
 
         let mut saved = vec![Opt {
             def,
             wanted: half_pick,
             running: None,
+            launch_value: None,
             queued: None,
             title: None,
             env: env_value(def, "auto").map(|v| ("auto".to_owned(), v)),
@@ -2551,6 +2665,7 @@ mod tests {
             def,
             wanted: None,
             running: None,
+            launch_value: None,
             queued: None,
             title: None,
             env: env_value(def, "auto").map(|v| ("auto".to_owned(), v)),
@@ -2578,6 +2693,7 @@ mod tests {
                 def: game_nits,
                 wanted: None,
                 running: None,
+                launch_value: None,
                 queued: None,
                 title: None,
                 env: env_value(game_nits, "200").map(|v| ("200".to_owned(), v)),
@@ -2586,6 +2702,7 @@ mod tests {
                 def: tonemap,
                 wanted: parse(tonemap, "aces").expect("aces choice"),
                 running: None,
+                launch_value: None,
                 queued: None,
                 title: None,
                 env: env_value(tonemap, "renodrt").map(|v| ("renodrt".to_owned(), v)),
@@ -2594,6 +2711,7 @@ mod tests {
                 def: peak_nits,
                 wanted: None,
                 running: None,
+                launch_value: None,
                 queued: None,
                 title: None,
                 env: env_value(peak_nits, "1037").map(|v| ("1037".to_owned(), v)),
@@ -2602,6 +2720,7 @@ mod tests {
                 def: gamma,
                 wanted: None,
                 running: None,
+                launch_value: None,
                 queued: None,
                 title: None,
                 env: env_value(gamma, "2.2").map(|v| ("2.2".to_owned(), v)),

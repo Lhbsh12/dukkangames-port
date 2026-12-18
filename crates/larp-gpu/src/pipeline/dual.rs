@@ -82,7 +82,7 @@ fn specialize(stage: &Stage, base: &larp_shader::emit::HostShader, bytecode: &[u
     Some(candidate.dxil)
 }
 
-fn abi_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
+pub(super) fn abi_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
     a.stage == b.stage
         && a.user_data == b.user_data
         && a.static_samplers == b.static_samplers

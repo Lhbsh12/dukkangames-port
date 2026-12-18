@@ -11,8 +11,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::VecDeque;
+use std::borrow::Borrow;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -232,15 +234,255 @@ mod native_opus {
     }
 }
 
-enum OpusDecoder {
+const DEFAULT_OPUS_CACHE_MB: usize = 128;
+const MIN_OPUS_CACHE_MB: usize = 4;
+const MAX_OPUS_CACHE_MB: usize = 1024;
+const OPUS_CACHE_MAX_SKIP: usize = 8;
+const OPUS_CHAIN_SEED: u64 = 0x4C41_5250_4F50_5553;
+
+fn parse_opus_cache_mb(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_OPUS_CACHE_MB)
+        .clamp(MIN_OPUS_CACHE_MB, MAX_OPUS_CACHE_MB)
+}
+
+fn opus_cache_limit_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_opus_cache_mb(std::env::var("LARP_OPUS_CACHE_MB").ok().as_deref()) * 1024 * 1024
+    })
+}
+
+/// Runtime opt-in for decoded Opus PCM caching (`LARP_OPUS_CACHE=1`; default OFF).
+fn opus_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_opt_toggle(std::env::var("LARP_OPUS_CACHE").ok().as_deref())
+            .unwrap_or(false);
+        if on {
+            tracing::info!(
+                opus_cache = on,
+                limit_mb = opus_cache_limit_bytes() / (1024 * 1024),
+                "audio decoder: Opus PCM cache enabled (LARP_OPUS_CACHE)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+fn advance_chain_hash(prev: u64, packet: &[u8]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"larp-opus-chain-v1");
+    hasher.update(&prev.to_le_bytes());
+    hasher.update(&(packet.len() as u64).to_le_bytes());
+    hasher.update(packet);
+    let out = hasher.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap())
+}
+
+#[derive(Clone)]
+struct OpusCacheKey {
+    sample_rate: u32,
+    channels: usize,
+    prev_chain_hash: u64,
+    packet: Arc<[u8]>,
+}
+
+trait OpusCacheKeyView {
+    fn key_parts(&self) -> (u32, usize, u64, &[u8]);
+}
+
+impl OpusCacheKeyView for OpusCacheKey {
+    #[inline]
+    fn key_parts(&self) -> (u32, usize, u64, &[u8]) {
+        (
+            self.sample_rate,
+            self.channels,
+            self.prev_chain_hash,
+            &self.packet,
+        )
+    }
+}
+
+impl PartialEq for OpusCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for OpusCacheKey {}
+
+impl Hash for OpusCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+struct OpusCacheLookup<'a> {
+    sample_rate: u32,
+    channels: usize,
+    prev_chain_hash: u64,
+    packet: &'a [u8],
+}
+
+impl OpusCacheKeyView for OpusCacheLookup<'_> {
+    #[inline]
+    fn key_parts(&self) -> (u32, usize, u64, &[u8]) {
+        (
+            self.sample_rate,
+            self.channels,
+            self.prev_chain_hash,
+            self.packet,
+        )
+    }
+}
+
+impl PartialEq for dyn OpusCacheKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn OpusCacheKeyView + '_ {}
+
+impl Hash for dyn OpusCacheKeyView + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn OpusCacheKeyView + 'a> for OpusCacheKey {
+    fn borrow(&self) -> &(dyn OpusCacheKeyView + 'a) {
+        self
+    }
+}
+
+#[derive(Clone)]
+struct CachedPcm {
+    samples: Arc<[f32]>,
+    decoded_frames: usize,
+    payload_bytes: usize,
+}
+
+struct OpusPcmCache {
+    entries: HashMap<OpusCacheKey, CachedPcm>,
+    fifo: VecDeque<OpusCacheKey>,
+    total_bytes: usize,
+    limit_bytes: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    evictions: u64,
+}
+
+impl OpusPcmCache {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            total_bytes: 0,
+            limit_bytes,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            evictions: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        sample_rate: u32,
+        channels: usize,
+        prev_chain_hash: u64,
+        packet: &[u8],
+    ) -> Option<CachedPcm> {
+        let lookup = OpusCacheLookup {
+            sample_rate,
+            channels,
+            prev_chain_hash,
+            packet,
+        };
+        let found = self.entries.get(&lookup as &dyn OpusCacheKeyView).cloned();
+        #[cfg(test)]
+        if found.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        found
+    }
+
+    fn insert_if_absent(
+        &mut self,
+        sample_rate: u32,
+        channels: usize,
+        prev_chain_hash: u64,
+        packet: &[u8],
+        samples: &[f32],
+        decoded_frames: usize,
+    ) {
+        let payload_bytes = packet.len().saturating_add(std::mem::size_of_val(samples));
+        if payload_bytes > self.limit_bytes {
+            return;
+        }
+        let lookup = OpusCacheLookup {
+            sample_rate,
+            channels,
+            prev_chain_hash,
+            packet,
+        };
+        if self.entries.contains_key(&lookup as &dyn OpusCacheKeyView) {
+            return;
+        }
+        while self.total_bytes.saturating_add(payload_bytes) > self.limit_bytes {
+            let Some(oldest) = self.fifo.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.payload_bytes);
+                #[cfg(test)]
+                {
+                    self.evictions += 1;
+                }
+            }
+        }
+        if self.total_bytes.saturating_add(payload_bytes) > self.limit_bytes {
+            return;
+        }
+        let key = OpusCacheKey {
+            sample_rate,
+            channels,
+            prev_chain_hash,
+            packet: Arc::from(packet),
+        };
+        let entry = CachedPcm {
+            samples: Arc::from(samples),
+            decoded_frames,
+            payload_bytes,
+        };
+        self.fifo.push_back(key.clone());
+        self.entries.insert(key, entry);
+        self.total_bytes += payload_bytes;
+    }
+}
+
+fn global_opus_cache() -> &'static Mutex<OpusPcmCache> {
+    static CACHE: OnceLock<Mutex<OpusPcmCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(OpusPcmCache::new(opus_cache_limit_bytes())))
+}
+
+enum OpusBackend {
     #[cfg(native_opus)]
     Native(native_opus::NativeOpusDecoder),
     Pure(Box<opus_pure::OpusDecoder>),
 }
 
-const _: () = assert!(std::mem::size_of::<OpusDecoder>() <= 24);
-
-impl OpusDecoder {
+impl OpusBackend {
     fn new(sample_rate: i32, channels: usize) -> Result<Self, ()> {
         #[cfg(native_opus)]
         if use_native_opus() {
@@ -276,6 +518,184 @@ impl OpusDecoder {
             #[cfg(native_opus)]
             Self::Native(d) => d.reset_state().map_err(|_| ()),
             Self::Pure(d) => d.reset_state().map_err(|_| ()),
+        }
+    }
+}
+
+struct OpusDecoderInner {
+    backend: OpusBackend,
+    sample_rate: u32,
+    chain_hash: Option<u64>,
+    skipped_packets: VecDeque<Vec<u8>>,
+    #[cfg(test)]
+    live_decodes: u64,
+    #[cfg(test)]
+    replayed_packets: u64,
+}
+
+struct OpusDecoder {
+    inner: Box<OpusDecoderInner>,
+}
+
+const _: () = assert!(std::mem::size_of::<OpusDecoder>() <= 24);
+
+impl OpusDecoder {
+    fn new(sample_rate: i32, channels: usize) -> Result<Self, ()> {
+        if sample_rate <= 0 {
+            return Err(());
+        }
+        let backend = OpusBackend::new(sample_rate, channels)?;
+        Ok(Self {
+            inner: Box::new(OpusDecoderInner {
+                backend,
+                sample_rate: sample_rate as u32,
+                chain_hash: Some(OPUS_CHAIN_SEED),
+                skipped_packets: VecDeque::new(),
+                #[cfg(test)]
+                live_decodes: 0,
+                #[cfg(test)]
+                replayed_packets: 0,
+            }),
+        })
+    }
+
+    #[inline]
+    fn channels(&self) -> usize {
+        self.inner.backend.channels()
+    }
+
+    #[inline]
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, ()> {
+        if opus_cache_enabled() {
+            self.decode_with_cache(packet, max_frames, pcm, global_opus_cache())
+        } else {
+            self.decode_uncached(packet, max_frames, pcm)
+        }
+    }
+
+    #[inline]
+    fn decode_uncached(
+        &mut self,
+        packet: &[u8],
+        max_frames: usize,
+        pcm: &mut [f32],
+    ) -> Result<usize, ()> {
+        self.inner.backend.decode(packet, max_frames, pcm)
+    }
+
+    #[inline]
+    fn decode_live(
+        &mut self,
+        packet: &[u8],
+        max_frames: usize,
+        pcm: &mut [f32],
+    ) -> Result<usize, ()> {
+        #[cfg(test)]
+        {
+            self.inner.live_decodes += 1;
+        }
+        self.inner.backend.decode(packet, max_frames, pcm)
+    }
+
+    fn replay_skipped(&mut self, pcm: &mut [f32]) -> Result<(), ()> {
+        if self.inner.skipped_packets.is_empty() {
+            return Ok(());
+        }
+        let channels = self.inner.backend.channels();
+        let needed = MAX_FRAMES * channels;
+        let mut owned_scratch;
+        let scratch: &mut [f32] = if pcm.len() >= needed {
+            &mut pcm[..needed]
+        } else {
+            owned_scratch = vec![0.0f32; needed];
+            &mut owned_scratch
+        };
+        while let Some(pkt) = self.inner.skipped_packets.pop_front() {
+            #[cfg(test)]
+            {
+                self.inner.replayed_packets += 1;
+            }
+            if self.inner.backend.decode(&pkt, MAX_FRAMES, scratch).is_err() {
+                self.inner.skipped_packets.clear();
+                self.inner.chain_hash = None;
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_with_cache(
+        &mut self,
+        packet: &[u8],
+        max_frames: usize,
+        pcm: &mut [f32],
+        cache: &Mutex<OpusPcmCache>,
+    ) -> Result<usize, ()> {
+        if packet.is_empty() {
+            self.replay_skipped(pcm)?;
+            self.inner.chain_hash = None;
+            return self.decode_live(packet, max_frames, pcm);
+        }
+
+        let Some(prev_hash) = self.inner.chain_hash else {
+            debug_assert!(self.inner.skipped_packets.is_empty());
+            return self.decode_live(packet, max_frames, pcm);
+        };
+
+        let sample_rate = self.inner.sample_rate;
+        let channels = self.inner.backend.channels();
+
+        if self.inner.skipped_packets.len() < OPUS_CACHE_MAX_SKIP {
+            let hit = {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.get(sample_rate, channels, prev_hash, packet)
+            };
+            if let Some(cached) = hit
+                && cached.decoded_frames <= max_frames
+                && pcm.len() >= cached.samples.len()
+            {
+                pcm[..cached.samples.len()].copy_from_slice(&cached.samples);
+                self.inner.skipped_packets.push_back(packet.to_vec());
+                self.inner.chain_hash = Some(advance_chain_hash(prev_hash, packet));
+                return Ok(cached.decoded_frames);
+            }
+        }
+
+        self.replay_skipped(pcm)?;
+        match self.decode_live(packet, max_frames, pcm) {
+            Ok(decoded_frames) => {
+                let next_hash = advance_chain_hash(prev_hash, packet);
+                self.inner.chain_hash = Some(next_hash);
+                let sample_count = decoded_frames * channels;
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert_if_absent(
+                    sample_rate,
+                    channels,
+                    prev_hash,
+                    packet,
+                    &pcm[..sample_count],
+                    decoded_frames,
+                );
+                Ok(decoded_frames)
+            }
+            Err(()) => {
+                self.inner.chain_hash = None;
+                Err(())
+            }
+        }
+    }
+
+    fn reset_state(&mut self) -> Result<(), ()> {
+        self.inner.skipped_packets.clear();
+        match self.inner.backend.reset_state() {
+            Ok(()) => {
+                self.inner.chain_hash = Some(OPUS_CHAIN_SEED);
+                Ok(())
+            }
+            Err(()) => {
+                self.inner.chain_hash = None;
+                Err(())
+            }
         }
     }
 }
@@ -1553,6 +1973,314 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    fn encode_opus_sequence(channels: usize, count: usize, freq_offset: f32) -> Vec<Vec<u8>> {
+        let mut encoder = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+        let mut out = Vec::with_capacity(count);
+        let mut buf = [0u8; 1500];
+        let frames = 960usize;
+        for p in 0..count {
+            let mut pcm = Vec::with_capacity(frames * channels);
+            for i in 0..frames {
+                let sample_idx = (p * frames + i) as f32;
+                let t = sample_idx * std::f32::consts::TAU / 48_000.0;
+                let freq = 220.0 + freq_offset + (p as f32) * 35.0;
+                let left = (t * freq).sin() * 0.45 + (t * (freq * 1.5)).cos() * 0.2;
+                pcm.push(left);
+                if channels == 2 {
+                    let right = (t * (freq * 1.25)).cos() * 0.4 - (t * (freq * 0.5)).sin() * 0.25;
+                    pcm.push(right);
+                }
+            }
+            let n = encoder.encode(&pcm, frames, &mut buf).unwrap();
+            out.push(buf[..n].to_vec());
+        }
+        out
+    }
+
+    fn assert_pcm_bit_exact(got: &[f32], expected: &[f32], label: &str) {
+        assert_eq!(got.len(), expected.len(), "{label}: sample count mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label} sample {i}: got {a} ({:#010x}) != expected {b} ({:#010x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn opus_cache_mb_env_parsing_and_clamping() {
+        assert_eq!(parse_opus_cache_mb(None), 128);
+        assert_eq!(parse_opus_cache_mb(Some("")), 128);
+        assert_eq!(parse_opus_cache_mb(Some("invalid")), 128);
+        assert_eq!(parse_opus_cache_mb(Some("0")), 4);
+        assert_eq!(parse_opus_cache_mb(Some("3")), 4);
+        assert_eq!(parse_opus_cache_mb(Some("4")), 4);
+        assert_eq!(parse_opus_cache_mb(Some(" 64 ")), 64);
+        assert_eq!(parse_opus_cache_mb(Some("1024")), 1024);
+        assert_eq!(parse_opus_cache_mb(Some("4096")), 1024);
+    }
+
+    #[test]
+    fn opus_cache_repeated_sequence_bit_exact_across_max_skip() {
+        let channels = 2usize;
+        let packets = encode_opus_sequence(channels, 14, 0.0);
+        let cache = Mutex::new(OpusPcmCache::new(16 * 1024 * 1024));
+
+        let mut cached = OpusDecoder::new(48_000, channels).unwrap();
+        let mut uncached = OpusDecoder::new(48_000, channels).unwrap();
+        let mut pcm_c = vec![0.0f32; MAX_FRAMES * channels];
+        let mut pcm_u = vec![0.0f32; MAX_FRAMES * channels];
+
+        // Pass 1: cold cache warms all 14 packets and matches uncached bit-for-bit.
+        for (idx, pkt) in packets.iter().enumerate() {
+            let fc = cached.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_eq!(fc, fu, "pass 1 packet {idx} frame count");
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("pass 1 packet {idx}"),
+            );
+        }
+        assert_eq!(cached.inner.live_decodes, 14);
+        assert_eq!(cached.inner.replayed_packets, 0);
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.entries.len(), 14);
+            assert_eq!(guard.misses, 14);
+            assert_eq!(guard.hits, 0);
+        }
+
+        // Pass 2: fresh decoders hit packets 0..8, hit MAX_SKIP at packet 8 (replaying 8),
+        // then hit packets 9..14 with 100% bit-exact parity.
+        let mut cached2 = OpusDecoder::new(48_000, channels).unwrap();
+        let mut uncached2 = OpusDecoder::new(48_000, channels).unwrap();
+        for (idx, pkt) in packets.iter().enumerate() {
+            let fc = cached2.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached2.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_eq!(fc, fu, "pass 2 packet {idx} frame count");
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("pass 2 packet {idx}"),
+            );
+            if idx < OPUS_CACHE_MAX_SKIP {
+                assert_eq!(cached2.inner.live_decodes, 0, "packet {idx} should hit cache");
+                assert_eq!(cached2.inner.skipped_packets.len(), idx + 1);
+            } else if idx == OPUS_CACHE_MAX_SKIP {
+                assert_eq!(cached2.inner.replayed_packets, OPUS_CACHE_MAX_SKIP as u64);
+                assert_eq!(cached2.inner.live_decodes, 1);
+                assert!(cached2.inner.skipped_packets.is_empty());
+            } else {
+                assert_eq!(cached2.inner.live_decodes, 1, "packet {idx} should hit cache after MAX_SKIP replay");
+                assert_eq!(cached2.inner.skipped_packets.len(), idx - OPUS_CACHE_MAX_SKIP);
+            }
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.hits, 13);
+        assert_eq!(guard.entries.len(), 14, "MAX_SKIP refresh should not duplicate entries");
+    }
+
+    #[test]
+    fn opus_cache_mid_stream_divergence_replays_skipped_bit_exact() {
+        let channels = 2usize;
+        let seq_a = encode_opus_sequence(channels, 7, 0.0);
+        let seq_b = encode_opus_sequence(channels, 7, 310.0);
+        let cache = Mutex::new(OpusPcmCache::new(16 * 1024 * 1024));
+
+        let mut pcm_c = vec![0.0f32; MAX_FRAMES * channels];
+        let mut pcm_u = vec![0.0f32; MAX_FRAMES * channels];
+
+        // Warm cache with seq_a.
+        let mut warmer = OpusDecoder::new(48_000, channels).unwrap();
+        for pkt in &seq_a {
+            warmer.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+        }
+
+        // Hit 0..4 from seq_a, then diverge on packets 4..7 from seq_b.
+        let mut cached = OpusDecoder::new(48_000, channels).unwrap();
+        let mut uncached = OpusDecoder::new(48_000, channels).unwrap();
+        for idx in 0..4 {
+            let fc = cached.decode_with_cache(&seq_a[idx], MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached.decode_uncached(&seq_a[idx], MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("shared prefix packet {idx}"),
+            );
+        }
+        assert_eq!(cached.inner.live_decodes, 0);
+        assert_eq!(cached.inner.skipped_packets.len(), 4);
+
+        for idx in 4..7 {
+            let fc = cached.decode_with_cache(&seq_b[idx], MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached.decode_uncached(&seq_b[idx], MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_eq!(fc, fu, "diverged packet {idx} frame count");
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("diverged packet {idx}"),
+            );
+        }
+        assert_eq!(cached.inner.replayed_packets, 4, "divergence must replay exactly 4 skipped packets");
+        assert_eq!(cached.inner.live_decodes, 3);
+        assert!(cached.inner.skipped_packets.is_empty());
+    }
+
+    #[test]
+    fn opus_cache_reset_clears_skipped_and_restarts_cleanly() {
+        let channels = 1usize;
+        let packets = encode_opus_sequence(channels, 6, 40.0);
+        let cache = Mutex::new(OpusPcmCache::new(8 * 1024 * 1024));
+        let mut pcm_c = vec![0.0f32; MAX_FRAMES * channels];
+        let mut pcm_u = vec![0.0f32; MAX_FRAMES * channels];
+
+        let mut warmer = OpusDecoder::new(48_000, channels).unwrap();
+        for pkt in &packets {
+            warmer.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+        }
+
+        let mut cached = OpusDecoder::new(48_000, channels).unwrap();
+        let mut uncached = OpusDecoder::new(48_000, channels).unwrap();
+        for pkt in &packets[..4] {
+            cached.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            uncached.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+        }
+        assert_eq!(cached.inner.skipped_packets.len(), 4);
+        assert_eq!(cached.inner.live_decodes, 0);
+
+        // Reset clears skipped packets immediately without replaying.
+        cached.reset_state().unwrap();
+        uncached.reset_state().unwrap();
+        assert!(cached.inner.skipped_packets.is_empty());
+        assert_eq!(cached.inner.replayed_packets, 0);
+        assert_eq!(cached.inner.live_decodes, 0);
+        assert_eq!(cached.inner.chain_hash, Some(OPUS_CHAIN_SEED));
+
+        for (idx, pkt) in packets.iter().enumerate() {
+            let fc = cached.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("post-reset packet {idx}"),
+            );
+        }
+        assert_eq!(cached.inner.live_decodes, 0, "post-reset sequence should hit cache");
+        assert_eq!(cached.inner.replayed_packets, 0);
+    }
+
+    #[test]
+    fn opus_cache_plc_and_errors_never_cached_and_flush_replay() {
+        let channels = 1usize;
+        let packets = encode_opus_sequence(channels, 6, 85.0);
+        let cache = Mutex::new(OpusPcmCache::new(8 * 1024 * 1024));
+        let mut pcm_c = vec![0.0f32; MAX_FRAMES * channels];
+        let mut pcm_u = vec![0.0f32; MAX_FRAMES * channels];
+
+        let mut warmer = OpusDecoder::new(48_000, channels).unwrap();
+        for pkt in &packets {
+            warmer.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+        }
+        let cached_count_before = cache.lock().unwrap().entries.len();
+        assert_eq!(cached_count_before, 6);
+
+        let mut cached = OpusDecoder::new(48_000, channels).unwrap();
+        let mut uncached = OpusDecoder::new(48_000, channels).unwrap();
+        for pkt in &packets[..3] {
+            cached.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            uncached.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+        }
+        assert_eq!(cached.inner.skipped_packets.len(), 3);
+        assert_eq!(cached.inner.live_decodes, 0);
+
+        // Empty PLC packet must flush the 3 skipped packets, decode live, and never cache.
+        let fc = cached.decode_with_cache(&[], 960, &mut pcm_c, &cache).unwrap();
+        let fu = uncached.decode_uncached(&[], 960, &mut pcm_u).unwrap();
+        assert_eq!(fc, fu);
+        assert_pcm_bit_exact(&pcm_c[..fc * channels], &pcm_u[..fu * channels], "PLC packet");
+        assert_eq!(cached.inner.replayed_packets, 3);
+        assert_eq!(cached.inner.live_decodes, 1);
+        assert!(cached.inner.skipped_packets.is_empty());
+        assert_eq!(cached.inner.chain_hash, None);
+        assert_eq!(cache.lock().unwrap().entries.len(), cached_count_before);
+
+        // Packets following PLC decode live so they never collide with non-PLC chains.
+        for (idx, pkt) in packets[3..].iter().enumerate() {
+            let fc = cached.decode_with_cache(pkt, MAX_FRAMES, &mut pcm_c, &cache).unwrap();
+            let fu = uncached.decode_uncached(pkt, MAX_FRAMES, &mut pcm_u).unwrap();
+            assert_pcm_bit_exact(
+                &pcm_c[..fc * channels],
+                &pcm_u[..fu * channels],
+                &format!("post-PLC packet {idx}"),
+            );
+        }
+        assert_eq!(cache.lock().unwrap().entries.len(), cached_count_before);
+
+        // Reset restores caching, and a malformed packet returns Err without caching.
+        cached.reset_state().unwrap();
+        assert_eq!(cached.inner.chain_hash, Some(OPUS_CHAIN_SEED));
+        let bad_packet = [0x03u8, 0x00u8]; // RFC 6716 code 3 with 0 frames => invalid packet
+        assert!(cached.decode_with_cache(&bad_packet, MAX_FRAMES, &mut pcm_c, &cache).is_err());
+        assert_eq!(cached.inner.chain_hash, None);
+        assert_eq!(cache.lock().unwrap().entries.len(), cached_count_before);
+    }
+
+    #[test]
+    fn opus_cache_evicts_oldest_within_memory_cap() {
+        let channels = 1usize;
+        let packets = encode_opus_sequence(channels, 6, 150.0);
+        // Each 960-frame mono entry is ~3840 B PCM + packet bytes (~3900 B total).
+        // A 10_000 B cap fits 2 entries at a time and forces FIFO eviction on entries 2..6.
+        let cap_bytes = 10_000usize;
+        let cache = Mutex::new(OpusPcmCache::new(cap_bytes));
+        let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+        let mut pcm = vec![0.0f32; MAX_FRAMES * channels];
+
+        for pkt in &packets {
+            let frames = decoder.decode_with_cache(pkt, MAX_FRAMES, &mut pcm, &cache).unwrap();
+            assert_eq!(frames, 960);
+            let guard = cache.lock().unwrap();
+            assert!(
+                guard.total_bytes <= cap_bytes,
+                "cache exceeded cap: {} > {cap_bytes}",
+                guard.total_bytes
+            );
+            assert_eq!(guard.entries.len(), guard.fifo.len());
+            let accounted: usize = guard.entries.values().map(|e| e.payload_bytes).sum();
+            assert_eq!(accounted, guard.total_bytes);
+        }
+
+        let guard = cache.lock().unwrap();
+        assert!(guard.evictions >= 4, "expected FIFO evictions, got {}", guard.evictions);
+        assert!(guard.entries.len() <= 2);
+        // Packet 0 (oldest, prev_chain_hash == OPUS_CHAIN_SEED) must have been evicted.
+        let oldest_lookup = OpusCacheLookup {
+            sample_rate: 48_000,
+            channels,
+            prev_chain_hash: OPUS_CHAIN_SEED,
+            packet: &packets[0],
+        };
+        assert!(!guard.entries.contains_key(&oldest_lookup as &dyn OpusCacheKeyView));
+        drop(guard);
+
+        // Oversized entry relative to cap is cleanly skipped without panicking.
+        let tiny_cache = Mutex::new(OpusPcmCache::new(64));
+        let mut decoder2 = OpusDecoder::new(48_000, channels).unwrap();
+        assert_eq!(
+            decoder2
+                .decode_with_cache(&packets[0], MAX_FRAMES, &mut pcm, &tiny_cache)
+                .unwrap(),
+            960
+        );
+        let tiny_guard = tiny_cache.lock().unwrap();
+        assert_eq!(tiny_guard.total_bytes, 0);
+        assert!(tiny_guard.entries.is_empty());
     }
 }
 

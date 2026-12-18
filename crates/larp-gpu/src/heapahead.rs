@@ -78,9 +78,19 @@ fn parse_mode(raw: Option<&str>) -> Mode {
     }
 }
 
+#[inline]
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    if let Some(&m) = MODE.get() {
+        return m;
+    }
+    mode_init(&MODE)
+}
+
+#[cold]
+#[inline(never)]
+fn mode_init(cell: &OnceLock<Mode>) -> Mode {
+    *cell.get_or_init(|| {
         let asked = parse_mode(std::env::var("LARP_HEAP_AHEAD").ok().as_deref());
         match asked {
             Mode::Off => Mode::Off,

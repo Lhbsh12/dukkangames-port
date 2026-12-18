@@ -1181,6 +1181,10 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::flicker::present(frame);
+    if crate::flicker::enabled() {
+        crate::flicker_indirect::poll_mesh();
+    }
     if frame == 1 {
         larp_core::large_pages::log_guest_startup();
     }

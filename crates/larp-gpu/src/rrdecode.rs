@@ -238,6 +238,14 @@ pub(crate) fn failed() -> bool {
     MADE.get().is_some_and(Option::is_none)
 }
 
+/// Retires cached RR decode output textures through the host GPU fence when
+/// the last upscaler context is destroyed (reclaiming up to ~215 MiB at 4K).
+pub(crate) fn clear() {
+    if let Some(old) = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire(old);
+    }
+}
+
 fn make() -> Option<Pass> {
     let host = crate::host::host()?;
     let code = match crate::host::compile(&source(), s!("larp_rr_decode"), s!("cs_5_1")) {

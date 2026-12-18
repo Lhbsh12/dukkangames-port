@@ -1,15 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-static PERSIST_FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Number of cache write persistence failures recorded in this process.
-pub fn persist_failures() -> u64 {
-    PERSIST_FAILURES.load(Ordering::Relaxed)
-}
 
 use anyhow::{Context, Result};
 
@@ -182,7 +174,6 @@ impl Cache {
             None => write_legacy_file(&path, &output),
         };
         if let Err(error) = stored {
-            PERSIST_FAILURES.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(%error, converter = converter.id(), key = %key.to_hex(), "cache: converted output not persisted");
         }
         Ok(output)

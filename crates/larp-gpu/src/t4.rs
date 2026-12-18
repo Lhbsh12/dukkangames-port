@@ -144,6 +144,7 @@ impl Queue {
                 Type: crate::queues::T4_COMPUTE_TYPE,
                 ..Default::default()
             })?;
+            let _ = crate::nvapi::notify_out_of_band_queue(&queue, crate::nvapi::OutOfBandQueue::Ignore);
             crate::host::name(&queue, || "T4 P78 compute queue".to_owned());
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(Self { queue, fence })

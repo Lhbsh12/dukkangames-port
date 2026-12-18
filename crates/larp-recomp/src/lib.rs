@@ -815,7 +815,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 13 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
+            println!("surgical recomp [sync]: {replaced} of {} lock/MPMC/RWLock/streaming-bit functions replaced in Rust", sync::TARGET_RANGES.len());
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
     }

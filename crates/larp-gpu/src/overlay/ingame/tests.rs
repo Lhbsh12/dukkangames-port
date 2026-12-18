@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use larp_ingame_ui::input::{InputKind, Key, PadButton, PadFamily};
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::showcase::RecordingHost;
-use larp_ingame_ui::{GamePauseState, InputEvent, OverlayShell, SettingId, Settings};
+use larp_ingame_ui::{GamePauseState, InputEvent, OverlayShell, PrewarmLook, PrewarmReport, SettingId, Settings};
 use larp_ui::primitives::{FramePacket, OutputSpec};
 use larp_ui::raster::{Image, render};
 use larp_ui::shade::UiParams;
@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
-    BackBuffer, Queue, Sent, TICK_ACTIVE, WANTED, bench_mode, boot_settings, chord_enabled, classic, classic_style,
-    finish, frame_presented, hint_disabled, install, is_open, lock, record, route, set_pause, set_style, tick,
-    update_back_buffer, usable,
+    BackBuffer, NO, PREWARM_MISSES_BEFORE_FALLBACK, Queue, Sent, TICK_ACTIVE, UNKNOWN, WANTED, YES, bench_mode, boot_settings,
+    chord_enabled, classic, classic_style, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
+    lock, note_screen, on_loading_screen, prewarm_drawable, prewarm_flags, prewarm_from, prewarm_presented, record,
+    report_prewarm, route, set_pause, set_style, tick, update_back_buffer, usable,
 };
 use crate::host::Host;
 
@@ -114,19 +115,19 @@ fn generation_uses_reported_frames_and_never_invents_an_active_single_frame() {
     use larp_ingame_ui::FgHealth;
     let off = (FgHealth::Off, 1, "");
     assert_eq!(status(Off), off);
-    assert_eq!(status(Streamline { shown: 3, asked: 5, on: true }), (FgHealth::Active, 3, "DLSS"));
-    assert_eq!(status(Streamline { shown: 1, asked: 2, on: true }), (FgHealth::Fallback, 1, "DLSS"));
-    assert_eq!(status(Streamline { shown: 1, asked: 9, on: false }), (FgHealth::Paused, 6, "DLSS"));
+    assert_eq!(status(Streamline { shown: 3, asked: 5, on: true }), (FgHealth::Active, 3, "Streamline"));
+    assert_eq!(status(Streamline { shown: 1, asked: 2, on: true }), (FgHealth::Fallback, 1, "Streamline"));
+    assert_eq!(status(Streamline { shown: 1, asked: 9, on: false }), (FgHealth::Paused, 6, "Streamline"));
     assert_eq!(status(Streamline { shown: 1, asked: 0, on: false }), off);
     assert_eq!(status(Xe { shown: 3, on: true }), (FgHealth::Active, 3, "XeSS"));
     assert_eq!(status(Xe { shown: 0, on: true }), (FgHealth::Paused, 2, "XeSS"));
     assert_eq!(status(Xe { shown: 0, on: false }), off);
-    assert_eq!(status(Skodar { shown: 2, asked: 3 }), (FgHealth::Active, 2, "MVFG"));
-    assert_eq!(status(Skodar { shown: 1, asked: 2 }), (FgHealth::Paused, 3, "MVFG"));
+    assert_eq!(status(Skodar { shown: 2, asked: 3 }), (FgHealth::Active, 2, "Skodar"));
+    assert_eq!(status(Skodar { shown: 1, asked: 2 }), (FgHealth::Paused, 3, "Skodar"));
     assert_eq!(status(Skodar { shown: 1, asked: 0 }), off);
     for g in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
         assert_eq!(status(Host(g, 0)), off);
-        assert_eq!(status(Host(g, 2)), (FgHealth::Active, 3, g.name()));
+        assert_eq!(status(Host(g, 2)), (FgHealth::Active, 3, if g == Generator::Dlss { "NGX" } else { g.name() }));
         assert_eq!(status(Host(g, u32::MAX)).1, 255);
     }
 }
@@ -186,6 +187,11 @@ fn f9_edges_and_classic_pin_are_independent_of_f10_and_disabled_in_bench() {
     };
     assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
     update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
+    for value in [value::HUD_COMPACT, value::HUD_EXPANDED, value::HUD_OFF] {
+        super::set_hud_mode(value);
+        super::tick();
+        assert_eq!(mode(), value);
+    }
     for (pause, expected) in [
         (GamePauseState::Loading, value::HUD_COMPACT),
         (GamePauseState::Frontend, value::HUD_EXPANDED),
@@ -211,8 +217,8 @@ fn f9_edges_and_classic_pin_are_independent_of_f10_and_disabled_in_bench() {
 }
 
 #[test]
-fn an_idle_tick_skips_the_lock_and_a_deferred_start_wakes_it() {
-    if run_in_child("an_idle_tick_skips_the_lock_and_a_deferred_start_wakes_it") {
+fn an_idle_tick_skips_the_lock_and_a_deferred_select_wakes_it() {
+    if run_in_child("an_idle_tick_skips_the_lock_and_a_deferred_select_wakes_it") {
         return;
     }
     use std::sync::atomic::Ordering::Acquire;
@@ -228,25 +234,38 @@ fn an_idle_tick_skips_the_lock_and_a_deferred_start_wakes_it() {
         assert!(receiver.recv_timeout(Duration::from_secs(2)).expect("tick must not acquire STATE").is_empty());
     }
 
+    // Zero-lag Start passes straight through without deferring or waking tick.
+    let start_press = InputEvent {
+        t: super::now() - 2.0,
+        kind: InputKind::Pad { button: PadButton::Start, down: true, family: PadFamily::Xbox },
+    };
+    assert_eq!(route(start_press).unwrap().verdict, larp_ingame_ui::Verdict::Pass);
+    assert!(!TICK_ACTIVE.load(Acquire));
+    let _ = route(InputEvent {
+        t: super::now() - 1.5,
+        kind: InputKind::Pad { button: PadButton::Start, down: false, family: PadFamily::Xbox },
+    });
+
+    // Solo Select defers for the 80 ms chord window and wakes tick until replayed.
     let press = InputEvent {
         t: super::now() - 1.0,
-        kind: InputKind::Pad { button: PadButton::Start, down: true, family: PadFamily::Xbox },
+        kind: InputKind::Pad { button: PadButton::Select, down: true, family: PadFamily::Xbox },
     };
     assert_eq!(route(press).unwrap().verdict, larp_ingame_ui::Verdict::Defer);
     assert!(!WANTED.load(Acquire));
     assert!(TICK_ACTIVE.load(Acquire));
-    assert_eq!(tick().as_slice()[0].button, PadButton::Start);
+    assert_eq!(tick().as_slice()[0].button, PadButton::Select);
     assert!(!TICK_ACTIVE.load(Acquire));
 
     let release = InputEvent {
         t: super::now(),
-        kind: InputKind::Pad { button: PadButton::Start, down: false, family: PadFamily::Xbox },
+        kind: InputKind::Pad { button: PadButton::Select, down: false, family: PadFamily::Xbox },
     };
     let _ = route(release);
     let _ = route(press);
     super::release_input();
     assert!(TICK_ACTIVE.load(Acquire), "release queues a replay while the sheet is closed");
-    assert_eq!(tick().as_slice()[0].button, PadButton::Start);
+    assert_eq!(tick().as_slice()[0].button, PadButton::Select);
     assert!(!TICK_ACTIVE.load(Acquire));
 }
 
@@ -270,25 +289,25 @@ fn flip_pad_chord() {
 }
 
 #[test]
-fn the_pad_chord_is_off_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench() {
-    if run_in_child("the_pad_chord_is_off_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench") {
+fn the_pad_chord_is_on_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench() {
+    if run_in_child("the_pad_chord_is_on_by_default_follows_the_controls_toggle_live_and_never_runs_in_bench") {
         return;
     }
     assert!(!chord_enabled(), "no chord before the overlay is installed");
     assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
     update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
     set_pause(GamePauseState::Playing);
-    assert!(!chord_enabled(), "out of the box Start and Select are never held back");
+    assert!(chord_enabled(), "the quick panel chord is enabled by default");
 
     press(Key::F10);
     assert!(is_open());
     flip_pad_chord();
-    assert!(chord_enabled(), "turning the row on enables the chord without a restart");
+    assert!(!chord_enabled(), "the opt-out takes effect at once");
     flip_pad_chord();
-    assert!(!chord_enabled(), "turning it off stops it at once");
+    assert!(chord_enabled(), "turning it back on takes effect at once");
     press(Key::Escape);
     assert!(!is_open());
-    assert!(!chord_enabled());
+    assert!(chord_enabled());
 
     let saved_on = quiet_saved().with(SettingId::PadChord, value::ON);
     assert!(install(Box::new(RecordingHost::default()), saved_on, false));
@@ -442,6 +461,7 @@ fn glyphs_reach_the_screen_on_first_open_after_new_digits_and_on_another_tab() {
     rig.assert_new_glyphs(&shown, &before, "new digits");
     let before = atlas_pixels();
 
+    press(Key::Tab);
     press(Key::Tab);
     std::thread::sleep(Duration::from_millis(500));
     let (drew, shown) = rig.present();
@@ -597,7 +617,7 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
         assert!(usable());
         let name = match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => "DLSS",
-            DXGI_FORMAT_R16G16B16A16_FLOAT => "MVFG",
+            DXGI_FORMAT_R16G16B16A16_FLOAT => "Skodar",
             _ => "XeSS",
         };
         let mut target = Offscreen::new(&reader, WIDTH, HEIGHT, offscreen).unwrap();
@@ -666,9 +686,9 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
             assert!(lit > 100);
             if !is_open() {
                 let corner = img.rgba.chunks_exact(4).enumerate().filter(|(i, px)| {
-                    *i % (WIDTH as usize) >= WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
+                    *i % (WIDTH as usize) < WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
                 }).count();
-                assert_eq!(corner, lit, "HUD pixels must be in the top right");
+                assert_eq!(corner, lit, "HUD pixels must be in the top left");
             }
             lit
         };
@@ -744,6 +764,181 @@ fn press(k: Key) {
     route(key(k, false)).expect("overlay routes keys");
 }
 
+#[test]
+fn prewarm_progress_survives_the_trip_through_the_atomics() {
+    for report in [
+        PrewarmReport::IDLE,
+        PrewarmReport::active(58_565, 60_620, false, PrewarmLook::Boot),
+        PrewarmReport::active(25_460, 60_620, true, PrewarmLook::Boot),
+        PrewarmReport::active(0, 0, false, PrewarmLook::Boot),
+        PrewarmReport::active(812, 4_096, true, PrewarmLook::Banner),
+    ] {
+        let back = prewarm_from(report.made, report.of, prewarm_flags(report));
+        assert_eq!(back.look, report.look);
+        if report.look.is_some() {
+            assert_eq!(back, report);
+        }
+    }
+}
+
+#[test]
+fn the_overlay_draws_prewarm_only_when_it_can_and_falls_back_after_repeated_misses() {
+    assert!(prewarm_drawable(true, false, false, YES, 0));
+    assert!(prewarm_drawable(true, false, false, UNKNOWN, 0));
+    assert!(!prewarm_drawable(false, false, false, YES, 0), "before install the top panel shows the progress");
+    assert!(!prewarm_drawable(true, true, false, YES, 0), "a failed overlay hands the progress back");
+    assert!(!prewarm_drawable(true, false, true, YES, 0), "bench runs keep the previous panel");
+    assert!(!prewarm_drawable(true, false, false, NO, 0), "an unsupported back buffer hands the progress back");
+    assert!(prewarm_drawable(true, false, false, YES, PREWARM_MISSES_BEFORE_FALLBACK - 1));
+    assert!(!prewarm_drawable(true, false, false, YES, PREWARM_MISSES_BEFORE_FALLBACK));
+}
+
+fn changed_outside_middle(rig: &Rig, shown: &Image) -> usize {
+    let (top, bottom) = (HEIGHT as usize * 35 / 100, HEIGHT as usize * 65 / 100);
+    shown
+        .rgba
+        .chunks_exact(4)
+        .zip(rig.backdrop.rgba.chunks_exact(4))
+        .enumerate()
+        .filter(|(i, (a, b))| {
+            let y = i / WIDTH as usize;
+            (y < top || y >= bottom) && a != b
+        })
+        .count()
+}
+
+fn present_faded_in(rig: &mut Rig) -> (bool, Image) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (drew, _) = rig.present();
+        if drew {
+            std::thread::sleep(Duration::from_millis(300));
+            return rig.present();
+        }
+        assert!(Instant::now() < deadline, "the prewarm screen never drew");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+fn present_until_idle(rig: &mut Rig) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut faded = 0;
+    loop {
+        assert!(Instant::now() < deadline, "the prewarm screen never faded out");
+        let (drew, shown) = rig.present();
+        if !drew && rig.changed(&shown) == 0 && !WANTED.load(std::sync::atomic::Ordering::Acquire) {
+            return faded;
+        }
+        faded += usize::from(drew);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[test]
+fn a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_and_a_progress_file() {
+    if run_in_child("a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_and_a_progress_file") {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        panic!("no D3D12 device: the prewarm proof needs one");
+    };
+    let file = std::env::temp_dir().join(format!("larp-prewarm-progress-{}.json", std::process::id()));
+    crate::progress::set_path(Some(file.clone()));
+    let mut rig = Rig::new(host);
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    set_pause(GamePauseState::Loading);
+    note_screen(GamePauseState::Loading);
+    let _ = tick();
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "the HUD is off and nothing compiles yet");
+    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire));
+
+    let (hold, waiting, made, of) = (false, 10_316, 12_550, 22_866);
+    crate::progress::emit("prewarm", made, of, "Warming shaders (12550 / 22866)...");
+    let look = crate::pipeline::make::prewarm_look(hold, waiting, of, on_loading_screen(), false);
+    assert_eq!(look, Some(PrewarmLook::Boot));
+    assert!(draws_prewarm(), "the overlay owns the progress, the top panel stays hidden");
+    report_prewarm(PrewarmReport::active(made, of, false, PrewarmLook::Boot));
+    let (drew, shown) = present_faded_in(&mut rig);
+    assert!(drew, "the boot screen was not recorded");
+    assert!(WANTED.load(std::sync::atomic::Ordering::Acquire), "the prewarm screen keeps the overlay awake");
+    assert!(rig.changed(&shown) > 1000, "the boot screen changed {} pixels", rig.changed(&shown));
+    assert_eq!(changed_outside_middle(&rig, &shown), 0, "the boot screen stays centered");
+    assert!(prewarm_presented() >= 1);
+    let progress = std::fs::read_to_string(&file).expect("progress file");
+    assert!(progress.contains("\"phase\":\"prewarm\"") && progress.contains("\"done\":12550"), "{progress}");
+    let _ = std::fs::remove_file(&file);
+
+    for step in 1..=5u64 {
+        report_prewarm(PrewarmReport::active(made + step * 1_000, of, false, PrewarmLook::Boot));
+        let (drew, shown) = rig.present();
+        assert!(drew, "step {step}: progress stopped drawing");
+        assert_eq!(changed_outside_middle(&rig, &shown), 0);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    note_screen(GamePauseState::Playing);
+    assert_eq!(crate::pipeline::make::prewarm_look(false, waiting, of, on_loading_screen(), false), None);
+    end_prewarm();
+    let faded = present_until_idle(&mut rig);
+    assert!(faded >= 1, "the boot screen vanished without a fade");
+    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire), "the overlay sleeps once the fade is over");
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0);
+}
+
+#[test]
+fn the_classic_style_still_draws_the_prewarm_screen_and_nothing_else() {
+    if run_in_child("the_classic_style_still_draws_the_prewarm_screen_and_nothing_else") {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        panic!("no D3D12 device: the prewarm proof needs one");
+    };
+    let mut rig = Rig::new(host);
+    assert!(install(Box::new(RecordingHost::default()), loud_saved(), false));
+    set_style(true);
+    set_pause(GamePauseState::Loading);
+    let _ = tick();
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "the classic style keeps the quick HUD and hint away");
+    report_prewarm(PrewarmReport::active(58_565, 60_620, false, PrewarmLook::Boot));
+    let (drew, shown) = present_faded_in(&mut rig);
+    assert!(drew, "the classic style hid the prewarm screen");
+    assert!(rig.changed(&shown) > 1000);
+    assert_eq!(changed_outside_middle(&rig, &shown), 0, "only the centered screen draws, no HUD or hint");
+    assert!(!usable(), "F10 still belongs to the full menu");
+    end_prewarm();
+    present_until_idle(&mut rig);
+    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel() {
+    if run_in_child("an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel") {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        panic!("no D3D12 device: the prewarm proof needs one");
+    };
+    let mut rig = Rig::new(host);
+    assert!(!draws_prewarm(), "nothing is installed yet");
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    assert!(draws_prewarm());
+    report_prewarm(PrewarmReport::active(10, 400, false, PrewarmLook::Boot));
+    let (drew, shown) = rig.present_in(D3D12_RESOURCE_STATE_COPY_DEST, false, Sent::Submitted);
+    assert!(!drew && rig.changed(&shown) == 0);
+    assert!(!draws_prewarm(), "an unsupported back buffer gives the progress back");
+    let (drew, _) = present_faded_in(&mut rig);
+    assert!(drew, "a supported back buffer takes the progress again");
+    assert!(draws_prewarm());
+
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), true));
+    assert!(!draws_prewarm(), "a bench run keeps the previous panel");
+    let (drew, shown) = rig.present();
+    assert!(!drew && rig.changed(&shown) == 0, "a bench run draws nothing in game");
+}
+
 fn gpu_objects() -> bool {
     lock().as_ref().is_some_and(|o| o.draw.is_some())
 }
@@ -786,4 +981,111 @@ fn a_closed_overlay_changes_no_pixel_and_makes_no_gpu_object_on_real_d3d12() {
     let (drew, shown) = rig.present();
     assert!(!drew, "the overlay still records after closing");
     assert_eq!(rig.changed(&shown), 0, "the overlay still changes pixels after closing");
+}
+
+#[test]
+fn process_ram_is_read_with_the_half_second_status_and_never_per_frame() {
+    if run_in_child("process_ram_is_read_with_the_half_second_status_and_never_per_frame") {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(super::STATUS_EVERY_S >= 0.5);
+    let ram = super::process_ram_gb();
+    assert!(ram.is_finite() && ram > 0.0 && ram < 4096.0, "process RAM read {ram} GiB");
+    let Some(host) = crate::host::host() else {
+        panic!("no D3D12 device: the status cadence proof needs one");
+    };
+    let mut rig = Rig::new(host);
+    let saved = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PerfHud, value::HUD_COMPACT);
+    assert!(install(Box::new(RecordingHost::default()), saved, false));
+    set_pause(GamePauseState::Playing);
+    let _ = tick();
+    let pin = |at: f64| lock().as_mut().unwrap().status_at = at;
+    let shown = || lock().as_ref().unwrap().shell.perf_status().ram_used_gb;
+
+    pin(f64::INFINITY);
+    feed_frames(40, Duration::from_millis(7));
+    std::thread::sleep(Duration::from_millis(700));
+    let before = super::RAM_SAMPLES.load(Relaxed);
+    let mut drawn = 0;
+    for _ in 0..12 {
+        frame_presented();
+        drawn += usize::from(rig.present().0);
+    }
+    assert!(drawn >= 10, "the mini pill drew {drawn} of 12 frames");
+    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before, "process RAM was read on a frame between status updates");
+    assert_eq!(shown(), 0.0);
+
+    pin(f64::NEG_INFINITY);
+    let (drew, _) = rig.present();
+    assert!(drew);
+    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before + 1, "a due status update reads process RAM once");
+    let at = lock().as_ref().unwrap().status_at;
+    assert!(at.is_finite() && at <= super::now(), "the status clock restarted at {at}");
+    let ram = shown();
+    assert!(ram.is_finite() && ram > 0.0 && ram < 4096.0, "the pill was handed {ram} GiB");
+
+    pin(super::now() + 3600.0);
+    for _ in 0..12 {
+        frame_presented();
+        assert!(rig.present().0);
+    }
+    assert_eq!(super::RAM_SAMPLES.load(Relaxed), before + 1, "process RAM was read again before the next status update");
+    assert_eq!(shown(), ram);
+}
+
+#[test]
+fn specs_strip_formats_gpu_driver_version_resolution_and_fg() {
+    use larp_ingame_ui::telemetry::FgHealth;
+    let strip = super::format_specs_strip(
+        "NVIDIA GeForce RTX 5090",
+        Some("621.01"),
+        "0.7.0",
+        3840,
+        2160,
+        "DLSS",
+        FgHealth::Active,
+        4,
+        "Skodar",
+    );
+    assert_eq!(
+        strip.as_str(),
+        "NVIDIA GeForce RTX 5090 | drv 621.01 | v0.7.0 | 3840x2160 | DLSS + Skodar 4x"
+    );
+    let plain = super::format_specs_strip(
+        "RTX 4090",
+        None,
+        "0.7.0",
+        2560,
+        1080,
+        "DLSS RR",
+        FgHealth::Off,
+        1,
+        "",
+    );
+    assert_eq!(plain.as_str(), "RTX 4090 | v0.7.0 | 2560x1080 | DLSS RR");
+}
+
+#[test]
+fn achievement_wakeup_stays_dormant_in_bench_mode() {
+    if run_in_child("achievement_wakeup_stays_dormant_in_bench_mode") {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let was_bench = super::BENCH.swap(true, Relaxed);
+    super::ACHIEVEMENT_PENDING.store(false, Relaxed);
+    super::REQUESTED_OPEN_ACHIEVEMENTS.store(false, Relaxed);
+
+    super::notify_achievement_pending();
+    super::request_open_achievements();
+    assert!(!super::ACHIEVEMENT_PENDING.load(Relaxed));
+    assert!(!super::REQUESTED_OPEN_ACHIEVEMENTS.load(Relaxed));
+
+    super::BENCH.store(false, Relaxed);
+    super::notify_achievement_pending();
+    assert!(super::ACHIEVEMENT_PENDING.swap(false, Relaxed));
+    super::request_open_achievements();
+    assert!(super::REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Relaxed));
+
+    super::BENCH.store(was_bench, Relaxed);
 }

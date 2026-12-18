@@ -130,12 +130,21 @@ struct Given {
     on: bool,
     count: u32,
     asked: u32,
+    dynamic_target: Option<u32>,
+    formats: abi::DlssgFormats,
+    ui_recomp: bool,
     untagged_streak: u32,
     force_reset: bool,
     history_sizes: Option<([u32; 2], [u32; 2])>,
     failed_options: Option<(OptionsRequest, std::time::Instant)>,
     recent: crate::pacing::transitions::Recent,
     presents: u64,
+    /// Consecutive focused frames where `given.on == true` yet Streamline
+    /// presented `<= 1` frame or reported non-zero status (watchdog counter).
+    stall_frames: u32,
+    /// Cooldown timestamp for the stall/dropout re-arm watchdog.
+    last_rearm_at: Option<std::time::Instant>,
+    futile_rearms: u32,
 }
 
 impl Given {
@@ -166,12 +175,24 @@ impl Given {
             on: false,
             count: 0,
             asked: 0,
+            dynamic_target: None,
+            formats: abi::DlssgFormats {
+                color: 0,
+                mvec: 0,
+                depth: 0,
+                hudless: 0,
+                ui: 0,
+            },
+            ui_recomp: false,
             untagged_streak: 0,
             force_reset: false,
             history_sizes: None,
             failed_options: None,
             recent: crate::pacing::transitions::Recent::new(),
             presents: 0,
+            stall_frames: 0,
+            last_rearm_at: None,
+            futile_rearms: 0,
         }
     }
 }
@@ -328,8 +349,154 @@ fn given() -> std::sync::MutexGuard<'static, Given> {
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU32 = AtomicU32::new(0);
 static VSYNC_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static DYNAMIC_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static DYNAMIC_REJECTED: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_REARMS: AtomicU64 = AtomicU64::new(0);
+static LAST_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static FG_WIN_REAL: AtomicU64 = AtomicU64::new(0);
+static FG_WIN_PRESENTED: AtomicU64 = AtomicU64::new(0);
+static FG_STATE_TICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Presents with frame generation on, since the start.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
+/// Armed on Alt-Tab focus return or prolonged focused 1x stall so the next
+/// tagged present re-asserts `slDLSSGSetOptions` with `reset = true`.
+static NEEDS_REARM: AtomicBool = AtomicBool::new(false);
+static FORCE_RESET: AtomicBool = AtomicBool::new(false);
+/// Last window activation state observed via `WM_ACTIVATE`.
+static LAST_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+const STALL_WATCHDOG_FRAMES: u32 = 60;
+const REARM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+const MOST_FUTILE_REARMS: u32 = 3;
+
+#[inline]
+fn should_rearm_on_focus(was_focused: bool, now_focused: bool) -> bool {
+    !was_focused && now_focused
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_stall_watchdog(
+    given_on: bool,
+    focused: bool,
+    shown_each: u32,
+    status: u32,
+    stall_frames: &mut u32,
+    futile_rearms: &mut u32,
+    last_rearm_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !given_on || !focused {
+        *stall_frames = 0;
+        return false;
+    }
+    if shown_each > 1 {
+        *stall_frames = 0;
+        *futile_rearms = 0;
+        return false;
+    }
+    if status != 0 || *futile_rearms >= MOST_FUTILE_REARMS {
+        *stall_frames = 0;
+        return false;
+    }
+    *stall_frames = stall_frames.saturating_add(1);
+    if *stall_frames >= STALL_WATCHDOG_FRAMES
+        && last_rearm_at.is_none_or(|at| now.saturating_duration_since(at) >= REARM_COOLDOWN)
+    {
+        *stall_frames = 0;
+        *futile_rearms += 1;
+        return true;
+    }
+    false
+}
+
+/// Called from `WM_ACTIVATE` (`host.rs`) when the presentation window gains or
+/// loses focus. Forwards focus notifications to `crate::slfg` as well so both
+/// Streamline backends re-arm cleanly on Alt-Tab return (`false -> true`).
+pub(crate) fn on_focus_changed(active: bool) {
+    crate::slfg::on_focus_changed(active);
+    let was = LAST_FOCUSED.swap(active, AcqRel);
+    if should_rearm_on_focus(was, active) && ready() {
+        arm_focus_rearm();
+    }
+}
+
+fn arm_focus_rearm() {
+    FORCE_RESET.store(true, Release);
+    NEEDS_REARM.store(true, Release);
+}
+
+fn absorb_focus_reset(given: &mut Given) {
+    if FORCE_RESET.swap(false, AcqRel) {
+        given.force_reset = true;
+        given.stall_frames = 0;
+        given.futile_rearms = 0;
+    }
+}
+
+fn options_due(
+    given: &Given,
+    request: OptionsRequest,
+    rearm: bool,
+    on: bool,
+    wanted: u32,
+    picture_changed: bool,
+) -> bool {
+    given.retry_options(request)
+        && (rearm || on != given.on || wanted != given.asked || (on && picture_changed) || given.failed_options.is_some())
+}
+
+fn rearm_off_accepted(given: &mut Given, code: i32) -> bool {
+    let ok = matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM);
+    if ok {
+        given.on = false;
+        given.count = 0;
+        SHOWN.store(0, Relaxed);
+        SWITCHES_OFF.fetch_add(1, Relaxed);
+    }
+    ok
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionsStep {
+    Skip,
+    RearmOff,
+    Apply,
+}
+
+fn options_step(
+    given: &Given,
+    request: OptionsRequest,
+    rearm: bool,
+    on: bool,
+    wanted: u32,
+    picture_changed: bool,
+) -> OptionsStep {
+    if !options_due(given, request, rearm, on, wanted, picture_changed) {
+        OptionsStep::Skip
+    } else if rearm && given.on {
+        OptionsStep::RearmOff
+    } else {
+        OptionsStep::Apply
+    }
+}
+
+fn rearm_off_step(given: &mut Given, code: i32) -> bool {
+    let ok = rearm_off_accepted(given, code);
+    if ok {
+        given.failed_options = None;
+        given.stall_frames = 0;
+    } else {
+        NEEDS_REARM.store(false, Release);
+    }
+    ok
+}
+
+fn options_refused(given: &mut Given, request: OptionsRequest, rearm: bool) -> bool {
+    if rearm {
+        NEEDS_REARM.store(false, Release);
+    }
+    given.reject_options(request)
+}
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -686,9 +853,14 @@ fn query_initial_state() {
             MOST.store(state.num_frames_to_generate_max, Relaxed);
         }
         VSYNC_SUPPORTED.store(state.is_vsync_support_available == abi::TRUE, Relaxed);
+        if !DYNAMIC_REJECTED.load(Relaxed) {
+            DYNAMIC_SUPPORTED.store(state.is_dynamic_mfg_supported == abi::TRUE, Relaxed);
+        }
+        LAST_VRAM_BYTES.store(state.estimated_vram_usage_in_bytes, Relaxed);
         tracing::info!(
             max_generated = MOST.load(Relaxed),
             vsync_supported = VSYNC_SUPPORTED.load(Relaxed),
+            dynamic_supported = DYNAMIC_SUPPORTED.load(Relaxed),
             "Skodar: queried initial DLSS-G capabilities after swap chain creation"
         );
     }
@@ -834,6 +1006,8 @@ pub(crate) struct Frame<'a> {
     /// The frame's colour without the interface, at the back buffer's size,
     /// in the state given; tagged where there is one.
     pub hudless: Option<(&'a ID3D12Resource, u32)>,
+    /// Optional verified straight-alpha SDR UI plane (`BUFFER_UI_COLOR_AND_ALPHA`, `LARP_FG_UI_ALPHA=1`).
+    pub ui: Option<(&'a ID3D12Resource, u32)>,
 }
 
 impl Frame<'_> {
@@ -923,33 +1097,182 @@ fn constants(f: &Frame, reset: bool) -> Option<abi::Constants> {
     })
 }
 
+fn maybe_emit_fg_state(asked: u32, is_on: bool, untagged_streak: u32, no_reflex_frame: bool) {
+    if asked == 0 && !is_on {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let due = {
+        let mut guard = FG_STATE_TICK.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            None => {
+                *guard = Some(now);
+                false
+            }
+            Some(last) if now.saturating_duration_since(last) >= std::time::Duration::from_secs(1) => {
+                *guard = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    };
+    if !due {
+        return;
+    }
+    let real = FG_WIN_REAL.swap(0, Relaxed);
+    let presented = FG_WIN_PRESENTED.swap(0, Relaxed);
+    if real == 0 {
+        return;
+    }
+    let raw_status = STATUS.load(Relaxed);
+    let status_owned;
+    let status_str = if raw_status != 0 {
+        status_owned = abi::dlssg_status_text(raw_status);
+        status_owned.as_str()
+    } else if is_on {
+        "ok"
+    } else if no_reflex_frame {
+        "no_reflex_frame"
+    } else if untagged_streak > 0 {
+        "paused_no_inputs"
+    } else {
+        "off"
+    };
+    let vram_bytes = LAST_VRAM_BYTES
+        .load(Relaxed)
+        .saturating_add(crate::dlssfg::input_copies_vram_bytes(true))
+        .saturating_add(crate::hudless::estimated_vram_bytes());
+    let snap = abi::FgStateSnapshot {
+        backend: "skodar",
+        req_mult: if asked > 0 { asked + 1 } else { 1 },
+        eff_mult: if is_on { SHOWN.load(Relaxed).max(1) } else { 1 },
+        presented_per_real: (presented.max(real) as f64) / (real as f64),
+        status: status_str,
+        vram_est_mib: vram_bytes / (1024 * 1024),
+        tag_drops: TAG_DROPS.load(Relaxed),
+        watchdog_rearms: WATCHDOG_REARMS.load(Relaxed),
+    };
+    tracing::info!("{}", abi::format_fg_state_line(&snap));
+}
+
+/// Resolves Skodar's `slDLSSGSetOptions` mode, dynamic target frame rate, and
+/// automatic fallback to fixed `DLSSG_ON` if `DLSSG_DYNAMIC` is rejected.
+#[allow(clippy::too_many_arguments)]
+fn set_skodar_options_with_dynamic_and_stepdown(
+    on: bool,
+    requested: u32,
+    asked_dynamic_target: Option<u32>,
+    dynamic_supported: bool,
+    mut invoke: impl FnMut(u32, f32, u32) -> i32,
+) -> (i32, u32, Option<u32>, Option<(u32, i32)>, Option<(u32, i32)>) {
+    if !on {
+        let code = invoke(abi::DLSSG_OFF, 0.0, 1);
+        return (code, 0, None, None, None);
+    }
+    let eff_target = if dynamic_supported { asked_dynamic_target } else { None };
+    let mut dynamic_rejected = None;
+    if let Some(fps) = eff_target {
+        let (code, accepted, stepped) = set_options_with_stepdown(true, requested, |n| {
+            invoke(abi::DLSSG_DYNAMIC, fps as f32, n)
+        });
+        if matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) {
+            return (code, accepted, Some(fps), stepped, None);
+        }
+        dynamic_rejected = Some((fps, code));
+    }
+    let (code, accepted, stepped) = set_options_with_stepdown(true, requested, |n| {
+        invoke(abi::DLSSG_ON, 0.0, n)
+    });
+    (code, accepted, None, stepped, dynamic_rejected)
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
 /// options for `count` frames generated to it (0 off), given when they
 /// change. `number` is the frame's number in Reflex's markers. True if
 /// frames are generated to it.
-pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffers: u32, (pending, count): (u32, u32), readback: bool) -> bool {
+pub(crate) fn present(
+    number: u64,
+    frame: Option<&Frame>,
+    size: [u32; 2],
+    buffers: u32,
+    (pending, count): (u32, u32),
+    readback: bool,
+    (swap_format, asked_dynamic_target): (i32, Option<u32>),
+) -> bool {
+    let asked_raw = crate::dlssfg::asked_count();
     if number == 0 {
         crate::pacing::note_requested(0);
-        return !resizing();
+        let still_on = !resizing();
+        if asked_raw > 0 && !still_on {
+            FG_WIN_REAL.fetch_add(1, Relaxed);
+            FG_WIN_PRESENTED.fetch_add(1, Relaxed);
+            maybe_emit_fg_state(asked_raw, false, 0, true);
+        }
+        return still_on;
     }
     if !ready() {
         return false;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return false };
+    FG_WIN_REAL.fetch_add(1, Relaxed);
     let Some(token) = token(number) else {
         crate::pacing::note_requested(0);
         let still_on = !resizing();
+        if !still_on {
+            FG_WIN_PRESENTED.fetch_add(1, Relaxed);
+            maybe_emit_fg_state(asked_raw, false, 0, false);
+        }
         once!(warn, number, still_on, "Streamline: no frame token; frames are presented as they are");
         return still_on;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     let mut given = given();
+    absorb_focus_reset(&mut given);
     let picture_changed = given.history_sizes.is_some_and(|(_, output)| output != size);
+    let valid_hudless_info = frame.and_then(|f| {
+        f.hudless.and_then(|(t, state)| {
+            // SAFETY: live D3D12 texture resource.
+            let desc = unsafe { t.GetDesc() };
+            validate_extent(size, [desc.Width as u32, desc.Height], true)
+                .map(|ext| (t, state, ext, desc.Format.0))
+        })
+    });
+    let valid_ui_info = frame.and_then(|f| {
+        f.ui.and_then(|(t, state)| {
+            // SAFETY: live D3D12 texture resource.
+            let desc = unsafe { t.GetDesc() };
+            validate_extent(size, [desc.Width as u32, desc.Height], true)
+                .map(|ext| (t, state, ext, desc.Format.0))
+        })
+    });
+    let (depth_fmt, vectors_fmt, mvec_depth) = match frame {
+        Some(f) => {
+            // SAFETY: live depth and motion vector input copies.
+            let df = unsafe { f.depth.GetDesc().Format.0 };
+            let vf = unsafe { f.vectors.GetDesc().Format.0 };
+            (Some(df), Some(vf), f.render)
+        }
+        None => (None, None, size),
+    };
+    let formats = crate::slfg::normalize_dlssg_formats(
+        swap_format,
+        vectors_fmt,
+        depth_fmt,
+        valid_hudless_info.as_ref().map(|(_, _, _, fmt)| *fmt),
+        valid_ui_info.as_ref().map(|(_, _, _, fmt)| *fmt),
+    );
+    let color_format_changed = given.formats.color != 0 && given.formats.color != formats.color;
+    let has_ui = valid_ui_info.is_some();
     let clear_null_tags = || {
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0])));
+        let tags = [
+            abi::BUFFER_DEPTH,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::BUFFER_HUDLESS_COLOR,
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
+        ]
+        .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0])));
         // SAFETY: explicit null tags with zero extent clear stale/partial Streamline inputs.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     };
@@ -961,7 +1284,11 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     } else if let Some(f) = frame {
         let valid_inputs = f.valid_inputs();
         let prepared = valid_inputs.and_then(|extents| {
-            let reset = f.reset || given.force_reset || given.history_reset(f.render, size);
+            let reset = f.reset
+                || given.force_reset
+                || NEEDS_REARM.load(Acquire)
+                || given.history_reset(f.render, size)
+                || color_format_changed;
             constants(f, reset).map(|constants| (extents, constants))
         });
         if let Some(((depth_ext, vectors_ext), constants)) = prepared {
@@ -972,18 +1299,21 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let valid_hudless = f
-                .hudless
-                .and_then(|(t, state)| resource_extent(t, size, true).map(|ext| (t, state, ext)));
-            let mut hudless = valid_hudless.map(|(t, state, ext)| (abi::Resource::texture(t.as_raw(), state), ext));
+            let mut hudless = valid_hudless_info.map(|(t, state, ext, _)| (abi::Resource::texture(t.as_raw(), state), ext));
             let hudless_tag = match hudless.as_mut() {
                 Some((r, ext)) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, *ext),
                 None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0])),
+            };
+            let mut ui = valid_ui_info.map(|(t, state, ext, _)| (abi::Resource::texture(t.as_raw(), state), ext));
+            let ui_tag = match ui.as_mut() {
+                Some((r, ext)) => abi::ResourceTag::new(r, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, *ext),
+                None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0])),
             };
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, depth_ext),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, vectors_ext),
                 hudless_tag,
+                ui_tag,
             ];
             let tagged = if code == abi::RESULT_OK {
                 // SAFETY: tags of live textures in the state they are in at present.
@@ -1010,10 +1340,10 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                     jitter = ?constants.jitter_offset,
                     mvec_scale = ?constants.mvec_scale,
                     camera = f.camera.is_some(),
-                    hudless = valid_hudless.is_some(),
+                    hudless = valid_hudless_info.is_some(),
                     "Streamline frame generation: the first frame with depth and motion vectors tagged"
                 );
-                say_inputs(f.camera.is_some(), valid_hudless.is_some());
+                say_inputs(f.camera.is_some(), valid_hudless_info.is_some());
                 TagOutcome::Tagged
             } else {
                 clear_null_tags();
@@ -1061,40 +1391,115 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     given.presents += 1;
     let mut switched = None;
     let mut refused = None;
-    if given.retry_options(request)
-        && (on != given.on || wanted != given.asked || (on && picture_changed) || given.failed_options.is_some())
-    {
+    let mut stepped_down_notice = None;
+    let mut dynamic_rejected_notice = None;
+    let mut rearmed_notice = false;
+    let rearm = on && outcome == TagOutcome::Tagged && NEEDS_REARM.load(Acquire);
+    let current_dyn_supported = DYNAMIC_SUPPORTED.load(Relaxed) && !DYNAMIC_REJECTED.load(Relaxed);
+    let pre_dynamic_target = if on && current_dyn_supported { asked_dynamic_target } else { None };
+    let format_or_mode_changed = on
+        && (formats != given.formats
+            || pre_dynamic_target != given.dynamic_target
+            || has_ui != given.ui_recomp);
+    let step = options_step(&given, request, rearm, on, wanted, picture_changed || format_or_mode_changed);
+    if step == OptionsStep::RearmOff {
+        let mut off_opts = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        off_opts.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        off_opts.num_back_buffers = buffers;
+        off_opts.color_width = size[0];
+        off_opts.color_height = size[1];
+        off_opts.mvec_depth_width = mvec_depth[0];
+        off_opts.mvec_depth_height = mvec_depth[1];
+        formats.apply(&mut off_opts);
+        off_opts.on_error_callback = Some(present_error);
+        let started = std::time::Instant::now();
+        // SAFETY: filled options for the viewport, on the presenting thread.
+        let off_code = unsafe { (functions.dlssg_set_options)(&viewport, &off_opts) };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        SET_OPTIONS_MAX_US.fetch_max(elapsed_us, Relaxed);
+        if rearm_off_step(&mut given, off_code) {
+            switched = Some((false, 0, off_code, elapsed_us));
+        } else {
+            refused = Some((request, off_code));
+        }
+    } else if step == OptionsStep::Apply {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers;
         options.color_width = size[0];
         options.color_height = size[1];
+        options.mvec_depth_width = mvec_depth[0];
+        options.mvec_depth_height = mvec_depth[1];
+        formats.apply(&mut options);
+        options.enable_user_interface_recomposition = abi::boolean(on && has_ui);
         options.on_error_callback = Some(present_error);
         options.num_frames_to_generate = 1;
+        let mut dyn_supported = current_dyn_supported;
         if on {
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let most = if code == abi::RESULT_OK {
+            let most = if matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) {
                 let m = state.num_frames_to_generate_max.max(1);
                 VSYNC_SUPPORTED.store(state.is_vsync_support_available == abi::TRUE, Relaxed);
+                if !DYNAMIC_REJECTED.load(Relaxed) {
+                    dyn_supported = state.is_dynamic_mfg_supported == abi::TRUE;
+                    DYNAMIC_SUPPORTED.store(dyn_supported, Relaxed);
+                }
+                LAST_VRAM_BYTES.store(state.estimated_vram_usage_in_bytes, Relaxed);
                 MOST.store(m, Relaxed);
                 m
             } else {
                 MOST.load(Relaxed).max(1)
             };
-            options.num_frames_to_generate = count.min(crate::mfg::effective_max_generated(most));
+            options.num_frames_to_generate = count.min(crate::mfg::effective_max_generated(most)).max(1);
         }
         let started = std::time::Instant::now();
         // SAFETY: filled options for the viewport, on the presenting thread.
-        let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        let (code, accepted_count, accepted_dynamic, stepped_down_from, dyn_rejected) =
+            set_skodar_options_with_dynamic_and_stepdown(
+                on,
+                options.num_frames_to_generate,
+                asked_dynamic_target,
+                dyn_supported,
+                |mode, target_fps, gen_count| {
+                    options.mode = mode;
+                    options.dynamic_target_frame_rate = target_fps;
+                    options.num_frames_to_generate = gen_count;
+                    unsafe { (functions.dlssg_set_options)(&viewport, &options) }
+                },
+            );
+        if let Some((fps, rej_code)) = dyn_rejected {
+            DYNAMIC_REJECTED.store(true, Relaxed);
+            DYNAMIC_SUPPORTED.store(false, Relaxed);
+            dynamic_rejected_notice = Some((fps, rej_code));
+        }
         let elapsed_us = started.elapsed().as_micros() as u64;
         SET_OPTIONS_MAX_US.fetch_max(elapsed_us, Relaxed);
-        let attempted = if on { options.num_frames_to_generate } else { 0 };
+        let attempted = if on { accepted_count } else { 0 };
         let prior = if given.on { given.count } else { 0 };
         let ok = matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM);
+        if let Some((_, rej_code)) = dyn_rejected {
+            given.record(Record {
+                cause: Cause::ApiRejected,
+                ok: false,
+                prior: narrow(prior),
+                attempted: narrow(attempted),
+                accepted: narrow(if ok { attempted } else { prior }),
+                prior_streak: narrow(prior_streak),
+                new_streak: narrow(decision.next_streak),
+                grace: narrow(tag_drop_grace()),
+                frame: number,
+                code: rej_code,
+                status: STATUS.load(Relaxed),
+            });
+        }
         if on != given.on || attempted != prior || !ok {
-            let cause = transition_cause(on, given.on, outcome, readback);
+            let cause = if rearm && ok {
+                Cause::Reset
+            } else {
+                transition_cause(on, given.on, outcome, readback)
+            };
             given.record(Record {
                 cause,
                 ok,
@@ -1111,6 +1516,21 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         }
         if ok {
             given.failed_options = None;
+            if on {
+                given.formats = formats;
+                given.ui_recomp = has_ui;
+            }
+            given.dynamic_target = accepted_dynamic;
+            if rearm {
+                NEEDS_REARM.store(false, Release);
+                given.stall_frames = 0;
+                given.last_rearm_at = Some(std::time::Instant::now());
+                WATCHDOG_REARMS.fetch_add(1, Relaxed);
+                rearmed_notice = true;
+            }
+            if let Some((from_n, orig_code)) = stepped_down_from {
+                stepped_down_notice = Some((from_n, attempted, orig_code));
+            }
             if on && !given.on {
                 SWITCHES_ON.fetch_add(1, Relaxed);
             } else if !on && given.on {
@@ -1121,9 +1541,11 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             given.asked = wanted;
             if !on {
                 SHOWN.store(0, Relaxed);
+                given.stall_frames = 0;
+                given.dynamic_target = None;
             }
             switched = Some((on, attempted, code, elapsed_us));
-        } else if given.reject_options(request) {
+        } else if options_refused(&mut given, request, rearm) {
             refused = Some((request, code));
         }
     }
@@ -1143,11 +1565,60 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         given.history_sizes = None;
     }
     let shown = given.on;
+    let is_dynamic = shown && given.dynamic_target.is_some();
+    let streak_now = given.untagged_streak;
+    if !shown {
+        FG_WIN_PRESENTED.fetch_add(1, Relaxed);
+    }
     crate::pacing::note_requested(still_pending(pending, outcome, decision.held_by_grace));
-    crate::pacing::note_accepted(if shown { given.count } else { 0 }, false);
+    crate::pacing::note_accepted(if shown { given.count } else { 0 }, is_dynamic);
     drop(given);
+    if let Some((fps, rej_code)) = dynamic_rejected_notice {
+        crate::pacing::unpaced!(
+            warn,
+            fps,
+            code = rej_code,
+            "Skodar: dynamic frame generation rejected; using fixed multiplier"
+        );
+    }
+    if rearmed_notice {
+        crate::pacing::unpaced!(info, "Skodar: re-armed Streamline frame generation after focus return or dropout");
+    }
+    if let Some((from_n, to_n, orig_code)) = stepped_down_notice {
+        crate::pacing::unpaced!(
+            warn,
+            from_generated = from_n,
+            to_generated = to_n,
+            code = orig_code,
+            result = abi::result_name(orig_code),
+            "Skodar: slDLSSGSetOptions rejected higher multiplier; stepped down to 2x"
+        );
+    }
     say_present(crate::pacing::active(), switched, refused);
+    if !shown {
+        maybe_emit_fg_state(asked_raw, false, streak_now, false);
+    }
     shown
+}
+
+/// Attempts `set_options(gen_count)`; when turning ON with `gen_count > 1`
+/// fails (e.g. Streamline `code=38` invalid state when only 2x is permitted),
+/// steps down cleanly to `1` generated frame (2x), mirroring `slfg.rs`.
+fn set_options_with_stepdown(
+    on: bool,
+    requested: u32,
+    mut set_options: impl FnMut(u32) -> i32,
+) -> (i32, u32, Option<(u32, i32)>) {
+    let first_code = set_options(requested);
+    if matches!(first_code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) || !on || requested <= 1 {
+        return (first_code, requested, None);
+    }
+    let fallback_code = set_options(1);
+    if matches!(fallback_code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) {
+        (fallback_code, 1, Some((requested, first_code)))
+    } else {
+        (first_code, requested, None)
+    }
 }
 
 type Switched = (bool, u32, i32, u64);
@@ -1207,14 +1678,50 @@ pub(crate) fn presented() {
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    if code != abi::RESULT_OK {
+    if !matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) {
         return;
     }
+    let presented_now = state.num_frames_actually_presented.max(1);
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
+    FG_WIN_PRESENTED.fetch_add(u64::from(presented_now), Relaxed);
+    LAST_VRAM_BYTES.store(state.estimated_vram_usage_in_bytes, Relaxed);
     if state.num_frames_to_generate_max > 0 {
         MOST.store(state.num_frames_to_generate_max, Relaxed);
     }
     note_status(state.status);
+    let focused = crate::frame::window_focused();
+    let now = std::time::Instant::now();
+    let triggered = {
+        let mut g = given();
+        absorb_focus_reset(&mut g);
+        let g = &mut *g;
+        if step_stall_watchdog(
+            g.on,
+            focused,
+            state.num_frames_actually_presented,
+            state.status,
+            &mut g.stall_frames,
+            &mut g.futile_rearms,
+            g.last_rearm_at,
+            now,
+        ) {
+            g.force_reset = true;
+            g.last_rearm_at = Some(now);
+            NEEDS_REARM.store(true, Release);
+            true
+        } else {
+            false
+        }
+    };
+    if triggered {
+        crate::pacing::unpaced!(
+            warn,
+            shown_each = state.num_frames_actually_presented,
+            status = format_args!("{:#x}", state.status),
+            "Skodar: Streamline FG stalled at <=1 presented frame while focused; arming re-enable"
+        );
+    }
+    maybe_emit_fg_state(crate::dlssfg::asked_count(), true, 0, false);
 }
 
 /// The host's swap chain buffers are about to be made again: turns Streamline
@@ -1273,7 +1780,10 @@ fn resized_off(given: &mut Given, request: OptionsRequest, code: i32) -> bool {
         given.on = false;
         given.count = 0;
         given.asked = 0;
+        given.dynamic_target = None;
         given.untagged_streak = 0;
+        given.stall_frames = 0;
+        NEEDS_REARM.store(false, Release);
         SWITCHES_OFF.fetch_add(1, Relaxed);
         SHOWN.store(0, Relaxed);
         crate::pacing::note_off();
@@ -1285,10 +1795,20 @@ fn resized_off(given: &mut Given, request: OptionsRequest, code: i32) -> bool {
     }
 }
 
+fn effective_shown_each(reported: u32, generating: u32, status: u32) -> u32 {
+    if reported > 1 {
+        reported
+    } else if generating > 0 && status == 0 {
+        generating.saturating_add(1)
+    } else {
+        reported
+    }
+}
+
 /// Frames the driver showed for the title's last presented one (its own and
 /// the generated), 0 while Streamline's frame generation is off.
 pub fn shown_each() -> u32 {
-    SHOWN.load(Relaxed)
+    effective_shown_each(SHOWN.load(Relaxed), generating(), STATUS.load(Relaxed))
 }
 
 pub(crate) fn requested_generated(asked: u32) -> u32 {
@@ -1312,7 +1832,7 @@ pub(crate) fn generating() -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
 
@@ -1360,6 +1880,7 @@ mod tests {
             vectors_jittered: false,
             camera: None,
             hudless: None,
+            ui: None,
         };
         let (depth, vectors) = frame.valid_inputs().expect("valid depth and motion-vector extents");
         assert_eq!([depth.width, depth.height], frame.render);
@@ -1392,6 +1913,176 @@ mod tests {
 
         frame.vectors_size = [17, 9];
         assert!(frame.valid_inputs().is_none());
+    }
+
+    #[test]
+    fn focus_return_arms_rearm_only_on_inactive_to_active_transition() {
+        assert!(should_rearm_on_focus(false, true));
+        assert!(!should_rearm_on_focus(true, true));
+        assert!(!should_rearm_on_focus(true, false));
+        assert!(!should_rearm_on_focus(false, false));
+    }
+
+    #[test]
+    fn stall_watchdog_rearms_after_60_focused_1x_frames_with_cooldown() {
+        let t0 = std::time::Instant::now();
+        let mut streak = 0u32;
+        let mut futile = 0u32;
+        for _ in 0..59 {
+            assert!(!step_stall_watchdog(true, true, 1, 0, &mut streak, &mut futile, None, t0));
+        }
+        assert_eq!(streak, 59);
+        assert!(step_stall_watchdog(true, true, 1, 0, &mut streak, &mut futile, None, t0));
+        assert_eq!(streak, 0);
+
+        // Cooldown blocks immediate re-trigger within 2 seconds.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        for _ in 0..65 {
+            assert!(!step_stall_watchdog(true, true, 1, 0, &mut streak, &mut futile, Some(t0), t1));
+        }
+        // Once cooldown elapses, next stalled frame triggers cleanly.
+        let t2 = t0 + REARM_COOLDOWN;
+        assert!(step_stall_watchdog(true, true, 1, 0, &mut streak, &mut futile, Some(t0), t2));
+
+        // Healthy 2x presentation or focus loss clears streak.
+        streak = 40;
+        assert!(!step_stall_watchdog(true, true, 2, 0, &mut streak, &mut futile, None, t2));
+        assert_eq!((streak, futile), (0, 0));
+        streak = 40;
+        assert!(!step_stall_watchdog(true, false, 1, 0, &mut streak, &mut futile, None, t2));
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn a_persistent_status_error_never_loops_the_stall_rearm() {
+        let t0 = std::time::Instant::now();
+        let at = |frame: u64| t0 + std::time::Duration::from_millis(frame * 17);
+        const HDR_FORMAT: u32 = 4;
+        let (mut streak, mut futile) = (0u32, 0u32);
+        for frame in 0..3600 {
+            assert!(!step_stall_watchdog(true, true, 1, HDR_FORMAT, &mut streak, &mut futile, None, at(frame)));
+            assert!(!step_stall_watchdog(true, true, 2, HDR_FORMAT, &mut streak, &mut futile, None, at(frame)));
+        }
+
+        let mut rearms = 0;
+        let mut last = None;
+        for frame in 0..3600 {
+            if step_stall_watchdog(true, true, 1, 0, &mut streak, &mut futile, last, at(frame)) {
+                rearms += 1;
+                last = Some(at(frame));
+            }
+        }
+        assert_eq!(rearms, MOST_FUTILE_REARMS, "a 1x stall that re-arming never fixes stops after a bounded number");
+        assert!(!step_stall_watchdog(true, true, 2, 0, &mut streak, &mut futile, last, at(3600)));
+        assert_eq!(futile, 0, "a healthy frame makes the stall recoverable again");
+    }
+
+    pub(crate) static REARM_FLAGS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_rearm_whose_off_is_accepted_and_on_refused_records_off_and_backs_off() {
+        let _flags = REARM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = Given { on: true, count: 1, asked: 1, ..Given::idle() };
+        let request: OptionsRequest = ([2560, 1440], 3, 1);
+        assert!(options_due(&given, request, true, true, 1, false));
+        assert!(rearm_off_accepted(&mut given, abi::RESULT_OK));
+        assert!(!given.on, "the accepted OFF is what Streamline now has");
+        assert_eq!(given.count, 0);
+
+        NEEDS_REARM.store(true, Release);
+        assert!(options_refused(&mut given, request, true));
+        assert!(!NEEDS_REARM.load(Acquire), "a refused re-arm is not retried every tagged frame");
+        assert!(!options_due(&given, request, true, true, 1, false), "a re-arm honours the 1 s backoff");
+        assert!(!options_due(&given, request, false, true, 1, false));
+
+        let mut kept = Given { on: true, count: 1, ..Given::idle() };
+        assert!(!rearm_off_accepted(&mut kept, -1));
+        assert!(kept.on);
+    }
+
+    #[test]
+    fn a_rearm_sends_off_on_one_frame_and_on_the_next_never_two_options_in_one_frame() {
+        let _flags = REARM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let request: OptionsRequest = ([2560, 1440], 3, 2);
+        let mut given = Given { on: true, count: 2, asked: 2, ..Given::idle() };
+        let mut per_frame = Vec::new();
+        NEEDS_REARM.store(true, Release);
+        for _ in 0..3 {
+            let rearm = NEEDS_REARM.load(Acquire);
+            let mut calls = Vec::new();
+            match options_step(&given, request, rearm, true, 2, false) {
+                OptionsStep::Skip => {}
+                OptionsStep::RearmOff => {
+                    calls.push(abi::DLSSG_OFF);
+                    assert!(rearm_off_step(&mut given, abi::RESULT_OK));
+                }
+                OptionsStep::Apply => {
+                    calls.push(abi::DLSSG_ON);
+                    given.on = true;
+                    given.count = 2;
+                    given.asked = 2;
+                    if rearm {
+                        NEEDS_REARM.store(false, Release);
+                    }
+                }
+            }
+            per_frame.push(calls);
+        }
+        assert!(per_frame.iter().all(|calls| calls.len() <= 1), "{per_frame:?}");
+        assert_eq!(per_frame, vec![vec![abi::DLSSG_OFF], vec![abi::DLSSG_ON], vec![]]);
+        assert!(!NEEDS_REARM.load(Acquire));
+
+        let mut refused = Given { on: true, count: 2, asked: 2, ..Given::idle() };
+        NEEDS_REARM.store(true, Release);
+        assert_eq!(options_step(&refused, request, true, true, 2, false), OptionsStep::RearmOff);
+        assert!(!rearm_off_step(&mut refused, -1));
+        assert!(!NEEDS_REARM.load(Acquire), "a refused OFF ends the re-arm instead of retrying it every frame");
+        assert_eq!(options_step(&refused, request, false, true, 2, false), OptionsStep::Skip);
+    }
+
+    #[test]
+    fn a_focus_return_arms_the_rearm_without_taking_the_given_lock() {
+        let _flags = REARM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let held = given();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            testing::READY.set(true);
+            on_focus_changed(false);
+            on_focus_changed(true);
+            testing::READY.set(false);
+            let _ = done.send(());
+        });
+        let returned = finished.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert!(returned.is_ok(), "WM_ACTIVATE waited on the lock present() holds across vendor calls");
+        let mut g = Given { stall_frames: 30, futile_rearms: MOST_FUTILE_REARMS, ..Given::idle() };
+        absorb_focus_reset(&mut g);
+        assert!(g.force_reset);
+        assert_eq!((g.stall_frames, g.futile_rearms), (0, 0));
+        let mut again = Given::idle();
+        absorb_focus_reset(&mut again);
+        assert!(!again.force_reset, "one focus return resets once");
+    }
+
+    #[test]
+    fn set_options_steps_down_from_rejected_mfg_to_2x() {
+        let mut tried = Vec::new();
+        let (code, accepted, stepped) = set_options_with_stepdown(true, 2, |n| {
+            tried.push(n);
+            if n > 1 { 38 } else { abi::RESULT_OK }
+        });
+        assert_eq!(tried, vec![2, 1]);
+        assert_eq!(code, abi::RESULT_OK);
+        assert_eq!(accepted, 1);
+        assert_eq!(stepped, Some((2, 38)));
+
+        // When fallback also fails, surface original rejection.
+        let (code2, accepted2, stepped2) = set_options_with_stepdown(true, 3, |_| 38);
+        assert_eq!((code2, accepted2, stepped2), (38, 3, None));
+
+        // Never steps down when already at 1 or disabling.
+        let (code3, accepted3, stepped3) = set_options_with_stepdown(true, 1, |_| 38);
+        assert_eq!((code3, accepted3, stepped3), (38, 1, None));
     }
 
     #[test]
@@ -1682,5 +2373,75 @@ mod tests {
         for (written, silent) in off_written.into_iter().zip(off_silent) {
             assert!(written >= silent + 8, "{counted:?}");
         }
+    }
+
+    #[test]
+    fn skodar_focus_forwards_to_slfg_and_dynamic_cap_falls_back_cleanly() {
+        // 1. Focus forwarding reaches BOTH `skodar` and `slfg` without touching `host.rs`.
+        let _flags = REARM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let _sl_flags = crate::slfg::tests::SL_REARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        NEEDS_REARM.store(false, Release);
+        crate::slfg::testing::reset_rearm_for_test();
+        testing::READY.set(true);
+        crate::slfg::testing::LIVE.set(true);
+        on_focus_changed(false);
+        on_focus_changed(true);
+        crate::slfg::testing::LIVE.set(false);
+        testing::READY.set(false);
+        assert!(NEEDS_REARM.load(Acquire), "Skodar re-arm flag must be armed");
+        assert!(
+            crate::slfg::testing::take_rearm_for_test(),
+            "skodar::on_focus_changed must forward WM_ACTIVATE to slfg::on_focus_changed"
+        );
+        NEEDS_REARM.store(false, Release);
+        FORCE_RESET.store(false, Release);
+
+        // 2. DisplayCap dynamic target (`DLSSG_DYNAMIC`) & automatic fallback to `DLSSG_ON`.
+        let mut calls = Vec::new();
+        let (code, accepted, dyn_target, stepped, rejected) =
+            set_skodar_options_with_dynamic_and_stepdown(true, 2, Some(120), true, |mode, fps, count| {
+                calls.push((mode, fps, count));
+                abi::RESULT_OK
+            });
+        assert_eq!((code, accepted, dyn_target, stepped, rejected), (abi::RESULT_OK, 2, Some(120), None, None));
+        assert_eq!(calls, vec![(abi::DLSSG_DYNAMIC, 120.0, 2)]);
+
+        calls.clear();
+        let (code2, accepted2, dyn_target2, stepped2, rejected2) =
+            set_skodar_options_with_dynamic_and_stepdown(true, 3, Some(144), true, |mode, fps, count| {
+                calls.push((mode, fps, count));
+                if mode == abi::DLSSG_DYNAMIC {
+                    -1
+                } else if count > 1 {
+                    38
+                } else {
+                    abi::RESULT_OK
+                }
+            });
+        assert_eq!(code2, abi::RESULT_OK);
+        assert_eq!(accepted2, 1);
+        assert_eq!(dyn_target2, None);
+        assert_eq!(stepped2, Some((3, 38)));
+        assert_eq!(rejected2, Some((144, -1)));
+        assert_eq!(
+            calls,
+            vec![
+                (abi::DLSSG_DYNAMIC, 144.0, 3),
+                (abi::DLSSG_DYNAMIC, 144.0, 1),
+                (abi::DLSSG_ON, 0.0, 3),
+                (abi::DLSSG_ON, 0.0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn effective_shown_each_never_sticks_at_1x_while_generating() {
+        // When Skodar status is OK (0) and generating > 0 (extra frames per real frame) while
+        // `reported` is still 1, effective_shown_each returns generating + 1 (2x/4x) instead of 1x.
+        assert_eq!(effective_shown_each(1, 1, 0), 2);
+        assert_eq!(effective_shown_each(1, 3, 0), 4);
+        assert_eq!(effective_shown_each(3, 3, 0), 3);
+        // When status != 0 (paused/inactive), preserve reported value.
+        assert_eq!(effective_shown_each(1, 1, 2), 1);
     }
 }

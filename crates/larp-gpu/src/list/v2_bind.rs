@@ -1,10 +1,16 @@
 #![deny(unsafe_code)]
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU8, Ordering::Relaxed},
+};
 
+static ENV_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
-    match TEST_BIND_DEDUP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+    match TEST_BIND_DEDUP_OVERRIDE.load(Relaxed) {
         1 => return false,
         2 => return true,
         _ => {}
@@ -12,16 +18,29 @@ pub(crate) fn enabled() -> bool {
     env_enabled()
 }
 
+#[inline(always)]
 pub(crate) fn env_enabled() -> bool {
+    match ENV_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_env_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_env_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+    let enabled = *ENABLED.get_or_init(|| {
         let enabled = !std::env::var("LARP_V2_BIND_DEDUP").is_ok_and(|value| {
             let value = value.trim();
             ["0", "false", "off", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
         });
         tracing::info!(enabled, "command lists: v2 redundant bind dedup (LARP_V2_BIND_DEDUP)");
         enabled
-    })
+    });
+    ENV_STATE.store(if enabled { 2 } else { 1 }, Relaxed);
+    enabled
 }
 
 #[cfg(test)]
@@ -63,6 +82,8 @@ impl Drop for BindDedupOverride {
 pub(crate) const MAX_ROOT_PARAMS: usize = 64;
 pub(crate) const MAX_ROOT_DWORDS: usize = 64;
 pub(crate) const MAX_RTVS: usize = 8;
+pub(crate) const CBV_MOST_BYTES: u64 = 65536;
+pub(crate) const ALL_ROOT_VIEWS: (u64, u64) = (0, u64::MAX);
 
 fn range_mask(base: usize, len: usize) -> u64 {
     match len {
@@ -75,6 +96,7 @@ fn range_mask(base: usize, len: usize) -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct SentPoint {
     param_valid: u64,
+    slot_set: u64,
     const_alloc: u64,
     slot_kinds: [u8; MAX_ROOT_PARAMS],
     slot_values: [u64; MAX_ROOT_PARAMS],
@@ -88,6 +110,7 @@ pub(crate) struct SentPoint {
 impl SentPoint {
     pub(crate) const EMPTY: Self = Self {
         param_valid: 0,
+        slot_set: 0,
         const_alloc: 0,
         slot_kinds: [0; MAX_ROOT_PARAMS],
         slot_values: [0; MAX_ROOT_PARAMS],
@@ -100,6 +123,7 @@ impl SentPoint {
 
     pub(crate) fn clear(&mut self) {
         self.param_valid = 0;
+        self.slot_set = 0;
         self.const_alloc = 0;
         self.const_valid = 0;
         self.const_cursor = 0;
@@ -126,6 +150,25 @@ impl SentPoint {
         }
     }
 
+    pub(crate) fn forget_root_views(&mut self) {
+        self.param_valid &= !self.slot_set;
+        self.slot_set = 0;
+    }
+
+    pub(crate) fn forget_cbvs_in(&mut self, from: u64, len: u64, cbv_kind: u8) {
+        let end = from.saturating_add(len);
+        let mut set = self.slot_set;
+        while set != 0 {
+            let p = set.trailing_zeros() as usize;
+            set &= set - 1;
+            let view = self.slot_values[p];
+            if self.slot_kinds[p] == cbv_kind && view < end && from < view.saturating_add(CBV_MOST_BYTES) {
+                self.param_valid &= !(1 << p);
+                self.slot_set &= !(1 << p);
+            }
+        }
+    }
+
     fn clear_constants(&mut self, p: usize) {
         if self.const_alloc & (1 << p) != 0 {
             self.const_valid &= !range_mask(self.const_base[p] as usize, self.const_len[p] as usize);
@@ -145,6 +188,7 @@ impl SentPoint {
             self.clear_constants(p);
         }
         self.param_valid |= bit;
+        self.slot_set |= bit;
         self.slot_kinds[p] = kind;
         self.slot_values[p] = value;
         true
@@ -165,6 +209,7 @@ impl SentPoint {
             return Some((0, len));
         }
         let bit = 1u64 << p;
+        self.slot_set &= !bit;
         let valid = self.param_valid & bit != 0;
         let allocated = self.const_alloc & bit != 0;
         if valid && allocated && self.slot_kinds[p] == const_kind && self.const_len[p] as usize == len {
@@ -278,6 +323,7 @@ pub(crate) struct FastSent {
     points: [SentPoint; 2],
     om: HostOmState,
     topology: Option<i32>,
+    gpu_write_epoch: (u64, u64),
     #[cfg(test)]
     pub(crate) elisions: Elisions,
 }
@@ -297,6 +343,7 @@ impl FastSent {
             points: [SentPoint::EMPTY; 2],
             om: HostOmState::default(),
             topology: None,
+            gpu_write_epoch: (0, 0),
             #[cfg(test)]
             elisions: Elisions::default(),
         }
@@ -319,6 +366,39 @@ impl FastSent {
 
     pub(crate) fn invalidate_compute(&mut self) {
         self.points[1].clear();
+    }
+
+    pub(crate) fn invalidate_root_views(&mut self) {
+        for point in &mut self.points {
+            point.forget_root_views();
+        }
+    }
+
+    pub(crate) fn gpu_writes_seen(&self, epoch: (u64, u64)) -> bool {
+        self.gpu_write_epoch == epoch
+    }
+
+    pub(crate) fn sync_gpu_writes(&mut self, log: u64, writes: &[(u64, u64)], cbv_kind: u8) {
+        let epoch = (log, writes.len() as u64);
+        if self.gpu_write_epoch == epoch {
+            return;
+        }
+        let (seen_log, seen) = self.gpu_write_epoch;
+        match writes.get(seen as usize..) {
+            Some(new) if seen_log == log => {
+                for &(from, len) in new {
+                    if (from, len) == ALL_ROOT_VIEWS {
+                        self.invalidate_root_views();
+                    } else {
+                        for point in &mut self.points {
+                            point.forget_cbvs_in(from, len, cbv_kind);
+                        }
+                    }
+                }
+            }
+            _ => self.invalidate_root_views(),
+        }
+        self.gpu_write_epoch = epoch;
     }
 
     pub(crate) fn check_and_update_om(&mut self, rtvs: &[OmTargetKey], dsv: Option<OmDepthKey>) -> bool {
@@ -348,7 +428,10 @@ impl FastSent {
         emit
     }
 
-    pub(crate) fn current_cbv(&self, compute: bool, param: u32, cbv_kind: u8) -> Option<u64> {
+    pub(crate) fn current_cbv(&self, compute: bool, param: u32, cbv_kind: u8, epoch: (u64, u64)) -> Option<u64> {
+        if !self.gpu_writes_seen(epoch) {
+            return None;
+        }
         self.points[usize::from(compute)].current_cbv(param, cbv_kind)
     }
 
@@ -395,11 +478,11 @@ mod tests {
             assert!(sent.check_and_update_slot(false, param, kind, 256));
             assert!(!sent.check_and_update_slot(false, param, kind, 256));
         }
-        assert_eq!(sent.current_cbv(false, 1, cbv), Some(256));
-        assert_eq!(sent.current_cbv(true, 1, cbv), None);
+        assert_eq!(sent.current_cbv(false, 1, cbv, (0, 0)), Some(256));
+        assert_eq!(sent.current_cbv(true, 1, cbv, (0, 0)), None);
         assert!(sent.check_and_update_slot(true, 1, cbv, 512));
         assert!(sent.check_and_update_slot(false, 1, srv, 256));
-        assert_eq!(sent.current_cbv(false, 1, cbv), None);
+        assert_eq!(sent.current_cbv(false, 1, cbv, (0, 0)), None);
         assert!(sent.check_and_update_slot(false, 1, cbv, 256));
 
         let mut words = [1, 2, 3, 4, 5, 6];
@@ -466,5 +549,120 @@ mod tests {
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), None);
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &[9; 65]), Some((0, 65)));
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), Some((0, 64)));
+    }
+
+    const LOG: u64 = 1;
+
+    #[test]
+    fn in_list_rtas_write_reemits_same_va_root_views_but_keeps_constants() {
+        let mut sent = FastSent::new();
+        let (srv, cbv, uav, table, constants) = (1, 2, 3, 4, 5);
+        let words = [1, 2, 3, 4];
+        let mut writes = Vec::new();
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        for compute in [false, true] {
+            assert!(sent.check_and_update_slot(compute, 0, srv, 0x1000));
+            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x2000));
+            assert!(sent.check_and_update_slot(compute, 2, uav, 0x3000));
+            assert!(sent.check_and_update_slot(compute, 3, table, 0x4000));
+            assert_eq!(sent.check_and_update_constants(compute, 4, constants, &words), Some((0, 4)));
+        }
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        for compute in [false, true] {
+            assert!(!sent.check_and_update_slot(compute, 0, srv, 0x1000));
+            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x2000));
+        }
+        writes.push(ALL_ROOT_VIEWS);
+        assert!(!sent.gpu_writes_seen((LOG, 1)));
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        assert!(sent.gpu_writes_seen((LOG, 1)));
+        for compute in [false, true] {
+            assert!(sent.check_and_update_slot(compute, 0, srv, 0x1000), "RTAS root SRV at the same VA must be set again");
+            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x2000));
+            assert!(sent.check_and_update_slot(compute, 2, uav, 0x3000));
+            assert!(sent.check_and_update_slot(compute, 3, table, 0x4000));
+            assert_eq!(sent.check_and_update_constants(compute, 4, constants, &words), None);
+            assert!(!sent.check_and_update_slot(compute, 0, srv, 0x1000));
+        }
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x2000));
+    }
+
+    #[test]
+    fn in_list_buffer_write_reemits_only_overlapping_root_cbvs() {
+        let mut sent = FastSent::new();
+        let (srv, cbv) = (1, 2);
+        let mut writes = Vec::new();
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        for compute in [false, true] {
+            assert!(sent.check_and_update_slot(compute, 0, cbv, 0x10_0000));
+            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
+            assert!(sent.check_and_update_slot(compute, 2, srv, 0x10_0000));
+        }
+        writes.push((0x10_0000 + CBV_MOST_BYTES - 4, 4));
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        for compute in [false, true] {
+            assert!(sent.check_and_update_slot(compute, 0, cbv, 0x10_0000), "canonical root CBV written in place must be set again");
+            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
+            assert!(!sent.check_and_update_slot(compute, 2, srv, 0x10_0000));
+        }
+        writes.push((0x10_0000 + CBV_MOST_BYTES, 0x1000));
+        writes.push((0x1F_0000, 0x1_0000));
+        writes.push((0x0F_0000, 0x1_0000));
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        for compute in [false, true] {
+            assert!(!sent.check_and_update_slot(compute, 0, cbv, 0x10_0000));
+            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
+        }
+        writes.push((0x1F_FFFF, 2));
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        assert!(!sent.check_and_update_slot(false, 0, cbv, 0x10_0000));
+        assert!(sent.check_and_update_slot(false, 1, cbv, 0x20_0000));
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x20_0000));
+    }
+
+    #[test]
+    fn a_new_write_log_invalidates_every_root_view_even_at_the_same_length() {
+        let mut sent = FastSent::new();
+        let cbv = 2;
+        sent.sync_gpu_writes(LOG, &[(0x9000_0000, 4)], cbv);
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
+        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x2000));
+        assert!(!sent.gpu_writes_seen((LOG + 1, 1)));
+        sent.sync_gpu_writes(LOG + 1, &[(0x9000_1000, 4)], cbv);
+        assert!(sent.gpu_writes_seen((LOG + 1, 1)));
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
+        sent.sync_gpu_writes(LOG + 2, &[], cbv);
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
+    }
+
+    #[test]
+    fn current_cbv_ignores_an_address_cached_before_an_unsynced_gpu_write() {
+        let mut sent = FastSent::new();
+        let cbv = 2;
+        let mut writes = vec![(0x9000_0000, 4)];
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
+        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 1)), Some(0x2000));
+        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG + 1, 1)), None);
+        writes.push((0x2000, 4));
+        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), None);
+        sent.sync_gpu_writes(LOG, &writes, cbv);
+        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), None);
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
+        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), Some(0x2000));
+    }
+
+    #[test]
+    fn constants_taking_over_a_view_slot_survive_root_view_invalidation() {
+        let mut sent = FastSent::new();
+        let (srv, constants) = (1, 5);
+        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
+        assert_eq!(sent.check_and_update_constants(false, 0, constants, &[7, 8]), Some((0, 2)));
+        sent.invalidate_root_views();
+        assert_eq!(sent.check_and_update_constants(false, 0, constants, &[7, 8]), None);
+        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
+        sent.invalidate_root_views();
+        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
     }
 }

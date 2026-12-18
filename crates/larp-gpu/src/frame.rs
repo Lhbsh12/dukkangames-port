@@ -156,19 +156,9 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// Live `frame_rate` override from F10 (`larp_hle::settings::asking`, issue #219):
-/// `(interval_us, until_frame)`. When the title commits a live `frame_rate` change,
-/// its `frame_settings_apply_display_q` reads the previous value and calls
-/// `SetFrameIntervalX` with the stale interval right before committing the new
-/// block. Applying the new interval immediately and correcting any stale
-/// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
-static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
-static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// Persistent startup cap from the settings file or `LARP_FRAME_RATE` in microseconds (`0` = inactive).
-/// When `LARP_FRAME_RATE` is explicitly set in the environment, pins the frame-clock
-/// interval for the session across every `SetFrameIntervalX` call the title emits
-/// (matching `larp_hle::settings`'s "fixed by env" semantics). Cleared if
-/// `apply_live_fps` is called.
+/// Persistent user FPS cap from startup (`LARP_FRAME_RATE` / settings file) or a live
+/// settings menu change, in microseconds (`0` = inactive). Persists across subsequent
+/// title `SetFrameIntervalX` calls until cleared via `apply_live_fps(None)` or `apply_startup_fps(None)`.
 static STARTUP_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static STARTUP_OVERRIDE_INIT: std::sync::Once = std::sync::Once::new();
 /// Foreground focus state of the presentation window (`true` by default so
@@ -423,9 +413,12 @@ fn parse_env_fps(raw: Option<&str>) -> Option<u32> {
     s.parse::<u32>().ok().filter(|&v| (1..=1000).contains(&v))
 }
 
+/// The variable that caps the frame rate while the window is in the background.
+pub const UNFOCUSED_FPS_VAR: &str = "LARP_UNFOCUSED_FPS";
+
 /// Parses `LARP_UNFOCUSED_FPS`: unset / `"0"` / `"off"` / `"false"` / `"no"` -> `None`
 /// (cap disabled by default so unfocused benchmarks never throttle); `1..=1000` -> `Some(fps)`.
-fn parse_unfocused_fps(raw: Option<&str>) -> Option<u32> {
+pub fn parse_unfocused_fps(raw: Option<&str>) -> Option<u32> {
     let s = raw?.trim();
     if s.is_empty()
         || s == "0"
@@ -440,7 +433,7 @@ fn parse_unfocused_fps(raw: Option<&str>) -> Option<u32> {
 
 fn ensure_unfocused_cap_initialized() {
     UNFOCUSED_CAP_INIT.call_once(|| {
-        if let Some(fps) = parse_unfocused_fps(std::env::var("LARP_UNFOCUSED_FPS").ok().as_deref()) {
+        if let Some(fps) = parse_unfocused_fps(std::env::var(UNFOCUSED_FPS_VAR).ok().as_deref()) {
             let us = fps_to_interval_us(fps);
             UNFOCUSED_CAP_US.store(us, Ordering::Release);
             let interval = Duration::from_micros(us);
@@ -618,6 +611,17 @@ pub(crate) fn set_window_focused(focused: bool) {
     commit(|| WINDOW_FOCUSED.swap(focused, Ordering::AcqRel) != focused);
 }
 
+/// Whether the presentation window currently has foreground focus.
+#[inline]
+pub fn window_focused() -> bool {
+    WINDOW_FOCUSED.load(Ordering::Acquire)
+}
+
+/// Recovers foreground focus state from Win32 when startup `WM_ACTIVATE` was missed.
+pub fn heal_window_focus() {
+    crate::host::heal_window_focus();
+}
+
 fn ensure_startup_override_initialized() {
     STARTUP_OVERRIDE_INIT.call_once(|| {
         if let Some(fps) = parse_env_fps(std::env::var("LARP_FRAME_RATE").ok().as_deref()) {
@@ -654,23 +658,17 @@ pub fn apply_startup_fps(fps: Option<u32>) {
     );
 }
 
-/// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
-/// and shields the clock against the title's stale `SetFrameIntervalX` calls
-/// emitted during the same settings commit (#219).
+/// Applies a live `frame_rate` cap from settings immediately and persists it
+/// across subsequent title `SetFrameIntervalX` calls until cleared (`None`).
 pub fn apply_live_fps(fps: Option<u32>) {
     ensure_startup_override_initialized();
     let mut clock = clock();
-    // Explicit F10 menu selection takes ownership from any startup env override.
-    STARTUP_OVERRIDE_US.store(0, Ordering::Release);
     let Some(fps) = fps.filter(|&f| f > 0) else {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        STARTUP_OVERRIDE_US.store(0, Ordering::Release);
         return;
     };
     let us = fps_to_interval_us(fps);
-    let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
-    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
-    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    STARTUP_OVERRIDE_US.store(us, Ordering::Release);
     let interval = Duration::from_micros(us);
     set_clock_interval(&mut clock, interval);
     drop(clock);
@@ -690,16 +688,9 @@ fn set_clock_interval(clock: &mut Option<Clock>, interval: Duration) {
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
-    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
-    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
-        return Duration::from_micros(override_us);
-    }
+    let override_us = STARTUP_OVERRIDE_US.load(Ordering::Acquire);
     if override_us != 0 {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-    }
-    let startup_us = STARTUP_OVERRIDE_US.load(Ordering::Acquire);
-    if startup_us != 0 {
-        return Duration::from_micros(startup_us);
+        return Duration::from_micros(override_us);
     }
     match asked_us {
         0 => SIXTIETH,
@@ -820,6 +811,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -862,6 +854,7 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         next.wait = Duration::ZERO;
     }
     crate::framewaits::slept(next.wait.min(limit).as_micros() as u64);
+    crate::host::heal_window_focus();
     let unfocused = unfocused_throttled();
     let hr = if next.wait > limit {
         sleep_for(limit, unfocused);
@@ -949,19 +942,25 @@ pub(crate) mod tests {
     pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
+    fn live_fps_override_persists_across_later_title_set_interval_calls() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_frame = FRAME.load(Ordering::Relaxed);
         FRAME.store(100, Ordering::Relaxed);
 
-        apply_live_fps(Some(60));
-        assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
-        apply_live_fps(Some(30));
-        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
-        FRAME.store(105, Ordering::Relaxed);
-        assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
+        apply_live_fps(Some(1000));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(1_000));
+        FRAME.store(205, Ordering::Relaxed);
+        assert_eq!(
+            effective_interval_us(16_667),
+            Duration::from_micros(1_000),
+            "live FPS override must remain active 100+ frames after a title SetFrameIntervalX"
+        );
+        apply_live_fps(Some(240));
+        FRAME.store(500, Ordering::Relaxed);
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(4_167));
 
         apply_live_fps(None);
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(16_667));
         FRAME.store(saved_frame, Ordering::Relaxed);
     }
 
@@ -1001,12 +1000,10 @@ pub(crate) mod tests {
         // The environment path arms the override before a Clock exists.
         let old_clock = clock().take();
         let old_startup = STARTUP_OVERRIDE_US.swap(25_000, Ordering::Relaxed);
-        let old_live = LIVE_OVERRIDE_US.swap(0, Ordering::Relaxed);
         let interval = next_tick(ORIGIN).interval;
         let stored = clock().as_ref().unwrap().interval;
         *clock() = old_clock;
         STARTUP_OVERRIDE_US.store(old_startup, Ordering::Relaxed);
-        LIVE_OVERRIDE_US.store(old_live, Ordering::Relaxed);
         assert_eq!(stored, Duration::from_millis(25));
         let focused = WINDOW_FOCUSED.load(Ordering::Relaxed);
         assert_eq!(interval, interval_for_focus(stored, focused, unfocused_cap_us()));

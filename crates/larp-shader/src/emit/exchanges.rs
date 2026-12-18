@@ -532,8 +532,37 @@ impl Lower<'_> {
         !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
     }
 
+    pub(super) fn scan_through_lds_past_aborting_loops(&mut self) {
+        let st = self.x.st;
+        let jump_latched = |h: usize| {
+            (0..st.exits.len())
+                .any(|q| self.rpo[q] != usize::MAX && self.rpo[h] <= self.rpo[q] && matches!(st.exits[q], LaneExit::Jump(t) if t == h))
+        };
+        let aborts = self.counters.keys().any(|&h| jump_latched(h) && !self.folds.values().any(|&(folded, _)| folded == h));
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let Some((slot @ None, width, _)) = &mut self.scan else { return };
+        if !aborts {
+            return;
+        }
+        let scratch = group.next_multiple_of(*width);
+        if self.s.lds_global().is_none() && self.s.lds_dwords.saturating_add(scratch) <= 8192 {
+            *slot = Some(self.s.lds_dwords);
+            self.s.lds_dwords += scratch;
+        } else {
+            self.scan = None;
+        }
+    }
+
+    pub(super) fn scan_meets(&mut self) {
+        self.close_span();
+        let c = self.cur;
+        if self.scan_met != Some(c) {
+            self.group_sync(c);
+        }
+    }
+
     pub(super) fn lds_reduction(&mut self, op: Op, x: V, prefix: Option<bool>, ident: u32) -> V {
-        let (slot, width) = self.scan.as_ref().map(|&(slot, width, _)| (slot, width)).expect("scans");
+        let (slot, width) = self.scan.as_ref().and_then(|&(slot, width, _)| Some((slot?, width))).expect("scans");
         self.close_span();
         let thread = self.console_thread();
         let c = self.cur;
@@ -938,5 +967,143 @@ impl Lower<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scan_model_tests {
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Add,
+        FAdd,
+        UMin,
+        UMax,
+        SMin,
+        SMax,
+        FMin,
+        FMax,
+        And,
+        Or,
+        Xor,
+    }
+
+    const OPS: [Op; 11] =
+        [Op::Add, Op::FAdd, Op::UMin, Op::UMax, Op::SMin, Op::SMax, Op::FMin, Op::FMax, Op::And, Op::Or, Op::Xor];
+
+    fn ident(op: Op) -> u32 {
+        match op {
+            Op::Add | Op::Or | Op::Xor | Op::UMax => 0,
+            Op::FAdd => 0f32.to_bits(),
+            Op::UMin | Op::And => u32::MAX,
+            Op::SMin => i32::MAX as u32,
+            Op::SMax => i32::MIN as u32,
+            Op::FMin => f32::INFINITY.to_bits(),
+            Op::FMax => f32::NEG_INFINITY.to_bits(),
+        }
+    }
+
+    fn join(op: Op, a: u32, b: u32) -> u32 {
+        let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+        match op {
+            Op::Add => a.wrapping_add(b),
+            Op::FAdd => (fa + fb).to_bits(),
+            Op::UMin => a.min(b),
+            Op::UMax => a.max(b),
+            Op::SMin => (a as i32).min(b as i32) as u32,
+            Op::SMax => (a as i32).max(b as i32) as u32,
+            Op::FMin => fa.min(fb).to_bits(),
+            Op::FMax => fa.max(fb).to_bits(),
+            Op::And => a & b,
+            Op::Or => a | b,
+            Op::Xor => a ^ b,
+        }
+    }
+
+    fn tree(op: Op, mut parts: Vec<u32>) -> u32 {
+        while parts.len() > 1 {
+            parts = parts.chunks(2).map(|two| if two.len() == 2 { join(op, two[0], two[1]) } else { two[0] }).collect();
+        }
+        parts[0]
+    }
+
+    fn through_lds(op: Op, x: &[u32], width: usize, thread: usize, prefix: Option<bool>) -> u32 {
+        let (first, lane) = (thread & !(width - 1), thread & (width - 1));
+        let parts = (0..width)
+            .map(|k| {
+                let kept = match prefix {
+                    Some(true) => lane >= k,
+                    Some(false) => lane > k,
+                    None => true,
+                };
+                if kept && first + k < x.len() { x[first + k] } else { ident(op) }
+            })
+            .collect();
+        tree(op, parts)
+    }
+
+    fn host_wave(op: Op, lanes: &[u32], lane: usize, prefix: Option<bool>) -> u32 {
+        let upto = match prefix {
+            Some(true) => lane + 1,
+            Some(false) => lane,
+            None => lanes.len(),
+        };
+        lanes[..upto].iter().fold(ident(op), |acc, &v| join(op, acc, v))
+    }
+
+    fn through_host(op: Op, x: &[u32], width: usize, thread: usize, prefix: Option<bool>) -> u32 {
+        let first = thread & !(width - 1);
+        let end = (first + width).min(x.len());
+        if width == 32 {
+            return host_wave(op, &x[first..end], thread - first, prefix);
+        }
+        let mid = (first + 32).min(end);
+        let (lower, upper) = (&x[first..mid], &x[mid..end]);
+        let gives = |half: &[u32]| host_wave(op, half, 0, None);
+        let (lo, hi) = (gives(lower), if upper.is_empty() { ident(op) } else { gives(upper) });
+        let in_upper = thread >= first + 32;
+        match prefix {
+            Some(_) if in_upper => join(op, host_wave(op, upper, thread - mid, prefix), lo),
+            Some(_) => host_wave(op, lower, thread - first, prefix),
+            None => join(op, lo, hi),
+        }
+    }
+
+    fn values(op: Op, n: usize, seed: u32) -> Vec<u32> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match op {
+                    Op::FAdd | Op::FMin | Op::FMax => (((s >> 8) & 0xfff) as f32 - 2048.0).to_bits(),
+                    _ => s,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_host_wave_scan_behind_a_meeting_gives_what_the_scan_through_lds_gives() {
+        for op in OPS {
+            let prefixes: &[Option<bool>] = match op {
+                Op::Add | Op::FAdd => &[None, Some(true), Some(false)],
+                _ => &[None],
+            };
+            for &prefix in prefixes {
+                for width in [32usize, 64] {
+                    for group in [1usize, 16, 31, 32, 33, 48, 64, 96, 128, 256] {
+                        for seed in 1..=8 {
+                            let x = values(op, group, seed);
+                            for thread in 0..group {
+                                let (lds, host) =
+                                    (through_lds(op, &x, width, thread, prefix), through_host(op, &x, width, thread, prefix));
+                                assert_eq!(lds, host, "{op:?} {prefix:?} width {width} group {group} thread {thread}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

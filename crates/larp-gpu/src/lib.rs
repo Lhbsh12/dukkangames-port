@@ -18,6 +18,7 @@
 mod submitzones;
 pub mod framewaits;
 pub mod framewarp;
+pub mod nr;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -36,6 +37,7 @@ mod bufahead;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod placedrt;
 mod poolheap;
 pub mod heapfeed;
 pub(crate) mod heapahead;
@@ -81,6 +83,7 @@ pub mod console;
 pub mod copyback;
 mod copyslab;
 mod directslab;
+mod ownedslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -107,12 +110,16 @@ mod hags;
 mod halves;
 pub mod hdr;
 pub mod hdrauto;
+mod burst_diff;
+mod mini_pix;
+mod runtime_truth;
 pub mod bug_bundle;
 pub mod hdrshot;
 mod monitor;
 pub mod tonemap;
 pub(crate) mod hudless;
 mod host;
+pub use host::probe_primary_gpu;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -124,6 +131,7 @@ mod output_mode;
 pub mod pacing;
 mod outputrate;
 pub mod pipeline;
+pub mod progress;
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -167,6 +175,8 @@ pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod viking_drop;
+mod flicker;
+mod flicker_indirect;
 mod w4;
 mod watch;
 pub mod wcheap;
@@ -174,7 +184,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, alt_enter_ignores_input_lock, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless};
+pub use host::{alt_enter, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless, set_vsync};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

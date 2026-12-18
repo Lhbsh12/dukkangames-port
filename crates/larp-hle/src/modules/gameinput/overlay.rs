@@ -16,8 +16,10 @@ const TAB: u8 = 0x09;
 const F10: u8 = 0x79;
 const CHORD: u32 = MENU | VIEW;
 const BUTTONS: [(u32, PadButton); 12] = [
-    (MENU, PadButton::Start),
+    // Route Select (VIEW) before Start (MENU) so simultaneous Start+Select on the
+    // same poll defers Select and immediately reclaims it when Start arrives.
     (VIEW, PadButton::Select),
+    (MENU, PadButton::Start),
     (UP, PadButton::DpadUp),
     (DOWN, PadButton::DpadDown),
     (LEFT, PadButton::DpadLeft),
@@ -312,7 +314,11 @@ pub(super) fn frame(
     pads: &mut [Option<PadState>; PADS],
     keys: &mut Vec<KeyState>,
 ) -> (bool, Option<([Option<PadState>; PADS], Vec<KeyState>)>) {
+    crate::native_settings::sync_menu_fg_pause();
     static INSTALL: Once = Once::new();
+    if !INSTALL.is_completed() && !crate::settings::overlay_ready() {
+        return (false, None);
+    }
     INSTALL.call_once(|| {
         let bench = ingame::bench_mode(std::env::vars());
         let saved = crate::settings::overlay_boot();
@@ -321,6 +327,7 @@ pub(super) fn frame(
         }
     });
     let pause = crate::mousehook::pause_state();
+    ingame::note_screen(pause);
     let mut held = super::lock(&BRIDGE);
     if !live(ingame::usable(), crate::settings::legacy_open()) {
         if held.take().is_some() {

@@ -384,11 +384,10 @@ fn start_needs_restart(key: &str) -> bool {
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// driving applies live (`vehicle::set_keyboard_driving`), so only the vehicle
+/// camera's auto-center waits when its hook is absent.
+fn controls_need_restart(c: &ControlsImport, _running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Whether an imported in-block setting should be saved to `settings.ini` and
@@ -396,7 +395,7 @@ fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, aut
 /// Bulk-applying untested or reset-heavy in-block fields (including tessellation,
 /// water/shadow allocation, BVH, async compute, VRS) mid-frame caused #49 crashes
 /// and tessellation corruption.
-fn defer_bulk_import(def: &larp_game::settings::Setting, when: When) -> bool {
+pub(super) fn defer_bulk_import(def: &larp_game::settings::Setting, when: When) -> bool {
     matches!(when, When::Start(_))
         || (def.target.in_block() && (def.page == Page::Untested || matches!(when, When::Reset)))
 }
@@ -432,7 +431,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             continue;
         }
         let changed = opt.wanted != pick;
-        let when = opt.when(s.live);
+        let when = opt.when_for(s.live, pick);
         if changed {
             let text = pick.map_or("default", |idx| def.choices[idx].text);
             s.file.set(def.key, text, def.page);
@@ -441,6 +440,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             opt.wanted = pick;
             if defer_bulk_import(def, when) {
                 restart = true;
+                super::await_start(def, pick);
             } else if !def.target.in_block() {
                 opt.running = pick;
                 super::ours(def.target, pick.map(|idx| def.choices[idx].value));
@@ -451,11 +451,25 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         applied += 1;
     }
-    if dirty_file
-        && let Err(e) = save(&s.path, &s.file.text())
-    {
-        println!("settings       import: {} not written ({e})", s.path.display());
-        plan.skipped.push((format!("{SETTINGS_SECTION}.*"), format!("settings.ini not saved ({e})")));
+    if dirty_file {
+        let save_res = if let Some(lmb_path) = super::lmb_config::active_path() {
+            let updates: Vec<(&'static str, &'static str)> = s
+                .opts
+                .iter()
+                .map(|o| (o.def.key, o.wanted.map_or("default", |i| o.def.choices[i].text)))
+                .collect();
+            super::lmb_config::update_atomic(&lmb_path, |doc| {
+                for (k, v) in updates {
+                    super::lmb_config::set_game_setting(doc, k, v);
+                }
+            })
+        } else {
+            save(&s.path, &s.file.text())
+        };
+        if let Err(e) = save_res {
+            println!("settings       import: {} not written ({e})", s.path.display());
+            plan.skipped.push((format!("{SETTINGS_SECTION}.*"), format!("settings not saved ({e})")));
+        }
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
@@ -940,7 +954,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None })
                 .collect(),
             menu: Default::default(),
             manager: None,
@@ -1005,8 +1019,8 @@ mod tests {
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
         assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true), "keyboard driving is live");
+        assert!(!controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true), "keyboard driving is live");
         assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
         // The auto-center is live with its hook, a restart without it.
         assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
@@ -1082,7 +1096,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

@@ -65,6 +65,8 @@ pub(crate) struct Shader {
     pub(crate) cull: bool,
     /// Draws the title's shadows, by its program's name (`crate::cullfirst::shadow_container`).
     pub(crate) shadow: bool,
+    pub(crate) flicker_foliage: bool,
+    pub(crate) flicker_transform: bool,
     container: catalog::ContainerBytes,
     translated: OnceLock<Option<Translated>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
@@ -72,6 +74,7 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Box<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Box<Translated>>>,
+    rr_strip: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -122,15 +125,26 @@ fn shader_hashed(
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let (flicker_foliage, flicker_transform) = if crate::flicker::enabled()
+                && let Some(name) = crate::cullfirst::program_name(bytes)
+            {
+                let name = name.rsplit(':').next().unwrap_or(name);
+                (name.starts_with("MS") && name.contains("PropFoliage"), name.starts_with("MS_VS_TransformD_"))
+            } else {
+                (false, false)
+            };
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 shadow: crate::cullfirst::shadow_container(bytes),
+                flicker_foliage,
+                flicker_transform,
                 container: container(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                rr_strip: OnceLock::new(),
             })
         })
         .clone()
@@ -167,13 +181,27 @@ pub(crate) struct Translated {
 enum TranslationKind {
     Base,
     Quad,
+    RrStrip(larp_shader::emit::RrRtBlend),
 }
 
 impl TranslationKind {
+    fn of(quad_masked: bool) -> Self {
+        if quad_masked { Self::Quad } else { Self::Base }
+    }
+
     fn compile(self, container: &[u8]) -> Result<larp_shader::emit::HostShader, larp_shader::ShaderError> {
         match self {
             Self::Base => larp_shader::emit::translate(container),
             Self::Quad => larp_shader::emit::translate_quad_masked(container),
+            Self::RrStrip(blend) => larp_shader::emit::translate_rr_stripped(container, blend),
+        }
+    }
+
+    fn cached(self, container: &[u8]) -> Result<(larp_shader::emit::HostShader, Option<crate::shader_cache::CacheEntry>), String> {
+        match self {
+            Self::Base => crate::shader_cache::host_shader(container),
+            Self::Quad => crate::shader_cache::host_shader_quad_masked(container),
+            Self::RrStrip(blend) => crate::shader_cache::host_shader_rr_stripped(container, blend),
         }
     }
 }
@@ -469,7 +497,7 @@ fn shed_dxil() {
         if let Some(Some(translated)) = shader.translated.get() {
             inspect(translated, true);
         }
-        for cell in [&shader.unreplaced, &shader.quad] {
+        for cell in [&shader.unreplaced, &shader.quad, &shader.rr_strip] {
             if let Some(Some(translated)) = cell.get() {
                 inspect(translated, false);
             }
@@ -491,8 +519,7 @@ impl Shader {
             || {
                 let _ = cs_canon::cs_bank0();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let stripped = crate::shader_cache::postfx_strips(&self.container).any();
-                let active = !stripped && crate::shader_replace::has_active_replacement(&self.hash, self.stage);
+                let active = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
                 let save = std::env::var_os("LARP_SHADER_SAVE");
                 let mut done = if active && save.is_none() && let Some(t) = self.direct_replacement() {
                     Ok(t)
@@ -541,11 +568,7 @@ impl Shader {
                         if self.stage == "pixel" && crate::tonemap::wanted() {
                             crate::tonemap::note_translation(&self.hash, &t.host.dxil);
                         }
-                        let applied = if crate::shader_cache::postfx_strips(&self.container).any() {
-                            None
-                        } else {
-                            crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host)
-                        };
+                        let applied = crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host);
                         if let Some(applied) = applied {
                             t.replaced = true;
                             t.packed_shifts = !without && applied.packed_shifts;
@@ -798,6 +821,33 @@ impl Shader {
             },
         ).map(Box::as_ref)
     }
+
+    pub(crate) fn rr_strip(&self) -> Option<larp_shader::emit::RrStrip> {
+        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
+        larp_shader::emit::rr_strip(hash, larp_shader::emit::rr_rt_blend())
+    }
+
+    pub(crate) fn rr_strip_translated(&self) -> Option<&Translated> {
+        timed(&self.rr_strip, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            self.rr_strip()?;
+            let zone = larp_tracy::zone!("shader translation (rr strip variant)", "{}", self.hash);
+            let done = translate_for(&self.container, TranslationKind::RrStrip(larp_shader::emit::rr_rt_blend()), false);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.seal_dxil(false);
+                    Some(Box::new(t))
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "rr strip variant: does not translate, the stock program stays bound");
+                    None
+                }
+            }
+        }).map(Box::as_ref)
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -810,10 +860,17 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
+#[inline]
 fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
+    timed_init(cell, init)
+}
+
+#[cold]
+#[inline(never)]
+fn timed_init<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     let began = std::time::Instant::now();
     let mut made_here = false;
     let t = cell.get_or_init(|| {
@@ -876,10 +933,13 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: first.cull,
         shadow: first.shadow,
+        flicker_foliage: false,
+        flicker_transform: false,
         container: catalog::ContainerBytes::default(),
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        rr_strip: OnceLock::new(),
     }))
 }
 
@@ -899,14 +959,14 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, quad_masked, false)
+    translate_for(container, TranslationKind::of(quad_masked), false)
 }
 
 fn translate_with_overrides(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, quad_masked, true)
+    translate_for(container, TranslationKind::of(quad_masked), true)
 }
 
-fn translate_for(container: &[u8], quad_masked: bool, overrides: bool) -> Result<Translated, String> {
+fn translate_for(container: &[u8], kind: TranslationKind, overrides: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -915,15 +975,12 @@ fn translate_for(container: &[u8], quad_masked: bool, overrides: bool) -> Result
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let kind = if quad_masked { TranslationKind::Quad } else { TranslationKind::Base };
     // Scoped callers bypass the shared record in shedding mode. The
     // default cache key does not encode their thread-local root ABI.
     let (host, entry) = if overrides && shed_dxil_enabled() {
         (kind.compile(container).map_err(|e| e.to_string())?, None)
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        kind.cached(container)?
     };
     let mut translated = native_half(host, programs);
     translated.dxil.entry = if overrides { None } else { entry };
@@ -1124,6 +1181,15 @@ pub(crate) fn indirect_drop_identity(this: This) -> (Option<u128>, Option<u64>) 
         u128::from_str_radix(p.host.key(), 16).ok(),
         p.shaders.first().and_then(|s| u64::from_str_radix(&s.hash, 16).ok()),
     )
+}
+
+pub(crate) fn flicker_shader_class(this: This) -> Option<&'static str> {
+    let shader = (!this.is_null()).then(|| pipeline(this))?.shaders.first()?;
+    if shader.flicker_foliage {
+        Some("foliage")
+    } else {
+        shader.flicker_transform.then_some("transform")
+    }
 }
 
 /// Why a host pipeline lookup failed. If it became ready after the lookup,
@@ -1746,10 +1812,13 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         hash: hash.to_owned(),
         cull: false,
         shadow: false,
+        flicker_foliage: false,
+        flicker_transform: false,
         container: catalog::ContainerBytes::default(),
         translated: translated_lock,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        rr_strip: OnceLock::new(),
     });
     let host = host::HostPipeline::test_indirect_split_compute(shader.clone(), plan, (0, 0));
     let shaders = vec![shader];

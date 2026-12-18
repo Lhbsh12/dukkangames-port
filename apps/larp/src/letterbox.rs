@@ -196,6 +196,7 @@ mod tests {
         assert!(should_apply(Mode::Auto, Some((3440, 1440))));
         assert!(should_apply(Mode::Auto, Some((5120, 1440))));
         assert!(should_apply(Mode::Auto, Some((5120, 2160))));
+        assert!(should_apply(Mode::Auto, Some((3840, 1600))));
         assert!(should_apply(Mode::Always, Some((1920, 1080))));
         assert!(should_apply(Mode::Always, None));
         assert!(!should_apply(Mode::Off, Some((3440, 1440))));

@@ -60,6 +60,12 @@ struct Placement {
     size: u64,
 }
 
+impl HeapDesc {
+    fn shader_visible(&self) -> bool {
+        self.flags & SHADER_VISIBLE != 0 && matches!(self.kind, VIEWS_KIND | SAMPLERS)
+    }
+}
+
 #[cfg(test)]
 impl HeapDesc {
     /// A shader-visible heap of `count` views.
@@ -118,12 +124,18 @@ impl Heap {
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
+    #[inline]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        self.host_init()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn host_init(&self) -> Option<&host::HostHeap> {
+        if !self.desc.shader_visible() {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,34 +225,72 @@ pub(crate) fn test_sampler_heap(start: u64, count: u32) -> Box<Heap> {
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
+    ranges: std::sync::RwLock::new(Vec::new()),
+    generation: std::sync::atomic::AtomicU64::new(0),
+};
 
-/// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
-/// recording thread asks at every descriptor the title writes, and a lock's
-/// count, even one only read, is a line of memory they pass between them. A
-/// list is published whole and stays for the run (a reader may be in it):
-/// one for each heap made or dropped, a few a run. A reader in an older
-/// list may find a heap dropped since, where the lock had the drop wait for
-/// it: only for a descriptor the title writes into a heap it is releasing,
-/// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+type HeapRanges = Vec<(u64, u64, usize)>;
 
-/// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
-    let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut heaps);
-    let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+#[derive(Default)]
+struct ShaderHeaps {
+    ranges: std::sync::RwLock<HeapRanges>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct HeapSnapshot {
+    ranges: HeapRanges,
+    generation: u64,
+}
+
+impl ShaderHeaps {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HeapRanges> {
+        self.ranges.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change(&self, f: impl FnOnce(&mut HeapRanges)) {
+        use std::sync::atomic::Ordering;
+        let mut ranges = self.ranges.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut ranges);
+        let next = self.generation.load(Ordering::Relaxed).saturating_add(1);
+        self.generation.store(next, Ordering::Release);
+    }
+
+    fn find(&self, handle: u64, snapshot: &mut HeapSnapshot) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Acquire);
+        if snapshot.generation != generation || generation == u64::MAX {
+            self.refresh(snapshot);
+        }
+        containing_heap(&snapshot.ranges, handle)
+    }
+
+    #[cold]
+    fn refresh(&self, snapshot: &mut HeapSnapshot) {
+        let ranges = self.read();
+        snapshot.ranges.clone_from(&ranges);
+        snapshot.generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
+    let &(_, _, at) = ranges
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    Some(at)
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    thread_local! {
+        static LOCAL: std::cell::RefCell<HeapSnapshot> = const {
+            std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
+        };
+    }
+    let at = LOCAL
+        .try_with(|local| SHADER_HEAPS.find(handle, &mut local.borrow_mut()))
+        .unwrap_or_else(|_| containing_heap(&SHADER_HEAPS.read(), handle))?;
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -355,7 +405,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// its views into other slots; a slot it neither frees nor writes goes on
 /// showing one.
 pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
-    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let live = SHADER_HEAPS.read();
     let mut slots = Vec::new();
     for &(start, _, at) in live.iter() {
         // SAFETY: registered heaps are live (removed when dropped, which
@@ -377,7 +427,7 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
 /// How many let go of a resource in each of `heaps`. No submission in flight
 /// may read the slots.
 pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
-    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let live = SHADER_HEAPS.read();
     let mut let_go = vec![0; heaps.len()];
     for &(at, index) in slots {
         if !live.iter().any(|h| h.2 == at) {
@@ -439,7 +489,7 @@ pub(crate) fn has_deferred_ended() -> bool {
 /// committed texture/buffer references in O(ended) time (#2640).
 pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
     let ended = if upto > after { ended_in(after, upto) } else { Some(Vec::new()) };
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     let mut total = 0;
     let mut any_deferred = false;
     for &(start, _, h) in heaps.iter() {
@@ -487,11 +537,12 @@ fn filter_ended_in_list(list: &[(View, u32)], candidates: &[(u32, u32, u32)]) ->
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn release_dynamic((heap, paging_id): (usize, u64), first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && host.paging_id() == paging_id
     {
         host.release(first, n);
     }
@@ -499,19 +550,394 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
-        // Clear per-heap picks (`HostHeap::picks`) and address-keyed caches
-        // eagerly before retiring `HostHeap` through the GPU fence queue, so
-        // retained `Arc<Shadow>` spans drop now while in-flight command lists finish reading its host descriptor heap before it is released.
-        if let Some(Some(host)) = self.host.take() {
-            if host::PAGING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                host.forget_paging_slots();
-            }
-            crate::draw::forget_heap(&host);
-            crate::memory::forget_heap(&host);
-            crate::host::retire(host);
+        if self.desc.shader_visible() {
+            let at = std::ptr::from_ref::<Heap>(self) as usize;
+            SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         }
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go, and
+        // retire the HostHeap through the GPU fence queue so in-flight command
+        // lists finish reading its host descriptor heap before it is released.
+        release_host(
+            &mut self.host,
+            |host| {
+                crate::draw::forget_heap(host);
+                crate::memory::forget_heap(host);
+            },
+            crate::host::retire,
+        );
+    }
+}
+
+fn release_host(
+    slot: &mut std::sync::OnceLock<Option<Box<host::HostHeap>>>,
+    forget: impl FnOnce(&host::HostHeap),
+    retire: impl FnOnce(Box<host::HostHeap>),
+) {
+    if let Some(Some(host)) = slot.get() {
+        forget(host);
+    }
+    if let Some(Some(host)) = slot.take() {
+        retire_host_heap(host, retire);
+    }
+}
+
+pub(crate) fn retire_host_heap(mut host: Box<host::HostHeap>, retire: impl FnOnce(Box<host::HostHeap>)) {
+    drop(host.sampler_registration.take());
+    if host::PAGING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        host.forget_paging_slots();
+    }
+    retire(host);
+}
+
+#[cfg(test)]
+mod placed_words_fast_tests {
+    use super::*;
+
+    fn placed_sample(unordered: bool, buffer: bool, address: u64, format: u32, pad: u32) -> View {
+        let mut resource = [0; 14];
+        resource[0] = if buffer { 1 } else { 3 };
+        resource[1] = 123;
+        resource[4] = 256;
+        resource[13] = 456;
+        let mut desc = [0x1234; 16];
+        desc[0] = format;
+        desc[1] = if buffer { 1 } else { 4 };
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        desc[15] = pad;
+        View::placed(unordered, resource, desc)
+    }
+
+    fn check_parity_with_words_for(first_format: u32) {
+        let mut format = first_format;
+        for unordered in [false, true] {
+            for buffer in [false, true] {
+                for (address, kind) in [
+                    (0x10000u64, PLACED),
+                    (0x00ff_ffff_fff0, PLACED),
+                    (crate::mips::HANDLE | 0x100_0012, MIP),
+                    (crate::mips::HANDLE | 1 << 45 | 0x12, MIP),
+                    (1 << 40, 0),
+                    ((1 << 40) + 0x100, 0),
+                ] {
+                    format += 1;
+                    let view = placed_sample(unordered, buffer, address, format, 0x1234);
+                    let fast_first = format % 2 == 1;
+                    let first = if fast_first { words_for_placed_normalized(&view) } else { words_for(view.clone()) };
+                    let second = if fast_first { words_for(view.clone()) } else { words_for_placed_normalized(&view) };
+                    assert_eq!(first, second, "{unordered} {buffer} {address:#x}");
+                    assert_eq!(first[1] >> KIND_SHIFT, kind, "{unordered} {buffer} {address:#x}");
+                    assert_eq!(words_for_placed_normalized(&view), words_for(view.clone()));
+                    let padded = placed_sample(unordered, buffer, address, format, 0x55);
+                    assert_eq!(words_for_placed_normalized(&padded), words_for(padded.clone()));
+                }
+            }
+        }
+    }
+
+    fn check_per_frame_parity() {
+        const BASE: u64 = 0x3000_0000;
+        crate::regions::reserved(BASE as usize, 0x10000, 0, 0x27, 0, false);
+        for (n, unordered) in [false, true].into_iter().enumerate() {
+            let view = placed_sample(unordered, true, BASE + 0x100 * n as u64, 0x7300 + n as u32, 0x1234);
+            assert!(stage::per_frame(&view));
+            let legacy = words_for(view.clone());
+            let fast = words_for_placed_normalized(&view);
+            assert_eq!(is_ring_named(legacy[0], legacy[1]), setnames::on());
+            assert_eq!(is_ring_named(fast[0], fast[1]), setnames::on());
+            if setnames::on() {
+                assert_eq!(view_at(legacy[0], legacy[1]), Some(view.clone()));
+                assert_eq!(view_at(fast[0], fast[1]), Some(view.clone()));
+            } else {
+                assert_eq!(fast, legacy);
+            }
+        }
+    }
+
+    fn check_parity() {
+        check_per_frame_parity();
+        check_parity_with_words_for(0x7100);
+        std::thread::spawn(|| check_parity_with_words_for(0x7100)).join().unwrap();
+        check_parity_with_words_for(0x7200);
+    }
+
+    #[test]
+    fn placed_words_fast_matches_words_for_with_pair_hashes_and_the_ring_on() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::placed_words_fast_matches_words_for_with_pair_hashes_and_the_ring_on"),
+            None,
+            &[("LARP_DESC_SHAPE_FAST", None), ("LARP_VIEW_SHAPES", None)],
+            check_parity,
+        );
+    }
+
+    #[test]
+    fn placed_words_fast_matches_words_for_with_word_hashes_and_the_ring_off() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::placed_words_fast_matches_words_for_with_word_hashes_and_the_ring_off"),
+            None,
+            &[("LARP_DESC_SHAPE_FAST", Some("0")), ("LARP_VIEW_SHAPES", Some("0"))],
+            check_parity,
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_batch_tests {
+    use super::*;
+
+    #[repr(align(32))]
+    struct Table([[u64; 4]; 65]);
+
+    fn table() -> Box<Table> {
+        Box::new(Table(std::array::from_fn(|i| std::array::from_fn(|j| (4 * i + j) as u64 + 1))))
+    }
+
+    #[test]
+    fn batched_records_match_single_reads_across_repeats_masks_and_chunk_edges() {
+        let slots = table();
+        let base = slots.0.as_ptr() as u64;
+        let mut out = vec![[u64::MAX; 4]; 3];
+        for indices in [vec![], vec![4u32; 33], (0..65).collect(), vec![64, 0, 17, 1, 17, 12, 64, 31, 32]] {
+            let entries: Vec<u32> = indices.iter().map(|i| 0x8000_0000 | i).collect();
+            let single: Vec<_> = indices.iter().map(|&i| record_words(base + u64::from(i) * 32)).collect();
+            read_records_table_batch(base, 65, &entries, 0x7fff_ffff, &mut out);
+            assert_eq!(out, single);
+            assert_eq!(out, indices.iter().map(|&i| slots.0[i as usize]).collect::<Vec<_>>());
+        }
+        read_records_table_batch(base, 3, &[0, 2, 3, 64], u32::MAX, &mut out);
+        assert_eq!(out, [slots.0[0], slots.0[2], [0; 4], [0; 4]]);
+        read_records_table_batch(0, 65, &[0, 1], u32::MAX, &mut out);
+        assert_eq!(out, [[0; 4]; 2]);
+        read_records_table_batch(u64::MAX - 15, u32::MAX, &[0, 1, 2], u32::MAX, &mut out);
+        assert_eq!(out, [[0; 4]; 3]);
+    }
+
+    #[test]
+    fn batch_reads_again_exactly_the_slots_whose_stripe_was_odd_or_moved() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::batch_reads_again_exactly_the_slots_whose_stripe_was_odd_or_moved"),
+            None,
+            check_batch_reads_again,
+        );
+    }
+
+    fn check_batch_reads_again() {
+        let slots = table();
+        let base = slots.0.as_ptr() as u64;
+        let handle = |k: u32| base + u64::from(k) * 32;
+        let stripe_of = |k: u32| std::ptr::from_ref(stripe(handle(k)));
+        let busy = 5;
+        let moved = (0..32).find(|&k| k != busy && stripe_of(k) != stripe_of(busy)).unwrap();
+        let entries: Vec<u32> = (0..65).collect();
+        let expected_reads: Vec<u32> = entries.iter().copied().filter(|&k| stripe_of(k) != stripe_of(busy)).collect();
+        let expected_again: Vec<u32> = entries
+            .iter()
+            .copied()
+            .filter(|&k| stripe_of(k) == stripe_of(busy) || (k / 32 == moved / 32 && stripe_of(k) == stripe_of(moved)))
+            .collect();
+        assert!(expected_again.contains(&busy) && expected_again.contains(&moved));
+        let mut out = vec![[0; 4]; entries.len()];
+        let (mut reads, mut again) = (Vec::new(), Vec::new());
+        let held = writing(handle(busy));
+        read_records_batch(
+            &entries,
+            &mut out,
+            |&k| handle(k),
+            |h| {
+                let k = ((h - base) / 32) as u32;
+                reads.push(k);
+                if k == moved {
+                    drop(writing(h));
+                }
+                read_words::<8>(h)
+            },
+            |h| {
+                let k = ((h - base) / 32) as u32;
+                again.push(k);
+                [k + 1000; 8]
+            },
+        );
+        drop(held);
+        assert_eq!(reads, expected_reads);
+        assert_eq!(again, expected_again);
+        for k in entries {
+            let expected = if expected_again.contains(&k) { record_u64s([k + 1000; 8]) } else { slots.0[k as usize] };
+            assert_eq!(out[k as usize], expected, "{k}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shader_heap_tests {
+    use super::*;
+
+    #[test]
+    fn only_shader_visible_views_and_samplers_enter_the_registry() {
+        for kind in 0..4 {
+            for flags in [0, 2, SHADER_VISIBLE, SHADER_VISIBLE | 2] {
+                let desc = HeapDesc { kind, count: 1, flags, nodes: 0 };
+                assert_eq!(desc.shader_visible(), kind < 2 && flags & 1 != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_reuses_storage_and_preserves_first_match_and_bounds() {
+        let heaps = ShaderHeaps::default();
+        let mut snapshot = HeapSnapshot::default();
+        assert_eq!(heaps.find(32, &mut snapshot), None);
+        heaps.change(|ranges| ranges.extend([(32, 96, 1), (64, 128, 2)]));
+        assert_eq!(heaps.find(31, &mut snapshot), None);
+        assert_eq!(heaps.find(32, &mut snapshot), Some(1));
+        assert_eq!(heaps.find(95, &mut snapshot), Some(1));
+        assert_eq!(heaps.find(96, &mut snapshot), Some(2));
+        assert_eq!(heaps.find(128, &mut snapshot), None);
+
+        let storage = snapshot.ranges.as_ptr();
+        std::thread::scope(|s| {
+            s.spawn(|| heaps.change(|ranges| ranges.retain(|&(_, _, at)| at != 1)));
+        });
+        assert_eq!(heaps.find(32, &mut snapshot), None);
+        assert_eq!(heaps.find(64, &mut snapshot), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(64, &mut snapshot), None);
+        heaps.change(|ranges| ranges.push((32, 96, 3)));
+        assert_eq!(heaps.find(64, &mut snapshot), Some(3));
+        assert_eq!(snapshot.ranges.as_ptr(), storage);
+    }
+
+    #[test]
+    fn shader_slot_is_available_during_thread_teardown() {
+        struct LateLookup(Box<Heap>, std::sync::mpsc::Sender<bool>);
+
+        impl Drop for LateLookup {
+            fn drop(&mut self) {
+                let found = shader_slot(self.0.start).is_some_and(|(h, i)| std::ptr::eq(h, &*self.0) && i == 0);
+                let _ = self.1.send(found);
+                let at = std::ptr::from_ref::<Heap>(&self.0) as usize;
+                SHADER_HEAPS.change(|ranges| ranges.retain(|&(_, _, h)| h != at));
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            thread_local! {
+                static LATE: std::cell::OnceCell<LateLookup> = const { std::cell::OnceCell::new() };
+            }
+            LATE.with(|late| {
+                let mut heap = test_view_heap();
+                heap.start = std::ptr::from_ref(&*heap) as u64;
+                heap.desc.count = 1;
+                let lookup = late.get_or_init(|| LateLookup(heap, tx));
+                let heap = &*lookup.0;
+                let at = std::ptr::from_ref(heap) as usize;
+                SHADER_HEAPS.change(|ranges| ranges.push((heap.start, heap.end(), at)));
+                assert!(shader_slot(lookup.0.start).is_some());
+            });
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn readers_keep_stable_ranges_and_refresh_reused_addresses() {
+        let heaps = ShaderHeaps::default();
+        heaps.change(|ranges| ranges.extend([(0, 32, 1), (32, 64, 2)]));
+        let ready = std::sync::Barrier::new(5);
+        let published = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut snapshot = HeapSnapshot::default();
+                    let first = heaps.find(32, &mut snapshot);
+                    ready.wait();
+                    let stable = (0..1024).all(|_| heaps.find(0, &mut snapshot) == Some(1));
+                    published.wait();
+                    assert_eq!(first, Some(2));
+                    assert!(stable);
+                    assert_eq!(heaps.find(32, &mut snapshot), Some(3));
+                });
+            }
+            ready.wait();
+            for _ in 0..128 {
+                heaps.change(|ranges| ranges.push((64, 96, 4)));
+                heaps.change(|ranges| ranges.truncate(2));
+            }
+            heaps.change(|ranges| ranges.truncate(1));
+            heaps.change(|ranges| ranges.push((32, 64, 3)));
+            published.wait();
+        });
+    }
+
+    #[test]
+    fn saturated_generation_never_reuses_a_stale_address() {
+        let mut heaps = ShaderHeaps::default();
+        *heaps.generation.get_mut() = u64::MAX - 1;
+        let mut snapshot = HeapSnapshot::default();
+        heaps.change(|ranges| ranges.push((0, 32, 1)));
+        assert_eq!(heaps.find(0, &mut snapshot), Some(1));
+        heaps.change(|ranges| ranges[0].2 = 2);
+        assert_eq!(heaps.find(0, &mut HeapSnapshot::default()), Some(2));
+        assert_eq!(heaps.find(0, &mut snapshot), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(0, &mut snapshot), None);
+    }
+
+    #[test]
+    fn dropping_a_cpu_only_heap_never_takes_the_registry_write_lock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = SHADER_HEAPS.read();
+        let dropper = std::thread::spawn(move || {
+            let mut rtv = test_view_heap();
+            rtv.desc.kind = 2;
+            rtv.start = std::ptr::from_ref(&*rtv) as u64;
+            let mut staging = test_view_heap();
+            staging.desc.flags = 0;
+            staging.start = std::ptr::from_ref(&*staging) as u64;
+            drop(rtv);
+            drop(staging);
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        drop(held);
+        dropper.join().unwrap();
+        assert!(finished);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{host::HostHeap, release_host};
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+
+    fn place(host: &HostHeap) -> usize {
+        std::ptr::from_ref(host) as usize
+    }
+
+    #[test]
+    fn a_host_heap_is_forgotten_at_its_own_place_before_it_is_retired() {
+        larp_core::logging::init();
+        crate::host::host().expect("software D3D12 device");
+        let mut slot = OnceLock::new();
+        assert!(slot.set(HostHeap::new(true, 16).map(Box::new)).is_ok());
+        let at = slot.get().and_then(Option::as_deref).map(place).expect("host sampler heap");
+        let seen = RefCell::new(Vec::new());
+        release_host(&mut slot, |host| seen.borrow_mut().push(("forgotten", place(host))), |_| seen.borrow_mut().push(("retired", 0)));
+        assert_eq!(*seen.borrow(), [("forgotten", at), ("retired", 0)]);
+        assert!(slot.get().is_none());
+    }
+
+    #[test]
+    fn a_heap_without_a_host_heap_forgets_and_retires_nothing() {
+        let mut never_made = OnceLock::new();
+        release_host(&mut never_made, |_| panic!("nothing to forget"), |_| panic!("nothing to retire"));
+        let mut refused = OnceLock::new();
+        assert!(refused.set(None).is_ok());
+        release_host(&mut refused, |_| panic!("nothing to forget"), |_| panic!("nothing to retire"));
     }
 }
 
@@ -984,16 +1410,7 @@ fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
 fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
     let h = shape_hash(&shape);
     if desc_shape_fast_on() {
-        if let Some(n) = shape_known(&shape, h) {
-            return Some(placed_words(n, address));
-        }
-        if !stage::per_frame(view) || setnames::recurring(h) {
-            return shape_number_hashed(shape, h).map(|n| placed_words(n, address));
-        }
-        if let Some(name) = setnames::name(view) {
-            return Some(placed_words(setnames::FRAMED_SHAPE, name));
-        }
-        return shape_number_hashed(shape, h).map(|n| placed_words(n, address));
+        return named_words_hashed(view, shape, h, address);
     }
     if shape_known(&shape, h).is_some() || !stage::per_frame(view) || setnames::recurring(h) {
         return shape_number(shape).map(|n| placed_words(n, address));
@@ -1002,6 +1419,19 @@ fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
         return Some(placed_words(setnames::FRAMED_SHAPE, name));
     }
     shape_number(shape).map(|n| placed_words(n, address))
+}
+
+fn named_words_hashed(view: &View, shape: Shape, h: u64, address: u64) -> Option<[u32; 2]> {
+    if let Some(n) = shape_known(&shape, h) {
+        return Some(placed_words(n, address));
+    }
+    if !stage::per_frame(view) || setnames::recurring(h) {
+        return shape_number_hashed(shape, h).map(|n| placed_words(n, address));
+    }
+    if let Some(name) = setnames::name(view) {
+        return Some(placed_words(setnames::FRAMED_SHAPE, name));
+    }
+    shape_number_hashed(shape, h).map(|n| placed_words(n, address))
 }
 
 /// Whether the record words `i`, `generation` name a view by the ring of
@@ -1312,6 +1742,10 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
+    interned_words(view)
+}
+
+fn interned_words(view: View) -> [u32; 2] {
     // Fast read-lock lookup: avoids exclusive lock contention across 8
     // recording workers for the 99%+ of views already interned in `VIEWS`.
     {
@@ -1321,6 +1755,33 @@ fn words_for(view: View) -> [u32; 2] {
         }
     }
     VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    let View::Placed(unordered, resource, desc) = view else {
+        return words_for(view.clone());
+    };
+    let (shape, address) = shape_of(*unordered, resource, desc);
+    let h = shape_hash(&shape);
+    if crate::mips::is_handle(address)
+        && let Some(n) = shape_number_hashed(shape, h)
+    {
+        return mip_words(n, address);
+    }
+    if address >> PLACED_ADDRESS_BITS == 0 {
+        if setnames::on()
+            && resource[0] == 1
+            && let Some(words) = named_words_hashed(view, shape, h, address)
+        {
+            return words;
+        }
+        if let Some(n) = shape_number_hashed(shape, h) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
+        }
+    }
+    interned_words(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1706,18 +2167,33 @@ pub(crate) fn writing(handle: u64) -> Writing<'static> {
 /// while uncontended fast-path reads pay zero overhead.
 const READ_SPINS: u32 = 127;
 /// Bounded `yield_now()` (`SwitchToThread`) passes before the `WaitOnAddress` tail
-/// when `LARP_DESC_READ_YIELD=1` (default ON).
+/// when `LARP_DESC_WAIT_ON_ADDR=1` (default ON): frees `+2` Subrender cores promptly
+/// for preempted `NORMAL` writers instead of burning 32 failed same-CPU yields.
+const READ_YIELDS_WAIT: u32 = 4;
+/// Bounded `yield_now()` (`SwitchToThread`) passes before the 1 ms `Sleep` fallback
+/// when `LARP_DESC_WAIT_ON_ADDR=0`.
 const READ_YIELDS: u32 = 32;
 /// Exponential backoff pause budget between consecutive yields (`1 + 2 + 4 + 8 + 16 + 32 = 63`).
 const READ_YIELD_SPINS: u32 = 63;
 const READ_BACKOFF_CAP: u32 = 64;
 
+#[inline]
+fn read_yield_budget(yield_mode: bool, wait_on_addr: bool) -> u32 {
+    if !yield_mode {
+        0
+    } else if wait_on_addr {
+        READ_YIELDS_WAIT
+    } else {
+        READ_YIELDS
+    }
+}
+
 fn parse_desc_wait_on_addr(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v != "0"
-            && !v.eq_ignore_ascii_case("off")
-            && !v.eq_ignore_ascii_case("false")
-            && !v.eq_ignore_ascii_case("no")
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -1786,6 +2262,68 @@ pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
 }
 
+const RECORD_BATCH: usize = 32;
+
+pub(crate) fn read_records_table_batch(table: u64, in_heap: u32, entries: &[u32], index_mask: u32, out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    out.resize(entries.len(), [0; 4]);
+    read_records_batch(
+        entries,
+        out,
+        |&entry| table_record_handle(table, in_heap, entry & index_mask),
+        read_words::<8>,
+        read_record::<8>,
+    );
+}
+
+#[inline]
+fn table_record_handle(table: u64, in_heap: u32, k: u32) -> u64 {
+    if table == 0 || k >= in_heap {
+        return 0;
+    }
+    table.checked_add(u64::from(k) * 32).filter(|&handle| handle <= u64::MAX - 31).unwrap_or(0)
+}
+
+fn read_records_batch<T>(
+    entries: &[T],
+    out: &mut [[u64; 4]],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u32; 8],
+    mut again: impl FnMut(u64) -> [u32; 8],
+) {
+    use std::sync::atomic::{Ordering, fence};
+    debug_assert_eq!(entries.len(), out.len());
+    let mut pending: [(u64, Option<&'static Stripe>, u64); RECORD_BATCH] = [(0, None, 0); RECORD_BATCH];
+    for (entries, out) in entries.chunks(RECORD_BATCH).zip(out.chunks_mut(RECORD_BATCH)) {
+        let batch = &mut pending[..entries.len()];
+        for (slot, entry) in batch.iter_mut().zip(entries) {
+            let handle = handle_of(entry);
+            *slot = if handle == 0 {
+                (0, None, 0)
+            } else {
+                let stripe = stripe(handle);
+                (handle, Some(stripe), stripe.sequence.load(Ordering::Acquire))
+            };
+        }
+        for (&(handle, stripe, before), words) in batch.iter().zip(out.iter_mut()) {
+            *words = if stripe.is_some() && before.is_multiple_of(STRIPE_DONE) { record_u64s(read(handle)) } else { [0; 4] };
+        }
+        fence(Ordering::Acquire);
+        for (&(handle, stripe, before), words) in batch.iter().zip(out.iter_mut()) {
+            if let Some(stripe) = stripe
+                && (!before.is_multiple_of(STRIPE_DONE) || stripe.sequence.load(Ordering::Relaxed) != before)
+            {
+                *words = record_u64s(again(handle));
+            }
+        }
+    }
+}
+
+#[inline]
+fn record_u64s(words: [u32; 8]) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32)
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 4: a sampler slot; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1835,7 +2373,9 @@ fn read_record_on_stripe<const N: usize>(handle: u64, yield_mode: bool, stripe: 
     const MAX_SPURIOUS_WAITS: u32 = 4;
     let mut spins_left = READ_SPINS;
     let mut backoff = 1u32;
-    let mut yields_left = if yield_mode { READ_YIELDS } else { 0 };
+    // Lazily resolved on first contention so uncontended reads never load `desc_wait_on_addr`.
+    let mut wait_on_addr: Option<bool> = None;
+    let mut yields_left = u32::MAX;
     let mut timed_out_seq: Option<u64> = None;
     let mut spurious_seq: Option<u64> = None;
     let mut spurious_count = 0u32;
@@ -1878,13 +2418,18 @@ fn read_record_on_stripe<const N: usize>(handle: u64, yield_mode: bool, stripe: 
             spins_left -= burst;
             local_spins += u64::from(burst);
             backoff = (backoff << 1).min(READ_BACKOFF_CAP);
-        } else if yields_left > 0 {
-            yields_left -= 1;
-            READ_RECORD_YIELDS.fetch_add(1, Ordering::Relaxed);
-            yield_now();
-            spins_left = READ_YIELD_SPINS;
-            backoff = 1;
-        } else if desc_wait_on_addr() && !before.is_multiple_of(STRIPE_DONE) && timed_out_seq != Some(before) {
+        } else {
+            let use_wait = *wait_on_addr.get_or_insert_with(desc_wait_on_addr);
+            if yields_left == u32::MAX {
+                yields_left = read_yield_budget(yield_mode, use_wait);
+            }
+            if yields_left > 0 {
+                yields_left -= 1;
+                READ_RECORD_YIELDS.fetch_add(1, Ordering::Relaxed);
+                yield_now();
+                spins_left = READ_YIELD_SPINS;
+                backoff = 1;
+            } else if use_wait && !before.is_multiple_of(STRIPE_DONE) && timed_out_seq != Some(before) {
             stripe.waiters.fetch_add(1, Ordering::SeqCst);
             READ_RECORD_WAITS.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
@@ -1918,25 +2463,26 @@ fn read_record_on_stripe<const N: usize>(handle: u64, yield_mode: bool, stripe: 
             } else {
                 spins_left = READ_SPINS;
                 backoff = 1;
-                yields_left = if yield_mode { READ_YIELDS } else { 0 };
+                yields_left = read_yield_budget(yield_mode, use_wait);
                 spurious_seq = None;
                 spurious_count = 0;
                 #[cfg(test)]
                 read_tests::after_wait_reset(spins_left, backoff, yields_left);
             }
-        } else {
-            READ_RECORD_SLEEPS.fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            TEST_READER_SLEEPS.set(TEST_READER_SLEEPS.get().saturating_add(1));
-            sleep(std::time::Duration::from_millis(1));
-            #[cfg(test)]
-            hit_test_checkpoint(&TEST_AFTER_SLEEP);
-            spins_left = READ_SPINS;
-            backoff = 1;
-            yields_left = if yield_mode { READ_YIELDS } else { 0 };
-            timed_out_seq = None;
-            spurious_seq = None;
-            spurious_count = 0;
+            } else {
+                READ_RECORD_SLEEPS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                TEST_READER_SLEEPS.set(TEST_READER_SLEEPS.get().saturating_add(1));
+                sleep(std::time::Duration::from_millis(1));
+                #[cfg(test)]
+                hit_test_checkpoint(&TEST_AFTER_SLEEP);
+                spins_left = READ_SPINS;
+                backoff = 1;
+                yields_left = read_yield_budget(yield_mode, use_wait);
+                timed_out_seq = None;
+                spurious_seq = None;
+                spurious_count = 0;
+            }
         }
     }
 }
@@ -2118,10 +2664,16 @@ fn contention_stress_six_readers_two_writers_zero_torn_reads() {
     let handles: Vec<u64> = slots.iter_mut().map(|s| (&raw mut s.0) as u64).collect();
     let stop = AtomicBool::new(false);
 
-    assert!(!parse_desc_wait_on_addr(None));
+    assert!(parse_desc_wait_on_addr(None));
+    assert!(parse_desc_wait_on_addr(Some("")));
     assert!(parse_desc_wait_on_addr(Some(" 1 ")));
     assert!(!parse_desc_wait_on_addr(Some("0")));
     assert!(!parse_desc_wait_on_addr(Some("off")));
+    assert!(!parse_desc_wait_on_addr(Some("FALSE")));
+    assert!(!parse_desc_wait_on_addr(Some("no")));
+    assert_eq!(read_yield_budget(true, true), READ_YIELDS_WAIT);
+    assert_eq!(read_yield_budget(true, false), READ_YIELDS);
+    assert_eq!(read_yield_budget(false, true), 0);
     assert_eq!(STRIPES, 1024);
 
     std::thread::scope(|scope| {
@@ -2375,6 +2927,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut released = Vec::with_capacity(entries.len());
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2399,7 +2952,11 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
+        released.push((i, generation));
     }
+    drop(ended);
+    drop(views);
+    stage::retire_released(&released);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -2775,9 +3332,12 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = if crate::perf_flags::placed_words_fast() {
+        words_for_placed_normalized(&view)
+    } else {
+        words_for(view.clone())
+    };
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2955,7 +3515,7 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.shader_visible();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2966,7 +3526,7 @@ pub(crate) extern "system" fn create_heap(
     });
     if visible && let Some(end) = start.checked_add(size) {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, end, at)));
+        SHADER_HEAPS.change(|heaps| heaps.push((start, end, at)));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
