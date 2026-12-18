@@ -4089,6 +4089,7 @@ mod rr_tests {
 
     #[test]
     fn rr_preset_parsing_and_fallback_when_ngx_unavailable() {
+        let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_rr_preset("default"), Some(0));
         assert_eq!(parse_rr_preset("auto"), Some(0));
         assert_eq!(parse_rr_preset("D"), Some(4));

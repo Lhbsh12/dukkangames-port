@@ -1955,10 +1955,16 @@ mod driver_probe_tests {
         let before = DriverProbe::now();
         let mut spun = 0u64;
         let began = Instant::now();
-        while began.elapsed() < Duration::from_millis(40) {
-            spun = std::hint::black_box(spun.wrapping_add(1));
+        let mut after = DriverProbe::now();
+        while began.elapsed() < Duration::from_millis(40)
+            || (after.user_cpu_100ns <= before.user_cpu_100ns
+                && began.elapsed() < Duration::from_millis(500))
+        {
+            for _ in 0..1_000_000 {
+                spun = std::hint::black_box(spun.wrapping_add(1));
+            }
+            after = DriverProbe::now();
         }
-        let after = DriverProbe::now();
         assert!(after.page_faults >= before.page_faults, "{before:?} {after:?}");
         assert!(after.user_cpu_100ns > before.user_cpu_100ns, "{before:?} {after:?}");
     }

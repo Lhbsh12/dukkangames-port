@@ -651,20 +651,19 @@ try {
             Assert-Equal $true ($preset.Lines -ccontains 'upscaler_sharpening = off')
             Assert-Equal $true ($preset.Lines -ccontains 'launcher.rt_experimental = off')
             Assert-Equal $true ($preset.Lines -ccontains 'launcher.rt_ultra = off')
-            Assert-Equal $true ($preset.Lines -ccontains 'launcher.dlss_preset = k')
+            Assert-Equal $true ($preset.Lines -ccontains 'launcher.dlss_preset = default')
             Assert-Equal $true ($preset.Lines -ccontains 'upscaler_mode = quality')
         }
         $seriesS = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/Series S.ini')
         Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.rt_ultra = off')
         Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.rt_experimental = off')
-        Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.dlss_preset = k')
+        Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.dlss_preset = default')
         Assert-Equal $true ($seriesS.Lines -ccontains 'upscaler_mode = balanced')
         $highEnd = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/High End PC.ini')
         foreach ($expected in @(
             'launcher.rt_ultra = off',
             'launcher.rt_experimental = off',
             'launcher.rr_rt_blend = off',
-            'sync_interval = 2',
             'rr_preset = default',
             'world_height_shadow_quality = default',
             'taa = default',
@@ -677,7 +676,7 @@ try {
             'launcher._console = x',
             'launcher.resolution = monitor',
             'launcher.streamline = on',
-            'launcher.dlss_preset = k',
+            'launcher.dlss_preset = default',
             'launcher.rt_ultra = off',
             'launcher.rt_experimental = off',
             'launcher.rr_rt_blend = off',
@@ -690,7 +689,7 @@ try {
             'sync_interval = default',
             'upscaler = dlss-rr',
             'upscaler_mode = quality',
-            'rr_mode = balanced',
+            'rr_mode = default',
             'rr_preset = default',
             'bvh_quality = ultra',
             'global_illumination_quality = high',

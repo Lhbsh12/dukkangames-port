@@ -785,6 +785,7 @@
     "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.": "وضع Series S يستهلك ذاكرة فيديو أقل ويصل لـ 60 إطاراً بسهولة؛ Series X يستخدم جودة أعلى.",
     "Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.": "يفعّل توليد إطارات DLSS الأصلي (2×–4×) تلقائياً على بطاقات RTX 20/30/40.",
     "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).": "يعرض الإطارات وزمن الإطار واستهلاك VRAM على الشاشة (F9 للتبديل).",
+    "Corner of the screen for the F9 Performance Overlay.": "زاوية الشاشة لمؤشر الأداء (F9).",
     "How stiff the adaptive triggers feel.": "درجة صلابة ومقاومة الأزرار التكيفية في يد DualSense.",
     "Dynamic follows the game (police lights flash red and blue, as on PS5).": "الديناميكي يتبع أحداث اللعبة تلقائياً كأضواء الشرطة في PS5.",
     "Plays the game's PS5 haptic effects on the controller's actuators. USB cable only; the controller speaker stays silent.": "يشغّل اهتزازات DualSense الدقيقة عبر سلك USB.",
