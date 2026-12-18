@@ -18,7 +18,8 @@ export interface ArabicModStatus {
   activeMode: ArabicMode
   activeFont: ArabicFont
   missingCount: number
-  modsDir: string | null
+  modsDir?: string | null
+  repaired?: boolean
 }
 
 export interface ArabicProgress {
@@ -97,6 +98,69 @@ export interface Config {
   autoTunedSignature: string
   arabicMode: ArabicMode
   arabicFont: ArabicFont
+  updateChannel?: 'stable' | 'experimental' | string
+  activeProfile?: string | null
+}
+
+export interface ProfileLauncherSettings {
+  console: string
+  resolution: string
+  upscaler?: string | null
+  dlssPreset: string
+  dlssInt8: string
+  rt: string
+  frameGenerator: string
+  useMfgUnlocker: boolean
+  simpleMode: boolean
+  autoTuneMode: string
+  arabicMode: string
+  arabicFont: string
+  theme?: Theme | null
+  [key: string]: unknown
+}
+
+export interface ProfileAppPrefs {
+  language?: string | null
+  audioMuted?: boolean | null
+}
+
+export interface UserProfile {
+  schemaVersion: number
+  id: string
+  name: string
+  createdAt: string
+  updatedAt: string
+  trackHint: string
+  includeKeybinds: boolean
+  launcher: ProfileLauncherSettings
+  settingsIni?: string | null
+  menuStyleIni?: string | null
+  bindingsIni?: string | null
+  appPrefs?: ProfileAppPrefs | null
+  [key: string]: unknown
+}
+
+export interface ProfileListResult {
+  profiles: UserProfile[]
+  activeProfile: string | null
+  hasUndoSnapshot: boolean
+}
+
+export interface ProfileApplyResult {
+  profile: UserProfile
+  appliedKeybinds: boolean
+  warnings: string[]
+}
+
+export interface ChannelReleaseInfo {
+  channel: 'stable' | 'experimental' | string
+  currentVersion: string
+  targetTag: string
+  targetVersion: string
+  available: boolean
+  requiresShaderPrep: boolean
+  summary: string
+  publishedAt?: string | null
 }
 
 export interface HardwareProfile {

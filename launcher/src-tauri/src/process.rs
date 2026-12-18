@@ -841,10 +841,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         } else {
             child.env("LARP_FRAME_GENERATOR", fg_backend);
-            if fg_backend == "dlss" && streamline_dir.is_some() {
+            if fg_backend == "dlss"
+                && streamline_dir.is_some()
+                && std::env::var_os("LARP_FG_BACKEND").is_none()
+            {
                 child.env("LARP_FG_BACKEND", "streamline");
             }
         }
+    } else if kind == Kind::Play
+        && matches!(launch.frame_generator.as_str(), "auto" | "default")
+        && std::env::var_os("LARP_FG_BACKEND").is_none()
+    {
+        child.env("LARP_FG_BACKEND", "streamline");
     }
     if kind == Kind::Play {
         if let Some(dll) = resolve_mfg_unlocker_dll(launch)? {
@@ -1044,11 +1052,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         if saved_settings.get("perf_alerts").map(String::as_str) == Some("off") {
             child.env("LARP_NO_ADVISOR", "1");
         }
-        if std::env::var_os("LARP_CONFIG").is_none() && root.is_dir() {
-            if let Ok(lmb_path) = sync_lmb_toml(root, launch, &saved_settings) {
-                child.env("LARP_CONFIG", lmb_path);
-            }
-        }
     }
     if kind == Kind::Shaders {
         return Ok(child);
@@ -1074,6 +1077,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     Ok(child)
 }
 
+#[cfg(test)]
 fn sync_lmb_toml(
     base: &Path,
     launch: &config::LaunchOptions,
@@ -1611,6 +1615,11 @@ impl Runner {
                         bindings.display()
                     ));
                 }
+                if config.arabic_mode != crate::arabic_mod::MODE_OFF && larp_modman::env_off() {
+                    output.note(
+                        "LARP_NO_MODS=1 is set; Arabic subtitles and mods are disabled for this launch.",
+                    );
+                }
                 warn_foreign_shaders(config, root, output);
                 if nvidia {
                     ensure_nvprofile(&target_exe, root, output);
@@ -2024,8 +2033,15 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
+            } else if lower.contains("+0x2279daa") {
+                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game stalled waiting for video memory during texture streaming. Lower Texture Detail or apply the 6 GB VRAM preset in Settings, then launch again.".into()
             } else {
-                "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
+                let location = fault_site(&lower, hex)
+                    .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
+                    .unwrap_or_default();
+                format!(
+                    "Game Assertion / Breakpoint (0x80000003){location}: Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files."
+                )
             }
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
@@ -2902,6 +2918,69 @@ mod tests {
         assert!(written.contains("panel_corner = \"top-right\""));
         assert!(written.contains("[graphics]\nstreamline = \"auto\""));
     }
+
+    #[test]
+    fn diagnose_exit_code_handles_vram_deadlock_and_preserves_unknown_breakpoint_offset() {
+        let deadlock = diagnose_exit_code(
+            Kind::Play,
+            Some(0x8000_0003_u32 as i32),
+            "larp: unhandled exception 0x80000003 at DukkanGamesEngine.exe+0x2279DAA",
+        );
+        assert!(
+            deadlock.contains("+0x2279daa") && deadlock.contains("Texture Detail"),
+            "{deadlock}"
+        );
+
+        let generic = diagnose_exit_code(
+            Kind::Play,
+            Some(0x8000_0003_u32 as i32),
+            "larp: unhandled exception 0x80000003 at DukkanGamesEngine.exe+0x123456",
+        );
+        assert!(generic.contains("dukkangamesengine.exe+0x123456"), "{generic}");
+    }
+
+    #[test]
+    fn play_skips_larp_config_and_exports_streamline_for_auto_and_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::write(root.join("lmb.toml"), "[graphics]\nstreamline = \"off\"\n").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        for mode in ["auto", "default"] {
+            config.launch.frame_generator = mode.into();
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let envs: std::collections::HashMap<_, _> = child
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect();
+            assert!(!envs.contains_key("LARP_CONFIG"), "mode={mode}");
+            assert_eq!(
+                envs.get("LARP_FG_BACKEND").map(String::as_str),
+                Some("streamline"),
+                "mode={mode}"
+            );
+        }
+    }
 }
 
 fn resolve_effective_ui_language(
@@ -2933,12 +3012,17 @@ fn resolve_effective_ui_language(
                 candidate_roots.push(local.join("DukkanGames").join("Port"));
             }
         }
+        let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
+            .then_some(config.paths.mods_dir.as_path());
         let arabic_active = candidate_roots.iter().any(|r| {
-            let status = crate::arabic_mod::inspect(Some(r), &config.arabic_font);
+            let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(r), custom_mods);
+            let status =
+                crate::arabic_mod::inspect_in_dir(mods_dir.as_deref(), &config.arabic_font);
             status.active_mode != crate::arabic_mod::MODE_OFF
-                || !larp_modman::active_arabic_mods(&r.join("mods"))
-                    .unwrap_or_default()
-                    .is_empty()
+                || mods_dir
+                    .as_deref()
+                    .and_then(|dir| larp_modman::active_arabic_mods(dir).ok())
+                    .is_some_and(|mods| !mods.is_empty())
         });
         if arabic_active {
             return Some("ar".to_owned());

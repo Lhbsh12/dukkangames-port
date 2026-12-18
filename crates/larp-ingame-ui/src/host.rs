@@ -64,10 +64,17 @@ pub enum LockReason {
 
 impl LockReason {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Override => "Locked by [overrides]",
-            Self::Benchmark => "Locked by benchmark",
-            Self::Launch => "Locked by launch flag",
+        self.label_for(crate::settings::UiLocale::En)
+    }
+
+    pub fn label_for(self, locale: crate::settings::UiLocale) -> &'static str {
+        match (locale, self) {
+            (crate::settings::UiLocale::Ar, Self::Override) => "مقفل عبر [overrides]",
+            (crate::settings::UiLocale::Ar, Self::Benchmark) => "مقفل بواسطة اختبار الأداء",
+            (crate::settings::UiLocale::Ar, Self::Launch) => "مقفل عبر خيار التشغيل",
+            (crate::settings::UiLocale::En, Self::Override) => "Locked by [overrides]",
+            (crate::settings::UiLocale::En, Self::Benchmark) => "Locked by benchmark",
+            (crate::settings::UiLocale::En, Self::Launch) => "Locked by launch flag",
         }
     }
 }

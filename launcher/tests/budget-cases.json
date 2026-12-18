@@ -248,11 +248,11 @@
     "flagged": ["console", "resolution", "ray_reconstruction", "frame_generation"], "trim": ["ray_reconstruction", "dlssPreset", "frame_generation"]
   },
   {
-    "name": "RTX 2060 6 GB dedicated 6gb-vram preset 1080p 1 level down with FG off fits",
+    "name": "RTX 2060 6 GB dedicated 6gb-vram preset 1080p 2 levels down with XeSS FG 2x fits",
     "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 6,
     "launch": {"console": "series-s", "resolution": "1920x1080"},
-    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "texture_detail": "1 level down", "frame_generation": "off"},
-    "estimate": 4.7, "budget": 5.28, "verdict": "fits",
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "texture_detail": "2 levels down", "frame_generation": "2x", "frame_generator": "xess"},
+    "estimate": 4.65, "budget": 5.28, "verdict": "fits",
     "flagged": [], "trim": []
   }
 ]

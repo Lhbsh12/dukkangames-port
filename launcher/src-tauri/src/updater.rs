@@ -46,6 +46,7 @@ pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
+pub const EXPERIMENTAL_FLAG_FILE: &str = "experimental.flag";
 
 const BUILD_STAMP_PREFIXES: &[&[u8]] = &[b"DUKKAN-PORT-BUILD-ID:", b"VODKA-BUILD-ID:"];
 
@@ -176,7 +177,163 @@ struct GitHubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelReleaseInfo {
+    pub channel: String,
+    pub current_version: String,
+    pub target_tag: String,
+    pub target_version: String,
+    pub available: bool,
+    pub requires_shader_prep: bool,
+    pub summary: String,
+    pub published_at: Option<String>,
+}
+
+fn is_experimental_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let Some((core, exp)) = rest.split_once("-exp.") else {
+        return false;
+    };
+    let mut parts = core.split('.');
+    let valid_core = parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_none();
+    valid_core && !exp.is_empty() && exp.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+    config_channel.eq_ignore_ascii_case("experimental")
+        || CURRENT_VERSION.contains("-exp.")
+        || base.join(EXPERIMENTAL_FLAG_FILE).is_file()
+}
+
+fn select_latest_experimental_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
+    releases
+        .iter()
+        .filter(|r| !r.draft && r.prerelease && is_experimental_tag(r.tag_name.trim()))
+        .max_by(|a, b| match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
+            (Some(sa), Some(sb)) => sa.cmp(&sb),
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (None, None) => a.tag_name.cmp(&b.tag_name),
+        })
+}
+
+fn fetch_releases_list(repo: &str, allow_local_http: bool, url: &str) -> Result<Vec<GitHubRelease>> {
+    let client = http_client(Duration::from_secs(20), allow_local_http)?;
+    let response = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .with_context(|| format!("Listing GitHub releases for {repo}"))?;
+    ensure!(
+        response.status().is_success(),
+        "GitHub returned HTTP {}",
+        response.status()
+    );
+    let mut body = String::new();
+    response.take(4_194_305).read_to_string(&mut body)?;
+    ensure!(body.len() <= 4_194_304, "Release list metadata too large");
+    serde_json::from_str(&body).context("Parsing GitHub release list metadata")
+}
+
+fn update_info_from_release(
+    client: &Client,
+    repo: &str,
+    current_version: &str,
+    release: GitHubRelease,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+    require_signed: bool,
+) -> Result<UpdateInfo> {
+    ensure!(!release.draft, "Refusing to use draft release {}", release.tag_name);
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let checksums_sig = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+    let update_available = is_newer(current_version, &latest_version);
+    let verify_release = update_available || require_signed;
+    if verify_release && !allow_local_http {
+        for (file, entry) in [
+            (ASSET_NAME, asset),
+            (CHECKSUMS_NAME, checksums),
+            (CHECKSUMS_SIG_NAME, checksums_sig),
+        ] {
+            ensure!(
+                entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
+                "Missing or invalid DukkanGames Port release file {file}"
+            );
+        }
+    }
+
+    let signed_digest = if verify_release {
+        let sums = checksums.context("Missing SHA256SUMS.txt")?;
+        let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig")?;
+        Some(signed_checksum(
+            client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            repo,
+            &release.tag_name,
+            public_key,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: current_version.to_owned(),
+        latest_version,
+        update_available,
+        release_name: release
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or(release.tag_name),
+        release_url: if !release
+            .html_url
+            .starts_with(&format!("https://github.com/{repo}/releases/"))
+        {
+            format!("https://github.com/{repo}/releases/latest")
+        } else {
+            release.html_url
+        },
+        notes: release.body.unwrap_or_default(),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
+        source: "GitHub".to_owned(),
+        space_check: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -640,16 +797,97 @@ fn format_space_error(preflight: &crate::pcsetup::SpacePreflight, action_label: 
 /// Only the configured DukkanGames Port fork repository can supply an update.
 pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut info = match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
-        Ok(info) => info,
-        Err(api_err) => {
-            // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
-            check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
+    let cfg = crate::config::Config::read_saved(base).ok().flatten();
+    let use_experimental = CURRENT_VERSION.contains("-exp.")
+        || cfg
+            .as_ref()
+            .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
+    let mut info = if use_experimental {
+        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
+        let releases = fetch_releases_list(REPO, false, &url)?;
+        let selected = select_latest_experimental_release(&releases)
+            .context("No published experimental release found")?;
+        let tag = selected.tag_name.trim().to_owned();
+        fetch_tagged_release(REPO, &tag, None, false, UPDATE_PUBLIC_KEY)?
+    } else {
+        let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
+            Ok(info) => info,
+            Err(api_err) => {
+                // Fall back to direct GitHub release tag redirect (avoids 60 req/hr CGNAT API rate limits)
+                check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
+            }
         }
     };
     info.space_check = Some(check_space_for_update(base, info.asset_size, true));
     Ok(info)
+}
+
+pub fn check_channel_release_for_base(base: &Path, channel: &str) -> Result<ChannelReleaseInfo> {
+    ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
+    let norm = channel.trim().to_ascii_lowercase();
+    let (target_tag, target_version, summary, published_at) = match norm.as_str() {
+        "experimental" => {
+            let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
+            let releases = fetch_releases_list(REPO, false, &url)?;
+            let rel = select_latest_experimental_release(&releases)
+                .context("No published experimental release found")?;
+            let tag = rel.tag_name.trim().to_owned();
+            let ver = tag.trim_start_matches(['v', 'V']).to_owned();
+            let sum = rel
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| tag.clone());
+            (tag, ver, sum, rel.published_at.clone())
+        }
+        "stable" => {
+            let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+            let info = match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
+                Ok(info) => info,
+                Err(api_err) => {
+                    check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
+                }
+            };
+            let ver = info.latest_version.trim().trim_start_matches(['v', 'V']).to_owned();
+            let tag = format!("v{ver}");
+            let sum = if info.release_name.trim().is_empty() {
+                tag.clone()
+            } else {
+                info.release_name
+            };
+            (tag, ver, sum, None)
+        }
+        other => bail!("Unknown update channel: {other}"),
+    };
+
+    let (cache_dir_name, receipt_name) = if norm == "experimental" {
+        ("cache-v07", "shader-prep-receipt-v07.json")
+    } else {
+        ("cache-v06", "shader-prep-receipt.json")
+    };
+    let cache_dir = base.join(cache_dir_name);
+    let receipt_file = base.join(receipt_name);
+    let cache_non_empty = cache_dir.is_dir()
+        && fs::read_dir(&cache_dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some());
+    let requires_shader_prep = !(cache_non_empty && receipt_file.is_file());
+    let available = !CURRENT_VERSION
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .eq_ignore_ascii_case(&target_version);
+
+    Ok(ChannelReleaseInfo {
+        channel: norm,
+        current_version: CURRENT_VERSION.to_owned(),
+        target_tag,
+        target_version,
+        available,
+        requires_shader_prep,
+        summary,
+        published_at,
+    })
 }
 
 /// Only the configured DukkanGames Port fork repository can supply an update.
@@ -697,79 +935,16 @@ fn check_release_url_inner(
     ensure!(body.len() <= 2_097_152, "Release metadata too large");
     let release: GitHubRelease =
         serde_json::from_str(&body).with_context(|| "Parsing GitHub release metadata")?;
-    let latest_version = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
-    let checksums = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let checksums_sig = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
-
-    let update_available = is_newer(current_version, &latest_version);
-    let verify_release = update_available || require_signed;
-    if verify_release && !allow_local_http {
-        for (file, entry) in [
-            (ASSET_NAME, asset),
-            (CHECKSUMS_NAME, checksums),
-            (CHECKSUMS_SIG_NAME, checksums_sig),
-        ] {
-            ensure!(
-                entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
-                "Missing or invalid DukkanGames Port release file {file}"
-            );
-        }
-    }
-
-    let signed_digest = if verify_release {
-        let sums = checksums.context("Missing SHA256SUMS.txt")?;
-        let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig")?;
-        Some(signed_checksum(
-            &client,
-            &sums.browser_download_url,
-            &sig.browser_download_url,
-            repo,
-            &release.tag_name,
-            public_key,
-        )?)
-    } else {
-        None
-    };
-
-    Ok(UpdateInfo {
-        signed_digest,
-        current_version: current_version.to_owned(),
-        latest_version,
-        update_available,
-        release_name: release
-            .name
-            .filter(|n| !n.is_empty())
-            .unwrap_or(release.tag_name),
-        release_url: if !release
-            .html_url
-            .starts_with(&format!("https://github.com/{repo}/releases/"))
-        {
-            format!("https://github.com/{repo}/releases/latest")
-        } else {
-            release.html_url
-        },
-        notes: release.body.unwrap_or_default(),
-        asset_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_size: asset.map(|a| a.size),
-        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
-        source: "GitHub".to_owned(),
-        space_check: None,
-    })
+    ensure!(!release.draft, "Refusing to use draft release {}", release.tag_name);
+    update_info_from_release(
+        &client,
+        repo,
+        current_version,
+        release,
+        allow_local_http,
+        public_key,
+        require_signed,
+    )
 }
 
 fn fetch_tagged_release_via_web(
@@ -989,6 +1164,7 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "savesvault"
             | "save-backups"
             | "classic-backup"
+            | "profiles"
             | "7952987a"
             | "cache"
             | "cache-v06"
@@ -1019,6 +1195,8 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             top.as_str(),
             "launcher-config.json"
                 | "shader-prep-receipt.json"
+                | "shader-prep-receipt-v07.json"
+                | "experimental.flag"
                 | "config.json"
                 | "activation-receipt.json"
                 | "lmb.toml"
@@ -1859,6 +2037,133 @@ pub fn install_and_restart_with_data_dirs(
     Ok(info)
 }
 
+/// Switches the installed release to the requested channel (`"stable"` or `"experimental"`),
+/// bypassing the monotonic `update_available` guard so cross-channel transitions work in both directions.
+pub fn switch_release_channel_with_data_dirs(
+    app: &AppHandle,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    channel: &str,
+    expected_tag: &str,
+) -> Result<UpdateInfo> {
+    let norm = channel.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(norm.as_str(), "stable" | "experimental"),
+        "Unknown update channel: {channel}"
+    );
+    let tag = expected_tag.trim();
+    ensure!(!tag.is_empty(), "Missing target release tag for channel switch");
+    if norm == "experimental" {
+        ensure!(
+            is_experimental_tag(tag),
+            "Invalid experimental release tag: {tag}"
+        );
+    }
+
+    let base_hint = extra_data_dirs
+        .first()
+        .and_then(|d| d.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap_or_default()
+        });
+    let save_base = base_hint.clone();
+
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let install_dir = current_exe
+        .parent()
+        .context("Missing DukkanGames Port install directory")?;
+    let local_core = install_dir.join("DukkanGamesEngine.exe");
+    ensure!(
+        current_exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesPort.exe"))
+            && local_core.is_file()
+            && (core_exe.as_os_str().is_empty()
+                || (core_exe.canonicalize().ok() == local_core.canonicalize().ok()
+                    && local_core.exists())),
+        "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before switching channels."
+    );
+
+    let mut cfg = crate::config::Config::read_saved(&base_hint)
+        .ok()
+        .flatten()
+        .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
+        .unwrap_or_else(|| crate::config::Config::initial(&base_hint));
+    let info = fetch_tagged_release(REPO, tag, None, false, UPDATE_PUBLIC_KEY)?;
+
+    let cache_dir = crate::config::resolve_v07_cache_dir(&cfg.paths.cache_dir);
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let space = assess_update_space_for_paths(
+        install_dir,
+        &cache_dir,
+        mirror.as_deref(),
+        has_saves,
+        info.asset_size,
+        true,
+    );
+    ensure!(
+        space.ok,
+        "{}",
+        format_space_error(&space, "switch DukkanGames Port release channels")
+    );
+
+    emit_progress(
+        app,
+        "backing_up_saves",
+        "Backing up your profile and saves before switching channels…",
+        0,
+        None,
+    );
+    crate::profiles::backup_for_channel_switch(&base_hint, &cfg)
+        .context("Backing up profile state before channel switch")?;
+    crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
+        .context("Backing up your game saves before switching channels")?;
+
+    let client = http_client(Duration::from_secs(1800), false)?;
+    let temp = download_verified_zip(app, &client, &info, install_dir)?;
+
+    emit_progress(
+        app,
+        "installing",
+        format!("Switching to {} (v{})…", norm, info.latest_version),
+        0,
+        None,
+    );
+    let archive_file = temp
+        .reopen()
+        .context("Reopening downloaded channel release archive")?;
+    let extracted = read_release_archive(archive_file)?;
+    drop(temp);
+    apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+        cfg.update_channel = norm.clone();
+        let _ = cfg.save(&save_base);
+        emit_progress(
+            app,
+            "restarting",
+            format!("Switched to {} (v{}) — restarting DukkanGames Port…", norm, info.latest_version),
+            0,
+            None,
+        );
+        let launch_target = target.unwrap_or(&current_exe);
+        process::command(launch_target)
+            .args(["--wait-ms", "350"])
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    })?;
+    app.exit(0);
+    Ok(info)
+}
+
 fn classic_backup_dir(base: &Path) -> PathBuf {
     base.join(CLASSIC_BACKUP_DIR)
 }
@@ -1929,7 +2234,14 @@ fn is_classic_receipt_json(receipt: &serde_json::Value) -> bool {
         .get("shaderAbiSig")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    schema_version < 2 || !shader_abi_sig.contains("lmb-v070-packfile-v4:")
+    if schema_version >= 2
+        || shader_abi_sig.starts_with("lmb-v060-")
+        || shader_abi_sig.contains("lmb-v070-packfile-v4:")
+        || shader_abi_sig.contains("v0.8.0")
+    {
+        return false;
+    }
+    true
 }
 
 fn has_classic_shader_cache(base: &Path) -> bool {
@@ -3667,5 +3979,100 @@ mod tests {
 
         // Idempotent second call
         assert_eq!(retire_legacy_shaders_on_boot(base).unwrap(), 0);
+    }
+
+    #[test]
+    fn experimental_tag_validation_is_strict() {
+        assert!(is_experimental_tag("v0.9.0-exp.1"));
+        assert!(is_experimental_tag("v1.2.3-exp.42"));
+        assert!(!is_experimental_tag("0.9.0-exp.1"));
+        assert!(!is_experimental_tag("v0.9.0"));
+        assert!(!is_experimental_tag("v0.9.0-dukkangames.1"));
+        assert!(!is_experimental_tag("v0.9.0-exp."));
+        assert!(!is_experimental_tag("v0.9.0-exp.alpha"));
+        assert!(!is_experimental_tag("v0.9-exp.1"));
+    }
+
+    #[test]
+    fn semver_orders_experimental_below_same_stable_release() {
+        let exp1 = parse_semver("v0.9.0-exp.1").unwrap();
+        let exp2 = parse_semver("v0.9.0-exp.2").unwrap();
+        let exp10 = parse_semver("v0.9.0-exp.10").unwrap();
+        let stable = parse_semver("v0.9.0").unwrap();
+        assert!(exp1 < exp2);
+        assert!(exp2 < exp10);
+        assert!(exp10 < stable);
+        assert!(is_newer("0.9.0-exp.1", "0.9.0-exp.2"));
+        assert!(is_newer("0.9.0-exp.2", "0.9.0"));
+        assert!(!is_newer("0.9.0", "0.9.0-exp.2"));
+    }
+
+    #[test]
+    fn protected_user_paths_include_channel_and_v07_state() {
+        assert!(is_protected_user_path(Path::new("profiles/default/settings.ini")));
+        assert!(is_protected_user_path(Path::new("shader-prep-receipt-v07.json")));
+        assert!(is_protected_user_path(Path::new("experimental.flag")));
+        assert!(is_protected_user_path(Path::new("savesvault/slot0.sav")));
+        assert!(is_protected_user_path(Path::new("cache-v07/shaders/shaders.data")));
+        assert!(is_protected_user_path(Path::new("lmb.toml")));
+    }
+
+    #[test]
+    fn experimental_unlock_checks_flag_and_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_experimental_unlocked(dir.path(), "stable"));
+        assert!(is_experimental_unlocked(dir.path(), "experimental"));
+        fs::write(dir.path().join(EXPERIMENTAL_FLAG_FILE), b"1").unwrap();
+        assert!(is_experimental_unlocked(dir.path(), "stable"));
+    }
+
+    #[test]
+    fn select_latest_experimental_release_filters_drafts_and_non_prereleases() {
+        let mk = |tag: &str, prerelease: bool, draft: bool| GitHubRelease {
+            tag_name: tag.to_owned(),
+            name: None,
+            body: None,
+            html_url: String::new(),
+            prerelease,
+            draft,
+            published_at: None,
+            assets: Vec::new(),
+        };
+        let releases = vec![
+            mk("v0.9.0-exp.1", true, false),
+            mk("v0.9.0-exp.3", true, true),   // draft must be skipped
+            mk("v0.9.0-exp.4", false, false), // non-prerelease must be skipped
+            mk("v0.9.0", false, false),       // stable tag must be skipped
+            mk("v0.9.0-exp.2", true, false),
+        ];
+        let picked = select_latest_experimental_release(&releases).unwrap();
+        assert_eq!(picked.tag_name, "v0.9.0-exp.2");
+    }
+
+    #[test]
+    fn is_classic_receipt_json_rejects_stable_v080_receipt() {
+        let v080_stable = serde_json::json!({
+            "fingerprint": {
+                "schemaVersion": 1,
+                "shaderAbiSig": "lmb-v060-packfile-v3:abcdef"
+            }
+        });
+        assert!(!is_classic_receipt_json(&v080_stable));
+
+        let v080_schema2 = serde_json::json!({
+            "fingerprint": {
+                "schemaVersion": 2,
+                "shaderAbiSig": "anything"
+            }
+        });
+        assert!(!is_classic_receipt_json(&v080_schema2));
+
+        let v075_classic = serde_json::json!({
+            "fingerprint": {
+                "schemaVersion": 1,
+                "shaderAbiSig": "7158750e93e83e27249aa48e3e2db7c7921ba3e305e5167ec816b6c3ca26cbc7"
+            }
+        });
+        assert!(is_classic_receipt_json(&v075_classic));
     }
 }

@@ -14,7 +14,7 @@ use crate::input::Device;
 use crate::line::Line;
 use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, UiLocale, When, row_disabled_reason};
+use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, UiLocale, When, row_disabled_reason_for};
 use crate::shell::{UndoRecord, ViewMode, node};
 use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps};
 
@@ -565,8 +565,11 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32, rtl: bool) {
 
     if rtl {
         p.text_right(heading, right, 114.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+        let rate_right = rate_badge_rtl(p, v, x - 10.0, 144.0);
         let long = display_line(&v.display, true);
-        p.text_right(long.as_str(), right, 144.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
+        let fits = right - p.measure(long.as_str(), ty::CAPTION, true) - GAP >= rate_right;
+        let line = if fits { long } else { display_line(&v.display, false) };
+        p.text_right(line.as_str(), right, 144.0, ty::CAPTION, vd::TEXT_SECONDARY, true);
     } else {
         p.text(heading, x, 114.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
         let rate_left = rate_badge(p, v, right + 10.0, 144.0);
@@ -613,6 +616,21 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
         vd::TEXT_PRIMARY,
         true,
     )
+}
+
+fn rate_badge_rtl(p: &mut Painter, v: &View, left: f32, baseline: f32) -> f32 {
+    let mut edge = left;
+    if let Some((label, color)) = v.fps_delta.and_then(delta_label) {
+        let w = p.measure(label.as_str(), ty::CAPTION, true) + 20.0;
+        let pill = Rect::new(left, baseline - 17.0, w, 24.0);
+        p.rect(pill, faded(vd::SURFACE_VOID, PILL_PLATE), vd::RADIUS_PILL);
+        p.rect(pill, faded(color, PILL_TINT), vd::RADIUS_PILL);
+        p.text(label.as_str(), pill.x + 10.0, baseline, ty::CAPTION, color, true);
+        edge = pill.right() + 8.0;
+    }
+    let line = rate_line(&v.stats);
+    let lw = p.text(line.as_str(), edge, baseline, ty::CAPTION, vd::TEXT_PRIMARY, true);
+    edge + lw
 }
 
 fn blurb_card(p: &mut Painter, locale: UiLocale, id: SettingId, r: Rect) {
@@ -723,10 +741,10 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, rtl: bool) {
         let lbl = spec.label_for(v.locale);
         let locked = v.locked & 1 << id.index() != 0;
         let clamped = v.clamped & 1 << id.index() != 0;
-        let disabled_reason = row_disabled_reason(&v.settings, id);
+        let disabled_reason = row_disabled_reason_for(&v.settings, id, v.locale);
         let when = v.effective[id.index()];
         let (wc, badge) = if locked {
-            (vd::TEXT_TERTIARY, v.lock_reasons[id.index()].unwrap_or(crate::host::LockReason::Launch).label())
+            (vd::TEXT_TERTIARY, v.lock_reasons[id.index()].unwrap_or(crate::host::LockReason::Launch).label_for(v.locale))
         } else if let Some(reason) = disabled_reason {
             (vd::TEXT_TERTIARY, reason)
         } else if clamped {
@@ -747,6 +765,10 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, rtl: bool) {
 
         if rtl {
             let rx = right - 6.0;
+            let ctrl_reserve = if matches!(spec.control, Control::Slider) { 248.0 } else { 190.0 };
+            let clip_left = (x + ctrl_reserve).min(rx - 20.0);
+            let label_clip = Rect::new(clip_left, row.y, rx - clip_left + 8.0, row.h);
+            p.push_clip(label_clip);
             let lw = p.measure(lbl, ty::LABEL, false);
             p.text_right(lbl, rx, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
             if v.conflicts.involves(id) {
@@ -754,6 +776,7 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, rtl: bool) {
             }
             p.rect(Rect::new(rx - 7.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
             p.text_right(badge, rx - 13.0, y + 46.0, ty::OVERLINE, wc, false);
+            p.pop_clip();
         } else {
             let lx = x + 6.0;
             let lw = p.text(lbl, lx, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
@@ -1908,15 +1931,15 @@ fn achievements_tab(
         p.border(pill_r, faded(vd::STATUS_WARNING, 0.45), 1.0, vd::RADIUS_PILL, None);
         let note = match ach.settings.toasts {
             AchievementToastsMode::Auto => Line::<96>::format(format_args!(
-                "External mod active ({}) — LMB toasts paused (Auto)",
+                "External mod active ({}) — Dukkan toasts paused (Auto)",
                 ach.external_mod.as_str()
             )),
             AchievementToastsMode::On => Line::<96>::format(format_args!(
-                "External mod active ({}) — LMB toasts forced On",
+                "External mod active ({}) — Dukkan toasts forced On",
                 ach.external_mod.as_str()
             )),
             AchievementToastsMode::Off => Line::<96>::format(format_args!(
-                "External mod active ({}) — LMB toasts Off",
+                "External mod active ({}) — Dukkan toasts Off",
                 ach.external_mod.as_str()
             )),
         };
@@ -2811,5 +2834,26 @@ mod tests {
         let still_hidden = toast_rect(lane, 300.0, 0.0, 0.0);
         let still_shown = toast_rect(lane, 300.0, 1.0, 0.0);
         assert_eq!(still_hidden.y, still_shown.y);
+    }
+
+    #[test]
+    fn rtl_rate_badge_advances_right_without_zero_width() {
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+
+        let mut v = OverlayShell::new(Settings::defaults(), display_4k(), 0.0).view();
+        v.locale = UiLocale::Ar;
+        v.stats = mini_stats(90.0, 11.1);
+        let left = 24.0;
+        let right_edge = rate_badge_rtl(&mut p, &v, left, 144.0);
+        assert!(right_edge > left, "rate_badge_rtl should advance past left edge");
+        assert!(!include_str!("paint.rs").contains(concat!("LMB", " toasts")));
     }
 }

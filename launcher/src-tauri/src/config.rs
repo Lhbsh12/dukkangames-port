@@ -125,6 +125,8 @@ pub struct LaunchOptions {
     pub frame_generator: String,
     pub dualsense_speaker: bool,
     pub overlay_legacy: bool,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for LaunchOptions {
@@ -172,6 +174,7 @@ impl Default for LaunchOptions {
             frame_generator: "auto".into(),
             dualsense_speaker: false,
             overlay_legacy: false,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -206,6 +209,10 @@ fn default_arabic_mode() -> String {
 
 fn default_arabic_font() -> String {
     "ibm_plex".into()
+}
+
+fn default_update_channel() -> String {
+    "stable".into()
 }
 
 fn default_perf_overlay() -> String {
@@ -275,6 +282,12 @@ pub struct Config {
     pub arabic_mode: String,
     #[serde(default = "default_arabic_font")]
     pub arabic_font: String,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Config {
@@ -288,6 +301,9 @@ impl Default for Config {
             auto_tuned_signature: String::new(),
             arabic_mode: default_arabic_mode(),
             arabic_font: default_arabic_font(),
+            update_channel: default_update_channel(),
+            active_profile: None,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1273,5 +1289,58 @@ mod tests {
             unsafe { env::set_var("LARP_GAME_DIR", v) };
         }
         assert_eq!(cfg_empty.paths.game_dir, PathBuf::new());
+    }
+
+    #[test]
+    fn unknown_fields_survive_load_save_load_round_trip_with_ds_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial_json = serde_json::json!({
+            "futureRootFlag": true,
+            "updateChannel": "stable",
+            "activeProfile": "daily",
+            "launch": {
+                "dsInput": "native",
+                "futureLaunchOption": "exp-value",
+                "futureLaunchCount": 42
+            }
+        });
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            serde_json::to_vec(&initial_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.ds_input, PlayStationInput::Native);
+        assert_eq!(loaded.update_channel, "stable");
+        assert_eq!(loaded.active_profile.as_deref(), Some("daily"));
+        assert_eq!(
+            loaded.extra.get("futureRootFlag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            loaded.launch.extra.get("futureLaunchOption"),
+            Some(&serde_json::json!("exp-value"))
+        );
+        assert_eq!(
+            loaded.launch.extra.get("futureLaunchCount"),
+            Some(&serde_json::json!(42))
+        );
+
+        loaded.save(dir.path()).unwrap();
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(reloaded.launch.ds_input, PlayStationInput::Native);
+        assert_eq!(
+            reloaded.extra.get("futureRootFlag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            reloaded.launch.extra.get("futureLaunchOption"),
+            Some(&serde_json::json!("exp-value"))
+        );
+        assert_eq!(
+            reloaded.launch.extra.get("futureLaunchCount"),
+            Some(&serde_json::json!(42))
+        );
     }
 }

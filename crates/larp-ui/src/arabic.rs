@@ -2,7 +2,7 @@
 
 //! Zero-allocation stack Arabic contextual shaper and visual RTL BiDi reorderer.
 
-pub const MAX_CHARS: usize = 192;
+pub const MAX_CHARS: usize = 384;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ShapedRun {

@@ -15982,7 +15982,7 @@ impl Host {
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                     lists (on NVIDIA check the shader heap: DukkanGamesEngine.exe nv-profile)",
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -23093,11 +23093,21 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
             crate::overlay::ingame::update_back_buffer(format);
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
-            let tracked = crate::overlay::ingame::BackBuffer { resource: &back, hdr: crate::hdr::hdr_active(), format, width, height, state };
-            let ingame = crate::overlay::ingame::record(self, list, tracked, crate::overlay::ingame::Queue::Graphics);
+            // The layer's panel over the frame, if one shows. When the classic Shift+F10 middle panel
+            // is open, compose the ingame overlay (prewarm bar) first so it sits strictly behind the menu.
+            let (overlay, ingame) = if crate::overlay::middle_shown() {
+                let tracked = crate::overlay::ingame::BackBuffer { resource: &back, hdr: crate::hdr::hdr_active(), format, width, height, state };
+                let ingame = crate::overlay::ingame::record(self, list, tracked, crate::overlay::ingame::Queue::Graphics);
+                let overlay =
+                    if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                (overlay, ingame)
+            } else {
+                let overlay =
+                    if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                let tracked = crate::overlay::ingame::BackBuffer { resource: &back, hdr: crate::hdr::hdr_active(), format, width, height, state };
+                let ingame = crate::overlay::ingame::record(self, list, tracked, crate::overlay::ingame::Queue::Graphics);
+                (overlay, ingame)
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.

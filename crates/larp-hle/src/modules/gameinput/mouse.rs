@@ -326,6 +326,7 @@ SwitchShoulder = X
 Dive = Ctrl
 VehicleAim = Mouse2
 Horn = N
+HalfTrigger = none
 Handbrake = Space
 AircraftYawLeft = Q
 AircraftYawRight = E
@@ -1392,7 +1393,18 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         headlights_vks: optional_keys(&["headlights", "input_veh_headlight_next"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
-        partial_trigger_vks: key_for(&["partial_trigger", "half_trigger", "halftrigger"], b'N'),
+        partial_trigger_vks: {
+            let horn = optional_keys(&["horn", "input_veh_horn"]);
+            let explicit = ["partial_trigger", "half_trigger", "halftrigger"]
+                .iter()
+                .any(|name| custom.contains_key(*name));
+            let horn_uses_n = horn.iter().any(|&vk| vk == b'N' || vk == b'n');
+            if !explicit && horn_uses_n {
+                Vec::new()
+            } else {
+                key_for(&["partial_trigger", "half_trigger", "halftrigger"], b'N')
+            }
+        },
         flight: FlightBinds {
             throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
             throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
@@ -2173,10 +2185,17 @@ fn reload_from_disk_texts(
     }
 }
 
+fn watcher_should_poll_ini(lmb_active: bool) -> bool {
+    !lmb_active
+}
+
 #[cfg(not(test))]
 fn spawn_binding_watcher() {
     static STARTED: OnceLock<()> = OnceLock::new();
     let _ = STARTED.get_or_init(|| {
+        if !watcher_should_poll_ini(crate::settings::lmb_config::active_path().is_some()) {
+            return;
+        }
         let _ = std::thread::Builder::new()
             .name("larp-bindings-watch".into())
             .spawn(|| {
@@ -2194,6 +2213,9 @@ fn spawn_binding_watcher() {
                 let mut watch = BindingWatch::new(init_disk, init_rev);
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !watcher_should_poll_ini(crate::settings::lmb_config::active_path().is_some()) {
+                        continue;
+                    }
                     let b_path = bindings_path
                         .clone()
                         .or_else(|| bindings_ini_candidates().into_iter().find(|p| p.is_file()));
@@ -2203,6 +2225,9 @@ fn spawn_binding_watcher() {
                     );
                     let rev = CONFIG_REV.load(Ordering::Acquire);
                     if let Some((b_text, c_text)) = watch.poll(disk, rev, Instant::now()) {
+                        if !watcher_should_poll_ini(crate::settings::lmb_config::active_path().is_some()) {
+                            continue;
+                        }
                         let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
                         if CONFIG_REV.load(Ordering::Acquire) != rev {
                             continue;
@@ -2303,7 +2328,7 @@ fn store() -> &'static Mutex<LiveStore> {
                 }
             }
         }
-        if bindings_path.is_none() && controls_entries.is_empty() && !cfg!(test) {
+        if loaded_path.is_none() && bindings_path.is_none() && controls_entries.is_empty() && !cfg!(test) {
             bindings_entries = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
         }
         let mut custom = merge_bindings_and_controls(&bindings_entries, &controls_entries);
@@ -2534,8 +2559,9 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
                     "enabled" | "kbm_enabled" | "keyboard_driving" | "sensitivity" | "mouse_sensitivity"
                         | "invert_y" | "wheel_invert" | "vehicle_auto_center" | "profile" | "preset"
                         | "native_aim" | "menu_mouse" | "shift_sprint_toggle"
+                        | "_vodka_flight" | "perf_overlay" | "panel_corner"
                 ) {
-                    doc.set("controls.bindings", k, LmbValue::Str(v.clone()));
+                    set_control_entry(doc, k, Some(v));
                 }
             }
         })
@@ -3109,46 +3135,41 @@ impl Profile {
     }
 }
 
-/// Vodka PC controls layout: `Y = F` (enter/exit vehicle without melee-kicking cars),
-/// `X = E` (interact/action), `B = Ctrl, Backspace` (crouch/back/phone exit),
-/// Shift walk/run/sprint toggle, and `Alt` Half-Trigger (~50% RT/LT for gym/drill minigames).
+/// Vodka PC controls layout (Layout A): `A = Shift, Enter`, `B = R, Backspace`,
+/// `X = Space, X`, `Y = F`, `LS = Ctrl`, `DpadRight = E, Right`,
+/// `RightStickMouse = Alt`, `Horn = N`, `HalfTrigger = none`.
 const VODKA_PRESET: &[(&str, &str)] = &[
     ("move_up", "W"),
     ("move_down", "S"),
     ("move_left", "A"),
     ("move_right", "D"),
-    ("walk", "G"),
-    ("sprint", "SPACE"),
-    // X = E (Interact / Action)
-    ("jump", "E"),
-    // LS = Shift (Walk/Run/Sprint toggle)
-    ("crouch", "SHIFT"),
-    // B = Ctrl, Backspace (Crouch / Cancel / Exit Phone)
-    ("reload", "CTRL, BACKSPACE"),
-    // Y = F (Enter / Exit Vehicle)
+    ("walk", "none"),
+    ("sprint", "SHIFT, ENTER"),
+    ("jump", "SPACE, X"),
+    ("crouch", "CTRL"),
+    ("reload", "R, BACKSPACE"),
     ("enter_vehicle", "F"),
     ("interact", "none"),
     ("weapon_wheel", "TAB"),
-    ("cover", "Q"),
-    ("look_behind", "C"),
-    ("focus", "CAPSLOCK"),
+    ("cover", "Q, MOUSE5"),
+    ("look_behind", "C, MOUSE3"),
+    ("focus", "CAPSLOCK, MOUSE4"),
     ("confirm", "ENTER"),
     ("cancel", "BACKSPACE"),
-    ("view", "V, M"),
+    ("view", "V"),
     ("menu", "ESC"),
     ("pause", "P"),
     ("map", "none"),
-    ("dpad_up", "UP, T"),
+    ("dpad_up", "UP"),
     ("dpad_down", "DOWN"),
     ("dpad_left", "LEFT"),
-    ("dpad_right", "RIGHT"),
-    ("aim_key", "Z"),
-    ("shoot_key", "X"),
+    ("dpad_right", "E, RIGHT"),
+    ("aim_key", "MOUSE2"),
+    ("shoot_key", "MOUSE1"),
     ("handbrake", "SPACE"),
-    // Half-Trigger on Alt (~50% analog RT/LT pressure for gym & drill minigames)
-    ("partial_trigger", "ALT"),
-    ("right_stick_mouse", "none"),
-    ("horn", "G"),
+    ("partial_trigger", "none"),
+    ("right_stick_mouse", "ALT"),
+    ("horn", "N"),
     ("radio_wheel", "Q"),
     ("headlights", "H"),
     ("left_stick_drag", "MOUSE4"),
@@ -7092,23 +7113,24 @@ melee = Mouse4
     }
 
     #[test]
-    fn vodka_preset_binds_enter_vehicle_to_f_interact_to_e_and_half_trigger_to_alt() {
+    fn vodka_preset_matches_layout_a_and_disables_half_trigger() {
         let mut entries = parse_ini_text("preset = vodka\n");
         let seeded = merge_bindings_and_controls(&HashMap::new(), &entries);
         let cfg = build_bindings(&seeded);
-        assert_eq!(eval_buttons(&cfg, &[ks(b'F')], 0, false, false, false), Y);
-        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, false, false, false), X);
-        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x0D)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'R')], 0, false, false, false), B);
         assert_eq!(eval_buttons(&cfg, &[ks(0x08)], 0, false, false, false), B);
-        assert!(cfg.partial_trigger_vks.contains(&0x12), "vodka HalfTrigger defaults to Alt");
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'X')], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'F')], 0, false, false, false), Y);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, false, false, false), RIGHT);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, false, false, false), RIGHT);
+        assert_eq!(cfg.right_stick_mouse_vk, 0x12);
+        assert_eq!(cfg.horn_vks, vec![b'N']);
+        assert!(cfg.partial_trigger_vks.is_empty(), "vodka HalfTrigger defaults to none");
         assert_eq!(infer_profile(&seeded), Profile::Vodka);
-
-        // Half-trigger held scales analog trigger pressure to ~50% (0.5).
-        let base_rt = 1.0f32;
-        let partial_down = cfg.partial_trigger_vks.iter().any(|&vk| vk_matches(vk, 0x12));
-        assert!(partial_down);
-        let half_rt = if partial_down { base_rt * 0.5 } else { base_rt };
-        assert!((half_rt - 0.5).abs() < 1e-6);
 
         // Explicit HalfTrigger key alias works independently of preset.
         entries.clear();
@@ -7118,15 +7140,15 @@ melee = Mouse4
     }
 
     #[test]
-    fn car_phone_ctrl_presses_b_even_while_driving_gameplay() {
+    fn car_phone_backspace_presses_b_even_while_driving_gameplay() {
         let merged = merge_bindings_and_controls(&HashMap::new(), &parse_ini_text("preset = vodka\n"));
         let cfg = build_bindings(&merged);
-        // Ctrl (0x11) must assert B both while actively driving (driving=true, ui_or_wheel=false)
+        // Backspace (0x08) must assert B both while actively driving (driving=true, ui_or_wheel=false)
         // and when the in-car phone/UI is open (driving=true, ui_or_wheel=true).
-        let driving_buttons = eval_buttons_in_context(&cfg, &[ks(0x11)], 0, true, false, false, false);
-        assert_eq!(driving_buttons & B, B, "Ctrl should reach B in driving gameplay to exit car phone");
-        let phone_buttons = eval_buttons_in_context(&cfg, &[ks(0x11)], 0, true, false, true, false);
-        assert_eq!(phone_buttons & B, B, "Ctrl should reach B when phone UI is open while driving");
+        let driving_buttons = eval_buttons_in_context(&cfg, &[ks(0x08)], 0, true, false, false, false);
+        assert_eq!(driving_buttons & B, B, "Backspace should reach B in driving gameplay to exit car phone");
+        let phone_buttons = eval_buttons_in_context(&cfg, &[ks(0x08)], 0, true, false, true, false);
+        assert_eq!(phone_buttons & B, B, "Backspace should reach B when phone UI is open while driving");
     }
 
     #[test]
@@ -7357,6 +7379,7 @@ INPUT_RELOAD = R
         assert_eq!(cfg.right_trigger_vk, 0x01);
         assert_eq!(cfg.headlights_vks, vec![b'H']);
         assert_eq!(cfg.horn_vks, vec![b'N']);
+        assert!(cfg.partial_trigger_vks.is_empty());
         assert_eq!(cfg.handbrake_vk, 0x20);
         assert_eq!(cfg.look_up, vec![b'I']);
         assert_eq!(cfg.look_down, vec![b'K']);
@@ -7392,5 +7415,45 @@ INPUT_RELOAD = R
         assert_eq!(ly, 1.0);
         assert_ne!(buttons & X, 0);
         assert_ne!(buttons & RIGHT_SHOULDER, 0);
+    }
+
+    #[test]
+    fn vodka_default_bindings_ini_and_vodka_preset_match_layout_a() {
+        let ini_cfg = build_bindings(&merge_bindings_and_controls(
+            &parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI),
+            &HashMap::new(),
+        ));
+        let preset_cfg = build_bindings(&merge_bindings_and_controls(
+            &HashMap::new(),
+            &parse_ini_text("preset = vodka\n"),
+        ));
+        for vk in [0x10, 0x0D, b'R', 0x08, 0x20, b'X', b'F', 0x11, b'E', 0x27] {
+            assert_eq!(
+                eval_buttons(&ini_cfg, &[ks(vk)], 0, false, false, false),
+                eval_buttons(&preset_cfg, &[ks(vk)], 0, false, false, false),
+                "vk {vk:#x} diverged between VODKA_DEFAULT_BINDINGS_INI and VODKA_PRESET"
+            );
+        }
+        assert_eq!(ini_cfg.left_trigger_vk, preset_cfg.left_trigger_vk);
+        assert_eq!(ini_cfg.right_trigger_vk, preset_cfg.right_trigger_vk);
+        assert_eq!(ini_cfg.right_stick_mouse_vk, preset_cfg.right_stick_mouse_vk);
+        assert_eq!(ini_cfg.horn_vks, preset_cfg.horn_vks);
+        assert_eq!(ini_cfg.partial_trigger_vks, preset_cfg.partial_trigger_vks);
+    }
+
+    #[test]
+    fn horn_n_and_default_partial_trigger_do_not_collide() {
+        let horn_lower = build_bindings(&HashMap::from([("horn".to_owned(), "n".to_owned())]));
+        assert_eq!(horn_lower.horn_vks, vec![b'N']);
+        assert!(horn_lower.partial_trigger_vks.is_empty());
+
+        let horn_upper = build_bindings(&HashMap::from([("horn".to_owned(), "N".to_owned())]));
+        assert!(horn_upper.horn_vks.iter().all(|vk| !horn_upper.partial_trigger_vks.contains(vk)));
+    }
+
+    #[test]
+    fn watcher_blocks_toml_as_ini_when_lmb_config_is_active() {
+        assert!(!watcher_should_poll_ini(true));
+        assert!(watcher_should_poll_ini(false));
     }
 }

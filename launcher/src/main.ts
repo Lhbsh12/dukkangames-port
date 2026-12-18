@@ -67,6 +67,7 @@ import type {
   Bindings,
   BindingsPayload,
   Bootstrap,
+  ChannelReleaseInfo,
   ClassicRollbackStatus,
   Config,
   Definition,
@@ -84,6 +85,8 @@ import type {
   PortActivationResult,
   ProcessKind,
   ProcessStatus,
+  ProfileApplyResult,
+  ProfileListResult,
   PromptStyle,
   RuntimeProgress,
   SaveSource,
@@ -99,6 +102,7 @@ import type {
   TunePresetId,
   UpdateInfo,
   UpdateProgress,
+  UserProfile,
   Values,
 } from './types'
 import './theme.css'
@@ -219,6 +223,20 @@ let classicRollbackBusy = false
 let releaseNotesModalOpen = false
 let updateSpaceCheck: SpacePreflight | null = null
 let checkingUpdateSpace = false
+let experimentalUnlocked = false
+let experimentalUnlockClicks = 0
+let experimentalUnlockTimer: number | null = null
+let channelReleaseInfo: (ChannelReleaseInfo & { targetTag?: string }) | null = null
+let channelModalOpen = false
+let channelBusy = false
+let profilesState: ProfileListResult = { profiles: [], activeProfile: null, hasUndoSnapshot: false }
+let profilesLoaded = false
+let profileBusy = false
+let selectedProfileId = ''
+let profileModalKind: 'save' | 'rename' | 'delete' | null = null
+let profileModalNameDraft = ''
+let profileModalIncludeKeybinds = true
+let profileModalTargetId = ''
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
 let audioMuted = false
@@ -566,10 +584,16 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
 
   if (isAssertion) {
     actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
+    if (/0x2279daa/i.test(raw)) {
+      actions.unshift({ label: t('errors.openPcSetup'), action: 'notice-open-setup', primary: true })
+      return { text: t('errors.streamingPauseAssert'), actions }
+    }
     if (/series s does not support native|dlaa/i.test(raw)) return { text: t('errors.seriesSNativeAssert'), actions }
     if (/30-second hang watchdog/i.test(raw)) return { text: t('errors.watchdogAssert'), actions }
     if (/ttdb_graphics|appdata0\.rpf|truncated \.rpf/i.test(raw)) return { text: t('errors.missingCorruptFilesAssert'), actions }
-    return { text: t('errors.genericAssert'), actions }
+    const offsetMatch = raw.match(/\+?(0x[0-9a-f]+)/i)
+    const offset = offsetMatch ? `+${offsetMatch[1]}` : 'unknown'
+    return { text: t('errors.genericAssert', { offset }), actions }
   }
 
   if (isCppException) {
@@ -707,27 +731,39 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
       'nvapi_cvv',
     ].includes(key) ||
       Boolean(definitions.get(key)?.advanced)) &&
-    config.autoTuneMode !== 'custom'
+    config.autoTuneMode !== 'custom' &&
+    !(
+      key === 'frame_generation' &&
+      config.autoTuneMode === '6gb-vram' &&
+      (nextValue === '2x' || nextValue === '3x' || nextValue === '4x')
+    )
   ) {
     config.autoTuneMode = 'custom'
     configDirty = true
   }
 
-  // Clamp 3x/4x down to 2x and keep MFG-Unlocker synced with the chosen generator.
+  // Clamp 3x/4x down to 2x and keep MFG-Unlocker synced strictly for RTX 40 3x/4x.
+  const isRtx40 = hardwareProfile?.tier === 'rtx40'
   if (key === 'frame_generator') {
-    if (nextValue === 'dlss' && hardwareProfile?.supportsMfgSelector && !config.launch.useMfgUnlocker) {
-      config.launch.useMfgUnlocker = true
-      configDirty = true
-    } else if (nextValue !== 'default' && nextValue !== 'dlss' && config.launch.useMfgUnlocker) {
-      config.launch.useMfgUnlocker = false
+    const fg = settingValue('frame_generation')
+    const shouldMfg = nextValue === 'dlss' && isRtx40 && (fg === '3x' || fg === '4x')
+    if (config.launch.useMfgUnlocker !== shouldMfg) {
+      config.launch.useMfgUnlocker = shouldMfg
       configDirty = true
     }
     if (nextValue === 'fsr' || nextValue === 'ditto' || (nextValue === 'xess' && !isIntelGpu())) {
-      const fg = settingValue('frame_generation')
       if (fg === '3x' || fg === '4x') {
         values.frame_generation = '2x'
         pendingSettingWrites.frame_generation = '2x'
       }
+    }
+  } else if (key === 'frame_generation') {
+    const gen = settingValue('frame_generator')
+    const shouldMfg =
+      (gen === 'dlss' || gen === 'default') && isRtx40 && (nextValue === '3x' || nextValue === '4x')
+    if (config.launch.useMfgUnlocker !== shouldMfg) {
+      config.launch.useMfgUnlocker = shouldMfg
+      configDirty = true
     }
   }
 
@@ -2418,6 +2454,7 @@ function renderSmartTuneCard(): string {
         <div class="tune-title-wrap">
           <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
           <span class="tune-gpu-pill" id="tune-summary-pill" dir="auto">${tuneSummaryLabelHtml()}</span>
+          ${renderActiveProfilePill()}
         </div>
       </div>
       <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
@@ -2722,6 +2759,26 @@ function syncQuickModal(preserveFocus = false): void {
     root.hidden = false
     root.innerHTML = renderClassicUpgradeModal()
     if (!preserveFocus) el('classic-continue-btn')?.focus({ preventScroll: true })
+    return
+  }
+
+  if (profileModalKind) {
+    root.hidden = false
+    root.innerHTML = renderProfileModal()
+    if (!preserveFocus) {
+      const focusTarget =
+        profileModalKind === 'delete'
+          ? el('profile-modal-confirm-btn')
+          : el('profile-modal-name-input')
+      focusTarget?.focus({ preventScroll: true })
+    }
+    return
+  }
+
+  if (channelModalOpen && channelReleaseInfo) {
+    root.hidden = false
+    root.innerHTML = renderChannelConfirmModal()
+    if (!preserveFocus) el('channel-confirm-btn')?.focus({ preventScroll: true })
     return
   }
 
@@ -3275,6 +3332,9 @@ async function refreshBindings(notify = false): Promise<void> {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
     })
+    if (!payload?.bindings) {
+      throw new Error(t('keybinds.loadError'))
+    }
     bindingsState = payload.bindings
     bindingsPath = payload.path
     bindingsExists = payload.exists
@@ -3906,6 +3966,7 @@ function drawSettingsTabContent(): void {
       <div class="flat-rows" id="game-general">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
+      ${renderProfilesSettingsCard()}
       ${renderAppearanceSection()}
       <div class="adv-section" id="game-paths">
         <h3 class="adv-section-title">${esc(t('settings.pathsSection'))}</h3>
@@ -3963,6 +4024,10 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-action="restore-saves"${!config.paths.dataDir || savesZipBusy ? ' disabled' : ''}>${icons.folder}<span>${esc(t('settings.restoreSavesBtn'))}</span></button>
             </div>
           </div>
+        </div>
+        ${experimentalUnlocked ? renderExperimentalChannelCard() : ''}
+        <div class="setting-row" id="settings-version-footer" style="margin-top:12px;opacity:0.72;user-select:none;">
+          <span>DukkanGames Port v${esc(boot.appVersion)}</span>
         </div>
       </div>`
     updateChrome()
@@ -5040,6 +5105,7 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
   const baseFgGen = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
 
   if (normalizedMode === '6gb-vram') {
+    const upscaler6gb = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
     return {
       tier,
       cpuTier,
@@ -5048,12 +5114,12 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       console: 'series-s',
       resolution: '1920x1080',
       ultrawide: null,
-      texture: '1 level down',
-      upscaler: baseUpscaler,
+      texture: '2 levels down',
+      upscaler: upscaler6gb,
       upscalerMode: 'performance',
       dlssPreset: isRtx ? 'K' : 'default',
       dlssInt8: 'off',
-      frameGeneration: 'off',
+      frameGeneration: '2x',
       frameGenerator: baseFgGen,
       useMfgUnlocker: false,
       reflex: isRtx ? 'on' : 'off',
@@ -5073,15 +5139,15 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       gameSettings: {
         sync_interval: 'default',
         frame_rate: '30',
-        upscaler: baseUpscaler,
+        upscaler: upscaler6gb,
         upscaler_mode: 'performance',
         upscaler_sharpening: '0.2',
         texture_bias: 'auto',
-        frame_generation: 'off',
+        frame_generation: '2x',
         frame_generator: baseFgGen,
         reflex: isRtx ? 'on' : 'off',
         vram_limit: 'off',
-        texture_detail: '1 level down',
+        texture_detail: '2 levels down',
         bvh_quality: 'default',
         draw_scale: '70%',
         crowd_density: '65%',
@@ -5466,8 +5532,10 @@ async function applyHardwareTune(
 async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
   const profile = await resolveHardwareProfile()
   if (!profile.supportsMfgSelector) return
-  config.launch.useMfgUnlocker = boost === '3x' || boost === '4x'
-  config.autoTuneMode = 'custom'
+  config.launch.useMfgUnlocker = (boost === '3x' || boost === '4x') && profile.tier === 'rtx40'
+  if (config.autoTuneMode !== '6gb-vram') {
+    config.autoTuneMode = 'custom'
+  }
   values.frame_generator = 'dlss'
   values.frame_generation = boost
   pendingSettingWrites.frame_generator = 'dlss'
@@ -5599,6 +5667,20 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
       shaderUserCanceled = false
       await launchProcess('shaders')
       return
+    }
+    if (config.arabicMode && config.arabicMode !== 'off') {
+      try {
+        const isArBusy = await invoke<boolean>('arabic_mod_busy').catch(() => false)
+        if (isArBusy || arabicBusy) {
+          setNotice(t('play.arabicPreflightBusy'), true)
+          return
+        }
+        setNotice(t('play.arabicPreflightChecking'))
+        await invoke<void>('ensure_arabic_mod', { fastPreflight: true })
+        setNotice()
+      } catch (error) {
+        setNotice(t('play.arabicPreflightWarning', { error: String(error) }), true)
+      }
     }
     fadeStopHypeAudio(350)
   }
@@ -6070,9 +6152,28 @@ let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console profile by VRAM, Texture Detail Full by default. */
+function textureDetailRank(value: string): number {
+  switch (value.trim().toLowerCase()) {
+    case 'default':
+    case 'full':
+      return 0
+    case '1 level down':
+      return 1
+    case '2 levels down':
+      return 2
+    case '3 levels down':
+      return 3
+    case '4 levels down':
+      return 4
+    default:
+      return 0
+  }
+}
+
 function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
+  if (gb < 7.5) return { console: 'series-s', texture: '2 levels down' }
   if (gb < 11.5) return { console: 'series-s', texture: 'default' }
   return { console: 'series-x', texture: 'default' }
 }
@@ -6132,9 +6233,18 @@ async function applySetupFix(id: string): Promise<boolean> {
           config.launch.console = preset.console
           await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-s' ? 'Series S' : 'Series X'}`)
         }
+        if (
+          preset.texture !== 'default' &&
+          textureDetailRank(settingValue('texture_detail')) < textureDetailRank(preset.texture)
+        ) {
+          values.texture_detail = preset.texture
+          pendingSettingWrites.texture_detail = preset.texture
+          await flushSettingWrites(`${trExact('Texture Detail')}: ${formatChoiceLabel(preset.texture)}`)
+        }
         dropNativeOnSeriesS()
       }
       setupResults[id] = t('setup.presetApplied')
+      await refreshSetup()
     } else if (id === 'gpu') {
       await invoke<void>('open_link', { name: 'dukkan-support' })
     } else if (id === 'driver') {
@@ -6201,6 +6311,14 @@ async function applyAllSetupFixes(scope: 'home' | 'all' = 'all'): Promise<void> 
         if (config.launch.console !== preset.console) {
           config.launch.console = preset.console
           await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-x' ? 'Series X' : 'Series S'}`)
+        }
+        if (
+          preset.texture !== 'default' &&
+          textureDetailRank(settingValue('texture_detail')) < textureDetailRank(preset.texture)
+        ) {
+          values.texture_detail = preset.texture
+          pendingSettingWrites.texture_detail = preset.texture
+          await flushSettingWrites(`${trExact('Texture Detail')}: ${formatChoiceLabel(preset.texture)}`)
         }
         dropNativeOnSeriesS()
       }
@@ -6820,6 +6938,445 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       selectTab('Mods')
       break
+    case 'profile-apply':
+      await applySelectedProfile()
+      break
+    case 'profile-save-new':
+      profileModalKind = 'save'
+      profileModalNameDraft = ''
+      profileModalIncludeKeybinds = true
+      profileModalTargetId = ''
+      syncQuickModal()
+      break
+    case 'profile-update-current':
+      await updateCurrentProfile()
+      break
+    case 'profile-rename': {
+      const targetId = selectedProfileId || profilesState.activeProfile || ''
+      const existing = profilesState.profiles.find(p => p.id === targetId)
+      if (!existing) break
+      profileModalKind = 'rename'
+      profileModalTargetId = existing.id
+      profileModalNameDraft = existing.name
+      syncQuickModal()
+      break
+    }
+    case 'profile-delete': {
+      const targetId = selectedProfileId || profilesState.activeProfile || ''
+      if (!profilesState.profiles.some(p => p.id === targetId)) break
+      profileModalKind = 'delete'
+      profileModalTargetId = targetId
+      syncQuickModal()
+      break
+    }
+    case 'profile-undo':
+      await undoProfileSwitch()
+      break
+    case 'profile-export':
+      await exportSelectedProfile()
+      break
+    case 'profile-import':
+      await importProfileFromFile()
+      break
+    case 'profile-modal-cancel':
+      profileModalKind = null
+      syncQuickModal()
+      break
+    case 'profile-modal-confirm':
+      await confirmProfileModal()
+      break
+    case 'check-channel-release':
+      await openChannelSwitchModal()
+      break
+    case 'channel-modal-cancel':
+      channelModalOpen = false
+      channelReleaseInfo = null
+      syncQuickModal()
+      break
+    case 'channel-modal-confirm':
+      await confirmChannelSwitch()
+      break
+  }
+}
+
+/* ============================================================================
+ * Custom Profiles & Release Track Gate
+ * ============================================================================ */
+
+function getActiveProfileRecord(): UserProfile | undefined {
+  if (!profilesState.activeProfile) return undefined
+  return profilesState.profiles.find(p => p.id === profilesState.activeProfile)
+}
+
+function renderActiveProfilePill(): string {
+  const active = getActiveProfileRecord()
+  if (!active) return ''
+  return `<span class="tune-gpu-pill" id="active-profile-pill" dir="auto">${esc(t('profiles.activeBadge', { name: active.name }))}</span>`
+}
+
+function renderProfilesSettingsCard(): string {
+  const list = profilesState.profiles
+  const currentId =
+    selectedProfileId && list.some(p => p.id === selectedProfileId)
+      ? selectedProfileId
+      : profilesState.activeProfile && list.some(p => p.id === profilesState.activeProfile)
+        ? profilesState.activeProfile
+        : ''
+  const hasSelection = Boolean(currentId)
+  const hasActive = Boolean(getActiveProfileRecord())
+  const busy = profileBusy || isBusyProcess()
+  const opts = [
+    `<option value="">${esc(t('profiles.emptyOption'))}</option>`,
+    ...list.map(
+      p => `<option value="${esc(p.id)}"${p.id === currentId ? ' selected' : ''}>${esc(p.name)}</option>`,
+    ),
+  ].join('')
+
+  return `
+    <div class="adv-section" id="profiles-card">
+      <h3 class="adv-section-title">${esc(t('profiles.title'))}</h3>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="profile-select">${esc(t('profiles.label'))}</label>
+            </div>
+            <p class="setting-desc">${esc(t('profiles.note'))}</p>
+          </div>
+          <div class="setting-control-cell" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center;">
+            <div class="select-wrap">
+              <select id="profile-select" class="select-native"${busy ? ' disabled' : ''}>
+                ${opts}
+              </select>
+              <span class="select-chevron">${icons.chevron}</span>
+            </div>
+            <button type="button" class="btn sm primary" data-action="profile-apply"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.applyBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-save-new"${busy ? ' disabled' : ''}>${esc(t('profiles.saveNewBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-update-current"${!hasActive || busy ? ' disabled' : ''}>${esc(t('profiles.updateCurrentBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-rename"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.renameBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-delete"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.deleteBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-undo"${!profilesState.hasUndoSnapshot || busy ? ' disabled' : ''}>${esc(t('profiles.undoBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-export"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.exportBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-import"${busy ? ' disabled' : ''}>${esc(t('profiles.importBtn'))}</button>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
+function renderProfileModal(): string {
+  if (!profileModalKind) return ''
+  if (profileModalKind === 'delete') {
+    const existing = profilesState.profiles.find(p => p.id === profileModalTargetId)
+    const name = existing?.name ?? profileModalTargetId
+    return `
+      <div class="quick-modal-backdrop" id="profile-modal-backdrop">
+        <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+          <header class="quick-modal-head">
+            <h2 class="quick-modal-title" id="profile-modal-title">${esc(t('profiles.deleteModalTitle'))}</h2>
+            <button type="button" class="btn sm icon-only ghost" data-action="profile-modal-cancel" aria-label="${esc(t('channel.cancelBtn'))}">${icons.close}</button>
+          </header>
+          <p class="setting-desc">${esc(t('profiles.deleteConfirm', { name }))}</p>
+          <div class="port-modal-actions">
+            <button type="button" class="btn" data-action="profile-modal-cancel">${esc(t('channel.cancelBtn'))}</button>
+            <button type="button" class="btn primary" id="profile-modal-confirm-btn" data-action="profile-modal-confirm">${esc(t('profiles.deleteBtn'))}</button>
+          </div>
+        </section>
+      </div>`
+  }
+
+  const isRename = profileModalKind === 'rename'
+  const title = isRename ? t('profiles.renameModalTitle') : t('profiles.saveModalTitle')
+  return `
+    <div class="quick-modal-backdrop" id="profile-modal-backdrop">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+        <header class="quick-modal-head">
+          <h2 class="quick-modal-title" id="profile-modal-title">${esc(title)}</h2>
+          <button type="button" class="btn sm icon-only ghost" data-action="profile-modal-cancel" aria-label="${esc(t('channel.cancelBtn'))}">${icons.close}</button>
+        </header>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <label class="setting-label" for="profile-modal-name-input">${esc(t('profiles.nameLabel'))}</label>
+            <input type="text" class="input" id="profile-modal-name-input" maxlength="80" value="${esc(profileModalNameDraft)}">
+          </div>
+          ${
+            !isRename
+              ? `<div class="setting-row">
+                  <label class="setting-label" for="profile-modal-keybinds">${esc(t('profiles.includeKeybinds'))}</label>
+                  <input type="checkbox" id="profile-modal-keybinds"${profileModalIncludeKeybinds ? ' checked' : ''}>
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="profile-modal-cancel">${esc(t('channel.cancelBtn'))}</button>
+          <button type="button" class="btn primary" id="profile-modal-confirm-btn" data-action="profile-modal-confirm">${esc(t('channel.confirmBtn'))}</button>
+        </div>
+      </section>
+    </div>`
+}
+
+async function refreshProfiles(): Promise<void> {
+  try {
+    const res = await invoke<ProfileListResult>('list_profiles')
+    profilesState = res
+    profilesLoaded = true
+    if (selectedProfileId && !res.profiles.some(p => p.id === selectedProfileId)) {
+      selectedProfileId = ''
+    }
+    if (!selectedProfileId && res.activeProfile) {
+      selectedProfileId = res.activeProfile
+    }
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  } catch {
+    // Ignore outside Tauri runtime
+  }
+}
+
+async function applySelectedProfile(): Promise<void> {
+  const id = selectedProfileId || profilesState.activeProfile || ''
+  if (!id || profileBusy) return
+  profileBusy = true
+  try {
+    await flushSettingWrites()
+    const result = await invoke<ProfileApplyResult>('apply_profile', { id })
+    await refreshProfiles()
+    await refreshSettings()
+    if (result.appliedKeybinds) void refreshBindings()
+    if (result.warnings?.length) {
+      setNotice(result.warnings.join(' · '), true)
+    } else {
+      flashSaved(t('profiles.appliedNotice'))
+    }
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function updateCurrentProfile(): Promise<void> {
+  const id = profilesState.activeProfile || ''
+  if (!id || profileBusy) return
+  const existing = profilesState.profiles.find(p => p.id === id)
+  profileBusy = true
+  try {
+    await flushSettingWrites()
+    await invoke<UserProfile>('save_profile', {
+      name: existing?.name ?? id,
+      id,
+      includeKeybinds: existing?.includeKeybinds ?? true,
+    })
+    await refreshProfiles()
+    flashSaved(t('profiles.updatedNotice'))
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function undoProfileSwitch(): Promise<void> {
+  if (!profilesState.hasUndoSnapshot || profileBusy) return
+  profileBusy = true
+  try {
+    const result = await invoke<ProfileApplyResult>('undo_last_profile_switch')
+    await refreshProfiles()
+    await refreshSettings()
+    if (result.appliedKeybinds) void refreshBindings()
+    flashSaved(t('profiles.undoneNotice'))
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function exportSelectedProfile(): Promise<void> {
+  const id = selectedProfileId || profilesState.activeProfile || ''
+  const existing = profilesState.profiles.find(p => p.id === id)
+  if (!id || profileBusy) return
+  const destPath = await save({
+    title: t('profiles.exportTitle'),
+    defaultPath: `${(existing?.name ?? id).replace(/[^\w.-]+/g, '_')}.json`,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  })
+  if (typeof destPath !== 'string' || !destPath) return
+  profileBusy = true
+  try {
+    await invoke<void>('export_profile', { id, destPath })
+    flashSaved(t('profiles.exportedNotice'))
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+  }
+}
+
+async function importProfileFromFile(): Promise<void> {
+  if (profileBusy) return
+  const srcPath = await open({
+    title: t('profiles.importTitle'),
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  })
+  if (typeof srcPath !== 'string' || !srcPath) return
+  profileBusy = true
+  try {
+    const imported = await invoke<UserProfile>('import_profile', { srcPath })
+    selectedProfileId = imported.id
+    await refreshProfiles()
+    flashSaved(t('profiles.importedNotice'))
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+  }
+}
+
+async function confirmProfileModal(): Promise<void> {
+  if (!profileModalKind || profileBusy) return
+  const kind = profileModalKind
+  profileBusy = true
+  try {
+    if (kind === 'save') {
+      const name = profileModalNameDraft.trim()
+      if (!name) {
+        setNotice(t('profiles.nameRequired'), true)
+        return
+      }
+      await flushSettingWrites()
+      const created = await invoke<UserProfile>('save_profile', {
+        name,
+        includeKeybinds: profileModalIncludeKeybinds,
+      })
+      selectedProfileId = created.id
+      profileModalKind = null
+      syncQuickModal()
+      await refreshProfiles()
+      flashSaved(t('profiles.savedNotice'))
+    } else if (kind === 'rename') {
+      const name = profileModalNameDraft.trim()
+      if (!name) {
+        setNotice(t('profiles.nameRequired'), true)
+        return
+      }
+      await invoke<UserProfile>('rename_profile', { id: profileModalTargetId, newName: name })
+      profileModalKind = null
+      syncQuickModal()
+      await refreshProfiles()
+      flashSaved(t('profiles.renamedNotice'))
+    } else if (kind === 'delete') {
+      await invoke<void>('delete_profile', { id: profileModalTargetId })
+      if (selectedProfileId === profileModalTargetId) selectedProfileId = ''
+      profileModalKind = null
+      syncQuickModal()
+      await refreshProfiles()
+      flashSaved(t('profiles.deletedNotice'))
+    }
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+function isExperimentalTrackBuild(): boolean {
+  return boot.appVersion.includes('-exp.') || (config as Config & { updateChannel?: string }).updateChannel === 'experimental'
+}
+
+function renderExperimentalChannelCard(): string {
+  const isExp = isExperimentalTrackBuild()
+  const trackLabel = isExp ? t('channel.trackExperimental') : t('channel.trackDefault')
+  const actionLabel = isExp ? t('channel.switchToDefault') : t('channel.installAlt')
+  return `
+    <div class="adv-section" id="experimental-channel-card" style="margin-top:12px;">
+      <h3 class="adv-section-title">${esc(t('channel.title'))}</h3>
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${esc(trackLabel)}</span>
+            </div>
+            <p class="setting-desc">v${esc(boot.appVersion)}</p>
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" data-action="check-channel-release"${channelBusy || isBusyProcess() ? ' disabled' : ''}>${esc(actionLabel)}</button>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
+function renderChannelConfirmModal(): string {
+  if (!channelReleaseInfo) return ''
+  const isToDefault = channelReleaseInfo.channel === 'stable'
+  const title = isToDefault ? t('channel.confirmDefaultTitle') : t('channel.confirmAltTitle')
+  const body = isToDefault
+    ? t('channel.confirmDefaultBody', { version: channelReleaseInfo.targetVersion })
+    : t('channel.confirmAltBody', { version: channelReleaseInfo.targetVersion })
+  return `
+    <div class="quick-modal-backdrop" id="channel-modal-backdrop">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="channel-modal-title">
+        <header class="quick-modal-head">
+          <h2 class="quick-modal-title" id="channel-modal-title">${esc(title)}</h2>
+          <button type="button" class="btn sm icon-only ghost" data-action="channel-modal-cancel" aria-label="${esc(t('channel.cancelBtn'))}">${icons.close}</button>
+        </header>
+        <p class="setting-desc">${esc(body)}</p>
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="channel-modal-cancel">${esc(t('channel.cancelBtn'))}</button>
+          <button type="button" class="btn primary" id="channel-confirm-btn" data-action="channel-modal-confirm"${channelBusy ? ' disabled' : ''}>${esc(t('channel.confirmBtn'))}</button>
+        </div>
+      </section>
+    </div>`
+}
+
+async function openChannelSwitchModal(): Promise<void> {
+  if (channelBusy) return
+  channelBusy = true
+  try {
+    const targetChannel = isExperimentalTrackBuild() ? 'stable' : 'experimental'
+    const info = await invoke<ChannelReleaseInfo>('check_channel_release', {
+      channel: targetChannel,
+    })
+    channelReleaseInfo = info
+    channelModalOpen = true
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    channelBusy = false
+    if (channelModalOpen) syncQuickModal()
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function confirmChannelSwitch(): Promise<void> {
+  if (!channelReleaseInfo || channelBusy) return
+  const info = channelReleaseInfo
+  const expectedTag = info.targetTag
+  channelBusy = true
+  try {
+    await invoke<void>('switch_release_channel', {
+      larpExe: config.paths.larpExe,
+      channel: info.channel,
+      expectedTag,
+    })
+    channelModalOpen = false
+    channelReleaseInfo = null
+    syncQuickModal()
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    channelBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -7087,6 +7644,36 @@ function wireEvents(): void {
       return
     }
 
+    if (target.id === 'profile-modal-backdrop') {
+      profileModalKind = null
+      syncQuickModal()
+      return
+    }
+
+    if (target.id === 'channel-modal-backdrop') {
+      channelModalOpen = false
+      channelReleaseInfo = null
+      syncQuickModal()
+      return
+    }
+
+    if (target.closest('#settings-version-footer')) {
+      if (experimentalUnlockTimer !== null) window.clearTimeout(experimentalUnlockTimer)
+      experimentalUnlockClicks += 1
+      if (experimentalUnlockClicks >= 7) {
+        experimentalUnlockClicks = 0
+        experimentalUnlockTimer = null
+        experimentalUnlocked = true
+        if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      } else {
+        experimentalUnlockTimer = window.setTimeout(() => {
+          experimentalUnlockClicks = 0
+          experimentalUnlockTimer = null
+        }, 3000)
+      }
+      return
+    }
+
     if (target.id === 'quick-modal-backdrop') {
       quickModalOpen = false
       syncQuickModal()
@@ -7240,7 +7827,12 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target instanceof HTMLInputElement && target.id === 'auto-update') {
+    if (target instanceof HTMLSelectElement && target.id === 'profile-select') {
+      selectedProfileId = target.value
+      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    } else if (target instanceof HTMLInputElement && target.id === 'profile-modal-keybinds') {
+      profileModalIncludeKeybinds = target.checked
+    } else if (target instanceof HTMLInputElement && target.id === 'auto-update') {
       try {
         localStorage.setItem(AUTO_UPDATE_KEY, target.checked ? '1' : '0')
       } catch {
@@ -7284,7 +7876,9 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
-    if (target.id === 'activation-code-input' || target.id === 'settings-activation-code-input') {
+    if (target.id === 'profile-modal-name-input') {
+      profileModalNameDraft = target.value
+    } else if (target.id === 'activation-code-input' || target.id === 'settings-activation-code-input') {
       activationCodeDraft = target.value
       if (activationResultMsg) {
         activationResultMsg = ''
@@ -7373,6 +7967,23 @@ function wireEvents(): void {
         updateDismissed = true
         syncQuickModal()
         drawUpdateUi()
+        return
+      }
+
+      if (event.key === 'Escape' && profileModalKind) {
+        event.preventDefault()
+        event.stopPropagation()
+        profileModalKind = null
+        syncQuickModal()
+        return
+      }
+
+      if (event.key === 'Escape' && channelModalOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        channelModalOpen = false
+        channelReleaseInfo = null
+        syncQuickModal()
         return
       }
 
@@ -7811,6 +8422,13 @@ async function main(): Promise<void> {
   const readyPromise = refreshReady()
   void refreshActivationStatus()
   void refreshClassicRollbackStatus()
+  void refreshProfiles()
+  void invoke<boolean>('is_experimental_unlocked')
+    .then(unlocked => {
+      experimentalUnlocked = Boolean(unlocked)
+      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    })
+    .catch(() => {})
   const settingsReady = refreshSettings().then(() => {
     settingsLoaded = true
   })

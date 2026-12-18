@@ -1,10 +1,10 @@
 # DukkanGames Port changelog
 
-## 0.9.0-dukkangames.0 - LMB v0.7.0-hotfix2 Engine Upgrade, Arabic/RTL F10 Sheet & Stability
+## 0.9.0-exp.1 - Experimental LMB v0.7.0-hotfix2 Engine, Arabic/RTL Fixes & Custom Profiles
 
-- Upgraded `DukkanGamesEngine.exe` onto the LMB **`v0.7.0`** (`862f596`) + `hotfix1`/`hotfix2` engine baseline: added isolated `cache-v07` shader cache resolution (`lmb-v070-packfile-v4:`) preserving existing customer saves and `SavesVault`, updated F9 performance overlay modes (`off`, `mini`, `detail`) and HUD corner placement (`panel_corner` / `LARP_PANEL_CORNER`), and synced `lmb.toml` (`[ui]`, `[graphics]` `streamline = "auto"`).
-- Restored full **Dukkan Bilingual (EN/AR RTL)** support inside the native `F10` quick sheet (`larp-ingame-ui`), `Shift+F10` full settings menu (`larp-hle`), and `DukkanGames Port` startup shell (`larp-ui`) with `IBMPlexSansArabic` shaping, live `Language` switching, Dukkan Midnight Navy / Electric Blue theming, and crisp compact blurb sizing.
-- Preserved Dukkan's **VODKA** `bindings.ini` keymap parity, **`6 GB VRAM`** (`6gb-vram`) hardware preset, **`fullscreen`** `display_mode` forwarding + `dark_edges -> vignette` settings migration, and **`xess`** startup frame-generator restart handling.
+- Upgraded `DukkanGamesEngine.exe` onto the LMB **`v0.7.0`** (`862f596`) + `hotfix1`/`hotfix2` engine baseline with isolated `cache-v07` shader cache and `shader-prep-receipt-v07.json` (preserving `cache-v06`, saves, `SavesVault`, and `profiles/` for seamless switching back to Stable).
+- Fixed Arabic localization mod hook coexistence (`ui_text` hook yields cleanly to `gta6_arabic_fr.dll` — `15/15` font chunks patched, zero `prologue mismatch`), restored proportional cursive Arabic rendering in `F10` / `Shift+F10` / boot bar, localized remaining `Shift+F10` Arabic labels/defaults, fixed `F10` tab clipping, and fixed `Shift+F10` z-order above the loading bar.
+- Added shared **Custom Profiles** (`profiles/*.json`) + **Switch Back to Stable** channel controls, `arabic_mod.rs` auto-install/SHA-256 repair/offline fast-fail, `6 GB VRAM` (`2 levels down` + `2×` FG) with RTX 40 `2×`/`3×`/`4×` MFG selector, VODKA keybind unification (`Horn = N` fix), `refreshBindings()` empty-payload guard, and CI `clang-cl` native `opus-1.5.2` verification.
 
 ## 0.8.0-dukkangames.4 - Stabilization Update, Vodka Keyboard Map & 6 GB VRAM Setup
 

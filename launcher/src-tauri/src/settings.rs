@@ -302,7 +302,7 @@ pub fn definitions() -> Vec<Definition> {
         .collect()
 }
 
-fn parse(text: &str) -> Values {
+pub fn parse(text: &str) -> Values {
     let mut values = Values::new();
     let mut raw_upscaler: Option<&'static str> = None;
     let mut raw_rr: Option<&'static str> = None;

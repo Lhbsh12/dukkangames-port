@@ -457,23 +457,33 @@ fn default_launcher_config_path() -> Option<std::path::PathBuf> {
         .map(|b| std::path::PathBuf::from(b).join("DukkanGames").join("Port").join("config.json"))
 }
 
-fn standalone_mod_dirs() -> Vec<std::path::PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
-        return vec![std::path::PathBuf::from(explicit)];
-    }
+pub(crate) fn standalone_mod_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |dir: std::path::PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(explicit) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
+        push_unique(std::path::PathBuf::from(explicit));
+    }
     if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
+        && let Some(bin) = exe.parent()
     {
-        dirs.push(parent.join("mods"));
+        push_unique(bin.join("mods"));
+        if let Some(root) = bin.parent() {
+            push_unique(root.join("mods"));
+        }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(local).join("DukkanGames").join("Port").join("mods"));
+        let local = std::path::PathBuf::from(local);
+        push_unique(local.join("DukkanGames").join("Port").join("mods"));
+        push_unique(local.join("larp").join("mods"));
     }
     dirs
 }
 
-fn arabic_mod_active(mods_dir: &std::path::Path) -> bool {
+pub(crate) fn arabic_mod_active(mods_dir: &std::path::Path) -> bool {
     const MODS: [(&str, &str); 2] = [
         ("gta6_arabic_fr.dll", "gta6_arabic_fr.ini"),
         ("gta6_arabic_subs.dll", "gta6_arabic_subs.ini"),
@@ -481,6 +491,18 @@ fn arabic_mod_active(mods_dir: &std::path::Path) -> bool {
     MODS.iter().any(|&(dll, ini)| {
         mods_dir.join(dll).is_file() && arabic_ini_enabled(&mods_dir.join(ini))
     })
+}
+
+pub(crate) fn any_arabic_mod_active() -> bool {
+    let no_mods = std::env::var("LARP_NO_MODS").ok();
+    any_arabic_mod_active_in(no_mods.as_deref(), &standalone_mod_dirs())
+}
+
+fn any_arabic_mod_active_in(no_mods: Option<&str>, dirs: &[std::path::PathBuf]) -> bool {
+    if no_mods == Some("1") {
+        return false;
+    }
+    dirs.iter().any(|dir| arabic_mod_active(dir))
 }
 
 fn arabic_ini_enabled(path: &std::path::Path) -> bool {
@@ -1056,6 +1078,28 @@ mod tests {
 
         assert_eq!(standalone_arabic_language(&default_file, Some(&cfg)), Some("ar"));
         assert_eq!(standalone_arabic_language(&en_file, Some(&cfg)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_arabic_mod_active_respects_no_mods_and_ini_and_ignores_all_off() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-ar-any-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dirs = vec![mods.clone()];
+
+        assert!(!any_arabic_mod_active_in(None, &dirs));
+
+        std::fs::write(mods.join("gta6_arabic_fr.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("all-off.txt"), b"").unwrap();
+        assert!(any_arabic_mod_active_in(None, &dirs));
+        assert!(any_arabic_mod_active_in(Some("0"), &dirs));
+        assert!(!any_arabic_mod_active_in(Some("1"), &dirs));
+
+        std::fs::write(mods.join("gta6_arabic_fr.ini"), b"[arabic]\nenabled = false\n").unwrap();
+        assert!(!any_arabic_mod_active_in(None, &dirs));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

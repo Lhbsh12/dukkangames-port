@@ -1945,8 +1945,8 @@ try {
                 $cpuCoresSetting = $options.CpuCoresSetting
                 $onLinux = [bool]$case.OnLinux
                 $env:PROCESSOR_IDENTIFIER = $case.Cpu
+                if ([IO.Path]::DirectorySeparatorChar -ne '\') { [Environment]::SetEnvironmentVariable('larp_cores', $null) }
                 [Environment]::SetEnvironmentVariable('LARP_CORES', $case.Shell)
-                [Environment]::SetEnvironmentVariable('larp_cores', $null)
                 foreach ($statement in $statements) { . $statement }
                 Assert-Equal $case.Expected $env:LARP_CORES
                 if ($case.ExpectOverride) { Assert-Equal $true ($environmentOverrides.Contains('LARP_CORES')) }
@@ -4103,7 +4103,7 @@ try {
         Assert-Equal $false ($text.Contains("Title = Add-CardText `$c 'checking...'"))
         Assert-Equal $true ($text.Contains('Test-UpdateApiConfigured'))
         # Startup calls Start-ReleaseCards and Start-UpdateCheck safely.
-        Assert-Equal $true ($text.Contains("Start-UpdateCheck`n    Start-ReleaseCards"))
+        Assert-Equal $true (($text -replace "`r`n", "`n").Contains("Start-UpdateCheck`n    Start-ReleaseCards"))
     }
 
     Test-Case 'save discovery, single-pass import, legacy containers, and initial setup preservation (#113)' {

@@ -80,13 +80,13 @@ impl Tab {
     pub fn label_for(self, locale: UiLocale) -> &'static str {
         match (locale, self) {
             (UiLocale::En, Tab::Quick) => "Quick",
-            (UiLocale::En, Tab::Upscaling) => "Graphics & Upscaling",
+            (UiLocale::En, Tab::Upscaling) => "Graphics",
             (UiLocale::En, Tab::Display) => "Display & HDR",
             (UiLocale::En, Tab::Controls) => "Controls & Audio",
             (UiLocale::En, Tab::Visuals) => "Visuals & Post-FX",
             (UiLocale::En, Tab::Achievements) => "Achievements",
             (UiLocale::Ar, Tab::Quick) => "سريع",
-            (UiLocale::Ar, Tab::Upscaling) => "الرسوميات ورفع الدقة",
+            (UiLocale::Ar, Tab::Upscaling) => "الرسوميات والدقة",
             (UiLocale::Ar, Tab::Display) => "العرض وHDR",
             (UiLocale::Ar, Tab::Controls) => "التحكم والصوت",
             (UiLocale::Ar, Tab::Visuals) => "المؤثرات البصرية",
@@ -1180,7 +1180,121 @@ fn arabic_option_label(_id: SettingId, _value_idx: u8, fallback: &'static str) -
         "Full Menu" => "القائمة الكاملة",
         "Match monitor" => "مطابقة الشاشة",
         "Stock" => "قياسي",
+        "Vodka" => "فودكا",
         "Classic" => "كلاسيكي",
+        "NVIDIA Streamline" => "إنفيديا Streamline",
+        "30 FPS" => "30 إطار/ث",
+        "60 FPS" => "60 إطار/ث",
+        "120 FPS" => "120 إطار/ث",
+        "240 FPS" => "240 إطار/ث",
+        "80 nits" => "80 شمعة",
+        "100 nits" => "100 شمعة",
+        "120 nits" => "120 شمعة",
+        "150 nits" => "150 شمعة",
+        "180 nits" => "180 شمعة",
+        "200 nits" => "200 شمعة",
+        "220 nits" => "220 شمعة",
+        "250 nits" => "250 شمعة",
+        "300 nits" => "300 شمعة",
+        "350 nits" => "350 شمعة",
+        "400 nits" => "400 شمعة",
+        "450 nits" => "450 شمعة",
+        "500 nits" => "500 شمعة",
+        "600 nits" => "600 شمعة",
+        "700 nits" => "700 شمعة",
+        "800 nits" => "800 شمعة",
+        "900 nits" => "900 شمعة",
+        "1000 nits" => "1000 شمعة",
+        "1100 nits" => "1100 شمعة",
+        "1200 nits" => "1200 شمعة",
+        "1300 nits" => "1300 شمعة",
+        "1400 nits" => "1400 شمعة",
+        "1500 nits" => "1500 شمعة",
+        "1600 nits" => "1600 شمعة",
+        "1700 nits" => "1700 شمعة",
+        "1800 nits" => "1800 شمعة",
+        "1900 nits" => "1900 شمعة",
+        "2000 nits" => "2000 شمعة",
+        "2100 nits" => "2100 شمعة",
+        "2200 nits" => "2200 شمعة",
+        "2300 nits" => "2300 شمعة",
+        "2400 nits" => "2400 شمعة",
+        "2500 nits" => "2500 شمعة",
+        "2600 nits" => "2600 شمعة",
+        "2700 nits" => "2700 شمعة",
+        "2800 nits" => "2800 شمعة",
+        "2900 nits" => "2900 شمعة",
+        "3000 nits" => "3000 شمعة",
+        "3100 nits" => "3100 شمعة",
+        "3200 nits" => "3200 شمعة",
+        "3300 nits" => "3300 شمعة",
+        "3400 nits" => "3400 شمعة",
+        "3500 nits" => "3500 شمعة",
+        "3600 nits" => "3600 شمعة",
+        "3700 nits" => "3700 شمعة",
+        "3800 nits" => "3800 شمعة",
+        "3900 nits" => "3900 شمعة",
+        "4000 nits" => "4000 شمعة",
+        "4100 nits" => "4100 شمعة",
+        "4200 nits" => "4200 شمعة",
+        "4300 nits" => "4300 شمعة",
+        "4400 nits" => "4400 شمعة",
+        "4500 nits" => "4500 شمعة",
+        "4600 nits" => "4600 شمعة",
+        "4700 nits" => "4700 شمعة",
+        "4800 nits" => "4800 شمعة",
+        "4900 nits" => "4900 شمعة",
+        "5000 nits" => "5000 شمعة",
+        "5100 nits" => "5100 شمعة",
+        "5200 nits" => "5200 شمعة",
+        "5300 nits" => "5300 شمعة",
+        "5400 nits" => "5400 شمعة",
+        "5500 nits" => "5500 شمعة",
+        "5600 nits" => "5600 شمعة",
+        "5700 nits" => "5700 شمعة",
+        "5800 nits" => "5800 شمعة",
+        "5900 nits" => "5900 شمعة",
+        "6000 nits" => "6000 شمعة",
+        "6100 nits" => "6100 شمعة",
+        "6200 nits" => "6200 شمعة",
+        "6300 nits" => "6300 شمعة",
+        "6400 nits" => "6400 شمعة",
+        "6500 nits" => "6500 شمعة",
+        "6600 nits" => "6600 شمعة",
+        "6700 nits" => "6700 شمعة",
+        "6800 nits" => "6800 شمعة",
+        "6900 nits" => "6900 شمعة",
+        "7000 nits" => "7000 شمعة",
+        "7100 nits" => "7100 شمعة",
+        "7200 nits" => "7200 شمعة",
+        "7300 nits" => "7300 شمعة",
+        "7400 nits" => "7400 شمعة",
+        "7500 nits" => "7500 شمعة",
+        "7600 nits" => "7600 شمعة",
+        "7700 nits" => "7700 شمعة",
+        "7800 nits" => "7800 شمعة",
+        "7900 nits" => "7900 شمعة",
+        "8000 nits" => "8000 شمعة",
+        "8100 nits" => "8100 شمعة",
+        "8200 nits" => "8200 شمعة",
+        "8300 nits" => "8300 شمعة",
+        "8400 nits" => "8400 شمعة",
+        "8500 nits" => "8500 شمعة",
+        "8600 nits" => "8600 شمعة",
+        "8700 nits" => "8700 شمعة",
+        "8800 nits" => "8800 شمعة",
+        "8900 nits" => "8900 شمعة",
+        "9000 nits" => "9000 شمعة",
+        "9100 nits" => "9100 شمعة",
+        "9200 nits" => "9200 شمعة",
+        "9300 nits" => "9300 شمعة",
+        "9400 nits" => "9400 شمعة",
+        "9500 nits" => "9500 شمعة",
+        "9600 nits" => "9600 شمعة",
+        "9700 nits" => "9700 شمعة",
+        "9800 nits" => "9800 شمعة",
+        "9900 nits" => "9900 شمعة",
+        "10000 nits" => "10000 شمعة",
         "Borderless" => "بلا حدود",
         "Fullscreen" => "ملء الشاشة",
         "Windowed" => "نافذة",
@@ -1207,12 +1321,36 @@ pub fn rr_controls(settings: &Settings, id: SettingId) -> bool {
 }
 
 pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'static str> {
+    row_disabled_reason_for(settings, id, UiLocale::En)
+}
+
+pub fn row_disabled_reason_for(
+    settings: &Settings,
+    id: SettingId,
+    locale: UiLocale,
+) -> Option<&'static str> {
     let upscaler = settings.known(SettingId::Upscaler);
-    match id {
-        SettingId::RrMode if !rr_active(settings) => Some("Needs DLSS RR"),
-        SettingId::DlssPreset if rr_controls(settings, id)
-            || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
-        SettingId::UpscaleQuality if rr_controls(settings, id) => Some("Using RR Mode"),
+    match (locale, id) {
+        (UiLocale::Ar, SettingId::RrMode) if !rr_active(settings) => Some("يتطلب DLSS RR"),
+        (UiLocale::Ar, SettingId::DlssPreset)
+            if rr_controls(settings, id)
+                || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) =>
+        {
+            Some("لـ DLSS فقط")
+        }
+        (UiLocale::Ar, SettingId::UpscaleQuality) if rr_controls(settings, id) => {
+            Some("يستخدم وضع RR")
+        }
+        (UiLocale::En, SettingId::RrMode) if !rr_active(settings) => Some("Needs DLSS RR"),
+        (UiLocale::En, SettingId::DlssPreset)
+            if rr_controls(settings, id)
+                || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) =>
+        {
+            Some("DLSS only")
+        }
+        (UiLocale::En, SettingId::UpscaleQuality) if rr_controls(settings, id) => {
+            Some("Using RR Mode")
+        }
         _ => None,
     }
 }
@@ -1537,5 +1675,27 @@ mod tests {
             }
         }
         assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq([SettingId::DlssNr]));
+    }
+
+    #[test]
+    fn arabic_lock_and_option_labels_localize_non_ascii() {
+        let s_fsr = Settings::defaults().with(SettingId::Upscaler, 1); // FSR
+        assert_eq!(row_disabled_reason(&s_fsr, SettingId::DlssPreset), Some("DLSS only"));
+        let ar_reason = row_disabled_reason_for(&s_fsr, SettingId::DlssPreset, UiLocale::Ar).unwrap();
+        assert!(!ar_reason.is_ascii());
+
+        let ar_lock = crate::host::LockReason::Override.label_for(UiLocale::Ar);
+        assert!(!ar_lock.is_ascii());
+        assert_eq!(crate::host::LockReason::Override.label(), "Locked by [overrides]");
+
+        for (id, val) in [
+            (SettingId::ControlPreset, 1), // Vodka
+            (SettingId::StreamlineFg, 1),  // NVIDIA Streamline
+            (SettingId::Refresh, value::FPS_60),
+            (SettingId::HdrPeak, 6),       // 1000 nits
+        ] {
+            let s = Settings::defaults().with(id, val);
+            assert!(!s.label_for(id, UiLocale::Ar).is_ascii(), "{id:?}");
+        }
     }
 }

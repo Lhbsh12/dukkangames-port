@@ -88,7 +88,7 @@ pub enum GpuTier {
 /// Minimum DXGI VRAM (GiB) before recommending Series X (~11.7–11.9 GiB reports cleanly for 12 GB cards).
 pub const SERIES_X_MIN_VRAM_GB: f64 = 11.5;
 
-/// VRAM ceiling (GiB) identifying 6 GB-class GPUs that benefit from 1 level down textures in Dukkan Special.
+/// VRAM ceiling (GiB) identifying 6 GB-class GPUs that benefit from 2 levels down textures in Dukkan Special.
 pub const LOW_VRAM_GB: f64 = 7.5;
 
 /// CPU performance bracket for Dukkan Special CPU draw/simulation scaling.
@@ -249,11 +249,11 @@ pub fn recommend_hardware_profile(
             game_settings.insert("upscaler_mode", "performance");
             game_settings.insert("upscaler_sharpening", "0.2");
             game_settings.insert("texture_bias", "auto");
-            game_settings.insert("frame_generation", "off");
+            game_settings.insert("frame_generation", "2x");
             game_settings.insert("frame_generator", fg_gen);
             game_settings.insert("reflex", reflex);
             game_settings.insert("vram_limit", "off");
-            game_settings.insert("texture_detail", "1 level down");
+            game_settings.insert("texture_detail", "2 levels down");
             game_settings.insert("bvh_quality", "default");
             game_settings.insert("draw_scale", "70%");
             game_settings.insert("crowd_density", "65%");
@@ -270,12 +270,12 @@ pub fn recommend_hardware_profile(
                 console: "series-s",
                 resolution: "1920x1080",
                 ultrawide: None,
-                texture: "1 level down",
+                texture: "2 levels down",
                 upscaler: std_upscaler,
                 upscaler_mode: "performance",
                 dlss_preset: "K",
                 dlss_int8: "off",
-                frame_generation: "off",
+                frame_generation: "2x",
                 frame_generator: fg_gen,
                 use_mfg_unlocker: false,
                 reflex,
@@ -677,7 +677,7 @@ pub fn recommend_hardware_profile(
                 CpuTier::Mid => ("80%", "75%", "75%"),
                 CpuTier::High => ("90%", "85%", "85%"),
             };
-            let texture = if is_6gb { "1 level down" } else { "default" };
+            let texture = if is_6gb { "2 levels down" } else { "default" };
             let upscaler_mode = if is_6gb {
                 "performance"
             } else if cpu_tier == CpuTier::Low || !has_12gb {
@@ -747,13 +747,13 @@ pub fn recommend_hardware_profile(
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GiB: Series S with `1 level down` below `LOW_VRAM_GB`, Series S
+/// `vram_gb` GiB: Series S with `2 levels down` below `LOW_VRAM_GB`, Series S
 /// with `default` below 11.5 GiB, and Series X from 11.5 GiB upward.
 pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
     } else if vram_gb < LOW_VRAM_GB {
-        Some(("series-s", "1 level down"))
+        Some(("series-s", "2 levels down"))
     } else if vram_gb < SERIES_X_MIN_VRAM_GB {
         Some(("series-s", "default"))
     } else {
@@ -1107,12 +1107,12 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         } else {
             "series-s"
         };
-        let want_texture = if is_low_vram { "1 level down" } else { "default" };
+        let want_texture = if is_low_vram { "2 levels down" } else { "default" };
         (want_console, want_texture)
     } else if normalized == "series-s" {
         ("series-s", "default")
     } else if normalized == "6gb-vram" {
-        ("series-s", "1 level down")
+        ("series-s", "2 levels down")
     } else if matches!(normalized, "series-x" | "ps5-pro" | "cinematic") && !is_low_vram {
         // Explicit user-chosen higher console presets stay Ok when VRAM is >= LOW_VRAM_GB.
         return Some(Check::new(
@@ -1125,7 +1125,10 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         recommended_preset(facts.vram_gb)?
     };
     let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
+    let ok = console == want_console
+        && (want_texture == "default"
+            || texture == want_texture
+            || (want_texture == "1 level down" && matches!(texture, "1 level down" | "2 levels down")));
     let wanted = if want_texture == "default" {
         if want_console == "series-x" {
             "Series X".to_owned()
@@ -1133,7 +1136,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
             "Series S".to_owned()
         }
     } else {
-        "Series S and Texture Detail −1 level".to_owned()
+        "Series S and Texture Detail −2 levels".to_owned()
     };
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
@@ -1393,7 +1396,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Ok,
-            "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; no shader replacement pack required).",
+            "Native Dukkan Engine shaders active (LARP_SHADER_REPLACE=0; no shader replacement pack required).",
         );
     }
     let pack_required = config.launch.shader_replace_mode == "pack";
@@ -1410,7 +1413,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Ok,
-            "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; no shader-replace pack present).",
+            "Native Dukkan Engine shaders active (LARP_SHADER_REPLACE=0; no shader-replace pack present).",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -1457,7 +1460,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         "shaders",
         title,
         Status::Ok,
-        "Native LMB v0.6.3 shaders active (LARP_SHADER_REPLACE=0; shader-replace has no .dxil overrides).",
+        "Native Dukkan Engine shaders active (LARP_SHADER_REPLACE=0; shader-replace has no .dxil overrides).",
     )
 }
 
@@ -3303,7 +3306,7 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        assert_eq!(recommended_preset(5.9), Some(("series-s", "1 level down")));
+        assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(11.4), Some(("series-s", "default")));
         assert_eq!(recommended_preset(11.5), Some(("series-x", "default")));
@@ -3359,12 +3362,12 @@ mod tests {
 
     #[test]
     fn recommend_hardware_profile_covers_all_six_presets_and_fallbacks() {
-        // Dukkan Enhanced: 6 GB RTX 2060 + Low CPU -> 1080p, 70/65/65%, 1 level down, performance, XeSS 2x
+        // Dukkan Enhanced: 6 GB RTX 2060 + Low CPU -> 1080p, 70/65/65%, 2 levels down, performance, XeSS 2x
         let de_2060_low = recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "dukkan-enhanced");
         assert_eq!(de_2060_low.console, "series-s");
         assert_eq!(de_2060_low.resolution, "1920x1080");
         assert_eq!(de_2060_low.ultrawide, Some(false));
-        assert_eq!(de_2060_low.texture, "1 level down");
+        assert_eq!(de_2060_low.texture, "2 levels down");
         assert_eq!(de_2060_low.upscaler, "dlss");
         assert_eq!(de_2060_low.upscaler_mode, "performance");
         assert_eq!(de_2060_low.dlss_preset, "default");
@@ -3378,7 +3381,7 @@ mod tests {
         assert_eq!(de_2060_low.frame_rate, "30");
         assert_eq!(de_2060_low.motion_blur, "off");
         assert_eq!(de_2060_low.upscaler_sharpening, "0.2");
-        assert_eq!(de_2060_low.game_settings.get("texture_detail"), Some(&"1 level down"));
+        assert_eq!(de_2060_low.game_settings.get("texture_detail"), Some(&"2 levels down"));
         assert_eq!(de_2060_low.game_settings.get("draw_scale"), Some(&"70%"));
         assert_eq!(
             recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 8, "Intel Core i3-12100F", "smooth"),
@@ -3404,19 +3407,19 @@ mod tests {
         let vram_6gb = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "6gb-vram");
         assert_eq!(vram_6gb.console, "series-s");
         assert_eq!(vram_6gb.resolution, "1920x1080");
-        assert_eq!(vram_6gb.texture, "1 level down");
+        assert_eq!(vram_6gb.texture, "2 levels down");
         assert_eq!(vram_6gb.dlss_preset, "K");
         assert_eq!(vram_6gb.frame_rate, "30");
         assert_eq!(vram_6gb.upscaler_mode, "performance");
-        assert_eq!(vram_6gb.frame_generation, "off");
+        assert_eq!(vram_6gb.frame_generation, "2x");
         assert_eq!(vram_6gb.frame_generator, "xess");
         assert_eq!(vram_6gb.reflex, "on");
         assert_eq!(vram_6gb.draw_scale, "70%");
         assert_eq!(vram_6gb.crowd_density, "65%");
         assert_eq!(vram_6gb.traffic_density, "65%");
         assert_eq!(vram_6gb.small_cull_threshold, "2");
-        assert_eq!(vram_6gb.game_settings.get("texture_detail"), Some(&"1 level down"));
-        assert_eq!(vram_6gb.game_settings.get("frame_generation"), Some(&"off"));
+        assert_eq!(vram_6gb.game_settings.get("texture_detail"), Some(&"2 levels down"));
+        assert_eq!(vram_6gb.game_settings.get("frame_generation"), Some(&"2x"));
         assert_eq!(vram_6gb.game_settings.get("draw_scale"), Some(&"70%"));
         assert_eq!(vram_6gb.game_settings.get("crowd_density"), Some(&"65%"));
         assert_eq!(vram_6gb.game_settings.get("traffic_density"), Some(&"65%"));
@@ -3426,6 +3429,19 @@ mod tests {
         assert_eq!(
             recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "low-pc"),
             vram_6gb
+        );
+        // 6 GB VRAM GPU-tier frame_generator mapping: RTX 40/50 -> dlss, AMD -> fsr, Intel -> xess
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 4060", 6.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator,
+            "dlss"
+        );
+        assert_eq!(
+            recommend_hardware_profile("AMD Radeon RX 6600", 6.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator,
+            "fsr"
+        );
+        assert_eq!(
+            recommend_hardware_profile("Intel(R) Arc(TM) A580 Graphics", 6.0, 12, "Intel Core i5-12400F", "6gb-vram").frame_generator,
+            "xess"
         );
 
         // Series S (legacy aliases: balanced, auto, optimized)
@@ -3532,11 +3548,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            check_preset(&low_vram_6gb, "series-s", "1 level down", "dukkan-enhanced").unwrap().status,
+            check_preset(&low_vram_6gb, "series-s", "2 levels down", "dukkan-enhanced").unwrap().status,
             Status::Ok
         );
         assert_eq!(
-            check_preset(&low_vram_6gb, "series-s", "1 level down", "6gb-vram").unwrap().status,
+            check_preset(&low_vram_6gb, "series-s", "2 levels down", "6gb-vram").unwrap().status,
             Status::Ok
         );
         assert_eq!(

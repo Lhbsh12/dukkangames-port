@@ -2,7 +2,7 @@
 //!
 //! Pre-compilation (`DukkanGamesEngine.exe prepare-shaders --pipelines`) warms
 //! the two-level disk cache `<cacheDir>/shaders/<2-hex>/<62-hex>`. Completion is
-//! recorded atomically in `<base>/shader-prep-receipt.json` and re-required only
+//! recorded atomically in `<base>/shader-prep-receipt-v07.json` and re-required only
 //! when GPU/driver, Port engine build, `shader-replace/`, game files, or cache
 //! paths change, or when the shader cache folder becomes empty.
 //! Note: per-shader PostFX toggles (`depth_of_field`, `vignette`, `dark_edges`,
@@ -26,7 +26,7 @@ use crate::{
 };
 
 pub const RECEIPT_SCHEMA_VERSION: u32 = 2;
-const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
+const RECEIPT_FILENAME: &str = "shader-prep-receipt-v07.json";
 const SHADER_ABI_SIG: &str = concat!("lmb-v070-packfile-v4:", env!("DUKKAN_SHADER_ABI_SIG"));
 const PACKFILE_HEADER_BYTES: u64 = 52;
 

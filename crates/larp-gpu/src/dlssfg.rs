@@ -745,7 +745,7 @@ fn models_place(folder_named: bool) -> &'static str {
     if named {
         "the model folder LARP_DLSS_PATH"
     } else {
-        "larp.exe's folder, as LARP_DLSS_PATH names no model folder"
+        "DukkanGamesEngine.exe's folder, as LARP_DLSS_PATH names no model folder"
     }
 }
 
@@ -955,7 +955,7 @@ mod dlssg_version_tests {
             count_note(None, false, || "its version is not known".to_owned()).expect("a note");
         assert!(
             note.ends_with(
-                "nvngx_dlssg.dll in larp.exe's folder, as LARP_DLSS_PATH names no model folder; its version is not known"
+                "nvngx_dlssg.dll in DukkanGamesEngine.exe's folder, as LARP_DLSS_PATH names no model folder; its version is not known"
             ),
             "{note}"
         );
@@ -967,7 +967,7 @@ mod dlssg_version_tests {
         assert_eq!(models_place(true), "the model folder LARP_DLSS_PATH");
         assert_eq!(
             models_place(false),
-            "larp.exe's folder, as LARP_DLSS_PATH names no model folder"
+            "DukkanGamesEngine.exe's folder, as LARP_DLSS_PATH names no model folder"
         );
     }
 
@@ -1969,8 +1969,8 @@ fn back_plan(work: BackWork) -> impl Iterator<Item = (BackStep, D3D12_RESOURCE_S
         (work.copy, BackStep::Copy, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
         (work.stretch, BackStep::Stretch, Some(D3D12_RESOURCE_STATE_RENDER_TARGET)),
         (work.layered, BackStep::Layers, Some(D3D12_RESOURCE_STATE_RENDER_TARGET)),
-        (work.panel, BackStep::Panel, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
         (true, BackStep::Ingame, None),
+        (work.panel, BackStep::Panel, Some(D3D12_RESOURCE_STATE_COPY_DEST)),
         (work.marker, BackStep::Marker, Some(D3D12_RESOURCE_STATE_RENDER_TARGET)),
     ]
     .into_iter()
@@ -1997,7 +1997,7 @@ mod back_plan_tests {
         let plan: Vec<_> = back_plan(w).collect();
         assert_eq!(plan.iter().filter(|s| s.0 == BackStep::Ingame).count(), 1, "{w:?}");
         let ingame = plan.iter().position(|s| s.0 == BackStep::Ingame).expect("ingame step");
-        assert_eq!(ingame, plan.len() - 1 - usize::from(w.marker), "{w:?}");
+        assert_eq!(ingame, plan.len() - 1 - usize::from(w.panel) - usize::from(w.marker), "{w:?}");
         plan[ingame].1
     }
 
@@ -2012,9 +2012,10 @@ mod back_plan_tests {
         assert_eq!(ingame_state(work(false, false, true, false)), target, "a direct warp under planes");
         assert_eq!(ingame_state(work(true, false, true, false)), target, "a copy under planes");
         assert_eq!(ingame_state(work(false, true, true, false)), target, "a stretch under planes");
-        for (copy, stretch, layered) in [(true, false, false), (false, true, false), (false, false, false), (false, false, true)] {
-            assert_eq!(ingame_state(work(copy, stretch, layered, true)), copy_dest, "the legacy panel last");
-        }
+        assert_eq!(ingame_state(work(true, false, false, true)), copy_dest, "copy before legacy panel");
+        assert_eq!(ingame_state(work(false, true, false, true)), target, "stretch before legacy panel");
+        assert_eq!(ingame_state(work(false, false, false, true)), present, "direct warp before legacy panel");
+        assert_eq!(ingame_state(work(false, false, true, true)), target, "planes before legacy panel");
     }
 
     #[test]
@@ -2022,8 +2023,8 @@ mod back_plan_tests {
         for bits in 0..16u8 {
             let w = work(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
             let plan: Vec<_> = back_plan(w).collect();
-            let wanted = [w.copy, w.stretch, w.layered, w.panel, true];
-            let steps = [BackStep::Copy, BackStep::Stretch, BackStep::Layers, BackStep::Panel, BackStep::Ingame];
+            let wanted = [w.copy, w.stretch, w.layered, true, w.panel];
+            let steps = [BackStep::Copy, BackStep::Stretch, BackStep::Layers, BackStep::Ingame, BackStep::Panel];
             let expected: Vec<_> = steps.iter().zip(wanted).filter(|(_, on)| *on).map(|(s, _)| *s).collect();
             assert_eq!(plan.iter().map(|s| s.0).collect::<Vec<_>>(), expected, "{w:?}");
             for (step, at) in &plan {
@@ -2034,7 +2035,8 @@ mod back_plan_tests {
                     BackStep::Marker => assert_eq!(*at, D3D12_RESOURCE_STATE_RENDER_TARGET, "{w:?}"),
                 }
             }
-            let before = plan.iter().rev().nth(1).map_or(D3D12_RESOURCE_STATE_PRESENT, |s| s.1);
+            let ingame_idx = plan.iter().position(|s| s.0 == BackStep::Ingame).expect("ingame");
+            let before = ingame_idx.checked_sub(1).map_or(D3D12_RESOURCE_STATE_PRESENT, |i| plan[i].1);
             assert_eq!(ingame_state(w), before, "{w:?}");
         }
     }
@@ -3322,7 +3324,7 @@ mod give_up_tests {
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in larp.exe's folder, as LARP_DLSS_PATH names no model folder (its \
+                "another version of nvngx_dlssg.dll in DukkanGamesEngine.exe's folder, as LARP_DLSS_PATH names no model folder (its \
                  version is not known), or another generator"
             ),
             "{said}"

@@ -1004,8 +1004,27 @@ mod tests {
         assert!(text.contains("WheelWeaponSwitch = 1"));
         assert!(text.contains("Sprint = none"));
         assert!(text.contains("A = Shift, Enter"));
+        assert!(text.contains("B = R, Backspace"));
+        assert!(text.contains("X = Space, X"));
+        assert!(text.contains("Y = F"));
+        assert!(text.contains("LS = Ctrl"));
+        assert!(text.contains("DpadRight = E, Right"));
+        assert!(text.contains("RightStickMouse = Alt"));
+        assert!(text.contains("Horn = N"));
+        assert!(text.contains("Sensitivity = 0.135"));
+        assert!(text.contains("AimSensitivity = 0.0015"));
+        assert!(text.contains("SprintMode = tap"));
         assert!(text.contains("Enabled = 1"));
         assert!(text.contains("DukkanGames Port"));
+        assert_eq!(def.sensitivity, 0.135);
+        assert_eq!(def.aim_sensitivity, 0.0015);
+        assert_eq!(def.prompts, "auto");
+        assert_eq!(def.vehicle_auto_center, "auto");
+        assert!(def.keyboard_driving);
+        assert_eq!(def.sprint_mode, "tap");
+        assert_eq!(def.keys["Horn"], vec!["N"]);
+        assert!(def.keys["Sprint"].is_empty());
+        assert!(!def.keys.contains_key("HalfTrigger"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
     }

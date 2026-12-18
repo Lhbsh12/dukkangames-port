@@ -1057,6 +1057,21 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         return (stream.or(plan.stream_budget_mb), card.or(plan.card_budget_mb));
     }
 
+    larp_hle::achievements::set_config(larp_hle::achievements::AchievementsConfig::default());
+    {
+        let existing = std::env::var("LARP_SKIP_PIPELINES").ok();
+        let merged = larp_hle::settings::lmb_config::append_skip_pipelines(
+            existing.as_deref(),
+            larp_hle::settings::lmb_config::HEATWAVE_SKIP_HASHES,
+        );
+        // SAFETY: single-threaded startup before worker threads spawn.
+        unsafe { std::env::set_var("LARP_SKIP_PIPELINES", &merged) };
+        if existing.is_none() {
+            larp_hle::settings::set_by_menu("LARP_SKIP_PIPELINES");
+        }
+        println!("settings       default: LARP_SKIP_PIPELINES={merged}");
+    }
+
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();

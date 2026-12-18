@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI: 'true'
+  NO_UPDATE_NOTIFIER: '1'
+
+jobs:
+  frontend-and-i18n:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Verify i18n dictionaries
+        run: node launcher/scripts/verify-i18n.mjs
+
+      - name: Install launcher dependencies
+        run: pnpm --dir launcher install --frozen-lockfile
+
+      - name: Typecheck launcher UI
+        run: pnpm --dir launcher exec tsc --noEmit
+
+      - name: Build launcher UI
+        run: pnpm --dir launcher build
+
+  rust-and-package-windows:
+    runs-on: windows-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - name: Cache Rust workspaces & targets
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+          prefix-key: "v1-port-msvc"
+
+      - name: Ensure LLVM clang-cl (opus-1.5.2 native AVX/SSE)
+        shell: pwsh
+        run: |
+          $clangCl = Get-Command clang-cl -ErrorAction SilentlyContinue
+          if (-not $clangCl) {
+            $defaultPath = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+            if (-not (Test-Path -LiteralPath $defaultPath -PathType Leaf)) {
+              choco install llvm -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (-not (Test-Path -LiteralPath $defaultPath -PathType Leaf)) {
+              throw "clang-cl.exe not found at $defaultPath after LLVM setup"
+            }
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            Split-Path -Parent $clangCl.Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          'CC=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify i18n dictionaries
+        run: node launcher/scripts/verify-i18n.mjs
+
+      - name: Build launcher UI (required for Tauri generate_context)
+        shell: pwsh
+        run: |
+          pnpm --dir launcher install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir launcher build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace, larp, launcher, and PowerShell tests
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+        run: |
+          $opusLog = Join-Path $env:RUNNER_TEMP 'ci-opus-test.log'
+          if (Test-Path -LiteralPath $opusLog) { Remove-Item -Force $opusLog }
+          $opusFallbackPattern = 'libopus: .* is not clang-cl; the pure-Rust Opus decoder is used'
+
+          function Invoke-Logged {
+            param([scriptblock]$Command)
+            & $Command 2>&1 | Tee-Object -FilePath $opusLog -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Invoke-Logged { cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc }
+          Invoke-Logged { cargo test -p larp --locked --target x86_64-pc-windows-msvc }
+          if (Test-Path -LiteralPath 'crates/larp-gpu/tests/dlss_contract_audit.rs' -PathType Leaf) {
+            Invoke-Logged { cargo test -p larp-gpu --test dlss_contract_audit --locked --target x86_64-pc-windows-msvc }
+          }
+          if (Test-Path -LiteralPath 'crates/larp-shader/tests/sources.rs' -PathType Leaf) {
+            Invoke-Logged { cargo test -p larp-shader --test sources --locked --target x86_64-pc-windows-msvc }
+          }
+          $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
+          Invoke-Logged { cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc }
+          Remove-Item Env:CARGO_TARGET_DIR
+
+          if (Select-String -LiteralPath $opusLog -Pattern $opusFallbackPattern -Quiet) {
+            throw "Native libopus build fell back to pure-Rust decoder; check CC=clang-cl configuration"
+          }
+
+          if (Test-Path -LiteralPath 'packaging/frontier-launcher/tests/launch-options.Tests.ps1' -PathType Leaf) {
+            pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build sandbox x64 package (dukkangames-port-win64.zip)
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ github.ref_name }}
+        run: |
+          $opusLog = Join-Path $env:RUNNER_TEMP 'ci-opus-build.log'
+          if (Test-Path -LiteralPath $opusLog) { Remove-Item -Force $opusLog }
+          $opusFallbackPattern = 'libopus: .* is not clang-cl; the pure-Rust Opus decoder is used'
+
+          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly 2>&1 | Tee-Object -FilePath $opusLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (Select-String -LiteralPath $opusLog -Pattern $opusFallbackPattern -Quiet) {
+            throw "Native libopus build fell back to pure-Rust decoder; check CC=clang-cl configuration"
+          }
+
+      - name: Upload sandbox build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dukkangames-port-win64-ci
+          path: dist/dukkangames-port-win64.zip
+          retention-days: 7

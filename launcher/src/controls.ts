@@ -366,7 +366,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'shaderReplaceMode',
     label: 'Shader Replacement Mode',
-    description: 'Auto uses built-in shaders unless external DXIL files exist; Native forces built-in LMB shaders; Pack enforces external DXIL replacements.',
+    description: 'Auto uses built-in shaders unless external DXIL files exist; Native forces built-in Dukkan Engine shaders; Pack enforces external DXIL replacements.',
     control: 'select',
     choices: [
       ['auto', 'Auto'],

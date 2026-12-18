@@ -62,6 +62,10 @@ fn rows_wanted(text_installed: bool, text_objects: bool, switch: Option<&str>) -
     text_installed && text_objects && native_enabled(switch)
 }
 
+pub(crate) fn ui_text_allowed(arabic_mod_active: bool) -> bool {
+    !arabic_mod_active
+}
+
 /// Installs Graphics and the requested diagnostic mode at startup.
 ///
 /// # Safety
@@ -71,12 +75,20 @@ pub unsafe fn install(image: &LoadedImage) {
     if !native_enabled(switch.as_deref()) {
         return;
     }
+    let arabic_active = crate::settings::extra::any_arabic_mod_active();
     // SAFETY: only the supported, stopped title reaches this path.
-    let text_installed = match unsafe { crate::ui_text::install(image) } {
-        Ok(()) => true,
-        Err(why) => {
-            tracing::warn!(why, "UI text resolver installation skipped");
-            false
+    let text_installed = if !ui_text_allowed(arabic_active) {
+        tracing::info!(
+            "native settings: yielding ui_text hook (TEXT_LOOKUP = 0x0375_d280) to active Arabic localization mod"
+        );
+        false
+    } else {
+        match unsafe { crate::ui_text::install(image) } {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::warn!(why, "UI text resolver installation skipped");
+                false
+            }
         }
     };
     let mut apply_owned = false;
@@ -153,5 +165,11 @@ mod tests {
         assert!(!rows_wanted(true, true, Some("off")));
         assert!(!rows_wanted(true, false, None));
         assert!(!rows_wanted(false, true, None));
+    }
+
+    #[test]
+    fn ui_text_yields_when_arabic_mod_is_active() {
+        assert!(!ui_text_allowed(true));
+        assert!(ui_text_allowed(false));
     }
 }
