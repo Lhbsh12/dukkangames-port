@@ -59,11 +59,25 @@ pub struct Check {
     pub admin: bool,
     /// The fix takes effect after a restart of Windows.
     pub reboot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_console: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_texture: Option<String>,
 }
 
 impl Check {
     fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
+        Self {
+            id,
+            title,
+            status,
+            detail: detail.into(),
+            fix: None,
+            admin: false,
+            reboot: false,
+            target_console: None,
+            target_texture: None,
+        }
     }
     fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -71,6 +85,11 @@ impl Check {
             self.admin = admin;
             self.reboot = reboot;
         }
+        self
+    }
+    fn target_preset(mut self, console: &str, texture: &str) -> Self {
+        self.target_console = Some(console.to_owned());
+        self.target_texture = Some(texture.to_owned());
         self
     }
 }
@@ -197,6 +216,7 @@ pub fn normalize_tune_mode(mode: &str) -> &'static str {
         "series-x" | "xsx" | "xbox-x" => "series-x",
         "ps5-pro" | "ps5pro" | "ps5_pro" => "ps5-pro",
         "cinematic" | "quality" | "high-end" | "high_end" => "cinematic",
+        "profile" => "profile",
         _ => "dukkan-enhanced",
     }
 }
@@ -1099,6 +1119,14 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
     if facts.vram_gb <= 0.0 {
         return None;
     }
+    if auto_tune_mode.eq_ignore_ascii_case("custom") {
+        return Some(Check::new(
+            "preset",
+            "Settings for your VRAM",
+            Status::Ok,
+            "Using custom settings.",
+        ));
+    }
     let normalized = normalize_tune_mode(auto_tune_mode);
     let is_low_vram = facts.vram_gb < LOW_VRAM_GB;
     let (want_console, want_texture) = if normalized == "dukkan-enhanced" {
@@ -1129,20 +1157,24 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         && (want_texture == "default"
             || texture == want_texture
             || (want_texture == "1 level down" && matches!(texture, "1 level down" | "2 levels down")));
-    let wanted = if want_texture == "default" {
-        if want_console == "series-x" {
-            "Series X".to_owned()
-        } else {
-            "Series S".to_owned()
-        }
+    let console_label = if want_console == "series-x" {
+        "Series X"
     } else {
-        "Series S and Texture Detail −2 levels".to_owned()
+        "Series S"
+    };
+    let wanted = match want_texture {
+        "default" => console_label.to_owned(),
+        "1 level down" => format!("{console_label} and Texture Detail −1 level"),
+        "2 levels down" => format!("{console_label} and Texture Detail −2 levels"),
+        other => format!("{console_label} and Texture Detail ({other})"),
     };
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
+            .target_preset(want_console, want_texture)
     } else {
         Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
             .fix("Apply recommended", false, false)
+            .target_preset(want_console, want_texture)
     })
 }
 
@@ -3355,6 +3387,7 @@ mod tests {
             ("quality", "cinematic"),
             ("high-end", "cinematic"),
             ("high_end", "cinematic"),
+            ("profile", "profile"),
         ] {
             assert_eq!(normalize_tune_mode(input), expected, "input={input}");
         }
@@ -3559,10 +3592,18 @@ mod tests {
             check_preset(&low_vram_6gb, "series-s", "default", "series-s").unwrap().status,
             Status::Ok
         );
-        assert_eq!(
-            check_preset(&low_vram_6gb, "series-x", "default", "cinematic").unwrap().status,
-            Status::Warn
-        );
+        let warn_check = check_preset(&low_vram_6gb, "series-x", "default", "cinematic").unwrap();
+        assert_eq!(warn_check.status, Status::Warn);
+        assert_eq!(warn_check.target_console.as_deref(), Some("series-s"));
+        assert_eq!(warn_check.target_texture.as_deref(), Some("2 levels down"));
+
+        let json = serde_json::to_value(&warn_check).unwrap();
+        assert_eq!(json.get("targetConsole").and_then(|v| v.as_str()), Some("series-s"));
+        assert_eq!(json.get("targetTexture").and_then(|v| v.as_str()), Some("2 levels down"));
+
+        let ok_check = check_preset(&low_cpu_12gb, "series-s", "default", "dukkan-enhanced").unwrap();
+        assert_eq!(ok_check.target_console.as_deref(), Some("series-s"));
+        assert_eq!(ok_check.target_texture.as_deref(), Some("default"));
     }
 
     #[test]

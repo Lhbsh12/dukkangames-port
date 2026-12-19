@@ -79,16 +79,17 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         "default" | "auto" if !x => "quality",
         "native"
             if !x
-                && !matches!(
-                    output,
-                    "1280x720"
-                        | "1280x800"
-                        | "1664x936"
-                        | "1680x1050"
-                        | "1920x1080"
-                        | "1920x1200"
-                        | "2560x1440"
-                ) =>
+                && !(matches!(value("upscaler"), "dlss" | "default")
+                    && matches!(
+                        output,
+                        "1280x720"
+                            | "1280x800"
+                            | "1664x936"
+                            | "1680x1050"
+                            | "1920x1080"
+                            | "1920x1200"
+                            | "2560x1440"
+                    )) =>
         {
             "quality"
         }
@@ -132,7 +133,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     if nvidia
         && value("upscaler") != "off"
         && value("frame_warp") == "on"
-        && (fg == 0 || matches!(value("frame_generator"), "default" | "dlss"))
+        && (fg == 0 || matches!(value("frame_generator"), "default" | "dlss" | "auto"))
     {
         add("frame_warp", "Reflex 2 Frame Warp", 25, "experimental");
     }
@@ -157,8 +158,16 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     add("texture_detail", "Texture detail", tex_saving, "feature");
 
     let estimate = estimate as u64;
-    let total = (hw.vram_bytes.unwrap_or_default() as f64 * 100.0 / 1_073_741_824.0).round() as u64;
-    let budget = (total * 88 + 50) / 100;
+    let total = (hw.vram_bytes.unwrap_or_default() * 100 + 536_870_912) / 1_073_741_824;
+    let static_budget = (total * 88 + 50) / 100;
+    let budget = match hw.vram_budget_bytes {
+        Some(dxgi_bytes) if dxgi_bytes > 0 => {
+            let dxgi_budget = (dxgi_bytes * 100 + 536_870_912) / 1_073_741_824;
+            let _pressure = static_budget.saturating_sub(dxgi_budget);
+            static_budget.min(dxgi_budget)
+        }
+        _ => static_budget,
+    };
     let over = budget > 0 && estimate >= budget;
     let tight = budget > 0 && estimate + TIGHT_MARGIN >= budget;
     let mut flagged_controls = Vec::new();
@@ -327,7 +336,9 @@ mod tests {
             arch: architecture(Some(name)),
             gpu: Some(name.into()),
             vendor_id: None,
-            vram_bytes: (memory > 0.0).then_some((memory * 1_073_741_824.0) as usize),
+            vram_bytes: (memory > 0.0).then_some((memory * 1_073_741_824.0) as u64),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
             logical_cores: 8,
             cpu: None,
             os: String::new(),
@@ -343,7 +354,10 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/budget-cases.json")).unwrap();
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let hw = adapter(case["gpu"].as_str().unwrap(), case["gb"].as_f64().unwrap());
+            let mut hw = adapter(case["gpu"].as_str().unwrap(), case["gb"].as_f64().unwrap());
+            if let Some(budget_gb) = case.get("dxgiBudgetGb").and_then(|v| v.as_f64()) {
+                hw.vram_budget_bytes = Some((budget_gb * 1_073_741_824.0) as u64);
+            }
             let mut config = Config::default();
             config.launch = serde_json::from_value(case["launch"].clone()).unwrap();
             let settings = serde_json::from_value(case["settings"].clone()).unwrap();

@@ -1137,8 +1137,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::Language => {
-            const LANG_TAGS: [&str; 10] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "ar"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -3015,5 +3015,18 @@ mod tests {
         for target_key in ["first_person_fov", "rain_fix", "crowd_density", "traffic_density"] {
             assert!(SETTINGS.iter().any(|s| s.key == target_key), "{target_key}");
         }
+    }
+
+    #[test]
+    fn language_target_keeps_arabic_at_choice_index_10() {
+        let lang_def = SETTINGS.iter().find(|s| s.key == "language").unwrap();
+        let idx = parse(lang_def, "ar").unwrap().unwrap();
+        let ar_val = Some(lang_def.choices[idx].value);
+        assert_eq!(ar_val, Some(10.0));
+        let prev = larp_core::i18n::language();
+        super::ours(Target::Language, ar_val);
+        let got = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some(prev));
+        assert_eq!(got, "ar");
     }
 }

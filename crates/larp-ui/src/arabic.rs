@@ -58,7 +58,14 @@ pub fn is_tashkeel(c: char) -> bool {
 fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{061C}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -297,6 +304,70 @@ pub fn shape_visual(s: &str) -> ShapedRun {
         }
     }
 
+    // Bridge paired `(...)` and `[...]` bounded by LTR runs so expressions like
+    // `"RTX 4050 (6 GB)"` stay in LTR order inside Arabic sentences.
+    for idx in 0..len {
+        let close_ch = match shaped[idx] {
+            '(' => ')',
+            '[' => ']',
+            _ => continue,
+        };
+        let mut depth = 1usize;
+        let mut close_idx = None;
+        let mut has_rtl = false;
+        let mut has_ltr = false;
+        for k in (idx + 1)..len {
+            let ch = shaped[k];
+            if cls[k] == Cls::R {
+                has_rtl = true;
+                break;
+            }
+            if levels[k] == 2 {
+                has_ltr = true;
+            }
+            if ch == shaped[idx] {
+                depth += 1;
+            } else if ch == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(k);
+                    break;
+                }
+            }
+        }
+        let Some(end) = close_idx else { continue };
+        if has_rtl || !has_ltr {
+            continue;
+        }
+        let mut l = idx;
+        while l > 0 && cls[l - 1] == Cls::N && is_bridging_neutral(shaped[l - 1]) {
+            l -= 1;
+        }
+        let left_ltr = l > 0 && levels[l - 1] == 2;
+        let mut r = end + 1;
+        while r < len && cls[r] == Cls::N && is_bridging_neutral(shaped[r]) {
+            r += 1;
+        }
+        let right_ltr = r < len && levels[r] == 2;
+        if left_ltr || right_ltr {
+            for k in idx..=end {
+                if cls[k] != Cls::R {
+                    levels[k] = 2;
+                }
+            }
+            if left_ltr {
+                for k in l..idx {
+                    levels[k] = 2;
+                }
+            }
+            if right_ltr {
+                for k in (end + 1)..r {
+                    levels[k] = 2;
+                }
+            }
+        }
+    }
+
     // Level 1 reversal across entire RTL line, then restore contiguous level 2 LTR runs.
     shaped[..len].reverse();
     levels[..len].reverse();
@@ -432,5 +503,23 @@ mod tests {
 
         let wrapped = shaped_string("الوضع (DLSS 2×)");
         assert!(wrapped.starts_with("(DLSS 2×) "), "{wrapped:?}");
+
+        let gpu = shaped_string("البطاقة RTX 4050 (6 GB)");
+        assert!(
+            gpu.starts_with("RTX 4050 (6 GB) "),
+            "expected paired brackets bounded by LTR run to stay intact, got {gpu:?}"
+        );
+
+        let bracketed = shaped_string("البطاقة RTX 4050 [6 GB]");
+        assert!(
+            bracketed.starts_with("RTX 4050 [6 GB] "),
+            "expected square brackets bounded by LTR run to stay intact, got {bracketed:?}"
+        );
+    }
+
+    #[test]
+    fn zwnj_and_zwj_are_stripped_without_breaking_output() {
+        assert_eq!(shaped_string("دُك\u{200C}ان"), shaped_string("دكان"));
+        assert_eq!(shaped_string("د\u{200D}ك\u{200D}ان"), shaped_string("دكان"));
     }
 }

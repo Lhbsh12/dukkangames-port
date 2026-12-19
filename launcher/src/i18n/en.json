@@ -168,6 +168,7 @@
     "arabicPreflightBusy": "Game is running — close it before checking Arabic localization files.",
     "arabicPreflightChecking": "Checking Arabic localization files…",
     "arabicPreflightWarning": "Arabic localization preflight warning: {error}",
+    "xessMissingWarning": "Intel XeSS 3.0.2 runtime is not installed. Frame generation will stay off until you download it from the Runtimes tab.",
     "quickSettings": "Quick settings",
     "consoleProfile": "Console profile",
     "consoleProfileHint": "Series S uses less GPU power.",
@@ -233,11 +234,11 @@
     "tuneEnhancedDesc": "Smoothest gameplay with anti-stutter tuning for your PC.",
     "tune6gbVram": "6 GB VRAM",
     "tune6gbVramDesc": "1080p · −2 Tex · Fits 6 GB",
-    "tuneSeriesS": "Xbox Series S",
+    "tuneSeriesS": "Medium",
     "tuneSeriesSDesc": "1080p · Balanced",
-    "tuneSeriesX": "Xbox Series X",
+    "tuneSeriesX": "High",
     "tuneSeriesXDesc": "1080p · High",
-    "tunePs5Pro": "PS5 Pro",
+    "tunePs5Pro": "Ultra",
     "tunePs5ProDesc": "1080p · High + RT",
     "tuneCinematic": "Cinematic",
     "tuneCinematicDesc": "1080p · Highest Quality",
@@ -504,6 +505,7 @@
     "fixesAllFailed": "Could not apply the fix: {error}",
     "fixesPartial": "Applied {applied} fix(es), but {failed} failed: {error}",
     "presetApplied": "Recommended graphics settings applied.",
+    "presetMissingHardware": "Could not determine recommended settings because GPU VRAM was not detected.",
     "saveSlotsSingular": "1 save",
     "saveSlotsPlural": "{count} saves",
     "newestMeta": "{dir} · newest {date}",
@@ -637,7 +639,7 @@
     "envOffTitle": "LARP_NO_MODS=1 is set.",
     "envOffBody": "100% of mods—including Arabic localization—stay disabled until you remove LARP_NO_MODS and restart the launcher.",
     "allOffTitle": "Third-party user mods are off (all-off.txt).",
-    "allOffBody": "User .dll/.asi plugins and vicehook.dll are skipped on launch. Active Arabic localization stays enabled.",
+    "allOffBody": "User .dll/.asi plugins and xinput1_4.dll (Mod Engine / VISE) are skipped on launch. Active Arabic localization stays enabled.",
     "readOnlyTitle": "Read only.",
     "readOnlyBody": "DukkanGamesEngine.exe sits inside the game folder, where DukkanGames Port never writes. Move the engine to a folder of its own to manage mods here.",
     "replaceTitle": "{name} is already installed.",
@@ -661,7 +663,15 @@
     "arabicProtectedError": "{name} is managed by Arabic Localization. Use the Arabic Selector to switch or disable it.",
     "dialogTitle": "Add a mod (only from a source you trust)",
     "dialogFilter": "Mods (.dll, .asi, .zip)",
-    "listAriaLabel": "Installed mods"
+    "listAriaLabel": "Installed mods",
+    "standardBadge": "Standard",
+    "hostAutoEnabledNotice": "Enabled {host} automatically so {name} can load.",
+    "hostAutoDisabledNotice": "Also disabled {deps} because {host} was turned off.",
+    "hostMissingError": "{name} requires {host}, which is not installed.",
+    "restoreDefault": "Restore default",
+    "restoredNotice": "Restored {name} (disabled by default).",
+    "defaultOffHint": "Included standard mod · off by default",
+    "creditsLabel": "by {author} ({license})"
   },
   "exact": {},
   "process": {
@@ -728,6 +738,7 @@
     "undoBtn": "Undo",
     "exportBtn": "Export",
     "importBtn": "Import",
+    "resetBtn": "Reset",
     "saveModalTitle": "Save New Profile",
     "renameModalTitle": "Rename Profile",
     "deleteModalTitle": "Delete Profile",
@@ -736,6 +747,7 @@
     "includeKeybinds": "Include keybinds",
     "nameRequired": "Enter a profile name.",
     "appliedNotice": "Profile applied.",
+    "resetNotice": "Default port settings restored · Dukkan Enhanced selected.",
     "updatedNotice": "Profile updated.",
     "renamedNotice": "Profile renamed.",
     "deletedNotice": "Profile deleted.",
@@ -758,5 +770,16 @@
     "confirmDefaultBody": "This will switch to version {version} on the Standard track. Your saves and custom profiles are preserved.",
     "cancelBtn": "Cancel",
     "confirmBtn": "Confirm"
+  },
+  "profile": {
+    "builtInLocked": "Built-in · Read-only",
+    "builtInLockedTip": "Built-in profiles are locked and cannot be overwritten, renamed, or deleted."
+  },
+  "theme": {
+    "title": "Appearance Theme",
+    "dukkan": "Dukkan Studio",
+    "viceDusk": "Vice City Dusk",
+    "leonidaKeys": "Leonida Keys",
+    "jasonLucia": "Jason & Lucia"
   }
 }

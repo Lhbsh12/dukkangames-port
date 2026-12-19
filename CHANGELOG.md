@@ -1,5 +1,24 @@
 # DukkanGames Port changelog
 
+## 0.9.0-exp.3 - Dual Optimized Profiles, Vice City Redesign, Reset Profile, F10×2 Overlay & Arabic-Enabled Standard Mods
+
+- Split the locked read-only optimized preset into dual GPU-tier profiles: **`optimized (rtx 20/30)`** (`xess 2x`) and **`optimized (rtx 40/50)`** (`mvfg 2x`), retiring legacy `optimized`.
+- Defaulted the launcher window to **`1600×900`** with a single **Dukkan Vice City** matte-slate blue/pink theme, proportional zero-scroll **Home** layout, uncropped Jason/Lucia hero, and enlarged **Play** button (full **EN/AR RTL** parity).
+- Restored and renamed all 6 **Smart PC Auto-Tune** presets: **Dukkan Enhanced**, **6 GB VRAM**, **Medium**, **High**, **Ultra**, and **Cinematic**; kept Auto-Tune and Saved Profiles mutually exclusive.
+- Added a **Profile `Reset`** button restoring original default port settings and re-selecting **Dukkan Enhanced**.
+- Added **`F10` twice** quick-to-full in-game overlay switching (`Esc` closes immediately; `Shift+F10` still opens the full menu directly).
+- Calibrated the **DXGI VRAM meter** and fixed **PC Setup** `Apply recommended`.
+- Bundled Arabic-aware standard mods (**OFF by default** on fresh installs, synced automatically when Full Arabic is active): **Mod Engine (VISE)** (`xinput1_4.dll` + Arabic-enabled `vise_core.dll`), **Trainer & Cheats Menu** (`vise-menu.asi`, `Insert / F4`, Arabic glyph atlas fixed), **Mango Menu** (`MangoMenu.asi`, `F4`, mutually exclusive with `vise-menu.asi`, `update_check=0` to preserve Arabic & hotkey), **First-Person Camera** (`NativeFirstPerson.asi`, Camera Menu → `Y` + visual Arabic-shaped Pause Menu), and **Minimap Speedometer** (`gtavi_minimap_speedometer.asi`, automatic in vehicle with Arabic unit support).
+
+## 0.9.0-exp.2 - Stability, Hardening, Home Profiles, Optimized Preset, Standard Mods & Arabic Pill Fix
+
+- Moved the full **Profiles** card directly below **Smart Tune** on the **Home (`Play`)** tab and fixed profile action refresh states.
+- Auto-seeded the **`optimized`** profile (`b09_2x_hibase_cap40`: `sr=8`, `async=0`, `40` FPS cap, `mvfg 2x`, `dlss balanced`) without changing the active profile, preserving customer `language`, theme, Arabic settings, and keybinds via section-merged `settings.ini` and optional `ProfileLauncherSettings` fields (with deletion tombstone).
+- Hardened the **Mods** stack: reconciled `modsDir` / `LARP_MODS_DIR` across launcher, `arabic_mod.rs`, and engine; added multi-host `ASI_HOSTS` dedup, companion collision checks, multi-mod ZIP manifests, async race guards, RTL callout border fix, and a data-driven **Standard Mods** registry (`Standard` badge, EN/AR descriptions/hotkeys/credits, `VISE` host auto-enable with notice, Restore default, all OFF by default).
+- Fixed engine/runtime hardening findings (`LARP_PLUGIN_HOST` case-insensitive detection, `GetSystemDirectoryW` bounds/separator guard, blind `winmm.dll` MFG misclassification, `LoadLibraryExW` companion DLL resolution, pre-`DllMain` breadcrumbs, quoted `LARP_MODS_DIR`).
+- Fixed Arabic loading-pill tail clipping (`locales/ar.json` + exact pixel width in `raster_top_pill`), BiDi paired-bracket grouping (`RTX 4050 (6 GB)`), ZWNJ/ZWJ shaping, RTL switch mirroring, and `.ltr-isolate` helper; aligned `pcsetup.rs` `check_preset` message and `applySetupFix('preset')` error handling.
+- Fixed stale `0.8.0.0` PE version on `DukkanGamesEngine.exe` (`0.9.0.2` / `0.9.0-exp.2`).
+
 ## 0.9.0-exp.1 - Experimental LMB v0.7.0-hotfix2 Engine, Arabic/RTL Fixes & Custom Profiles
 
 - Upgraded `DukkanGamesEngine.exe` onto the LMB **`v0.7.0`** (`862f596`) + `hotfix1`/`hotfix2` engine baseline with isolated `cache-v07` shader cache and `shader-prep-receipt-v07.json` (preserving `cache-v06`, saves, `SavesVault`, and `profiles/` for seamless switching back to Stable).

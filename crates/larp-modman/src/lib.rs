@@ -44,7 +44,7 @@ pub const ARABIC_MANAGED_FILES: &[&str] = &[
 /// Active Arabic localization DLLs that may be loaded first by the engine.
 pub const ARABIC_MOD_DLLS: &[&str] = &["gta6_arabic_fr.dll", "gta6_arabic_subs.dll"];
 /// Plugin host DLLs that own neighboring `.asi` files inside the same folder.
-pub const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+pub const ASI_HOSTS: &[&str] = &["vicehook.dll", "vise.dll"];
 
 /// Game executable and package descriptor used to identify the game install folder.
 pub const GAME_EXE: &str = "game_scarlett_master.exe";

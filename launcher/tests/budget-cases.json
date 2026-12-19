@@ -254,5 +254,45 @@
     "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "texture_detail": "2 levels down", "frame_generation": "2x", "frame_generator": "xess"},
     "estimate": 4.65, "budget": 5.28, "verdict": "fits",
     "flagged": [], "trim": []
+  },
+  {
+    "name": "optimized-rtx-20-30 canonical 8 GB with XeSS FG 2x fits",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "balanced", "frame_generation": "2x", "frame_generator": "xess"},
+    "estimate": 5.85, "budget": 7.04, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "optimized-rtx-40-50 canonical 12 GB with MVFG 2x fits",
+    "gpu": "NVIDIA GeForce RTX 4070", "arch": "ada", "gb": 12,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "balanced", "frame_generation": "2x", "frame_generator": "mvfg"},
+    "estimate": 5.85, "budget": 10.56, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series S with dlss-rr and native clamps to quality matching TS allowsNative",
+    "gpu": "NVIDIA GeForce RTX 4070", "arch": "ada", "gb": 12,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss-rr", "upscaler_mode": "native"},
+    "estimate": 6.45, "budget": 10.56, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "frame_generator auto with frame_warp and FG 2x charges frame_warp",
+    "gpu": "NVIDIA GeForce RTX 4070", "arch": "ada", "gb": 12,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "balanced", "frame_generation": "2x", "frame_generator": "auto", "frame_warp": "on"},
+    "estimate": 6.1, "budget": 10.56, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "6 GB RTX 4050 pressured DXGI budget marks 5.15 GB over",
+    "gpu": "NVIDIA GeForce RTX 4050", "arch": "ada", "gb": 6, "dxgiBudgetGb": 4.9,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "performance", "frame_generation": "2x", "frame_generator": "xess", "texture_detail": "1 level down"},
+    "estimate": 5.15, "budget": 4.9, "verdict": "over",
+    "flagged": ["frame_generation"], "trim": ["frame_generation"]
   }
 ]

@@ -408,14 +408,28 @@ async fn set_arabic_mod(
                 "Stop GTA VI before changing the Arabic localization mod"
             );
             let root = process::runtime_dir(&larp_exe)?;
+            let current_cfg =
+                Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            let custom_mods = (!current_cfg.paths.mods_dir.as_os_str().is_empty())
+                .then_some(current_cfg.paths.mods_dir.as_path());
+            let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
+                .unwrap_or_else(|| root.join("mods"));
             let target_mode = arabic_mod::normalize_mode(&mode);
             let target_font = arabic_mod::normalize_font(
                 font.as_deref().unwrap_or(arabic_mod::DEFAULT_FONT),
             );
-            if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true) {
-                arabic_mod::ensure_installed(&app, &root)?;
-            }
-            let status = arabic_mod::apply_mode(&root, &target_mode, &target_font)?;
+            let status = if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true)
+            {
+                arabic_mod::ensure_installed_for_mode(
+                    &app,
+                    &mods_dir,
+                    &target_mode,
+                    &target_font,
+                    false,
+                )?
+            } else {
+                arabic_mod::apply_mode_in_dir(&mods_dir, &target_mode, &target_font)?
+            };
             let _lock = lock_unpoisoned(&state.settings_io);
             let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             cfg.arabic_mode = status.active_mode.clone();
@@ -506,7 +520,11 @@ fn confirm_new_port_upgrade(state: State<'_, Launcher>) -> Reply<()> {
 #[tauri::command]
 fn list_profiles(state: State<'_, Launcher>) -> Reply<profiles::ProfileListResult> {
     let _lock = lock_unpoisoned(&state.settings_io);
-    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    let gpu_name = hardware::detect().gpu;
+    if profiles::remap_legacy_active_profile(&mut cfg, gpu_name.as_deref()) {
+        let _ = cfg.save(&state.base);
+    }
     reply(profiles::list_profiles(&state.base, &cfg))
 }
 
@@ -1115,11 +1133,16 @@ fn main() {
             mods::mods_list,
             mods::mods_set_all_off,
             mods::mods_enable,
+            mods::mods_enable_many,
             mods::mods_disable,
+            mods::mods_disable_many,
             mods::mods_remove,
+            mods::mods_remove_with_dependents,
             mods::mods_add,
             mods::mods_set_order,
             mods::mods_open_folder,
+            mods::mods_standard_available,
+            mods::mods_restore_standard_mod,
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");

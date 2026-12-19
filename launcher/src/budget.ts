@@ -22,16 +22,28 @@ function isLaunchTrim(key: TrimKey): key is LaunchTrimKey {
   return key === 'console' || key === 'dlssPreset' || key === 'dlssInt8'
 }
 
+type HardwareWithBudget = Hardware & {
+  vramBudgetBytes?: number | null
+}
+
 export interface ConfigFit {
   verdict: 'fits' | 'tight' | 'over'
   estimated_gb: number
   budget_gb: number
   total_vram_gb: number
+  static_budget_gb?: number
+  dxgi_pressure_gb?: number
   arch: Hardware['arch']
   segments: FitSegment[]
   flagged_controls: string[]
   reasons: FitReason[]
   trim_actions: TrimAction[]
+}
+
+function bytesToHundredthsGb(bytes: number | null | undefined): number {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return 0
+  const b = BigInt(Math.trunc(bytes))
+  return Number((b * 100n + 536_870_912n) / 1_073_741_824n)
 }
 
 /** Keep integer hundredths in sync with src-tauri/src/budget.rs. */
@@ -40,9 +52,10 @@ function outputCost(output: string): number {
   const [w, h] = output.split('x').map(Number)
   if (w > 65535 || h > 65535) return 0
   const pixels = w * h
+  const linear = (p: number, cost: number, span: number) => Math.floor((p * cost + Math.floor(span / 2)) / span)
   return pixels <= 3_686_400
-    ? Math.round(Math.max(0, pixels - 2_073_600) * 50 / 1_612_800)
-    : 50 + Math.round((pixels - 3_686_400) * 60 / 4_608_000)
+    ? linear(Math.max(0, pixels - 2_073_600), 50, 1_612_800)
+    : 50 + linear(pixels - 3_686_400, 60, 4_608_000)
 }
 
 function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values): ConfigFit {
@@ -72,7 +85,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   add('resolution', 'Resolution', outputCost(output), 'base')
   if (rr) add('ray_reconstruction', 'Ray Reconstruction', 90, 'experimental')
   add('frame_generation', 'Frame generation', fg, 'feature')
-  if (nvidia && up !== 'off' && values.frame_warp === 'on' && (!fg || ['default', 'dlss'].includes(values.frame_generator ?? 'default'))) {
+  if (nvidia && up !== 'off' && values.frame_warp === 'on' && (!fg || ['default', 'dlss', 'auto'].includes(values.frame_generator ?? 'default'))) {
     add('frame_warp', 'Reflex 2 Frame Warp', 25, 'experimental')
   }
   if (dlss) {
@@ -92,8 +105,12 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
         : 0
   add('texture_detail', 'Texture detail', texSaving, 'feature')
 
-  const total = Math.round((hw?.vramBytes ?? 0) * 100 / 2 ** 30)
-  const budget = Math.round(total * 88 / 100)
+  const total = bytesToHundredthsGb(hw?.vramBytes)
+  const staticBudget = Math.floor((total * 88 + 50) / 100)
+  const dxgiBytes = (hw as HardwareWithBudget | undefined)?.vramBudgetBytes
+  const dxgiBudget = dxgiBytes && dxgiBytes > 0 ? bytesToHundredthsGb(dxgiBytes) : 0
+  const budget = dxgiBudget > 0 ? Math.min(staticBudget, dxgiBudget) : staticBudget
+  const dxgiPressure = dxgiBudget > 0 ? Math.max(0, staticBudget - dxgiBudget) : 0
   const over = budget > 0 && estimate >= budget
   const tight = budget > 0 && estimate + tightMargin >= budget
   const flagged_controls: string[] = []
@@ -122,6 +139,8 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     estimated_gb: estimate / 100,
     budget_gb: budget / 100,
     total_vram_gb: total / 100,
+    static_budget_gb: staticBudget / 100,
+    dxgi_pressure_gb: dxgiPressure / 100,
     arch,
     segments,
     flagged_controls,
@@ -160,7 +179,16 @@ export function fitSignature(hw: Hardware | undefined, config: Config, settings:
   }
   const relevantSettings = ['upscaler', 'upscaler_mode', 'ray_reconstruction', 'frame_generation', 'frame_generator', 'frame_warp', 'texture_detail']
   const picked = Object.fromEntries(relevantSettings.map(k => [k, settings[k] ?? 'default']))
-  return JSON.stringify({ gpu: hw?.gpu ?? '', vram: hw?.vramBytes ?? 0, arch: hw?.arch ?? 'unknown', launch, picked })
+  const vramBudgetBytes = (hw as HardwareWithBudget | undefined)?.vramBudgetBytes ?? 0
+  return JSON.stringify({
+    gpu: hw?.gpu ?? '',
+    vendorId: hw?.vendorId ?? null,
+    vram: hw?.vramBytes ?? 0,
+    vramBudgetBytes,
+    arch: hw?.arch ?? 'unknown',
+    launch,
+    picked,
+  })
 }
 
 export function trimEdits(config: Config, settings: Values, trimActions: TrimAction[]): {

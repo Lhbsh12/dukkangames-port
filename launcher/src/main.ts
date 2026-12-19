@@ -50,7 +50,6 @@ import {
   renderCompactFitMeter,
   renderFitBar,
   renderFitHint,
-  renderHomeFitPill,
   setLastFitTrim,
 } from './vram-fit'
 import { applyThemeToDocument } from './palette'
@@ -739,31 +738,39 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     )
   ) {
     config.autoTuneMode = 'custom'
+    config.activeProfile = null
+    profilesState.activeProfile = null
     configDirty = true
   }
 
   // Clamp 3x/4x down to 2x and keep MFG-Unlocker synced strictly for RTX 40 3x/4x.
   const isRtx40 = hardwareProfile?.tier === 'rtx40'
-  if (key === 'frame_generator') {
-    const fg = settingValue('frame_generation')
-    const shouldMfg = nextValue === 'dlss' && isRtx40 && (fg === '3x' || fg === '4x')
-    if (config.launch.useMfgUnlocker !== shouldMfg) {
-      config.launch.useMfgUnlocker = shouldMfg
-      configDirty = true
-    }
-    if (nextValue === 'fsr' || nextValue === 'ditto' || (nextValue === 'xess' && !isIntelGpu())) {
-      if (fg === '3x' || fg === '4x') {
-        values.frame_generation = '2x'
-        pendingSettingWrites.frame_generation = '2x'
-      }
-    }
-  } else if (key === 'frame_generation') {
-    const gen = settingValue('frame_generator')
+  const supportsMfg = isRtx40 || hardwareProfile?.tier === 'rtx50'
+  if (key === 'frame_generator' || key === 'frame_generation') {
+    const gen = key === 'frame_generator' ? nextValue : settingValue('frame_generator')
+    const fg = key === 'frame_generation' ? nextValue : settingValue('frame_generation')
     const shouldMfg =
-      (gen === 'dlss' || gen === 'default') && isRtx40 && (nextValue === '3x' || nextValue === '4x')
-    if (config.launch.useMfgUnlocker !== shouldMfg) {
+      (gen === 'dlss' || (key === 'frame_generation' && gen === 'default')) &&
+      isRtx40 &&
+      (fg === '3x' || fg === '4x')
+    if (gen === 'mvfg' || gen === 'xess') {
+      if (config.launch.useMfgUnlocker) {
+        config.launch.useMfgUnlocker = false
+        configDirty = true
+      }
+    } else if (config.launch.useMfgUnlocker !== shouldMfg) {
       config.launch.useMfgUnlocker = shouldMfg
       configDirty = true
+    }
+    if (
+      (gen === 'fsr' ||
+        gen === 'ditto' ||
+        (gen === 'xess' && !isIntelGpu()) ||
+        (gen === 'mvfg' && !supportsMfg)) &&
+      (fg === '3x' || fg === '4x')
+    ) {
+      values.frame_generation = '2x'
+      pendingSettingWrites.frame_generation = '2x'
     }
   }
 
@@ -2019,7 +2026,7 @@ function renderFactsBarInner(): string {
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
       <span class="dot ok"></span>
-      <span>${esc(gpuLine)}</span>
+      <span><bdi dir="ltr">${esc(gpuLine)}</bdi></span>
     </span>
     <button type="button" class="fact-item clickable" data-jump-settings="game" title="${esc(config.paths.gameDir)}">
       ${icons.folder}
@@ -2028,8 +2035,7 @@ function renderFactsBarInner(): string {
     <button type="button" class="fact-item clickable" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
-    </button>
-    ${renderHomeFitPill(getCurrentFit())}`
+    </button>`
 }
 
 function updateFactsBar(): void {
@@ -2294,7 +2300,7 @@ function renderHomeQuickStrip(): string {
           : t('play.arabicSubOff')
 
   return `
-    <section class="home-quick-grid" aria-label="${esc(t('play.quickSettings'))}">
+    <div class="home-quick-grid" aria-label="${esc(t('play.quickSettings'))}">
       <article class="home-quick-card" id="home-prompts-card">
         <div class="home-quick-head">
           <div class="home-quick-title-wrap">
@@ -2354,7 +2360,7 @@ function renderHomeQuickStrip(): string {
             : `<p class="home-quick-sub" id="home-ar-sub">${esc(arSub)}</p>`
         }
       </article>
-    </section>`
+    </div>`
 }
 
 function upscalerBadgeLabel(): string {
@@ -2432,6 +2438,8 @@ function normalizeTuneMode(raw?: string): TuneMode {
       return 'cinematic'
     case 'custom':
       return 'custom'
+    case 'profile':
+      return 'profile'
     default:
       return 'dukkan-enhanced'
   }
@@ -2867,8 +2875,11 @@ function renderPlay(): string {
       ${renderGameUpdateBanner()}
       ${renderHeroPlayCard()}
       <div class="home-fix-slot" id="home-fix-slot">${renderHomePcFixAlert()}</div>
+      <div class="home-dashboard-grid">
+        ${renderSmartTuneCard()}
+        ${renderProfilesSettingsCard('home')}
+      </div>
       ${renderHomeQuickStrip()}
-      ${renderSmartTuneCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
         <div class="live-stat">
@@ -3966,7 +3977,6 @@ function drawSettingsTabContent(): void {
       <div class="flat-rows" id="game-general">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
-      ${renderProfilesSettingsCard()}
       ${renderAppearanceSection()}
       <div class="adv-section" id="game-paths">
         <h3 class="adv-section-title">${esc(t('settings.pathsSection'))}</h3>
@@ -5393,7 +5403,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
 
 async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise<HardwareProfile> {
   const normalized = normalizeTuneMode(mode)
-  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
+  const normalizedMode: TunePresetId =
+    normalized === 'custom' || normalized === 'profile' ? 'dukkan-enhanced' : normalized
   const cached = hardwareProfileCache.get(normalizedMode)
   if (cached) return cached
   try {
@@ -5420,7 +5431,8 @@ async function applyHardwareTune(
   { silent = false, signature }: { silent?: boolean; signature?: string } = {},
 ): Promise<void> {
   const normalized = normalizeTuneMode(mode)
-  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
+  const normalizedMode: TunePresetId =
+    normalized === 'custom' || normalized === 'profile' ? 'dukkan-enhanced' : normalized
   const profile = await resolveHardwareProfile(normalizedMode)
 
   config.launch.console = profile.console
@@ -5445,6 +5457,8 @@ async function applyHardwareTune(
     config.launch.autoMinimize = true
   }
   config.autoTuneMode = normalizedMode
+  config.activeProfile = null
+  profilesState.activeProfile = null
   if (signature) config.autoTunedSignature = signature
   dropNativeOnSeriesS()
 
@@ -5495,7 +5509,8 @@ async function applyHardwareTune(
     applyVal(resetKey, 'default')
   }
 
-  config.launch.frameGenerator = 'auto'
+  const fg = profile.frameGenerator === 'default' ? 'auto' : profile.frameGenerator
+  config.launch.frameGenerator = (['auto', 'dlss', 'fsr', 'mvfg', 'ditto', 'xess', 'skodar'].includes(fg) ? fg : 'auto') as typeof config.launch.frameGenerator
   applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
@@ -5536,6 +5551,8 @@ async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
   if (config.autoTuneMode !== '6gb-vram') {
     config.autoTuneMode = 'custom'
   }
+  config.activeProfile = null
+  profilesState.activeProfile = null
   values.frame_generator = 'dlss'
   values.frame_generation = boost
   pendingSettingWrites.frame_generator = 'dlss'
@@ -5681,6 +5698,9 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
       } catch (error) {
         setNotice(t('play.arabicPreflightWarning', { error: String(error) }), true)
       }
+    }
+    if (settingValue('frame_generator') === 'xess' && !isXessRuntimeInstalled()) {
+      setNotice(t('play.xessMissingWarning'), true)
     }
     fadeStopHypeAudio(350)
   }
@@ -6029,6 +6049,8 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     config.autoTuneMode !== 'custom'
   ) {
     config.autoTuneMode = 'custom'
+    config.activeProfile = null
+    profilesState.activeProfile = null
   }
   if (key === 'console' || key === 'resolution') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
@@ -6118,11 +6140,15 @@ async function resetActiveSettingsTab(): Promise<void> {
     tabLabel = t('settings.graphics')
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
     config.autoTuneMode = 'custom'
+    config.activeProfile = null
+    profilesState.activeProfile = null
     launchChanged = true
   } else if (settingsTab === 'upscaling') {
     tabLabel = t('settings.upscaling')
     launchChanged = resetKeys(upscalingTabFields)
     config.autoTuneMode = 'custom'
+    config.activeProfile = null
+    profilesState.activeProfile = null
     launchChanged = true
   } else if (settingsTab === 'advanced') {
     tabLabel = t('settings.advanced')
@@ -6132,6 +6158,9 @@ async function resetActiveSettingsTab(): Promise<void> {
       ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
     ]
     launchChanged = resetKeys(allAdv)
+    config.activeProfile = null
+    profilesState.activeProfile = null
+    launchChanged = true
   }
 
   drawSettingsTabContent()
@@ -6227,22 +6256,50 @@ async function applySetupFix(id: string): Promise<boolean> {
   else if (tab === 'Play') syncHomePcFixSlot()
   try {
     if (id === 'preset') {
-      const preset = recommendedPreset()
-      if (preset) {
-        if (config.launch.console !== preset.console) {
-          config.launch.console = preset.console
-          await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-s' ? 'Series S' : 'Series X'}`)
-        }
-        if (
-          preset.texture !== 'default' &&
-          textureDetailRank(settingValue('texture_detail')) < textureDetailRank(preset.texture)
-        ) {
-          values.texture_detail = preset.texture
-          pendingSettingWrites.texture_detail = preset.texture
-          await flushSettingWrites(`${trExact('Texture Detail')}: ${formatChoiceLabel(preset.texture)}`)
-        }
-        dropNativeOnSeriesS()
+      const check = setupChecks.find(c => c.id === 'preset')
+      const backendPreset =
+        check?.targetConsole || check?.targetTexture
+          ? {
+              console: check.targetConsole ?? config.launch.console,
+              texture: check.targetTexture ?? 'default',
+            }
+          : null
+      const preset = backendPreset ?? recommendedPreset()
+      if (!preset) {
+        const msg = t('setup.presetMissingHardware')
+        setupResults[id] = msg
+        setNotice(msg, true)
+        return false
       }
+      let configChanged = false
+      if (config.launch.console !== preset.console) {
+        config.launch.console = preset.console
+        configChanged = true
+      }
+      const needsTex =
+        preset.texture !== 'default' &&
+        textureDetailRank(settingValue('texture_detail')) < textureDetailRank(preset.texture)
+      if (configChanged || needsTex) {
+        config.autoTuneMode = 'custom'
+        config.activeProfile = null
+        profilesState.activeProfile = null
+        configChanged = true
+      }
+      if (configChanged) {
+        await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-s' ? 'Series S' : 'Series X'}`)
+      }
+      if (needsTex) {
+        if (!config.paths.dataDir) {
+          throw new Error(t('settings.missingDataDir'))
+        }
+        values.texture_detail = preset.texture
+        pendingSettingWrites.texture_detail = preset.texture
+        await flushSettingWrites(`${trExact('Texture Detail')}: ${formatChoiceLabel(preset.texture)}`)
+        if (settingValue('texture_detail') !== preset.texture) {
+          throw new Error(trExact('Failed to save texture detail'))
+        }
+      }
+      dropNativeOnSeriesS()
       setupResults[id] = t('setup.presetApplied')
       await refreshSetup()
     } else if (id === 'gpu') {
@@ -6306,24 +6363,52 @@ async function applyAllSetupFixes(scope: 'home' | 'all' = 'all'): Promise<void> 
     }
 
     if (wantsPreset) {
-      const preset = recommendedPreset()
-      if (preset) {
+      const check = setupChecks.find(c => c.id === 'preset')
+      const backendPreset =
+        check?.targetConsole || check?.targetTexture
+          ? {
+              console: check.targetConsole ?? config.launch.console,
+              texture: check.targetTexture ?? 'default',
+            }
+          : null
+      const preset = backendPreset ?? recommendedPreset()
+      if (!preset) {
+        const msg = t('setup.presetMissingHardware')
+        setupResults.preset = msg
+        failures.push(msg)
+      } else {
+        let configChanged = false
         if (config.launch.console !== preset.console) {
           config.launch.console = preset.console
-          await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-x' ? 'Series X' : 'Series S'}`)
+          configChanged = true
         }
-        if (
+        const needsTex =
           preset.texture !== 'default' &&
           textureDetailRank(settingValue('texture_detail')) < textureDetailRank(preset.texture)
-        ) {
+        if (configChanged || needsTex) {
+          config.autoTuneMode = 'custom'
+          config.activeProfile = null
+          profilesState.activeProfile = null
+          configChanged = true
+        }
+        if (configChanged) {
+          await saveConfig(`${trExact('Console Profile')}: ${preset.console === 'series-x' ? 'Series X' : 'Series S'}`)
+        }
+        if (needsTex) {
+          if (!config.paths.dataDir) {
+            throw new Error(t('settings.missingDataDir'))
+          }
           values.texture_detail = preset.texture
           pendingSettingWrites.texture_detail = preset.texture
           await flushSettingWrites(`${trExact('Texture Detail')}: ${formatChoiceLabel(preset.texture)}`)
+          if (settingValue('texture_detail') !== preset.texture) {
+            throw new Error(trExact('Failed to save texture detail'))
+          }
         }
         dropNativeOnSeriesS()
+        setupResults.preset = t('setup.presetApplied')
+        appliedCount += 1
       }
-      setupResults.preset = t('setup.presetApplied')
-      appliedCount += 1
     }
   } catch (error) {
     failures.push(trExact(String(error)))
@@ -6978,6 +7063,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'profile-import':
       await importProfileFromFile()
       break
+    case 'profile-reset':
+      await resetProfileToDefaults()
+      break
     case 'profile-modal-cancel':
       profileModalKind = null
       syncQuickModal()
@@ -7003,6 +7091,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * Custom Profiles & Release Track Gate
  * ============================================================================ */
 
+function isBuiltInProfile(p?: UserProfile): boolean {
+  return Boolean(
+    p?.isBuiltIn ||
+      p?.readOnly ||
+      p?.id === 'optimized-rtx-20-30' ||
+      p?.id === 'optimized-rtx-40-50',
+  )
+}
+
+function isXessRuntimeInstalled(): boolean {
+  return packages.some(p => p.id === 'xess' && (p.status === 'Verified' || p.status === 'Installed'))
+}
+
 function getActiveProfileRecord(): UserProfile | undefined {
   if (!profilesState.activeProfile) return undefined
   return profilesState.profiles.find(p => p.id === profilesState.activeProfile)
@@ -7011,10 +7112,14 @@ function getActiveProfileRecord(): UserProfile | undefined {
 function renderActiveProfilePill(): string {
   const active = getActiveProfileRecord()
   if (!active) return ''
-  return `<span class="tune-gpu-pill" id="active-profile-pill" dir="auto">${esc(t('profiles.activeBadge', { name: active.name }))}</span>`
+  const html = esc(t('profiles.activeBadge', { name: '__PROFILE_NAME__' })).replace(
+    '__PROFILE_NAME__',
+    `<bdi dir="ltr">${esc(active.name)}</bdi>`,
+  )
+  return `<span class="tune-gpu-pill" id="active-profile-pill">${html}</span>`
 }
 
-function renderProfilesSettingsCard(): string {
+function renderProfilesSettingsCard(variant: 'home' | 'settings' = 'settings'): string {
   const list = profilesState.profiles
   const currentId =
     selectedProfileId && list.some(p => p.id === selectedProfileId)
@@ -7022,8 +7127,13 @@ function renderProfilesSettingsCard(): string {
       : profilesState.activeProfile && list.some(p => p.id === profilesState.activeProfile)
         ? profilesState.activeProfile
         : ''
+  const selectedRec = currentId ? list.find(p => p.id === currentId) : undefined
+  const activeRec = getActiveProfileRecord()
   const hasSelection = Boolean(currentId)
-  const hasActive = Boolean(getActiveProfileRecord())
+  const hasActive = Boolean(activeRec)
+  const selectedLocked = isBuiltInProfile(selectedRec)
+  const activeLocked = isBuiltInProfile(activeRec)
+  const lockTip = selectedLocked || activeLocked ? t('profile.builtInLockedTip') : ''
   const busy = profileBusy || isBusyProcess()
   const opts = [
     `<option value="">${esc(t('profiles.emptyOption'))}</option>`,
@@ -7031,6 +7141,36 @@ function renderProfilesSettingsCard(): string {
       p => `<option value="${esc(p.id)}"${p.id === currentId ? ' selected' : ''}>${esc(p.name)}</option>`,
     ),
   ].join('')
+
+  if (variant === 'home') {
+    return `
+      <section class="home-profiles-card" id="profiles-card" aria-label="${esc(t('profiles.title'))}">
+        <div class="home-profiles-head">
+          <label class="setting-label" for="profile-select">${esc(t('profiles.title'))}</label>
+          ${selectedLocked ? `<span class="profile-lock-badge" title="${esc(t('profile.builtInLockedTip'))}">${esc(t('profile.builtInLocked'))}</span>` : ''}
+        </div>
+        <div class="select-wrap home-profiles-select">
+          <select id="profile-select" class="select-native"${busy ? ' disabled' : ''}>
+            ${opts}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+        <div class="home-profiles-primary">
+          <button type="button" class="btn sm primary" data-action="profile-apply" title="${esc(t('profiles.applyBtn'))}"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.applyBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-save-new" title="${esc(t('profiles.saveNewBtn'))}"${busy ? ' disabled' : ''}>${esc(t('profiles.saveNewBtn'))}</button>
+          <button type="button" class="btn sm ghost" data-action="profile-reset" title="${esc(t('profiles.resetBtn'))}"${busy ? ' disabled' : ''}>${esc(t('profiles.resetBtn'))}</button>
+        </div>
+        <div class="home-profiles-secondary">
+          <button type="button" class="btn sm" data-action="profile-update-current"${!hasActive || activeLocked || busy ? ' disabled' : ''}${activeLocked ? ` title="${esc(t('profile.builtInLockedTip'))}"` : ''}>${esc(t('profiles.updateCurrentBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-rename"${!hasSelection || selectedLocked || busy ? ' disabled' : ''}${selectedLocked ? ` title="${esc(lockTip)}"` : ''}>${esc(t('profiles.renameBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-delete"${!hasSelection || selectedLocked || busy ? ' disabled' : ''}${selectedLocked ? ` title="${esc(lockTip)}"` : ''}>${esc(t('profiles.deleteBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-undo"${!profilesState.hasUndoSnapshot || busy ? ' disabled' : ''}>${esc(t('profiles.undoBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-export"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.exportBtn'))}</button>
+          <button type="button" class="btn sm" data-action="profile-import"${busy ? ' disabled' : ''}>${esc(t('profiles.importBtn'))}</button>
+        </div>
+        <p class="home-profiles-note">${esc(t('profiles.note'))}</p>
+      </section>`
+  }
 
   return `
     <div class="adv-section" id="profiles-card">
@@ -7040,6 +7180,7 @@ function renderProfilesSettingsCard(): string {
           <div class="setting-info">
             <div class="setting-label-row">
               <label class="setting-label" for="profile-select">${esc(t('profiles.label'))}</label>
+              ${selectedLocked ? `<span class="profile-lock-badge" title="${esc(t('profile.builtInLockedTip'))}">${esc(t('profile.builtInLocked'))}</span>` : ''}
             </div>
             <p class="setting-desc">${esc(t('profiles.note'))}</p>
           </div>
@@ -7052,12 +7193,13 @@ function renderProfilesSettingsCard(): string {
             </div>
             <button type="button" class="btn sm primary" data-action="profile-apply"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.applyBtn'))}</button>
             <button type="button" class="btn sm" data-action="profile-save-new"${busy ? ' disabled' : ''}>${esc(t('profiles.saveNewBtn'))}</button>
-            <button type="button" class="btn sm" data-action="profile-update-current"${!hasActive || busy ? ' disabled' : ''}>${esc(t('profiles.updateCurrentBtn'))}</button>
-            <button type="button" class="btn sm" data-action="profile-rename"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.renameBtn'))}</button>
-            <button type="button" class="btn sm" data-action="profile-delete"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.deleteBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-update-current"${!hasActive || activeLocked || busy ? ' disabled' : ''}${activeLocked ? ` title="${esc(t('profile.builtInLockedTip'))}"` : ''}>${esc(t('profiles.updateCurrentBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-rename"${!hasSelection || selectedLocked || busy ? ' disabled' : ''}${selectedLocked ? ` title="${esc(lockTip)}"` : ''}>${esc(t('profiles.renameBtn'))}</button>
+            <button type="button" class="btn sm" data-action="profile-delete"${!hasSelection || selectedLocked || busy ? ' disabled' : ''}${selectedLocked ? ` title="${esc(lockTip)}"` : ''}>${esc(t('profiles.deleteBtn'))}</button>
             <button type="button" class="btn sm" data-action="profile-undo"${!profilesState.hasUndoSnapshot || busy ? ' disabled' : ''}>${esc(t('profiles.undoBtn'))}</button>
             <button type="button" class="btn sm" data-action="profile-export"${!hasSelection || busy ? ' disabled' : ''}>${esc(t('profiles.exportBtn'))}</button>
             <button type="button" class="btn sm" data-action="profile-import"${busy ? ' disabled' : ''}>${esc(t('profiles.importBtn'))}</button>
+            <button type="button" class="btn sm ghost" data-action="profile-reset"${busy ? ' disabled' : ''}>${esc(t('profiles.resetBtn'))}</button>
           </div>
         </div>
       </div>
@@ -7140,11 +7282,29 @@ async function applySelectedProfile(): Promise<void> {
   profileBusy = true
   try {
     await flushSettingWrites()
+    await configQueue
     const result = await invoke<ProfileApplyResult>('apply_profile', { id })
+    const l = result.profile.launcher
+    if (l) {
+      if (l.console) config.launch.console = l.console
+      if (l.resolution) config.launch.resolution = l.resolution
+      if (l.dlssPreset) config.launch.dlssPreset = l.dlssPreset
+      if (l.rt) config.launch.rt = l.rt
+      if (l.frameGenerator && ['auto', 'dlss', 'fsr', 'mvfg', 'ditto', 'xess', 'skodar'].includes(l.frameGenerator)) {
+        config.launch.frameGenerator = l.frameGenerator as typeof config.launch.frameGenerator
+      }
+      if (typeof l.subrenderWorkers === 'number') config.launch.subrenderWorkers = l.subrenderWorkers
+      if (typeof l.asyncCompute === 'boolean') config.launch.asyncCompute = l.asyncCompute
+    }
+    config.activeProfile = result.profile.id
+    config.autoTuneMode = 'profile'
+    profilesState.activeProfile = result.profile.id
     await refreshProfiles()
     await refreshSettings()
     if (result.appliedKeybinds) void refreshBindings()
-    if (result.warnings?.length) {
+    if ((result.profile.id === 'optimized-rtx-20-30' || result.profile.launcher?.frameGenerator === 'xess' || settingValue('frame_generator') === 'xess') && !isXessRuntimeInstalled()) {
+      setNotice(t('play.xessMissingWarning'), true)
+    } else if (result.warnings?.length) {
       setNotice(result.warnings.join(' · '), true)
     } else {
       flashSaved(t('profiles.appliedNotice'))
@@ -7162,6 +7322,7 @@ async function updateCurrentProfile(): Promise<void> {
   const id = profilesState.activeProfile || ''
   if (!id || profileBusy) return
   const existing = profilesState.profiles.find(p => p.id === id)
+  if (isBuiltInProfile(existing)) return
   profileBusy = true
   try {
     await flushSettingWrites()
@@ -7176,7 +7337,8 @@ async function updateCurrentProfile(): Promise<void> {
     setNotice(esc(String(error)), true)
   } finally {
     profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -7184,11 +7346,49 @@ async function undoProfileSwitch(): Promise<void> {
   if (!profilesState.hasUndoSnapshot || profileBusy) return
   profileBusy = true
   try {
+    await flushSettingWrites()
+    await configQueue
     const result = await invoke<ProfileApplyResult>('undo_last_profile_switch')
+    const l = result.profile.launcher
+    if (l) {
+      if (l.console) config.launch.console = l.console
+      if (l.resolution) config.launch.resolution = l.resolution
+      if (l.dlssPreset) config.launch.dlssPreset = l.dlssPreset
+      if (l.rt) config.launch.rt = l.rt
+      if (l.frameGenerator && ['auto', 'dlss', 'fsr', 'mvfg', 'ditto', 'xess', 'skodar'].includes(l.frameGenerator)) {
+        config.launch.frameGenerator = l.frameGenerator as typeof config.launch.frameGenerator
+      }
+      if (typeof l.subrenderWorkers === 'number') config.launch.subrenderWorkers = l.subrenderWorkers
+      if (typeof l.asyncCompute === 'boolean') config.launch.asyncCompute = l.asyncCompute
+    }
     await refreshProfiles()
     await refreshSettings()
+    config.activeProfile = result.profile.activeProfile ?? profilesState.activeProfile ?? null
+    config.autoTuneMode = normalizeTuneMode(result.profile.launcher?.autoTuneMode)
     if (result.appliedKeybinds) void refreshBindings()
     flashSaved(t('profiles.undoneNotice'))
+  } catch (error) {
+    setNotice(esc(String(error)), true)
+  } finally {
+    profileBusy = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+async function resetProfileToDefaults(): Promise<void> {
+  if (profileBusy) return
+  profileBusy = true
+  try {
+    await flushSettingWrites()
+    await configQueue
+    Object.assign(config.launch, structuredClone(boot.defaultLaunch))
+    selectedProfileId = ''
+    config.activeProfile = null
+    profilesState.activeProfile = null
+    await applyHardwareTune('dukkan-enhanced', { silent: true })
+    await refreshProfiles()
+    flashSaved(t('profiles.resetNotice'))
   } catch (error) {
     setNotice(esc(String(error)), true)
   } finally {
@@ -7216,6 +7416,8 @@ async function exportSelectedProfile(): Promise<void> {
     setNotice(esc(String(error)), true)
   } finally {
     profileBusy = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -7238,6 +7440,8 @@ async function importProfileFromFile(): Promise<void> {
     setNotice(esc(String(error)), true)
   } finally {
     profileBusy = false
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -7285,7 +7489,8 @@ async function confirmProfileModal(): Promise<void> {
     setNotice(esc(String(error)), true)
   } finally {
     profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    if (tab === 'Play') renderPane()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -7829,7 +8034,8 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (target instanceof HTMLSelectElement && target.id === 'profile-select') {
       selectedProfileId = target.value
-      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      if (tab === 'Play') renderPane()
+      else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
     } else if (target instanceof HTMLInputElement && target.id === 'profile-modal-keybinds') {
       profileModalIncludeKeybinds = target.checked
     } else if (target instanceof HTMLInputElement && target.id === 'auto-update') {
@@ -8406,6 +8612,7 @@ async function main(): Promise<void> {
     }),
   ])
 
+  config.theme = { ...config.theme, preset: 'dukkan' }
   applyThemeToDocument(config.theme)
   audioMuted = Boolean(boot.audioMuted)
   wireEvents()
@@ -8475,11 +8682,21 @@ async function main(): Promise<void> {
       await settingsReady
       await resolveHardwareProfile()
       const sig = `v6|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
-      if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
+      if (
+        settingsLoaded &&
+        config.autoTuneMode !== 'custom' &&
+        config.autoTuneMode !== 'profile' &&
+        config.autoTunedSignature !== sig
+      ) {
         const normalized = normalizeTuneMode(config.autoTuneMode)
-        const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
+        const targetMode: TunePresetId =
+          normalized === 'custom' || normalized === 'profile' ? 'dukkan-enhanced' : normalized
         await applyHardwareTune(targetMode, { silent: true, signature: sig })
-      } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {
+      } else if (
+        settingsLoaded &&
+        (config.autoTuneMode === 'custom' || config.autoTuneMode === 'profile') &&
+        config.autoTunedSignature !== sig
+      ) {
         config.autoTunedSignature = sig
         void saveConfig()
       }

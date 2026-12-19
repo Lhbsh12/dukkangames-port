@@ -802,12 +802,10 @@ fn format_space_error(preflight: &crate::pcsetup::SpacePreflight, action_label: 
 pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
     let cfg = crate::config::Config::read_saved(base).ok().flatten();
-    let use_experimental = CURRENT_VERSION.contains("-exp.")
-        || cfg
-            .as_ref()
-            .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
+    let channel = cfg.as_ref().map_or("stable", |c| c.update_channel.as_str());
+    let use_experimental = is_experimental_unlocked_for_version(base, channel, CURRENT_VERSION);
     let mut info = if use_experimental {
-        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
+        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
         let releases = fetch_releases_list(REPO, false, &url)?;
         let selected = select_latest_experimental_release(&releases)
             .context("No published experimental release found")?;
@@ -823,7 +821,12 @@ pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
             }
         }
     };
-    info.space_check = Some(check_space_for_update(base, info.asset_size, true));
+    let require_new_cache_headroom = !CURRENT_VERSION.contains("-exp.");
+    info.space_check = Some(check_space_for_update(
+        base,
+        info.asset_size,
+        require_new_cache_headroom,
+    ));
     Ok(info)
 }
 
@@ -1539,6 +1542,9 @@ pub fn recover_pending_update_journal(install_dir: &Path) -> Result<bool> {
         let Ok(rel) = dir.strip_prefix(install_dir) else {
             continue;
         };
+        if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            continue;
+        }
         if !is_protected_user_path(rel) {
             let _ = fs::remove_dir(&dir);
         }

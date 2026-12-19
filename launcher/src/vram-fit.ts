@@ -113,24 +113,41 @@ function esc(value: string): string {
     .replace(/'/g, '&#39;')
 }
 
+function renderPressureSlice(fit: ConfigFit, percent: (gb: number) => number): string {
+  const pressure = fit.dxgi_pressure_gb ?? 0
+  if (pressure <= 0) return ''
+  const label = getLang() === 'ar' ? 'تخفيض ميزانية النظام/التعريف' : 'OS/driver budget reduction'
+  const start = percent(fit.budget_gb)
+  const width = percent(pressure)
+  const tip = `${label}: ${formatNum(pressure)} GB`
+  return `<span class="fit-pressure" style="inset-inline-start:${start}%;width:${width}%" title="${esc(tip)}" aria-hidden="true"></span>`
+}
+
+function renderPressureLegend(fit: ConfigFit): string {
+  const pressure = fit.dxgi_pressure_gb ?? 0
+  if (pressure <= 0) return ''
+  const label = getLang() === 'ar' ? 'تخفيض ميزانية النظام/التعريف' : 'OS/driver budget reduction'
+  return `<span class="fit-pressure-key">${esc(label)} <bdi dir="ltr">-${esc(formatNum(pressure))}</bdi></span>`
+}
+
 export function renderFitBar(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
-  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb)
+  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb, fit.static_budget_gb ?? 0)
   const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
   const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
   const parts = fit.segments
     .filter(part => part.gb > 0)
-    .map((part, index) => `<i style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}"></i>`)
+    .map((part, index) => `<i data-seg="${esc(part.id)}" style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span style="${shade(index)}">${esc(trExact(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(trExact(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   return `<div class="fit-meter ${fit.verdict}">
     <div class="fit-summary"><strong>${esc(t('vramFit.title'))}</strong>
       <span>${esc(t('vramFit.usageSummary', { used: formatNum(fit.estimated_gb), budget: formatNum(fit.budget_gb) }))}</span>
     </div>
-    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}</div>
-    <div class="fit-legend">${legend}</div>
+    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}${renderPressureSlice(fit, percent)}</div>
+    <div class="fit-legend">${legend}${renderPressureLegend(fit)}</div>
     ${fit.reasons.map(reason => `<div class="fit-reason">${esc(formatFitReason(reason))}</div>`).join('')}
   </div>`
 }
@@ -152,15 +169,15 @@ function compactSegmentLabel(part: ConfigFit['segments'][number]): string {
 
 export function renderCompactFitMeter(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
-  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb)
+  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb, fit.static_budget_gb ?? 0)
   const percent = (gb: number) => (scale > 0 ? (100 * gb) / scale : 0)
   const shade = (index: number) => `--shade:${[78, 48, 100, 59, 90, 52, 100][index] ?? 75}%`
   const parts = fit.segments
     .filter(part => part.gb > 0)
-    .map((part, index) => `<i style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
+    .map((part, index) => `<i data-seg="${esc(part.id)}" style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
   const statusKey =
@@ -186,9 +203,9 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
       </div>
       <span class="fit-compact-usage">${esc(usage)}</span>
     </div>
-    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}</div>
+    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}${renderPressureSlice(fit, percent)}</div>
     <div class="fit-compact-foot">
-      <div class="fit-legend is-compact">${legend}</div>
+      <div class="fit-legend is-compact">${legend}${renderPressureLegend(fit)}</div>
       ${reason}
     </div>
   </div>`

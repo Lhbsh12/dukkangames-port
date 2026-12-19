@@ -692,8 +692,17 @@ fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
     let w_unscaled = 2 * pad_x + total_cols * CELL_W;
     let h_unscaled = 32u32;
     let pill_look = Look { margin: pad_x, ..look };
-    let width = pill_look.px(w_unscaled).max(8);
     let height = pill_look.px(h_unscaled).max(8);
+    let r = height as f32 * 0.5;
+    let dot_r = (3.2 * look.scale).max(2.0);
+    let pad_px_u = pill_look.px(pad_x);
+    let dot_reserve_u = (r * 0.85 + dot_r + 4.0 * look.scale).ceil() as u32;
+    let mut width = pill_look.px(w_unscaled).max(8);
+    if let Some(w_px) = ar_w_px {
+        let safety_px = (6.0 * look.scale).ceil() as u32;
+        let min_w = w_px.saturating_add(dot_reserve_u).saturating_add(pad_px_u).saturating_add(safety_px);
+        width = width.max(min_w);
+    }
 
     let navy: [u8; 3] = [0x0A, 0x13, 0x26];
     let border: [u8; 3] = [0x3B, 0x82, 0xF6];
@@ -710,7 +719,6 @@ fn raster_top_pill(panel: &Panel, look: Look) -> Picture {
         r * 0.85
     };
     let dot_cy = height as f32 * 0.5;
-    let dot_r = (3.2 * look.scale).max(2.0);
 
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
     let mut rgba = vec![[0u8; 4]; (width * height) as usize];
@@ -1711,6 +1719,7 @@ mod tests {
         use super::{Band, Look, Panel, Row, Span, Tone, raster, raster_top_pill};
         for title in [
             "Dukkan Engine · GPU Pipelines (1st Launch)",
+            "محرك دكان · مسارات الرسوميات",
             "محرّك دكّان · مسارات الرسوميات (تشغيل أول مرة)",
         ] {
             let panel = Panel {
@@ -1732,6 +1741,11 @@ mod tests {
             .fit(40);
             let pill = raster_top_pill(&panel, Look::corner(1.0));
             assert!(pill.width > 200 && pill.height == 32);
+            if larp_ui::arabic::needs_shaping(title) {
+                let text_w = larp_ui::text::measure_proportional_run(&format!("{title} 37%"), super::GLYPH_H as f32).ceil() as u32;
+                let dot_reserve = ((pill.height as f32 * 0.5) * 0.85 + 3.2 + 4.0).ceil() as u32;
+                assert!(pill.width >= text_w + dot_reserve + 14, "Arabic pill too narrow for text+dot: {} < {}", pill.width, text_w + dot_reserve + 14);
+            }
             let rgba = pill.rgba.as_ref().expect("pill provides rounded RGBA");
             assert_eq!(rgba[0][3], 0, "outer pill corners must be transparent");
             let center = rgba[(pill.height as usize / 2) * pill.width as usize + pill.width as usize / 2];

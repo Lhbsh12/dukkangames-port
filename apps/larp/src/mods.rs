@@ -53,12 +53,31 @@ fn without_load_dialogs<T>(load: impl FnOnce() -> Result<T, u32>) -> Result<T, u
 #[cfg(windows)]
 fn load_library_wide(path: &[u16]) -> Result<windows_sys::Win32::Foundation::HMODULE, u32> {
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+        LoadLibraryW,
+    };
 
     assert_eq!(path.last(), Some(&0));
+    let is_abs = path.len() >= 3 && (path[1] == b':' as u16 || (path[0] == b'\\' as u16 && path[1] == b'\\' as u16));
     without_load_dialogs(|| {
         // SAFETY: the UTF-16 name or path is NUL-terminated.
-        let handle = unsafe { LoadLibraryW(path.as_ptr()) };
+        let handle = if is_abs {
+            let ex = unsafe {
+                LoadLibraryExW(
+                    path.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            };
+            if ex.is_null() {
+                unsafe { LoadLibraryW(path.as_ptr()) }
+            } else {
+                ex
+            }
+        } else {
+            unsafe { LoadLibraryW(path.as_ptr()) }
+        };
         if handle.is_null() {
             Err(unsafe { GetLastError() })
         } else {
@@ -93,11 +112,25 @@ fn configured_plugin_host() -> Option<String> {
 /// Matches an XInput forwarding proxy that tries to bootstrap a delegated
 /// plugin host early, using both UTF-16 marker literals so unrelated XInput
 /// proxies keep their startup behavior.
-fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -> bool {
-    [loader_log, host_dll].into_iter().all(|text| {
-        let marker: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(marker.len()).any(|window| window == marker)
+fn contains_utf16le_ascii_icase(bytes: &[u8], needle: &str) -> bool {
+    let want: Vec<u16> = needle.encode_utf16().map(|u| if u < 128 { (u as u8).to_ascii_lowercase() as u16 } else { u }).collect();
+    if want.is_empty() {
+        return true;
+    }
+    let byte_len = want.len() * 2;
+    bytes.windows(byte_len).any(|window| {
+        want.iter().enumerate().all(|(i, &w)| {
+            let u = u16::from_le_bytes([window[i * 2], window[i * 2 + 1]]);
+            let folded = if u < 128 { (u as u8).to_ascii_lowercase() as u16 } else { u };
+            folded == w
+        })
     })
+}
+
+fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -> bool {
+    [loader_log, host_dll]
+        .into_iter()
+        .all(|text| contains_utf16le_ascii_icase(bytes, text))
 }
 
 /// Select XInput while it is still delay-loaded. If a forwarding proxy would
@@ -115,11 +148,18 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
     if !proxy.is_file() {
         return Ok(());
     }
-    let bytes = std::fs::read(&proxy)?;
     let skip_proxy = configured_plugin_host().is_some_and(|host| {
-        let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
-        let log = format!("{stem}Loader.log");
-        is_plugin_host_xinput_proxy(&bytes, &host, &log)
+        match std::fs::read(&proxy) {
+            Ok(bytes) => {
+                let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
+                let log = format!("{stem}Loader.log");
+                is_plugin_host_xinput_proxy(&bytes, &host, &log)
+            }
+            Err(err) => {
+                tracing::warn!(path = %proxy.display(), error = %err, "could not inspect xinput1_4.dll for plugin host markers");
+                false
+            }
+        }
     });
     if skip_proxy {
         let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
@@ -215,13 +255,11 @@ fn mfg_candidates() -> Vec<PathBuf> {
         dirs.push(local.join("larp").join("mfg"));
         dirs.push(local.join("larp").join("mfg-unlocker"));
     }
-    let mut candidates: Vec<PathBuf> = dirs
+    let candidates: Vec<PathBuf> = dirs
         .into_iter()
         .flat_map(|dir| [dir.join("winmm.dll"), dir.join("MFGUnlocker.dll")])
         .collect();
-    if let Some(beside) = bin_winmm {
-        candidates.push(beside);
-    }
+    let _ = bin_winmm;
     candidates
 }
 
@@ -601,6 +639,16 @@ fn plan_mod_inputs(
             for (path, name) in unique {
                 if name == host_name {
                     host_path = Some(path);
+                } else if larp_modman::ASI_HOSTS
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(&name))
+                {
+                    tracing::warn!(
+                        skipped = %path.display(),
+                        active_host = %host_name,
+                        "skipping secondary ASI plugin host to avoid double-loading plugins"
+                    );
+                    plan.skipped.push(path);
                 } else if has_ext(&path, "asi") {
                     asi_plugins.push(path);
                 } else if is_proxy_dll(&name) {
@@ -824,6 +872,7 @@ impl DeferredMods {
         }
         let (mut loaded, mut failed, mut left, mut disabled) = (0usize, 0usize, 0usize, 0usize);
         let mut try_load = |path: &Path, event: &mut dyn FnMut(ModEvent)| -> bool {
+            tracing::info!(path = %path.display(), "loading user mod");
             match load(path) {
                 Ok(()) => {
                     loaded += 1;
@@ -986,7 +1035,15 @@ fn plan_installed_mods() -> ModPlan {
     let exe = std::env::current_exe().ok();
     let bin_dir = exe.as_deref().and_then(Path::parent);
     let dirs = mod_dirs_from(
-        std::env::var_os("LARP_MODS_DIR").map(PathBuf::from),
+        std::env::var("LARP_MODS_DIR").ok().and_then(|raw| {
+            let trimmed = raw.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed)
+                .trim();
+            (!unquoted.is_empty()).then(|| PathBuf::from(unquoted))
+        }),
         bin_dir,
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
     );
@@ -1076,11 +1133,24 @@ fn load_winmm(host_name: Option<&str>) {
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..n as usize]);
-    let mut system = [0u16; 260];
+    let mut system = vec![0u16; 260];
     // SAFETY: our own buffer and its length.
-    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let mut sys_n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
+    if (sys_n as usize) >= system.len() {
+        system.resize(sys_n as usize + 1, 0);
+        // SAFETY: resized to required length including NUL.
+        sys_n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
+    }
+    let is_system = if sys_n > 0 && (sys_n as usize) < system.len() {
+        let mut sys_dir = String::from_utf16_lossy(&system[..sys_n as usize]).to_ascii_lowercase();
+        if !sys_dir.ends_with('\\') {
+            sys_dir.push('\\');
+        }
+        path.to_ascii_lowercase().starts_with(&sys_dir)
+    } else {
+        tracing::warn!(code = sys_n, "GetSystemDirectoryW failed while classifying winmm.dll");
+        false
+    };
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -1346,6 +1416,11 @@ mod mod_phase_tests {
             &wide("PluginHost.dll\0path\\PluginHostLoader.log\0"),
             "PluginHost.dll",
             "PluginHostLoader.log",
+        ));
+        assert!(is_plugin_host_xinput_proxy(
+            &wide("PluginHost.dll\0path\\PluginHostLoader.log\0"),
+            "pluginhost.dll",
+            "pluginhostloader.log",
         ));
     }
 

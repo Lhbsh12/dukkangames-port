@@ -18,7 +18,11 @@ const DUKKAN_CSS_VARS = [
   'danger',
 ] as const
 
-/** Force the locked official Dukkan Games midnight-navy & royal-blue theme. */
+export const SUPPORTED_THEME_PRESETS = ['dukkan'] as const
+
+export type ThemePresetId = (typeof SUPPORTED_THEME_PRESETS)[number]
+
+/** Always apply the unified 'dukkan' theme and clear any inline CSS overrides. */
 export function applyThemeToDocument(_theme?: Theme): void {
   const root = document.documentElement
   root.dataset.theme = 'dukkan'

@@ -46,7 +46,320 @@ pub struct ModRow {
 }
 
 fn mods_dir(config: &Config) -> Result<PathBuf> {
+    if !config.paths.mods_dir.as_os_str().is_empty() {
+        return Ok(config.paths.mods_dir.clone());
+    }
     Ok(process::runtime_dir(&config.paths.larp_exe)?.join("mods"))
+}
+
+const COMPANIONS_STASH_DIR: &str = ".companions";
+
+struct StandardCompanionSpec {
+    mod_name: &'static str,
+    companion_dir: &'static str,
+    /// Relative paths (DLLs or profile data) that must only sit in `mods\` while `mod_name` is enabled.
+    runtime_files: &'static [&'static str],
+    /// Config files copied once on enable if missing (preserving user edits).
+    seed_files: &'static [&'static str],
+}
+
+const STANDARD_COMPANIONS: &[StandardCompanionSpec] = &[
+    StandardCompanionSpec {
+        mod_name: "xinput1_4.dll",
+        companion_dir: "vise-host",
+        runtime_files: &[
+            "ViceHook.dll",
+            "vise_core.dll",
+            "profiles/1.0.2.1.json",
+            "profiles/natives.1.0.2.1.json",
+        ],
+        seed_files: &["vise.ini"],
+    },
+    StandardCompanionSpec {
+        mod_name: "NativeFirstPerson.asi",
+        companion_dir: "native-first-person",
+        runtime_files: &[],
+        seed_files: &["NativeFirstPerson.ini"],
+    },
+    StandardCompanionSpec {
+        mod_name: "vise-menu.asi",
+        companion_dir: "vise-menu",
+        runtime_files: &[],
+        seed_files: &["locales/ar.json"],
+    },
+    StandardCompanionSpec {
+        mod_name: "MangoMenu.asi",
+        companion_dir: "mango-menu",
+        runtime_files: &[],
+        seed_files: &[],
+    },
+];
+
+const EXCLUSIVE_MOD_MENUS: &[&str] = &["vise-menu.asi", "MangoMenu.asi"];
+
+fn exclusive_peers(name: &str) -> Vec<&'static str> {
+    if !EXCLUSIVE_MOD_MENUS
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+    {
+        return Vec::new();
+    }
+    EXCLUSIVE_MOD_MENUS
+        .iter()
+        .copied()
+        .filter(|entry| !entry.eq_ignore_ascii_case(name))
+        .collect()
+}
+
+fn disable_exclusive_peers(dir: &Path, name: &str) -> io::Result<Vec<String>> {
+    let mut disabled: Vec<String> = Vec::new();
+    for peer in exclusive_peers(name) {
+        match larp_modman::disable(dir, peer) {
+            Ok(()) => {
+                if let Err(err) = stash_companions_on_disable(dir, peer) {
+                    let _ = larp_modman::enable(dir, peer);
+                    for prev in disabled.iter().rev() {
+                        let _ = larp_modman::enable(dir, prev);
+                    }
+                    return Err(err);
+                }
+                disabled.push(peer.to_owned());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                for prev in disabled.iter().rev() {
+                    let _ = larp_modman::enable(dir, prev);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(disabled)
+}
+
+fn copy_dir_missing_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        if std::fs::symlink_metadata(&src_path)?
+            .file_type()
+            .is_symlink()
+        {
+            continue;
+        }
+        let dst_path = dst_dir.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_missing_files(&src_path, &dst_path)?;
+        } else if src_path.is_file() && !dst_path.exists() {
+            copy_file_atomic(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn companion_spec(name: &str) -> Option<&'static StandardCompanionSpec> {
+    STANDARD_COMPANIONS
+        .iter()
+        .find(|spec| spec.mod_name.eq_ignore_ascii_case(name))
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.part",
+        dst.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "companion".into())
+    );
+    let tmp = dst.with_file_name(tmp_name);
+    std::fs::copy(src, &tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn move_file_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dst.is_file() {
+        std::fs::remove_file(dst)?;
+    }
+    std::fs::rename(src, dst)
+}
+
+fn sync_companions_on_enable(dir: &Path, presets_dir: &Path, name: &str) -> io::Result<()> {
+    let Some(spec) = companion_spec(name) else {
+        return Ok(());
+    };
+    let stash = dir
+        .join(larp_modman::DISABLED_DIR)
+        .join(COMPANIONS_STASH_DIR)
+        .join(spec.companion_dir);
+    let master = presets_dir.join("companions").join(spec.companion_dir);
+
+    for rel in spec.runtime_files {
+        let active = dir.join(rel);
+        if active.is_file() {
+            continue;
+        }
+        let stashed = stash.join(rel);
+        let src = master.join(rel);
+        if stashed.is_file() {
+            move_file_replace(&stashed, &active)?;
+        } else if src.is_file() {
+            copy_file_atomic(&src, &active)?;
+        }
+    }
+    for cfg in spec.seed_files {
+        let active = dir.join(cfg);
+        if active.is_file() {
+            continue;
+        }
+        let src = master.join(cfg);
+        if src.is_file() {
+            copy_file_atomic(&src, &active)?;
+        }
+    }
+    if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
+        copy_dir_missing_files(&master, dir)?;
+    }
+    Ok(())
+}
+
+fn stash_companions_on_disable(dir: &Path, name: &str) -> io::Result<()> {
+    let Some(spec) = companion_spec(name) else {
+        return Ok(());
+    };
+    if spec.runtime_files.is_empty() {
+        return Ok(());
+    }
+    let stash = dir
+        .join(larp_modman::DISABLED_DIR)
+        .join(COMPANIONS_STASH_DIR)
+        .join(spec.companion_dir);
+    for rel in spec.runtime_files {
+        let active = dir.join(rel);
+        if active.is_file() {
+            move_file_replace(&active, &stash.join(rel))?;
+            if let Some(parent) = active.parent() {
+                if parent != dir {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_companion_preset(presets_dir: &Path, spec: &StandardCompanionSpec) -> io::Result<()> {
+    let master = presets_dir.join("companions").join(spec.companion_dir);
+    for rel in spec.runtime_files {
+        if !master.join(rel).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Missing required runtime companion '{rel}' for {} in {}",
+                    spec.mod_name,
+                    master.display()
+                ),
+            ));
+        }
+    }
+    for rel in spec.seed_files {
+        if !master.join(rel).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Missing required seed file '{rel}' for {} in {}",
+                    spec.mod_name,
+                    master.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn seed_companions_on_restore(dir: &Path, presets_dir: &Path, name: &str) -> io::Result<()> {
+    let Some(spec) = companion_spec(name) else {
+        return Ok(());
+    };
+    verify_companion_preset(presets_dir, spec)?;
+    let master = presets_dir.join("companions").join(spec.companion_dir);
+    let stash = dir
+        .join(larp_modman::DISABLED_DIR)
+        .join(COMPANIONS_STASH_DIR)
+        .join(spec.companion_dir);
+    for rel in spec.runtime_files {
+        let active = dir.join(rel);
+        let stashed = stash.join(rel);
+        if !active.is_file() && !stashed.is_file() {
+            copy_file_atomic(&master.join(rel), &stashed)?;
+        }
+    }
+    for cfg in spec.seed_files {
+        let active = dir.join(cfg);
+        if active.is_file() {
+            continue;
+        }
+        let src = master.join(cfg);
+        if src.is_file() {
+            copy_file_atomic(&src, &active)?;
+        }
+    }
+    if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
+        copy_dir_missing_files(&master, dir)?;
+    }
+    Ok(())
+}
+
+fn rollback_enabled(
+    dir: &Path,
+    enabled_ok: &[String],
+    newly_synced: &[String],
+    disabled_peers: &[String],
+) {
+    for prev in newly_synced.iter().rev() {
+        let _ = stash_companions_on_disable(dir, prev);
+    }
+    for prev in enabled_ok.iter().rev() {
+        let _ = larp_modman::disable(dir, prev);
+    }
+    for peer in disabled_peers.iter().rev() {
+        let _ = larp_modman::enable(dir, peer);
+    }
+}
+
+fn standard_mods_dir(config: &Config) -> Result<PathBuf> {
+    Ok(process::runtime_dir(&config.paths.larp_exe)?
+        .join("presets")
+        .join("standard-mods"))
+}
+
+fn find_standard_payload(presets_dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    if !presets_dir.is_dir() {
+        return Ok(None);
+    }
+    for entry in std::fs::read_dir(presets_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn snapshot(dir: PathBuf) -> Result<ModList> {
@@ -93,22 +406,331 @@ pub fn mods_list(config: Config) -> Reply<ModList> {
 
 #[tauri::command]
 pub fn mods_set_all_off(config: Config, off: bool) -> Reply<ModList> {
-    reply(change(&config, |dir| larp_modman::set_all_off(dir, off)))
+    reply((|| {
+        let dir = mods_dir(&config)?;
+        let presets = standard_mods_dir(&config)?;
+        let existing = larp_modman::list(&dir)?;
+        if off {
+            larp_modman::set_all_off(&dir, true)?;
+            for m in existing.iter().filter(|m| m.managed_by.is_none() && m.enabled) {
+                if companion_spec(&m.name).is_some() {
+                    stash_companions_on_disable(&dir, &m.name)?;
+                }
+            }
+        } else {
+            larp_modman::set_all_off(&dir, false)?;
+            let mut synced_companions: Vec<String> = Vec::new();
+            let mut disabled_peers: Vec<String> = Vec::new();
+            let mut kept_exclusive_menu = false;
+            for m in existing.iter().filter(|m| m.managed_by.is_none() && m.enabled) {
+                let is_exclusive = EXCLUSIVE_MOD_MENUS
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&m.name));
+                if is_exclusive {
+                    if kept_exclusive_menu {
+                        if let Err(err) = larp_modman::disable(&dir, &m.name)
+                            .and_then(|()| stash_companions_on_disable(&dir, &m.name))
+                        {
+                            for prev in synced_companions.iter().rev() {
+                                let _ = stash_companions_on_disable(&dir, prev);
+                            }
+                            for peer in disabled_peers.iter().rev() {
+                                let _ = larp_modman::enable(&dir, peer);
+                            }
+                            let _ = larp_modman::set_all_off(&dir, true);
+                            return Err(anyhow::Error::new(err)
+                                .context(format!("Disabling conflicting mod menu {}", m.name)));
+                        }
+                        disabled_peers.push(m.name.clone());
+                        continue;
+                    }
+                    kept_exclusive_menu = true;
+                }
+                if companion_spec(&m.name).is_some() {
+                    if let Err(err) = sync_companions_on_enable(&dir, &presets, &m.name) {
+                        for prev in synced_companions.iter().rev() {
+                            let _ = stash_companions_on_disable(&dir, prev);
+                        }
+                        for peer in disabled_peers.iter().rev() {
+                            let _ = larp_modman::enable(&dir, peer);
+                        }
+                        let _ = larp_modman::set_all_off(&dir, true);
+                        return Err(anyhow::Error::new(err)
+                            .context(format!("Syncing companions for {}", m.name)));
+                    }
+                    synced_companions.push(m.name.clone());
+                }
+            }
+        }
+        snapshot(dir)
+    })())
 }
 
 #[tauri::command]
 pub fn mods_enable(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| larp_modman::enable(dir, &name)))
+    reply((|| {
+        let dir = mods_dir(&config)?;
+        let presets = standard_mods_dir(&config)?;
+        let existing = larp_modman::list(&dir)?;
+        let was_enabled = existing
+            .iter()
+            .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(&name) && m.enabled);
+        let enabled_ok = if !was_enabled {
+            larp_modman::enable(&dir, &name)?;
+            vec![name.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut newly_synced: Vec<String> = Vec::new();
+        if let Err(err) = sync_companions_on_enable(&dir, &presets, &name) {
+            rollback_enabled(&dir, &enabled_ok, &newly_synced, &[]);
+            return Err(anyhow::Error::new(err)
+                .context(format!("Syncing companions for {name}")));
+        }
+        if !was_enabled {
+            newly_synced.push(name.clone());
+        }
+        crate::arabic_mod::sync_mod_locales_for_mode(
+            &dir,
+            crate::arabic_mod::is_full_arabic_active(&dir),
+        );
+        if let Err(err) = disable_exclusive_peers(&dir, &name) {
+            rollback_enabled(&dir, &enabled_ok, &newly_synced, &[]);
+            return Err(anyhow::Error::new(err)
+                .context(format!("Disabling conflicting mod menu for {name}")));
+        }
+        snapshot(dir)
+    })())
+}
+
+#[tauri::command]
+pub fn mods_enable_many(config: Config, names: Vec<String>) -> Reply<ModList> {
+    reply((|| {
+        let dir = mods_dir(&config)?;
+        let presets = standard_mods_dir(&config)?;
+        let existing = larp_modman::list(&dir)?;
+        let effective: Vec<&String> = names
+            .iter()
+            .enumerate()
+            .filter(|(idx, name)| {
+                let peers = exclusive_peers(name);
+                if peers.is_empty() {
+                    return true;
+                }
+                !names[idx + 1..].iter().any(|later| {
+                    peers.iter().any(|peer| peer.eq_ignore_ascii_case(later))
+                })
+            })
+            .map(|(_, name)| name)
+            .collect();
+        let mut enabled_ok: Vec<String> = Vec::new();
+        let mut newly_synced: Vec<String> = Vec::new();
+        let mut disabled_peers: Vec<String> = Vec::new();
+        for name in effective {
+            let was_enabled = existing
+                .iter()
+                .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(name) && m.enabled);
+            if !was_enabled {
+                if let Err(err) = larp_modman::enable(&dir, name) {
+                    rollback_enabled(&dir, &enabled_ok, &newly_synced, &disabled_peers);
+                    return Err(anyhow::Error::new(err).context(format!("Enabling {name}")));
+                }
+                enabled_ok.push(name.clone());
+            }
+            if let Err(err) = sync_companions_on_enable(&dir, &presets, name) {
+                rollback_enabled(&dir, &enabled_ok, &newly_synced, &disabled_peers);
+                return Err(anyhow::Error::new(err)
+                    .context(format!("Syncing companions for {name}")));
+            }
+            if !was_enabled {
+                newly_synced.push(name.clone());
+            }
+            crate::arabic_mod::sync_mod_locales_for_mode(
+                &dir,
+                crate::arabic_mod::is_full_arabic_active(&dir),
+            );
+            match disable_exclusive_peers(&dir, name) {
+                Ok(peers) => disabled_peers.extend(peers),
+                Err(err) => {
+                    rollback_enabled(&dir, &enabled_ok, &newly_synced, &disabled_peers);
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("Disabling conflicting mod menu for {name}")));
+                }
+            }
+        }
+        snapshot(dir)
+    })())
+}
+
+#[tauri::command]
+pub fn mods_standard_available(config: Config) -> Reply<Vec<String>> {
+    reply((|| {
+        let presets = standard_mods_dir(&config)?;
+        if !presets.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&presets)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() && larp_modman::mod_kind(&path).is_some() {
+                if let Some(name) = path.file_name() {
+                    names.push(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        Ok(names)
+    })())
+}
+
+#[tauri::command]
+pub fn mods_restore_standard_mod(config: Config, name: String) -> Reply<ModList> {
+    reply((|| {
+        let dir = mods_dir(&config)?;
+        let presets = standard_mods_dir(&config)?;
+        let Some(payload) = find_standard_payload(&presets, &name)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Standard mod payload not found for {name}"),
+            )
+            .into());
+        };
+        let file_name = payload
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.clone());
+        if larp_modman::is_arabic_managed(&file_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{file_name} is managed by Arabic Localization"),
+            )
+            .into());
+        }
+        let existing = larp_modman::list(&dir)?;
+        if existing
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&file_name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{file_name} is already installed"),
+            )
+            .into());
+        }
+        larp_modman::ensure_writable_dir(&dir)?;
+        let disabled_dir = dir.join(larp_modman::DISABLED_DIR);
+        std::fs::create_dir_all(&disabled_dir)?;
+        let dest = disabled_dir.join(&file_name);
+        if dest.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{file_name} is already installed"),
+            )
+            .into());
+        }
+        if let Some(spec) = companion_spec(&file_name) {
+            verify_companion_preset(&presets, spec)?;
+        }
+        let part = disabled_dir.join(format!("{file_name}.part"));
+        std::fs::copy(&payload, &part)?;
+        if let Err(err) = std::fs::rename(&part, &dest) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err.into());
+        }
+        if let Err(err) = seed_companions_on_restore(&dir, &presets, &file_name) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err.into());
+        }
+        crate::arabic_mod::sync_mod_locales_for_mode(
+            &dir,
+            crate::arabic_mod::is_full_arabic_active(&dir),
+        );
+        snapshot(dir)
+    })())
 }
 
 #[tauri::command]
 pub fn mods_disable(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| larp_modman::disable(dir, &name)))
+    reply(change(&config, |dir| {
+        larp_modman::disable(dir, &name)?;
+        stash_companions_on_disable(dir, &name)
+    }))
+}
+
+#[tauri::command]
+pub fn mods_disable_many(config: Config, names: Vec<String>) -> Reply<ModList> {
+    reply(change(&config, |dir| {
+        let existing = larp_modman::list(dir)?;
+        for name in &names {
+            if existing
+                .iter()
+                .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(name) && m.enabled)
+            {
+                larp_modman::disable(dir, name)?;
+            }
+            stash_companions_on_disable(dir, name)?;
+        }
+        Ok(())
+    }))
 }
 
 #[tauri::command]
 pub fn mods_remove(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| larp_modman::remove(dir, &name)))
+    reply(change(&config, |dir| {
+        larp_modman::remove(dir, &name)?;
+        stash_companions_on_disable(dir, &name)
+    }))
+}
+
+#[tauri::command]
+pub fn mods_remove_with_dependents(
+    config: Config,
+    name: String,
+    dependents: Vec<String>,
+) -> Reply<ModList> {
+    reply((|| {
+        let dir = mods_dir(&config)?;
+        let presets = standard_mods_dir(&config)?;
+        let existing = larp_modman::list(&dir)?;
+        let mut disabled_deps: Vec<String> = Vec::new();
+        let mut stashed_deps: Vec<String> = Vec::new();
+
+        let rollback = |dir: &Path, disabled: &[String], stashed: &[String]| {
+            for dep in disabled.iter().rev() {
+                let _ = larp_modman::enable(dir, dep);
+            }
+            for dep in stashed.iter().rev() {
+                let _ = sync_companions_on_enable(dir, &presets, dep);
+            }
+        };
+
+        for dep in &dependents {
+            if existing
+                .iter()
+                .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(dep) && m.enabled)
+            {
+                if let Err(err) = larp_modman::disable(&dir, dep) {
+                    rollback(&dir, &disabled_deps, &stashed_deps);
+                    return Err(anyhow::Error::new(err).context(format!("Disabling {dep}")));
+                }
+                disabled_deps.push(dep.clone());
+            }
+            if let Err(err) = stash_companions_on_disable(&dir, dep) {
+                rollback(&dir, &disabled_deps, &stashed_deps);
+                return Err(anyhow::Error::new(err)
+                    .context(format!("Stashing companions for {dep}")));
+            }
+            stashed_deps.push(dep.clone());
+        }
+
+        if let Err(err) = larp_modman::remove(&dir, &name) {
+            rollback(&dir, &disabled_deps, &stashed_deps);
+            return Err(anyhow::Error::new(err).context(format!("Removing {name}")));
+        }
+        stash_companions_on_disable(&dir, &name)?;
+        snapshot(dir)
+    })())
 }
 
 #[tauri::command]
@@ -120,7 +742,11 @@ pub fn mods_add(config: Config, source: PathBuf, overwrite: bool) -> Reply<ModLi
         {
             add_zip_package(dir, &source, overwrite)
         } else {
-            larp_modman::add(dir, &source, overwrite).map(drop)
+            larp_modman::add(dir, &source, overwrite).map(drop)?;
+            if let Some(added_name) = source.file_name().map(|n| n.to_string_lossy()) {
+                disable_exclusive_peers(dir, &added_name)?;
+            }
+            Ok(())
         }
     }))
 }
@@ -241,6 +867,15 @@ fn add_zip_package(dir: &Path, archive_path: &Path, overwrite: bool) -> std::io:
                 format!("{conflict} is already installed"),
             ));
         }
+        if let Some((_, _, norm_rel)) = planned.iter().find(|(_, rel, _)| {
+            let is_companion = rel.components().count() > 1 || larp_modman::mod_kind(rel).is_none();
+            is_companion && dir.join(rel).exists()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{norm_rel} is already installed"),
+            ));
+        }
     }
 
     let stage = tempfile::Builder::new().prefix(".zip-stage-").tempdir_in(dir)?;
@@ -264,29 +899,117 @@ fn add_zip_package(dir: &Path, archive_path: &Path, overwrite: bool) -> std::io:
         }
     }
 
+    let backup = tempfile::Builder::new().prefix(".zip-backup-").tempdir_in(dir)?;
+    let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut backup_idx: usize = 0;
+
+    let backup_file = |src: &Path,
+                       backed_up: &mut Vec<(PathBuf, PathBuf)>,
+                       backup_idx: &mut usize|
+     -> io::Result<()> {
+        if !src.is_file() {
+            return Ok(());
+        }
+        let bpath = backup.path().join(format!("{backup_idx}"));
+        *backup_idx += 1;
+        std::fs::rename(src, &bpath)?;
+        backed_up.push((bpath, src.to_path_buf()));
+        Ok(())
+    };
+
+    let restore_backup = |moved: &[PathBuf], backed_up: &[(PathBuf, PathBuf)]| {
+        for path in moved.iter().rev() {
+            let _ = std::fs::remove_file(path);
+        }
+        for (bpath, orig) in backed_up.iter().rev() {
+            if let Some(parent) = orig.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::rename(bpath, orig);
+        }
+    };
+
+    // Move any existing top-level mod files (enabled or disabled) into backup before replacing.
+    let disabled_dir = dir.join(larp_modman::DISABLED_DIR);
     for mod_name in &top_mods {
-        let _ = larp_modman::remove(dir, mod_name);
+        for search_dir in [dir, disabled_dir.as_path()] {
+            if !search_dir.is_dir() {
+                continue;
+            }
+            let entries = match std::fs::read_dir(search_dir) {
+                Ok(e) => e,
+                Err(err) => {
+                    restore_backup(&[], &backed_up);
+                    return Err(err);
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        restore_backup(&[], &backed_up);
+                        return Err(err);
+                    }
+                };
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(mod_name))
+                {
+                    if let Err(err) = backup_file(&p, &mut backed_up, &mut backup_idx) {
+                        restore_backup(&[], &backed_up);
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
+
     let mut companions = Vec::new();
+    let mut moved: Vec<PathBuf> = Vec::new();
     for (_, rel, norm_rel) in &planned {
         let dest = dir.join(rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                restore_backup(&moved, &backed_up);
+                return Err(err);
+            }
         }
         if dest.is_file() {
-            std::fs::remove_file(&dest)?;
+            if let Err(err) = backup_file(&dest, &mut backed_up, &mut backup_idx) {
+                restore_backup(&moved, &backed_up);
+                return Err(err);
+            }
         }
-        std::fs::rename(stage.path().join(rel), &dest)?;
+        if let Err(err) = std::fs::rename(stage.path().join(rel), &dest) {
+            restore_backup(&moved, &backed_up);
+            return Err(err);
+        }
+        moved.push(dest);
         if rel.components().count() > 1 || larp_modman::mod_kind(rel).is_none() {
             companions.push(norm_rel.clone());
         }
     }
-    if top_mods.len() == 1 && !companions.is_empty() {
+    if !companions.is_empty() {
         let manifests = dir.join(larp_modman::MANIFESTS_DIR);
-        std::fs::create_dir_all(&manifests)?;
+        if let Err(err) = std::fs::create_dir_all(&manifests) {
+            restore_backup(&moved, &backed_up);
+            return Err(err);
+        }
         let manifest_path = manifests.join(format!("{}.txt", top_mods[0].to_ascii_lowercase()));
-        std::fs::write(manifest_path, companions.join("\r\n") + "\r\n")?;
+        if let Err(err) = std::fs::write(manifest_path, companions.join("\r\n") + "\r\n") {
+            restore_backup(&moved, &backed_up);
+            return Err(err);
+        }
     }
+    if let Some(added_name) = top_mods
+        .iter()
+        .rev()
+        .find(|name| !exclusive_peers(name).is_empty())
+    {
+        disable_exclusive_peers(dir, added_name)?;
+    }
+    drop(backup);
     Ok(())
 }
 
@@ -515,5 +1238,343 @@ mod tests {
         let dup_zip = root.path().join("dup.zip");
         write_test_zip(&dup_zip, &[("mods/a.dll", b"one"), ("mods/A.dll", b"two")]);
         assert!(mods_add(config, dup_zip, false).is_err());
+    }
+
+    #[test]
+    fn mods_dir_prefers_custom_config_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, _) = setup(root.path());
+        let custom = root.path().join("custom-mods");
+        config.paths.mods_dir = custom.clone();
+        assert_eq!(mods_dir(&config).unwrap(), custom);
+    }
+
+    #[test]
+    fn zip_rejects_companion_collision_when_not_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let dir = root.path().join("mods");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("shared.ini"), b"existing").unwrap();
+
+        let zip_path = root.path().join("pkg.zip");
+        write_test_zip(
+            &zip_path,
+            &[("mods/newmod.dll", b"dll"), ("mods/shared.ini", b"new")],
+        );
+        let err = mods_add(config, zip_path, false).unwrap_err();
+        assert!(err.contains("already installed"), "{err}");
+        assert_eq!(fs::read(dir.join("shared.ini")).unwrap(), b"existing");
+        assert!(!dir.join("newmod.dll").exists());
+    }
+
+    #[test]
+    fn enable_many_enables_host_and_plugin_and_ignores_already_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, source) = setup(root.path());
+        let plugin = root.path().join("plugin.asi");
+        fs::write(&plugin, b"asi").unwrap();
+        mods_add(config.clone(), source, false).unwrap();
+        mods_add(config.clone(), plugin, false).unwrap();
+        mods_disable(config.clone(), "One.dll".into()).unwrap();
+        mods_disable(config.clone(), "plugin.asi".into()).unwrap();
+
+        let enabled = mods_enable_many(
+            config.clone(),
+            vec!["One.dll".into(), "plugin.asi".into()],
+        )
+        .unwrap();
+        assert!(enabled.mods.iter().all(|m| m.enabled));
+
+        let idempotent = mods_enable_many(
+            config,
+            vec!["One.dll".into(), "plugin.asi".into()],
+        )
+        .unwrap();
+        assert!(idempotent.mods.iter().all(|m| m.enabled));
+    }
+
+    #[test]
+    fn vise_host_companions_follow_enable_disable_and_preserve_user_ini() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled_dir = mods_dir.join(larp_modman::DISABLED_DIR);
+        let presets_dir = root
+            .path()
+            .join("presets")
+            .join("standard-mods")
+            .join("companions")
+            .join("vise-host");
+        fs::create_dir_all(&disabled_dir).unwrap();
+        fs::create_dir_all(presets_dir.join("profiles")).unwrap();
+        fs::write(disabled_dir.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(presets_dir.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(presets_dir.join("vise_core.dll"), b"vc").unwrap();
+        fs::write(presets_dir.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        fs::write(presets_dir.join("profiles").join("natives.1.0.2.1.json"), b"{}").unwrap();
+        fs::write(presets_dir.join("vise.ini"), b"[vise]\nplugins_dir = .\n").unwrap();
+
+        let enabled = mods_enable(config.clone(), "xinput1_4.dll".into()).unwrap();
+        assert!(enabled.mods.iter().any(|m| m.name == "xinput1_4.dll" && m.enabled));
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise_core.dll").is_file());
+        assert!(mods_dir.join("profiles").join("1.0.2.1.json").is_file());
+        assert!(mods_dir.join("profiles").join("natives.1.0.2.1.json").is_file());
+        assert!(mods_dir.join("vise.ini").is_file());
+
+        // User edits to vise.ini survive disable + re-enable; runtime files and empty profiles dir are stashed.
+        fs::write(mods_dir.join("vise.ini"), b"[vise]\nplugins_dir = .\ncustom = 1\n").unwrap();
+        let disabled = mods_disable(config.clone(), "xinput1_4.dll".into()).unwrap();
+        assert_eq!(disabled.mods.len(), 1);
+        assert!(!disabled.mods[0].enabled);
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(!mods_dir.join("vise_core.dll").exists());
+        assert!(!mods_dir.join("profiles").exists());
+        assert!(mods_dir.join("vise.ini").is_file());
+
+        mods_enable_many(config.clone(), vec!["xinput1_4.dll".into()]).unwrap();
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise_core.dll").is_file());
+        assert!(mods_dir.join("profiles").join("1.0.2.1.json").is_file());
+        assert!(mods_dir.join("profiles").join("natives.1.0.2.1.json").is_file());
+        assert!(fs::read_to_string(mods_dir.join("vise.ini")).unwrap().contains("custom = 1"));
+
+        // disable_many disables dependent plugins and stashes host runtime files idempotently.
+        fs::write(mods_dir.join("vise-menu.asi"), b"menu").unwrap();
+        let after_many = mods_disable_many(
+            config.clone(),
+            vec!["vise-menu.asi".into(), "xinput1_4.dll".into()],
+        )
+        .unwrap();
+        assert!(after_many.mods.iter().all(|m| !m.enabled));
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(!mods_dir.join("profiles").exists());
+        let idempotent = mods_disable_many(
+            config.clone(),
+            vec!["vise-menu.asi".into(), "xinput1_4.dll".into()],
+        )
+        .unwrap();
+        assert!(idempotent.mods.iter().all(|m| !m.enabled));
+
+        mods_enable(config.clone(), "xinput1_4.dll".into()).unwrap();
+        mods_remove(config, "xinput1_4.dll".into()).unwrap();
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(!mods_dir.join("vise_core.dll").exists());
+        assert!(!mods_dir.join("profiles").exists());
+    }
+
+    #[test]
+    fn restore_standard_mod_verifies_and_seeds_companions_preserving_user_ini() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let standard = root.path().join("presets").join("standard-mods");
+        let comp = standard.join("companions").join("vise-host");
+        fs::create_dir_all(comp.join("profiles")).unwrap();
+        fs::write(standard.join("xinput1_4.dll"), b"proxy").unwrap();
+        // Missing runtime companions must fail cleanly without leaving primary payload.
+        let err = mods_restore_standard_mod(config.clone(), "xinput1_4.dll".into()).unwrap_err();
+        assert!(err.contains("ViceHook.dll"), "{err}");
+        assert!(!mods_dir.join(larp_modman::DISABLED_DIR).join("xinput1_4.dll").exists());
+
+        fs::write(comp.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(comp.join("vise_core.dll"), b"vc").unwrap();
+        fs::write(comp.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        fs::write(comp.join("profiles").join("natives.1.0.2.1.json"), b"{}").unwrap();
+        fs::write(comp.join("vise.ini"), b"[vise]\ndefault = 1\n").unwrap();
+
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("vise.ini"), b"[vise]\nuser = 1\n").unwrap();
+
+        let restored = mods_restore_standard_mod(config, "xinput1_4.dll".into()).unwrap();
+        assert!(restored.mods.iter().any(|m| m.name == "xinput1_4.dll" && !m.enabled));
+        let stash = mods_dir
+            .join(larp_modman::DISABLED_DIR)
+            .join(COMPANIONS_STASH_DIR)
+            .join("vise-host");
+        assert!(stash.join("ViceHook.dll").is_file());
+        assert!(stash.join("vise_core.dll").is_file());
+        assert!(stash.join("profiles").join("1.0.2.1.json").is_file());
+        assert!(stash.join("profiles").join("natives.1.0.2.1.json").is_file());
+        assert!(fs::read_to_string(mods_dir.join("vise.ini")).unwrap().contains("user = 1"));
+    }
+
+    #[test]
+    fn enable_many_rolls_back_on_error() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        let comp = root
+            .path()
+            .join("presets")
+            .join("standard-mods")
+            .join("companions")
+            .join("vise-host");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::create_dir_all(comp.join("profiles")).unwrap();
+        fs::write(disabled.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(comp.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(comp.join("vise_core.dll"), b"vc").unwrap();
+        fs::write(comp.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        fs::write(comp.join("profiles").join("natives.1.0.2.1.json"), b"{}").unwrap();
+
+        let err = mods_enable_many(
+            config.clone(),
+            vec!["xinput1_4.dll".into(), "missing-mod.asi".into()],
+        )
+        .unwrap_err();
+        assert!(err.contains("missing-mod.asi"), "{err}");
+
+        let list = mods_list(config).unwrap();
+        assert!(list.mods.iter().all(|m| !m.enabled));
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(!mods_dir.join("vise_core.dll").exists());
+        assert!(!mods_dir.join("profiles").exists());
+    }
+
+    #[test]
+    fn set_all_off_stashes_and_restores_companions() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        let comp = root
+            .path()
+            .join("presets")
+            .join("standard-mods")
+            .join("companions")
+            .join("vise-host");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::create_dir_all(comp.join("profiles")).unwrap();
+        fs::write(disabled.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(comp.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(comp.join("vise_core.dll"), b"vc").unwrap();
+        fs::write(comp.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        fs::write(comp.join("profiles").join("natives.1.0.2.1.json"), b"{}").unwrap();
+        fs::write(comp.join("vise.ini"), b"[vise]\nkeep = 1\n").unwrap();
+
+        mods_enable(config.clone(), "xinput1_4.dll".into()).unwrap();
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+
+        let off = mods_set_all_off(config.clone(), true).unwrap();
+        assert!(off.all_off);
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(!mods_dir.join("vise_core.dll").exists());
+        assert!(!mods_dir.join("profiles").exists());
+        assert!(mods_dir.join("vise.ini").is_file());
+
+        let on = mods_set_all_off(config, false).unwrap();
+        assert!(!on.all_off);
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise_core.dll").is_file());
+        assert!(mods_dir.join("profiles").join("1.0.2.1.json").is_file());
+        assert!(mods_dir.join("profiles").join("natives.1.0.2.1.json").is_file());
+    }
+
+    #[test]
+    fn zip_overwrite_replaces_existing_mod_atomically_via_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let v1 = root.path().join("mod-v1.zip");
+        write_test_zip(
+            &v1,
+            &[("mods/pkg.dll", b"v1"), ("mods/pkg.ini", b"v1-ini")],
+        );
+        mods_add(config.clone(), v1, false).unwrap();
+        assert_eq!(fs::read(mods_dir.join("pkg.dll")).unwrap(), b"v1");
+
+        let v2 = root.path().join("mod-v2.zip");
+        write_test_zip(
+            &v2,
+            &[("mods/pkg.dll", b"v2"), ("mods/pkg.ini", b"v2-ini")],
+        );
+        mods_add(config, v2, true).unwrap();
+        assert_eq!(fs::read(mods_dir.join("pkg.dll")).unwrap(), b"v2");
+        assert_eq!(fs::read(mods_dir.join("pkg.ini")).unwrap(), b"v2-ini");
+        let leftovers = fs::read_dir(&mods_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".zip-backup-"));
+        assert!(!leftovers);
+    }
+
+    #[test]
+    fn remove_with_dependents_rolls_back_when_host_remove_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"menu").unwrap();
+        fs::write(mods_dir.join("gta6_arabic_fr.dll"), b"arabic").unwrap();
+
+        let err = mods_remove_with_dependents(
+            config.clone(),
+            "gta6_arabic_fr.dll".into(),
+            vec!["vise-menu.asi".into()],
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        let list = mods_list(config).unwrap();
+        assert!(list.mods.iter().any(|m| m.name == "vise-menu.asi" && m.enabled));
+    }
+
+    #[test]
+    fn enabling_one_mod_menu_disables_the_other() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        fs::create_dir_all(&disabled).unwrap();
+        fs::write(disabled.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(disabled.join("MangoMenu.asi"), b"mango").unwrap();
+
+        let after_vise = mods_enable(config.clone(), "vise-menu.asi".into()).unwrap();
+        assert!(after_vise.mods.iter().any(|m| m.name == "vise-menu.asi" && m.enabled));
+        assert!(after_vise.mods.iter().any(|m| m.name == "MangoMenu.asi" && !m.enabled));
+
+        let after_mango = mods_enable(config.clone(), "MangoMenu.asi".into()).unwrap();
+        assert!(after_mango.mods.iter().any(|m| m.name == "MangoMenu.asi" && m.enabled));
+        assert!(after_mango.mods.iter().any(|m| m.name == "vise-menu.asi" && !m.enabled));
+
+        let after_back = mods_enable(config.clone(), "vise-menu.asi".into()).unwrap();
+        assert!(after_back.mods.iter().any(|m| m.name == "vise-menu.asi" && m.enabled));
+        assert!(after_back.mods.iter().any(|m| m.name == "MangoMenu.asi" && !m.enabled));
+
+        let after_many = mods_enable_many(
+            config,
+            vec!["vise-menu.asi".into(), "MangoMenu.asi".into()],
+        )
+        .unwrap();
+        assert!(after_many.mods.iter().any(|m| m.name == "MangoMenu.asi" && m.enabled));
+        assert!(after_many.mods.iter().any(|m| m.name == "vise-menu.asi" && !m.enabled));
+    }
+
+    #[test]
+    fn set_all_on_keeps_only_one_exclusive_mod_menu_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), b"mango").unwrap();
+        larp_modman::set_all_off(&mods_dir, true).unwrap();
+
+        let list = mods_set_all_off(config, false).unwrap();
+        let enabled_menus: Vec<&str> = list
+            .mods
+            .iter()
+            .filter(|m| {
+                m.enabled
+                    && EXCLUSIVE_MOD_MENUS
+                        .iter()
+                        .any(|entry| entry.eq_ignore_ascii_case(&m.name))
+            })
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(enabled_menus.len(), 1);
     }
 }

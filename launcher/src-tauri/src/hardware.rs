@@ -6,7 +6,12 @@ pub struct Hardware {
     pub gpu: Option<String>,
     pub arch: String,
     pub vendor_id: Option<u32>,
-    pub vram_bytes: Option<usize>,
+    pub vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_bytes: Option<u64>,
+    /// Per-process local VRAM usage from DXGI (NOT system-wide usage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_current_usage_bytes: Option<u64>,
     pub logical_cores: usize,
     pub cpu: Option<String>,
     pub os: String,
@@ -104,6 +109,9 @@ pub struct GpuDriverInfo {
     pub gpu: String,
     pub vendor: u32,
     pub vram_bytes: u64,
+    pub vram_budget_bytes: Option<u64>,
+    /// Per-process local VRAM usage from DXGI (NOT system-wide usage).
+    pub vram_current_usage_bytes: Option<u64>,
     pub driver_id: String,
     pub nvidia_driver: Option<(u32, u32)>,
     pub adapters: usize,
@@ -122,7 +130,8 @@ pub fn detect_gpu_driver() -> GpuDriverInfo {
     use windows::{
         Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1,
+            IDXGIAdapter3, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
         },
         core::Interface,
     };
@@ -163,6 +172,16 @@ pub fn detect_gpu_driver() -> GpuDriverInfo {
                     .to_owned();
                 info.vendor = desc.VendorId;
                 info.vram_bytes = desc.DedicatedVideoMemory as u64;
+                if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
+                    let mut mem = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if a3
+                        .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem)
+                        .is_ok()
+                    {
+                        info.vram_budget_bytes = Some(mem.Budget);
+                        info.vram_current_usage_bytes = Some(mem.CurrentUsage);
+                    }
+                }
                 if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
                     let raw = umd as u64;
                     if desc.VendorId == 0x10de {
@@ -286,7 +305,9 @@ pub fn detect() -> Hardware {
         arch,
         gpu,
         vendor_id: (gpu_info.vendor != 0).then_some(gpu_info.vendor),
-        vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes as usize),
+        vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes),
+        vram_budget_bytes: gpu_info.vram_budget_bytes,
+        vram_current_usage_bytes: gpu_info.vram_current_usage_bytes,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         cpu: detect_cpu_brand(),
         os,
@@ -305,7 +326,9 @@ pub fn detect() -> Hardware {
         arch,
         gpu,
         vendor_id: (gpu_info.vendor != 0).then_some(gpu_info.vendor),
-        vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes as usize),
+        vram_bytes: (gpu_info.vram_bytes > 0).then_some(gpu_info.vram_bytes),
+        vram_budget_bytes: gpu_info.vram_budget_bytes,
+        vram_current_usage_bytes: gpu_info.vram_current_usage_bytes,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         cpu: detect_cpu_brand(),
         os: std::env::consts::OS.to_owned(),
@@ -370,6 +393,8 @@ mod tests {
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
+                vram_budget_bytes: None,
+                vram_current_usage_bytes: None,
                 logical_cores: 8,
                 cpu: Some("AMD Ryzen 7 7800X3D".to_owned()),
                 os: "Windows".to_owned(),
@@ -391,6 +416,8 @@ mod tests {
             gpu: Some("NVIDIA GeForce RTX 4070".to_owned()),
             vendor_id: Some(0x10de),
             vram_bytes: Some(12 * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
             logical_cores: 16,
             cpu: Some("AMD Ryzen 7 7800X3D".to_owned()),
             os: "Windows 11".to_owned(),

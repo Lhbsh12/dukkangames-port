@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+pub const SUPPORTED_THEME_PRESETS: &[&str] = &["dukkan", "vice-dusk", "leonida-keys", "jason-lucia"];
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -454,20 +455,25 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
-                if config.theme.preset != "dukkan" || !config.theme.colors.is_empty() {
+                if !SUPPORTED_THEME_PRESETS.contains(&config.theme.preset.as_str()) {
                     config.theme.preset = "dukkan".into();
+                    dirty = true;
+                }
+                if !config.theme.colors.is_empty() {
                     config.theme.colors.clear();
                     dirty = true;
                 }
                 if sanitize_launch_options(&mut config.launch) {
                     dirty = true;
                 }
-                let normalized_tune_mode =
-                    if config.auto_tune_mode.trim().eq_ignore_ascii_case("custom") {
-                        "custom"
-                    } else {
-                        crate::pcsetup::normalize_tune_mode(&config.auto_tune_mode)
-                    };
+                let trimmed_tune_mode = config.auto_tune_mode.trim();
+                let normalized_tune_mode = if trimmed_tune_mode.eq_ignore_ascii_case("custom") {
+                    "custom"
+                } else if trimmed_tune_mode.eq_ignore_ascii_case("profile") {
+                    "profile"
+                } else {
+                    crate::pcsetup::normalize_tune_mode(&config.auto_tune_mode)
+                };
                 if config.auto_tune_mode != normalized_tune_mode {
                     config.auto_tune_mode = normalized_tune_mode.into();
                     dirty = true;
@@ -626,7 +632,7 @@ impl Config {
             "DirectStorage cache cap is too large"
         );
         ensure!(
-            self.theme.preset == "dukkan",
+            SUPPORTED_THEME_PRESETS.contains(&self.theme.preset.as_str()),
             "Unknown theme"
         );
         for (key, value) in &self.theme.colors {
@@ -1014,6 +1020,23 @@ mod tests {
     }
 
     #[test]
+    fn supports_all_four_theme_presets_and_preserves_profile_tune_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        for preset in SUPPORTED_THEME_PRESETS {
+            let mut config = Config::default();
+            config.theme.preset = (*preset).into();
+            config.auto_tune_mode = "profile".into();
+            config.save(dir.path()).unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            assert_eq!(loaded.theme.preset, *preset);
+            assert_eq!(loaded.auto_tune_mode, "profile");
+        }
+        let mut bad = Config::default();
+        bad.theme.preset = "ember".into();
+        assert_eq!(bad.validate().unwrap_err().to_string(), "Unknown theme");
+    }
+
+    #[test]
     fn config_round_trips_paths_launch_and_theme() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
@@ -1124,6 +1147,7 @@ mod tests {
             ("auto", "series-s"),
             ("quality", "cinematic"),
             ("custom", "custom"),
+            ("profile", "profile"),
         ] {
             fs::write(
                 dir.path().join("launcher-config.json"),

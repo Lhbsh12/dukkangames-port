@@ -634,6 +634,36 @@ $copies = [ordered]@{
     'licenses/IBMPlexSansArabic-LICENSE.txt' = 'crates\larp-ui\assets\fonts\IBMPlexSansArabic-LICENSE.txt'
 }
 
+$standardModsSource = Join-Path $repo 'presets\standard-mods'
+$standardModFiles = @()
+if (Test-Path -LiteralPath $standardModsSource -PathType Container) {
+    $standardModsRoot = $standardModsSource.TrimEnd('\', '/')
+    foreach ($file in Get-ChildItem -LiteralPath $standardModsRoot -File -Recurse -Force) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected reparse point in standard-mods source: '$($file.FullName)'."
+        }
+        $rel = $file.FullName.Substring($standardModsRoot.Length + 1).Replace('\', '/')
+        $copies["presets/standard-mods/$rel"] = "presets\standard-mods\$($rel.Replace('/', '\'))"
+        $standardModFiles += $rel
+    }
+}
+
+$standardModLicensesSource = Join-Path $repo 'licenses\standard-mods'
+$standardModLicensePattern = @()
+if (Test-Path -LiteralPath $standardModLicensesSource -PathType Container) {
+    $standardModLicensesRoot = $standardModLicensesSource.TrimEnd('\', '/')
+    foreach ($file in Get-ChildItem -LiteralPath $standardModLicensesRoot -File -Force) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected reparse point in standard-mods licenses source: '$($file.FullName)'."
+        }
+        $copies["licenses/$($file.Name)"] = "licenses\standard-mods\$($file.Name)"
+        $standardModLicensePattern += [regex]::Escape($file.Name)
+    }
+}
+if ($standardModLicensePattern.Count -gt 0) {
+    $subfolders['licenses'] = "^(?:D3D12MA-(?:LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$|^($($standardModLicensePattern -join '|'))$"
+}
+
 # A release folder where someone installed runtimes or copied personal data is in use.
 if (Test-Path -LiteralPath $release) {
     $existing = Get-Item -LiteralPath $release -Force
@@ -663,6 +693,32 @@ if (Test-Path -LiteralPath $release) {
                             ([IO.Path]::GetFileName($rel) -notmatch $shaderFileRegex)) {
                             throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
                         }
+                    }
+                }
+                continue
+            }
+            if ($item.Name -eq 'presets') {
+                foreach ($entry in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                    }
+                    if ($entry.PSIsContainer -and $entry.Name -eq 'standard-mods' -and $standardModFiles.Count -gt 0) {
+                        $modRoot = $entry.FullName.TrimEnd('\', '/')
+                        foreach ($modEntry in Get-ChildItem -LiteralPath $modRoot -Recurse -Force) {
+                            if ($modEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                                throw "Move '$($modEntry.FullName)' out of the release folder before rebuilding."
+                            }
+                            if (-not $modEntry.PSIsContainer) {
+                                $modRel = $modEntry.FullName.Substring($modRoot.Length + 1).Replace('\', '/')
+                                if ($modRel -notin $standardModFiles) {
+                                    throw "Move '$($modEntry.FullName)' out of the release folder before rebuilding."
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if ($entry.PSIsContainer -or $entry.Name -notmatch $subfolders['presets']) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
                     }
                 }
                 continue

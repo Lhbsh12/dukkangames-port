@@ -1,0 +1,13 @@
+﻿NativeFirstPerson.asi - GPL-3.0 Corresponding Modification Notice
+Upstream: https://github.com/0xAuro/NativeFirstPerson (v0.2.2, GPL-3.0-or-later)
+
+DukkanGames Port v0.9.0-exp.3 modifications:
+1. Added src/arabic_shaper.rs (included beside this notice as NativeFirstPerson-arabic_shaper.rs):
+   Self-contained Arabic contextual shaper (Presentation Forms-B, Lam-Alef ligatures,
+   minimal BiDi visual reordering) for GTA VI's LTR RetainedUI/Scaleform text engine.
+2. Added runtime detection of gta6_arabic_fr.ini (enabled=true and subtitles_only=false)
+   to select Arabic strings for Pause Menu rows, settings descriptions, and update toast.
+3. Routed Arabic strings through arabic_shaper::shape_static / shape_arabic_visual.
+4. Built with Rust 1.100.1-x86_64-pc-windows-gnullvm (--release).
+
+Full modified source patch is retained with the DukkanGames Port build archive.

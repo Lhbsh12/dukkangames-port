@@ -2548,6 +2548,8 @@ mod tests {
             gpu: "NVIDIA GeForce RTX 4080".into(),
             vendor: 0x10de,
             vram_bytes: 16 << 30,
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
             driver_id: "572.16".into(),
             nvidia_driver: Some((572, 16)),
             adapters: 1,

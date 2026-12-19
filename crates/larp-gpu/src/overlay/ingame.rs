@@ -217,7 +217,10 @@ pub(crate) fn prewarm_presented() -> u64 {
 }
 
 fn heading_drawable(text: &TextSystem, s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| text.has_glyph(Weight::Semibold, c) && text.has_glyph(Weight::Regular, c))
+    !s.is_empty()
+        && s.chars()
+            .filter(|c| !matches!(c, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0610}'..='\u{061A}'))
+            .all(|c| text.has_glyph(Weight::Semibold, c) && text.has_glyph(Weight::Regular, c))
 }
 
 fn adopt_headings(shell: &mut OverlayShell) -> Option<TextSystem> {

@@ -558,7 +558,8 @@ pub fn ensure_installed_for_mode(
     let _guard = INSTALL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (present, _) = fast_pack_present(mods_dir);
     let repaired = if present {
-        verify_or_repair_active_dll(mods_dir).unwrap_or(false)
+        verify_or_repair_active_dll(mods_dir)
+            .with_context(|| format!("Verifying Arabic localization in {}", mods_dir.display()))?
     } else {
         download_and_extract_in_dir(app, mods_dir, fast_preflight)?;
         false
@@ -586,6 +587,104 @@ pub fn ensure_installed(app: &AppHandle, engine_root: &Path) -> Result<()> {
     download_and_extract_in_dir(app, &mods_dir, false)
 }
 
+/// Returns `true` iff Full Arabic (`gta6_arabic_fr.dll`) is active and not restricted to subtitles.
+pub fn is_full_arabic_active(mods_dir: &Path) -> bool {
+    if !mods_dir.join("gta6_arabic_fr.dll").is_file() {
+        return false;
+    }
+    let (enabled, _, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
+    enabled.unwrap_or(true) && !subs_only.unwrap_or(false)
+}
+
+fn sync_vise_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
+    let vise_settings = mods_dir.join("vise-menu-settings.json");
+    if !vise_settings.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&vise_settings)?;
+    let mut json: serde_json::Value = serde_json::from_str(&raw)?;
+    if let Some(root) = json.as_object_mut() {
+        let ui = root
+            .entry("ui")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(ui_obj) = ui.as_object_mut() {
+            ui_obj.insert(
+                "language".to_owned(),
+                serde_json::Value::String(if is_full_arabic { "ar" } else { "en" }.to_owned()),
+            );
+        }
+    }
+    let encoded = serde_json::to_vec_pretty(&json)?;
+    settings::atomic_write(&vise_settings, &encoded)?;
+    Ok(())
+}
+
+fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
+    let mango_dir = mods_dir.join("MangoMenu");
+    if !mango_dir.is_dir() {
+        return Ok(());
+    }
+    let ini_path = mango_dir.join("settings.ini");
+    let lang_code = if is_full_arabic { "ar-SA" } else { "en-US" };
+    if ini_path.is_file() {
+        let raw = fs::read_to_string(&ini_path)?;
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut updated = false;
+        let mut current_section: Option<String> = None;
+        let mut first_section_idx: Option<usize> = None;
+        let mut lines: Vec<String> = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+                if first_section_idx.is_none() {
+                    first_section_idx = Some(idx);
+                }
+                current_section = Some(trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase());
+                lines.push(line.to_owned());
+                continue;
+            }
+            let in_target_scope =
+                current_section.is_none() || current_section.as_deref() == Some("general");
+            if in_target_scope && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    if key.trim().eq_ignore_ascii_case("language") {
+                        updated = true;
+                        lines.push(format!("language = {lang_code}"));
+                        continue;
+                    }
+                }
+            }
+            lines.push(line.to_owned());
+        }
+        if !updated {
+            if let Some(pos) = first_section_idx {
+                lines.insert(pos, format!("language = {lang_code}"));
+            } else {
+                lines.push(format!("language = {lang_code}"));
+            }
+        }
+        let mut out = lines.join(nl);
+        if raw.ends_with('\n') || !updated {
+            out.push_str(nl);
+        }
+        settings::atomic_write(&ini_path, out.as_bytes())?;
+    } else if is_full_arabic {
+        let content = "language = ar-SA\n";
+        settings::atomic_write(&ini_path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Syncs `vise-menu-settings.json` and `MangoMenu/settings.ini` locales independently.
+pub fn sync_mod_locales_for_mode(mods_dir: &Path, is_full_arabic: bool) {
+    if let Err(err) = sync_vise_menu_locale(mods_dir, is_full_arabic) {
+        eprintln!("Failed to sync vise-menu locale: {err:#}");
+    }
+    if let Err(err) = sync_mango_menu_locale(mods_dir, is_full_arabic) {
+        eprintln!("Failed to sync MangoMenu locale: {err:#}");
+    }
+}
+
 fn apply_mode_in_dir_with_expected_sha(
     mods_dir: &Path,
     raw_mode: &str,
@@ -605,6 +704,7 @@ fn apply_mode_in_dir_with_expected_sha(
             fs::remove_file(&subs_dll)
                 .with_context(|| format!("Disabling {}", subs_dll.display()))?;
         }
+        sync_mod_locales_for_mode(mods_dir, false);
         return Ok(inspect_in_dir_with_expected_sha(
             Some(mods_dir),
             &font,
@@ -634,6 +734,7 @@ fn apply_mode_in_dir_with_expected_sha(
             .with_context(|| format!("Activating {}", fr_dll.display()))?;
         write_mod_ini(&mods_dir.join("gta6_arabic_fr.ini"), false, &font)?;
     }
+    sync_mod_locales_for_mode(mods_dir, mode == MODE_FULL);
     Ok(inspect_in_dir_with_expected_sha(
         Some(mods_dir),
         &font,
@@ -813,5 +914,54 @@ mod tests {
         let applied = apply_mode_in_dir(&missing_mods, MODE_OFF, DEFAULT_FONT).unwrap();
         assert_eq!(applied.active_mode, MODE_OFF);
         assert!(!missing_mods.exists());
+    }
+
+    #[test]
+    fn sync_mod_locales_for_mode_flips_vise_and_mango_languages() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        let mango_dir = mods.join("MangoMenu");
+        fs::create_dir_all(&mango_dir).unwrap();
+
+        let vise_path = mods.join("vise-menu-settings.json");
+        fs::write(
+            &vise_path,
+            r#"{"godmode":true,"ui":{"language":"en","scale":1.2}}"#,
+        )
+        .unwrap();
+
+        sync_mod_locales_for_mode(&mods, true);
+        let vise_ar: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&vise_path).unwrap()).unwrap();
+        assert_eq!(vise_ar["ui"]["language"], "ar");
+        assert_eq!(vise_ar["godmode"], true);
+        assert_eq!(
+            fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
+            "language = ar-SA\n"
+        );
+
+        sync_mod_locales_for_mode(&mods, false);
+        let vise_en: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&vise_path).unwrap()).unwrap();
+        assert_eq!(vise_en["ui"]["language"], "en");
+        assert_eq!(vise_en["godmode"], true);
+        assert_eq!(
+            fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
+            "language = en-US\n"
+        );
+
+        // Malformed vise-menu-settings.json must not abort MangoMenu/settings.ini sync,
+        // and non-[general] section language keys must stay untouched.
+        fs::write(&vise_path, b"{not valid json").unwrap();
+        fs::write(
+            mango_dir.join("settings.ini"),
+            "[other]\r\nlanguage = fr-FR\r\n",
+        )
+        .unwrap();
+        sync_mod_locales_for_mode(&mods, true);
+        assert_eq!(
+            fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
+            "language = ar-SA\r\n[other]\r\nlanguage = fr-FR\r\n"
+        );
     }
 }

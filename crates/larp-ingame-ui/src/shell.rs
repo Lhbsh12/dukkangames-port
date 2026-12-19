@@ -1196,7 +1196,12 @@ impl OverlayShell {
         match action {
             Action::ToggleSheet => {
                 if self.sheet_open {
-                    self.close_sheet(t);
+                    // Second F10 while the Quick menu is open switches to the full classic menu;
+                    // Esc still closes Quick immediately.
+                    self.full_menu(t, host);
+                    if self.sheet_open {
+                        self.close_sheet(t);
+                    }
                 } else {
                     self.open_from_menu(t, host);
                 }

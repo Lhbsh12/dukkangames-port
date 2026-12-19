@@ -3,7 +3,8 @@ export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type TunePresetId = 'dukkan-enhanced' | '6gb-vram' | 'series-s' | 'series-x' | 'ps5-pro' | 'cinematic'
-export type TuneMode = TunePresetId | 'custom'
+export type TuneMode = TunePresetId | 'custom' | 'profile'
+export type ThemePreset = 'dukkan' | 'vice-dusk' | 'leonida-keys' | 'jason-lucia'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -132,6 +133,9 @@ export interface UserProfile {
   updatedAt: string
   trackHint: string
   includeKeybinds: boolean
+  isBuiltIn?: boolean
+  readOnly?: boolean
+  activeProfile?: string | null
   launcher: ProfileLauncherSettings
   settingsIni?: string | null
   menuStyleIni?: string | null
@@ -278,6 +282,8 @@ export interface Hardware {
   arch: GpuArch
   vendorId?: number | null
   vramBytes: number | null
+  vramBudgetBytes?: number
+  vramCurrentUsageBytes?: number
   logicalCores: number
   cpu?: string | null
   os: string
@@ -416,6 +422,8 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  targetConsole?: string
+  targetTexture?: string
 }
 
 export interface BatchFixFailure {

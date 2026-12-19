@@ -168,6 +168,7 @@
     "arabicPreflightBusy": "اللعبة قيد التشغيل — أغلقها قبل فحص ملفات التعريب.",
     "arabicPreflightChecking": "جارٍ فحص ملفات التعريب…",
     "arabicPreflightWarning": "تحذير فحص التعريب: {error}",
+    "xessMissingWarning": "حزمة Intel XeSS 3.0.2 غير مثبّتة. سيبقى توليد الإطارات متوقفاً حتى تحميلها من تبويب ملفات التشغيل.",
     "quickSettings": "إعدادات سريعة",
     "consoleProfile": "وضع الكونسول",
     "consoleProfileHint": "وضع Series S يستهلك ذاكرة فيديو وطاقة أقل.",
@@ -233,11 +234,11 @@
     "tuneEnhancedDesc": "أعلى سلاسة ومنع التقطيع مضبوط تلقائياً لجهازك.",
     "tune6gbVram": "كرت \u20666 GB VRAM\u2069",
     "tune6gbVramDesc": "\u20661080p\u2069 · −2 نسيج · مخصص لـ \u20666 GB\u2069",
-    "tuneSeriesS": "Xbox Series S",
+    "tuneSeriesS": "متوسط",
     "tuneSeriesSDesc": "1080p · متوازن",
-    "tuneSeriesX": "Xbox Series X",
+    "tuneSeriesX": "عالي",
     "tuneSeriesXDesc": "1080p · عالٍ",
-    "tunePs5Pro": "PS5 Pro",
+    "tunePs5Pro": "فائق",
     "tunePs5ProDesc": "1080p · عالٍ + تتبع أشعة",
     "tuneCinematic": "سينمائي",
     "tuneCinematicDesc": "1080p · أعلى جودة",
@@ -503,6 +504,7 @@
     "fixesAllFailed": "تعذر تطبيق الإصلاح: {error}",
     "fixesPartial": "تم تطبيق {applied} إصلاحات، وتعذر تطبيق {failed}: {error}",
     "presetApplied": "تم تطبيق إعدادات الرسوميات الموصى بها.",
+    "presetMissingHardware": "تعذر تحديد الإعدادات الموصى بها لعدم اكتشاف ذاكرة بطاقة الرسوميات.",
     "saveSlotsSingular": "ملف حفظ واحد",
     "saveSlotsPlural": "{count} ملفات حفظ",
     "newestMeta": "{dir} · الأحدث {date}",
@@ -634,7 +636,7 @@
     "envOffTitle": "المتغير LARP_NO_MODS=1 مفعّل.",
     "envOffBody": "تبقى جميع الإضافات—بما فيها التعريب العربي—معطّلة حتى تزيل LARP_NO_MODS وتعيد تشغيل المشغّل.",
     "allOffTitle": "إضافات المستخدم متوقفة عبر all-off.txt.",
-    "allOffBody": "يتم تخطي إضافات .dll/.asi و vicehook.dll عند التشغيل، بينما يبقى التعريب العربي النشط مفعّلاً.",
+    "allOffBody": "يتم تخطي إضافات .dll/.asi و xinput1_4.dll (محرك الإضافات VISE) عند التشغيل، بينما يبقى التعريب العربي النشط مفعّلاً.",
     "readOnlyTitle": "للقراءة فقط.",
     "readOnlyBody": "يوجد DukkanGamesEngine.exe داخل مجلد اللعبة حيث لا يكتب دكّان الألعاب بورت أبداً. انقله إلى مجلد مستقل لإدارة الإضافات هنا.",
     "replaceTitle": "الإضافة {name} مثبّتة بالفعل.",
@@ -658,7 +660,15 @@
     "arabicProtectedError": "الملف {name} مُدار بواسطة قسم التعريب العربي. استخدم محدّد التعريب لتغييره أو إيقافه.",
     "dialogTitle": "إضافة إضافة جديدة (من مصدر موثوق فقط)",
     "dialogFilter": "ملفات الإضافات (.dll, .asi, .zip)",
-    "listAriaLabel": "الإضافات المثبّتة"
+    "listAriaLabel": "الإضافات المثبّتة",
+    "standardBadge": "قياسي",
+    "hostAutoEnabledNotice": "تم تفعيل {host} تلقائياً حتى تعمل الإضافة {name}.",
+    "hostAutoDisabledNotice": "تم إيقاف {deps} تلقائياً أيضاً بسبب إيقاف {host}.",
+    "hostMissingError": "الإضافة {name} تتطلب {host} وهو غير مثبّت.",
+    "restoreDefault": "استعادة الافتراضي",
+    "restoredNotice": "تمت استعادة {name} (معطّلة افتراضياً).",
+    "defaultOffHint": "إضافة قياسية مرفقة · معطّلة افتراضياً",
+    "creditsLabel": "بواسطة {author} ({license})"
   },
   "exact": {
     "1": "1",
@@ -1351,6 +1361,7 @@
     "undoBtn": "تراجع",
     "exportBtn": "تصدير",
     "importBtn": "استيراد",
+    "resetBtn": "إعادة ضبط",
     "saveModalTitle": "حفظ ملف جديد",
     "renameModalTitle": "إعادة تسمية الملف",
     "deleteModalTitle": "حذف الملف",
@@ -1359,6 +1370,7 @@
     "includeKeybinds": "تضمين اختصارات الأزرار",
     "nameRequired": "أدخل اسم الملف.",
     "appliedNotice": "تم تطبيق الملف.",
+    "resetNotice": "تمت استعادة إعدادات المنفذ الأصلية وتحديد دكّان المطوّر.",
     "updatedNotice": "تم تحديث الملف.",
     "renamedNotice": "تمت إعادة تسمية الملف.",
     "deletedNotice": "تم حذف الملف.",
@@ -1381,5 +1393,16 @@
     "confirmDefaultBody": "سيتم التبديل إلى الإصدار {version} في المسار القياسي. ستبقى ملفات الحفظ والملفات المخصّصة محفوظة.",
     "cancelBtn": "إلغاء",
     "confirmBtn": "تأكيد"
+  },
+  "profile": {
+    "builtInLocked": "مدمج · للقراءة فقط",
+    "builtInLockedTip": "الملفات المدمجة مقفلة ولا يمكن الكتابة فوقها أو إعادة تسميتها أو حذفها."
+  },
+  "theme": {
+    "title": "سمة المظهر",
+    "dukkan": "استوديو دكّان",
+    "viceDusk": "غسق فايس سيتي",
+    "leonidaKeys": "جزر ليونيدا",
+    "jasonLucia": "جيسون ولوسيا"
   }
 }
