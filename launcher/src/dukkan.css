@@ -108,7 +108,7 @@
   min-block-size: 26px;
   height: auto;
   padding: 2px 10px;
-  border-radius: 999px;
+  border-radius: var(--r-in);
   font-size: 11.5px;
   font-weight: 700;
 }
@@ -182,6 +182,9 @@
 
 .wordmark-site {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 26px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -270,10 +273,10 @@
 }
 
 .seg-btn[aria-pressed="true"] {
-  background: var(--accent-blend);
-  border-color: var(--accent-border);
-  color: var(--accent-fg);
-  box-shadow: var(--glass-highlight);
+  background: rgba(37, 99, 235, 0.28);
+  border-color: rgba(236, 72, 153, 0.58);
+  color: #f8fafc;
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.22);
 }
 
 /* Elevated surface cards */
@@ -317,7 +320,7 @@
   min-height: 100%;
   height: auto;
   max-width: 100%;
-  padding-block: 14px 12px;
+  padding-block: 12px 10px;
   padding-inline: 24px;
   display: flex;
   flex-direction: column;
@@ -341,7 +344,7 @@
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 12px;
+  gap: 10px;
 }
 
 .home-fix-slot {
@@ -400,6 +403,10 @@
     radial-gradient(ellipse 62% 90% at 92% 100%, rgba(236, 72, 153, 0.22), transparent 58%),
     var(--bg-elevated);
   box-shadow: var(--glass-highlight);
+}
+
+.dukkan-hero-card:has(.hero-shader-progress) {
+  max-height: 310px;
 }
 
 .dukkan-hero-card::after,
@@ -783,9 +790,12 @@
 }
 
 .dukkan-ext-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 26px;
   padding: 2px 4px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--r-in);
   background: transparent;
   color: var(--fg-muted);
   font-size: 11.5px;
@@ -886,7 +896,6 @@
 
 :root[dir="rtl"] .rail {
   border-right: 0;
-  border-inline-end: 0;
 }
 
 :root[dir="rtl"] .workspace {
@@ -910,16 +919,6 @@
 
 :root[dir="rtl"] .link-btn svg {
   transform: scaleX(-1);
-}
-
-:root[dir="rtl"] .notice,
-:root[dir="rtl"] .callout,
-:root[dir="rtl"] .update-banner,
-:root[dir="rtl"] .mfg-inline-bar.is-missing,
-:root[dir="rtl"] .live-stat:first-child {
-  box-shadow: inset -3px 0 0 var(--accent);
-  border-left: 0;
-  border-inline-start: 0;
 }
 
 :root[dir="rtl"] .notice.error {
@@ -947,11 +946,6 @@
 
 :root[dir="rtl"] .switch input:checked + .switch-track::after {
   transform: translateX(-18px);
-}
-
-:root[dir="rtl"] .search-wrap .input {
-  padding-inline-start: 34px;
-  padding-inline-end: 30px;
 }
 
 :root[dir="rtl"] .search-icon {
@@ -1440,10 +1434,10 @@
 }
 
 .home-seg .seg-btn[aria-pressed='true'] {
-  background: var(--accent-blend);
-  border-color: var(--accent-border);
-  color: var(--accent-fg);
-  box-shadow: var(--glass-highlight);
+  background: rgba(37, 99, 235, 0.28);
+  border-color: rgba(236, 72, 153, 0.58);
+  color: #f8fafc;
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.22);
 }
 
 .home-quick-sub {
@@ -1523,9 +1517,9 @@
 }
 
 .canvas.is-home .tune-preset-btn {
-  min-height: 62px;
-  padding: 10px 12px;
-  gap: 4px;
+  min-height: 52px;
+  padding: 7px 11px;
+  gap: 2px;
   justify-content: center;
   border-radius: 11px;
 }
@@ -1533,7 +1527,6 @@
 .canvas.is-home .tune-preset-btn strong {
   font-size: 13px;
   line-height: 1.2;
-  white-space: nowrap;
 }
 
 .canvas.is-home .tune-preset-btn span {
@@ -1542,17 +1535,19 @@
 }
 
 .canvas.is-home .tune-preset-top {
-  gap: 6px;
+  row-gap: 4px;
+  column-gap: 6px;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
 .canvas.is-home .tune-preset-badge {
-  font-size: 9.5px;
+  font-size: 9px;
   padding-block: 1px;
-  padding-inline: 6px;
+  padding-inline: 5px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .canvas.is-home .home-vram-slot {
@@ -1562,8 +1557,8 @@
 
 .canvas.is-home .fit-meter {
   margin-bottom: 0;
-  padding: 10px 14px;
-  gap: 7px;
+  padding: 8px 14px;
+  gap: 5px;
 }
 
 .canvas.is-home .tune-boost-row {
@@ -2268,6 +2263,12 @@ body.game-playing *::after {
   padding-inline: 6px;
   font-size: 11.5px;
   font-weight: 650;
+}
+
+.home-profiles-secondary .btn:disabled {
+  opacity: 0.60;
+  color: var(--fg-muted);
+  border-color: var(--border);
 }
 
 .home-profiles-note {

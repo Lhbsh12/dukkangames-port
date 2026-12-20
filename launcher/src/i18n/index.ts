@@ -55,6 +55,17 @@ export function trExact(englishText: string): string {
   const driverOk = /^Version (\d+\.\d+)\.$/.exec(englishText)
   if (driverOk) return `الإصدار ${driverOk[1]}.`
 
+  const shaderHeapRaised = /^The driver's shader heap is raised \((\d+)\s*MB\) for DukkanGamesEngine\.exe \(fewer 0x887A0005 device resets\)\.$/.exec(englishText)
+  if (shaderHeapRaised) {
+    return `تم رفع ذاكرة المظللات في التعريف (${shaderHeapRaised[1]} ميجابايت) لملف DukkanGamesEngine.exe (لتقليل أخطاء 0x887A0005).`
+  }
+
+  const autoDefault = /^Auto \((.+)\)$/.exec(englishText)
+  if (autoDefault) {
+    const inner = map[autoDefault[1]] ?? trExact(autoDefault[1])
+    return `تلقائي (${inner})`
+  }
+
   const driverOld = /^Version (\d+\.\d+)\. Older than (\d+\.\d+):/.exec(englishText)
   if (driverOld) {
     return `الإصدار ${driverOld[1]} أقدم من ${driverOld[2]}: حدّث التعريف لتشغيل DLSS 4 وتوليد الإطارات وتقليل توقف التعريف.`

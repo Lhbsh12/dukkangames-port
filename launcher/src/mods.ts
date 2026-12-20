@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { icons } from './controls'
 import { t } from './i18n'
-import { findStandardMod, pickText, VISE_MANAGED_COMPANIONS, type StandardModSpec } from './standardMods'
+import { findStandardMod, pickText, STANDARD_MODS, VISE_MANAGED_COMPANIONS, type StandardModSpec } from './standardMods'
 import type { Config } from './types'
 import './styles/mods.css'
 
@@ -65,10 +65,10 @@ function baseName(path: string): string {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '') + ' GiB'
-  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '') + ' MiB'
-  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KiB'
-  return bytes + ' B'
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '') + '\u00A0GiB'
+  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '') + '\u00A0MiB'
+  if (bytes >= 1024) return Math.round(bytes / 1024) + '\u00A0KiB'
+  return bytes + '\u00A0B'
 }
 
 export async function fetchModList(config: Config): Promise<ModList> {
@@ -174,8 +174,16 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const showHotkey = hotkeyText !== '—'
     const dotClass = !mod || !mod.enabled ? 'hollow' : envOff ? 'warn' : 'ok'
     const lockAttr = locked ? 'disabled' : ''
+    const peerSpec = spec.exclusiveGroup
+      ? STANDARD_MODS.find(item => item.exclusiveGroup === spec.exclusiveGroup && item.id !== spec.id)
+      : undefined
+    const exclBadge = spec.exclusiveGroup === 'mod-menu'
+      ? mod?.enabled
+        ? `<span class="mods-excl-badge is-active">${esc(pickText({ en: 'Active', ar: 'نشط' }))}</span>`
+        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(pickText({ en: `Turns off ${peerSpec.displayName.en}`, ar: `يوقف ${peerSpec.displayName.ar}` }))}"` : ''}>${esc(pickText({ en: 'Exclusive', ar: 'بديل حصري' }))}</span>`
+      : ''
     const controls = mod
-      ? `<button type="button" class="btn sm ghost" data-mod-remove="${safeName}" ${lockAttr}>${esc(t('mods.removeBtn'))}</button>
+      ? `<button type="button" class="btn sm ghost is-subtle-remove" data-mod-remove="${safeName}" ${lockAttr}>${esc(t('mods.removeBtn'))}</button>
          <label class="switch">
            <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${mod.enabled ? 'checked' : ''} ${lockAttr}>
            <span class="switch-track"></span>
@@ -190,10 +198,10 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
               <span class="dot ${dotClass}"></span>
               <h3 class="mods-name">${title}</h3>
               <span class="mods-standard-badge">${esc(t('mods.standardBadge'))}</span>
-              ${spec.exclusiveGroup === 'mod-menu' ? `<span class="mods-kind-tag">${esc(pickText({ en: '1 Menu Active', ar: 'قائمة واحدة نشطة' }))}</span>` : ''}
+              ${exclBadge}
               ${isHost ? `<span class="mods-host-badge">${esc(t('mods.pluginHostBadge'))}</span>` : ''}
             </div>
-            ${showHotkey ? `<kbd class="mods-hotkey">${esc(hotkeyText)}</kbd>` : ''}
+            ${showHotkey ? `<kbd class="mods-hotkey" dir="auto">${esc(hotkeyText)}</kbd>` : ''}
           </div>
           <div class="mods-actions">${controls}</div>
         </div>
@@ -262,28 +270,36 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     if (list) {
       const installedByName = new Map(userMods.map(mod => [mod.name.toLowerCase(), mod]))
       const restorableSet = new Set(standardAvailable.map(name => name.toLowerCase()))
-      const builtinCards = userMods
-        .map(mod => ({ mod, spec: findStandardMod(mod.name) }))
-        .filter((entry): entry is { mod: ModRow; spec: StandardModSpec } => !!entry.spec)
+      const builtinEntries = [
+        ...userMods
+          .map(mod => ({ mod: mod as ModRow | undefined, spec: findStandardMod(mod.name) }))
+          .filter((entry): entry is { mod: ModRow | undefined; spec: StandardModSpec } => !!entry.spec),
+        ...standardAvailable
+          .filter(name => !installedByName.has(name.toLowerCase()) && restorableSet.has(name.toLowerCase()))
+          .map(name => findStandardMod(name))
+          .filter((spec): spec is StandardModSpec => !!spec)
+          .map(spec => ({ mod: undefined, spec })),
+      ]
+      const hostCards = builtinEntries
+        .filter(({ spec }) => !!spec.isHost)
         .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff))
-      const restorableCards = standardAvailable
-        .filter(name => !installedByName.has(name.toLowerCase()) && restorableSet.has(name.toLowerCase()))
-        .map(name => findStandardMod(name))
-        .filter((spec): spec is StandardModSpec => !!spec)
-        .map(spec => renderStandardCard(spec, undefined, locked, list.envOff))
+      const featureCards = builtinEntries
+        .filter(({ spec }) => !spec.isHost)
+        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff))
       const customMods = userMods.filter(mod => !findStandardMod(mod.name))
 
-      const builtinSection = builtinCards.length || restorableCards.length
+      const builtinSection = hostCards.length || featureCards.length
         ? `<section class="mods-section" aria-label="${esc(pickText({ en: 'Built-in Mods', ar: 'الإضافات المدمجة' }))}">
              <h2 class="mods-section-title">${esc(pickText({ en: 'Built-in Mods', ar: 'الإضافات المدمجة' }))}</h2>
-             <div class="mods-builtin-grid">${[...builtinCards, ...restorableCards].join('')}</div>
+             ${hostCards.length ? `<div class="mods-host-strip">${hostCards.join('')}</div>` : ''}
+             ${featureCards.length ? `<div class="mods-builtin-grid">${featureCards.join('')}</div>` : ''}
            </section>`
         : ''
 
       const arabicSection = arabicMods.length
         ? `<section class="mods-section" aria-label="${esc(pickText({ en: 'Arabic Localization', ar: 'التعريب العربي' }))}">
              <h2 class="mods-section-title">${esc(pickText({ en: 'Arabic Localization', ar: 'التعريب العربي' }))}</h2>
-             <div class="mods-list-card">${arabicMods.map(mod => renderArabicRow(mod, list.envOff)).join('')}</div>
+             <div class="mods-arabic-list">${arabicMods.map(mod => renderArabicRow(mod, list.envOff)).join('')}</div>
            </section>`
         : ''
 

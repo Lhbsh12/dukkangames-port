@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 0.9.0-exp.4 - Visual, WCAG Contrast, Mods Gallery & Arabic Polish Pass
+
+- Achieved **WCAG AA contrast** (`0` low-contrast failures across all `13` EN/AR views) by darkening `--accent` to `#2563eb` (`5.17:1` with white text) and `--accent-hover` to `#1d4ed8`.
+- Made **Play** the sole bright gradient hero CTA; refined active segmented controls (`PlayStation`, `Full Arabic`, `Series S`, `Borderless`, etc.) to a matte Vice tint with crisp blue/pink borders.
+- Redesigned **Mods** with a full-width compact **Mod Engine (VISE)** host strip above a symmetrical **`2×2`** feature grid, fixed the **Arabic Localization** (`gta6_arabic_fr.dll`) full-width card layout, locked byte-size units (`\u00A0` + `nowrap`), split mutual-exclusion pills into **`Active` / `نشط`** and **`Exclusive` / `بديل حصري`**, and fixed RTL hotkey/badge alignment.
+- Fixed **`Dukkan Enhanced`** badge overflow at `1280×720`, trimmed Home padding (`play_ar` `815/815`), made **Settings** `.section-jump-bar` `fit-content`, aligned footer pager button radius, kept `DukkanGames Port` / `دكّان الألعاب بورت` on 1 line, raised sidebar link/fact hit targets, improved disabled Profile button legibility, and expanded hero `max-height` when shader/runtime progress is active.
+- Fixed Arabic `formatChoiceLabel` lowercase lookup so **`HDR tone mapper`** renders **`تلقائي (المُحوّل الافتراضي)`**, added `Auto (...)` + dynamic shader heap regex translations, translated all `Native Dukkan Engine shaders active` PC Setup strings, tightened AR hero copy to `"جاهز للتشغيل"`, refined VRAM/DualSense phrasing (`USB و Bluetooth`), and simplified the NativeFirstPerson AR control hint.
+
 ## 0.9.0-exp.3 - Dual Optimized Profiles, Vice City Redesign, Reset Profile, F10×2 Overlay & Arabic-Enabled Standard Mods
 
 - Split the locked read-only optimized preset into dual GPU-tier profiles: **`optimized (rtx 20/30)`** (`xess 2x`) and **`optimized (rtx 40/50)`** (`mvfg 2x`), retiring legacy `optimized`.

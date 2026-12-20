@@ -17,14 +17,14 @@
   --fg: #f5f7ff;
   --fg-muted: #c0cae0;
   --fg-subtle: #96a4c4;
-  --accent: #3b82f6;
+  --accent: #2563eb;
   --accent-pink: #ec4899;
   --accent-pink-soft: rgba(236, 72, 153, 0.14);
   --accent-pink-border: rgba(244, 114, 182, 0.34);
   --accent-blend: linear-gradient(135deg, #2563eb 0%, #6366f1 52%, #ec4899 100%);
   --accent-blend-hover: linear-gradient(135deg, #3b82f6 0%, #818cf8 52%, #f472b6 100%);
   --accent-blend-soft: linear-gradient(135deg, rgba(37, 99, 235, 0.18) 0%, rgba(236, 72, 153, 0.16) 100%);
-  --accent-hover: #60a5fa;
+  --accent-hover: #1d4ed8;
   --accent-text: #a5b4fc;
   --accent-fg: #ffffff;
   --vice-rose: #f472b6;

@@ -91,7 +91,7 @@ export const STANDARD_MODS: readonly StandardModSpec[] = [
     sourceUrl: 'https://github.com/0xAuro/NativeFirstPerson',
     defaultEnabled: false,
     requiresHost: 'xinput1_4.dll',
-    hotkey: { en: 'Camera Menu → Y (Pause Menu for FOV)', ar: 'قائمة الكاميرا ← Y (الإيقاف لـ FOV)' },
+    hotkey: { en: 'Camera Menu → Y (Pause Menu for FOV)', ar: 'قائمة الكاميرا ← Y (زاوية الرؤية من الإيقاف)' },
     description: {
       en: 'First-person view on foot and in vehicles, with FOV settings in the Pause Menu.',
       ar: 'منظور الشخص الأول سيراً وفي المركبات، مع إعدادات زاوية الرؤية (FOV) في قائمة الإيقاف.',

@@ -1439,6 +1439,8 @@ function updateChrome(): void {
 
 function formatChoiceLabel(value: string): string {
   if (TITLE_CASE[value]) return trExact(TITLE_CASE[value])
+  const exact = trExact(value)
+  if (exact !== value) return exact
   if (/^\d+x\d+$/.test(value)) return value.replace('x', '×')
   const raw = value.charAt(0).toUpperCase() + value.slice(1)
   return trExact(raw)
