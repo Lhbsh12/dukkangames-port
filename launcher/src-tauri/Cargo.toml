@@ -1,6 +1,6 @@
 [package]
 name = "dukkangames-port"
-version = "0.8.0-dukkangames.5"
+version = "0.8.0-dukkangames.6"
 edition = "2024"
 
 [[bin]]

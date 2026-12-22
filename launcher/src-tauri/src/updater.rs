@@ -48,6 +48,14 @@ pub const EXPERIMENTAL_FLAG_FILE: &str = "experimental.flag";
 pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
+pub const BRIDGE_LAUNCHER_EXE: &str = "DukkanGamesLauncher-Setup.exe";
+#[allow(dead_code)]
+pub const BRIDGE_TARGET_VERSION: &str = "3.0.0";
+pub const BRIDGE_TARGET_TAG: &str = "v3.0.0";
+pub const BRIDGE_LAUNCHER_HEADER: &str = "# DukkanGames Launcher";
+pub const BRIDGE_PREFS_FILE: &str = "bridge-prefs.json";
+const MAX_BRIDGE_EXE_BYTES: u64 = 128 * 1024 * 1024;
+
 const BUILD_STAMP_PREFIXES: &[&[u8]] = &[b"DUKKAN-PORT-BUILD-ID:", b"VODKA-BUILD-ID:"];
 
 fn find_build_stamp(exe: &[u8]) -> Result<&str> {
@@ -437,6 +445,26 @@ fn signed_checksum(
     verified_digest_with_key(&sums_bytes, &sig_text, repo, tag, public_key)
 }
 
+fn signed_bridge_checksum(
+    client: &Client,
+    sums_url: &str,
+    sig_url: &str,
+    tag: &str,
+    public_key: &[u8; 32],
+) -> Result<String> {
+    let sums_resp = client.get(sums_url).send()?.error_for_status()?;
+    let mut sums_bytes = Vec::new();
+    sums_resp.take(16385).read_to_end(&mut sums_bytes)?;
+    ensure!(sums_bytes.len() <= 16384, "Bridge checksums manifest too large");
+
+    let sig_resp = client.get(sig_url).send()?.error_for_status()?;
+    let mut sig_text = String::new();
+    sig_resp.take(513).read_to_string(&mut sig_text)?;
+    ensure!(sig_text.len() <= 512, "Bridge signature file too large");
+
+    verified_bridge_digest_with_key(&sums_bytes, &sig_text, tag, public_key)
+}
+
 fn release_asset(repo: &str, tag: &str, name: &str, url: &str) -> bool {
     !repo.is_empty()
         && !tag.is_empty()
@@ -460,6 +488,7 @@ fn http_client(timeout: Duration, allow_local_http: bool) -> Result<Client> {
                             | "objects.githubusercontent.com"
                             | "release-assets.githubusercontent.com"
                             | "api.github.com"
+                            | "cdn.dukkangames.com"
                     )
                 );
             let local_test =
@@ -547,21 +576,34 @@ fn check_via_web_redirect(repo: &str, current_version: &str, public_key: &[u8; 3
     let tag_name = extract_tag_from_release_url(repo, &final_url)
         .context("Could not determine latest DukkanGames Port release tag from redirect")?;
     let latest_version = tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+    let is_bridge = is_unified_bridge_version(&tag_name);
+    let expected_asset = if is_bridge { BRIDGE_LAUNCHER_EXE } else { ASSET_NAME };
     let base_dl = format!("https://github.com/{repo}/releases/download/{tag_name}");
-    let asset_url = format!("{base_dl}/{ASSET_NAME}");
+    let asset_url = format!("{base_dl}/{expected_asset}");
     let checksums_url = format!("{base_dl}/{CHECKSUMS_NAME}");
     let checksums_sig_url = format!("{base_dl}/{CHECKSUMS_SIG_NAME}");
 
     let update_available = is_newer(current_version, &latest_version);
     let signed_digest = if update_available {
-        Some(signed_checksum(
-            &client,
-            &checksums_url,
-            &checksums_sig_url,
-            repo,
-            &tag_name,
-            public_key,
-        )?)
+        let digest = if is_bridge {
+            signed_bridge_checksum(
+                &client,
+                &checksums_url,
+                &checksums_sig_url,
+                &tag_name,
+                public_key,
+            )?
+        } else {
+            signed_checksum(
+                &client,
+                &checksums_url,
+                &checksums_sig_url,
+                repo,
+                &tag_name,
+                public_key,
+            )?
+        };
+        Some(digest)
     } else {
         None
     };
@@ -571,9 +613,17 @@ fn check_via_web_redirect(repo: &str, current_version: &str, public_key: &[u8; 3
         current_version: current_version.to_owned(),
         latest_version,
         update_available,
-        release_name: format!("DukkanGames Port {tag_name}"),
+        release_name: if is_bridge {
+            format!("DukkanGamesLauncher {tag_name}")
+        } else {
+            format!("DukkanGames Port {tag_name}")
+        },
         release_url: final_url,
-        notes: String::new(),
+        notes: if is_bridge {
+            BRIDGE_LAUNCHER_HEADER.to_owned()
+        } else {
+            String::new()
+        },
         asset_url: Some(asset_url),
         asset_size: None,
         checksums_url: Some(checksums_url),
@@ -734,10 +784,27 @@ fn fetch_latest_experimental_release(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let is_bridge_candidate = release
+        .body
+        .as_deref()
+        .is_some_and(|b| b.contains(BRIDGE_LAUNCHER_HEADER))
+        || release
+            .name
+            .as_deref()
+            .is_some_and(|n| n.contains("DukkanGamesLauncher"))
+        || release
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(BRIDGE_LAUNCHER_EXE));
+    let expected_asset = if is_bridge_candidate {
+        BRIDGE_LAUNCHER_EXE
+    } else {
+        ASSET_NAME
+    };
     let asset = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+        .find(|a| a.name.eq_ignore_ascii_case(expected_asset));
     let checksums = release
         .assets
         .iter()
@@ -749,7 +816,7 @@ fn fetch_latest_experimental_release(
 
     if !allow_local_http {
         for (file, entry) in [
-            (ASSET_NAME, asset),
+            (expected_asset, asset),
             (CHECKSUMS_NAME, checksums),
             (CHECKSUMS_SIG_NAME, checksums_sig),
         ] {
@@ -762,14 +829,24 @@ fn fetch_latest_experimental_release(
 
     let sums = checksums.context("Missing SHA256SUMS.txt on experimental release")?;
     let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig on experimental release")?;
-    let signed_digest = Some(signed_checksum(
-        &client,
-        &sums.browser_download_url,
-        &sig.browser_download_url,
-        repo,
-        &release.tag_name,
-        public_key,
-    )?);
+    let signed_digest = Some(if expected_asset == BRIDGE_LAUNCHER_EXE {
+        signed_bridge_checksum(
+            &client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            &release.tag_name,
+            public_key,
+        )?
+    } else {
+        signed_checksum(
+            &client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            repo,
+            &release.tag_name,
+            public_key,
+        )?
+    });
 
     Ok(UpdateInfo {
         signed_digest,
@@ -802,6 +879,10 @@ fn fetch_latest_experimental_release(
 /// Only the configured DukkanGames Port fork repository can supply an update.
 pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
+    if let Some(mut unified) = check_unified_bridge_release(CURRENT_VERSION, UPDATE_PUBLIC_KEY) {
+        unified.space_check = Some(check_space_for_update(base, unified.asset_size, true));
+        return Ok(unified);
+    }
     let is_exp = crate::config::Config::read_saved(base)
         .ok()
         .flatten()
@@ -906,10 +987,27 @@ fn check_release_url_inner(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let is_bridge_candidate = release
+        .body
+        .as_deref()
+        .is_some_and(|b| b.contains(BRIDGE_LAUNCHER_HEADER))
+        || release
+            .name
+            .as_deref()
+            .is_some_and(|n| n.contains("DukkanGamesLauncher"))
+        || release
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(BRIDGE_LAUNCHER_EXE));
+    let expected_asset = if is_bridge_candidate {
+        BRIDGE_LAUNCHER_EXE
+    } else {
+        ASSET_NAME
+    };
     let asset = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+        .find(|a| a.name.eq_ignore_ascii_case(expected_asset));
     let checksums = release
         .assets
         .iter()
@@ -923,7 +1021,7 @@ fn check_release_url_inner(
     let verify_release = update_available || require_signed;
     if verify_release && !allow_local_http {
         for (file, entry) in [
-            (ASSET_NAME, asset),
+            (expected_asset, asset),
             (CHECKSUMS_NAME, checksums),
             (CHECKSUMS_SIG_NAME, checksums_sig),
         ] {
@@ -937,14 +1035,24 @@ fn check_release_url_inner(
     let signed_digest = if verify_release {
         let sums = checksums.context("Missing SHA256SUMS.txt")?;
         let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig")?;
-        Some(signed_checksum(
-            &client,
-            &sums.browser_download_url,
-            &sig.browser_download_url,
-            repo,
-            &release.tag_name,
-            public_key,
-        )?)
+        if is_bridge_candidate {
+            Some(signed_bridge_checksum(
+                &client,
+                &sums.browser_download_url,
+                &sig.browser_download_url,
+                &release.tag_name,
+                public_key,
+            )?)
+        } else {
+            Some(signed_checksum(
+                &client,
+                &sums.browser_download_url,
+                &sig.browser_download_url,
+                repo,
+                &release.tag_name,
+                public_key,
+            )?)
+        }
     } else {
         None
     };
@@ -2071,7 +2179,475 @@ pub fn install_and_restart_with_data_dirs(
     if !info.update_available {
         bail!("DukkanGames Port v{} is already up to date", info.current_version);
     }
+    if is_unified_bridge_release(&info) {
+        return run_bridge_upgrade(app, &base_hint, &info);
+    }
     stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, || Ok(()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgePrefs {
+    pub from_channel: String,
+    pub from_version: String,
+    pub port_install_dir: String,
+    pub game_dir: String,
+    pub data_dir: String,
+    pub cache_dir: String,
+    pub arabic_mode: String,
+    #[serde(default)]
+    pub arabic_font: String,
+    #[serde(default)]
+    pub mods_dir: String,
+    #[serde(default)]
+    pub larp_exe: String,
+    #[serde(default)]
+    pub bridge_pid: Option<u32>,
+    #[serde(default)]
+    pub activation_receipt_path: Option<String>,
+    pub update_channel: String,
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub bindings_path: Option<String>,
+    #[serde(default)]
+    pub controls_ini_path: Option<String>,
+    pub written_at: String,
+}
+
+fn is_unified_bridge_version(raw: &str) -> bool {
+    parse_semver(raw).is_some_and(|v| v.major >= 3)
+}
+
+fn parse_launcher_sums_tag(sums_text: &str) -> Option<String> {
+    let first_line = sums_text.lines().next()?.trim_end_matches('\r');
+    let rest = first_line.strip_prefix(BRIDGE_LAUNCHER_HEADER)?.trim();
+    let (hdr_repo, hdr_tag) = rest.rsplit_once(' ')?;
+    if !hdr_repo.trim().eq_ignore_ascii_case("Lhbsh12/dukkangames-launcher") {
+        return None;
+    }
+    let tag = hdr_tag.trim();
+    if is_unified_bridge_version(tag) {
+        Some(tag.to_owned())
+    } else {
+        None
+    }
+}
+
+fn check_bridge_from_cdn_sums(
+    client: &Client,
+    sums_url: &str,
+    sig_url: &str,
+    current_version: &str,
+    public_key: &[u8; 32],
+) -> Option<UpdateInfo> {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    let mut sums_bytes = Vec::new();
+    client
+        .get(sums_url)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .take(16385)
+        .read_to_end(&mut sums_bytes)
+        .ok()?;
+    if sums_bytes.len() > 16384 {
+        return None;
+    }
+    let mut sig_text = String::new();
+    client
+        .get(sig_url)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .take(513)
+        .read_to_string(&mut sig_text)
+        .ok()?;
+    if sig_text.len() > 512 {
+        return None;
+    }
+    let sig_bytes = decode_hex(&sig_text).ok()?;
+    if sig_bytes.len() != 64 {
+        return None;
+    }
+    UnparsedPublicKey::new(&ED25519, public_key.as_slice())
+        .verify(&sums_bytes, &sig_bytes)
+        .ok()?;
+    let sums_text = std::str::from_utf8(&sums_bytes).ok()?;
+    let tag = parse_launcher_sums_tag(sums_text)?;
+    let digest = parse_checksum(sums_text, BRIDGE_LAUNCHER_EXE)?;
+    let clean_latest = tag.trim().trim_start_matches(['v', 'V']).to_owned();
+    let (cdn_urls, _) = bridge_asset_urls(&tag);
+    Some(UpdateInfo {
+        signed_digest: Some(digest),
+        current_version: current_version.to_owned(),
+        latest_version: clean_latest,
+        update_available: true,
+        release_name: format!("DukkanGamesLauncher {tag}"),
+        release_url: format!(
+            "https://github.com/Lhbsh12/dukkangames-launcher/releases/tag/{tag}"
+        ),
+        notes: format!("{BRIDGE_LAUNCHER_HEADER} Lhbsh12/dukkangames-launcher {tag}"),
+        asset_url: Some(cdn_urls.exe_url),
+        asset_size: None,
+        checksums_url: Some(cdn_urls.sums_url),
+        checksums_sig_url: Some(cdn_urls.sig_url),
+        source: "CDN".to_owned(),
+        space_check: None,
+    })
+}
+
+fn check_unified_bridge_release(current_version: &str, public_key: &[u8; 32]) -> Option<UpdateInfo> {
+    let client = http_client(Duration::from_secs(12), false).ok()?;
+    if let Some(info) = check_bridge_from_cdn_sums(
+        &client,
+        &format!("https://cdn.dukkangames.com/downloads/{CHECKSUMS_NAME}"),
+        &format!("https://cdn.dukkangames.com/downloads/{CHECKSUMS_SIG_NAME}"),
+        current_version,
+        public_key,
+    ) {
+        return Some(info);
+    }
+    if let Some(info) = check_bridge_from_cdn_sums(
+        &client,
+        &format!("https://cdn.dukkangames.com/downloads/v3.0.0/{CHECKSUMS_NAME}"),
+        &format!("https://cdn.dukkangames.com/downloads/v3.0.0/{CHECKSUMS_SIG_NAME}"),
+        current_version,
+        public_key,
+    ) {
+        return Some(info);
+    }
+    let gh_repo = "Lhbsh12/dukkangames-launcher";
+    let gh_api = format!("https://api.github.com/repos/{gh_repo}/releases/latest");
+    let gh_info = check_release_url(gh_repo, current_version, &gh_api, false, public_key)
+        .ok()
+        .or_else(|| check_via_web_redirect(gh_repo, current_version, public_key).ok())?;
+    if is_unified_bridge_release(&gh_info) && gh_info.update_available {
+        Some(gh_info)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeAssetUrls {
+    pub exe_url: String,
+    pub sums_url: String,
+    pub sig_url: String,
+}
+
+pub fn bridge_asset_urls(version_tag: &str) -> (BridgeAssetUrls, BridgeAssetUrls) {
+    let tag = version_tag.trim();
+    let cdn_base = format!("https://cdn.dukkangames.com/downloads/{tag}");
+    let gh_base =
+        format!("https://github.com/Lhbsh12/dukkangames-launcher/releases/download/{tag}");
+    (
+        BridgeAssetUrls {
+            exe_url: format!("{cdn_base}/{BRIDGE_LAUNCHER_EXE}"),
+            sums_url: format!("{cdn_base}/{CHECKSUMS_NAME}"),
+            sig_url: format!("{cdn_base}/{CHECKSUMS_SIG_NAME}"),
+        },
+        BridgeAssetUrls {
+            exe_url: format!("{gh_base}/{BRIDGE_LAUNCHER_EXE}"),
+            sums_url: format!("{gh_base}/{CHECKSUMS_NAME}"),
+            sig_url: format!("{gh_base}/{CHECKSUMS_SIG_NAME}"),
+        },
+    )
+}
+
+pub fn is_unified_bridge_release(info: &UpdateInfo) -> bool {
+    info.notes.contains(BRIDGE_LAUNCHER_HEADER)
+        || info.release_name.contains("DukkanGamesLauncher")
+        || is_unified_bridge_version(&info.latest_version)
+}
+
+pub fn build_bridge_prefs(
+    port_install_dir: &Path,
+    cfg: &crate::config::Config,
+    from_version: &str,
+    written_at: &str,
+) -> BridgePrefs {
+    let version = if from_version.starts_with('v') || from_version.starts_with('V') {
+        from_version.to_owned()
+    } else {
+        format!("v{from_version}")
+    };
+    let bindings_path = if !cfg.paths.bindings.as_os_str().is_empty() && cfg.paths.bindings.is_file() {
+        Some(cfg.paths.bindings.to_string_lossy().into_owned())
+    } else {
+        let p = port_install_dir.join("bindings.ini");
+        p.is_file().then(|| p.to_string_lossy().into_owned())
+    };
+    BridgePrefs {
+        from_channel: "stable".to_owned(),
+        from_version: version,
+        port_install_dir: port_install_dir.to_string_lossy().into_owned(),
+        game_dir: cfg.paths.game_dir.to_string_lossy().into_owned(),
+        data_dir: cfg.paths.data_dir.to_string_lossy().into_owned(),
+        cache_dir: cfg.paths.cache_dir.to_string_lossy().into_owned(),
+        arabic_mode: cfg.arabic_mode.clone(),
+        arabic_font: cfg.arabic_font.clone(),
+        mods_dir: cfg.paths.mods_dir.to_string_lossy().into_owned(),
+        larp_exe: cfg.paths.larp_exe.to_string_lossy().into_owned(),
+        bridge_pid: Some(std::process::id()),
+        activation_receipt_path: crate::receipt_gate::default_receipt_path(Some(port_install_dir))
+            .map(|p| p.to_string_lossy().into_owned()),
+        update_channel: cfg.update_channel.clone(),
+        active_profile: cfg.active_profile.clone(),
+        bindings_path,
+        controls_ini_path: {
+            let p = port_install_dir.join("controls.ini");
+            p.is_file().then(|| p.to_string_lossy().into_owned())
+        },
+        written_at: written_at.to_owned(),
+    }
+}
+
+pub fn write_bridge_prefs(
+    port_install_dir: &Path,
+    cfg: &crate::config::Config,
+) -> Result<PathBuf> {
+    let written_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .to_string();
+    let prefs = build_bridge_prefs(port_install_dir, cfg, CURRENT_VERSION, &written_at);
+    let json = serde_json::to_vec_pretty(&prefs).context("Serializing bridge-prefs.json")?;
+    let primary = port_install_dir.join(BRIDGE_PREFS_FILE);
+    fs::create_dir_all(port_install_dir).ok();
+    fs::write(&primary, &json)
+        .with_context(|| format!("Writing {}", primary.display()))?;
+    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let secondary_dir = app_data.join("com.dukkangames.port");
+        let _ = fs::create_dir_all(&secondary_dir);
+        let _ = fs::write(secondary_dir.join(BRIDGE_PREFS_FILE), &json);
+    }
+    Ok(primary)
+}
+
+/// Verify an Ed25519 signature over `SHA256SUMS.txt` bytes for the unified
+/// `DukkanGamesLauncher.exe` bridge release, requiring the `# DukkanGames Launcher`
+/// header and returning the expected SHA-256 hex digest for `DukkanGamesLauncher.exe`.
+pub fn verified_bridge_digest_with_key(
+    sums_bytes: &[u8],
+    sig_text: &str,
+    tag: &str,
+    public_key: &[u8; 32],
+) -> Result<String> {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+
+    let sig_bytes = decode_hex(sig_text).context("Decoding SHA256SUMS.txt.sig")?;
+    ensure!(sig_bytes.len() == 64, "Ed25519 signature must be 64 bytes");
+
+    UnparsedPublicKey::new(&ED25519, public_key.as_slice())
+        .verify(sums_bytes, &sig_bytes)
+        .map_err(|_| anyhow!("DukkanGames Launcher Ed25519 signature verification failed"))?;
+
+    let text = std::str::from_utf8(sums_bytes).context("SHA256SUMS.txt must be valid UTF-8")?;
+    let first_line = text.lines().next().unwrap_or("").trim_end_matches('\r');
+    let header_ok = first_line
+        .strip_prefix(BRIDGE_LAUNCHER_HEADER)
+        .and_then(|rest| rest.trim().rsplit_once(' '))
+        .is_some_and(|(hdr_repo, hdr_tag)| {
+            hdr_repo.trim().eq_ignore_ascii_case("Lhbsh12/dukkangames-launcher")
+                && hdr_tag.trim() == tag
+        });
+    ensure!(
+        header_ok,
+        "SHA256SUMS.txt header must bind Lhbsh12/dukkangames-launcher and exact tag {tag}"
+    );
+
+    parse_checksum(text, BRIDGE_LAUNCHER_EXE)
+        .context("Missing signed DukkanGamesLauncher-Setup.exe checksum")
+}
+
+/// Format the command-line argument list for launching the unified NSIS bridge installer silently.
+pub fn format_bridge_launch_args(port_install_dir: &Path, current_pid: u32) -> Vec<String> {
+    let clean_dir = port_install_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    vec![
+        "/S".to_owned(),
+        "/WAITPID".to_owned(),
+        current_pid.to_string(),
+        "/MIGRATEFROM".to_owned(),
+        clean_dir,
+    ]
+}
+
+fn download_verified_bridge_exe(
+    app: &AppHandle,
+    client: &Client,
+    urls: &BridgeAssetUrls,
+    tag: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf> {
+    let sums_resp = client.get(&urls.sums_url).send()?.error_for_status()?;
+    let mut sums_bytes = Vec::new();
+    sums_resp.take(16385).read_to_end(&mut sums_bytes)?;
+    ensure!(sums_bytes.len() <= 16384, "Bridge checksums manifest too large");
+
+    let sig_resp = client.get(&urls.sig_url).send()?.error_for_status()?;
+    let mut sig_text = String::new();
+    sig_resp.take(513).read_to_string(&mut sig_text)?;
+    ensure!(sig_text.len() <= 512, "Bridge signature file too large");
+
+    let expected_hash =
+        verified_bridge_digest_with_key(&sums_bytes, &sig_text, tag, UPDATE_PUBLIC_KEY)?;
+
+    emit_progress(
+        app,
+        "downloading",
+        format!("Downloading {BRIDGE_LAUNCHER_EXE} ({tag})…"),
+        0,
+        None,
+    );
+    let mut response = client
+        .get(&urls.exe_url)
+        .send()
+        .with_context(|| format!("Downloading {}", urls.exe_url))?
+        .error_for_status()?;
+    let total = response.content_length();
+    if let Some(len) = total {
+        ensure!(len <= MAX_BRIDGE_EXE_BYTES, "Bridge launcher exceeds size limit");
+    }
+
+    let mut temp = NamedTempFile::new_in(dest_dir)
+        .context("Creating temporary bridge download file")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        let n = response.read(&mut buffer).context("Reading bridge launcher")?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        ensure!(
+            downloaded <= MAX_BRIDGE_EXE_BYTES,
+            "Bridge launcher exceeded size limit"
+        );
+        hasher.update(&buffer[..n]);
+        temp.write_all(&buffer[..n])
+            .context("Writing bridge launcher")?;
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            emit_progress(
+                app,
+                "downloading",
+                format!("Downloading {BRIDGE_LAUNCHER_EXE} ({tag})…"),
+                downloaded,
+                total,
+            );
+            last_emit = Instant::now();
+        }
+    }
+    temp.flush().context("Flushing bridge launcher")?;
+
+    emit_progress(
+        app,
+        "verifying",
+        "Verifying SHA-256 checksum…",
+        downloaded,
+        total,
+    );
+    let actual_hash = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual_hash.eq_ignore_ascii_case(&expected_hash),
+        "SHA-256 mismatch for {BRIDGE_LAUNCHER_EXE}: expected {expected_hash}, got {actual_hash}"
+    );
+
+    let target = dest_dir.join(BRIDGE_LAUNCHER_EXE);
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    temp.persist(&target)
+        .map(|_| target)
+        .map_err(|e| anyhow!("Saving {BRIDGE_LAUNCHER_EXE}: {}", e.error))
+}
+
+fn run_bridge_upgrade(app: &AppHandle, base_hint: &Path, info: &UpdateInfo) -> Result<UpdateInfo> {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| base_hint.to_path_buf());
+    let cfg = crate::config::Config::read_saved(base_hint)
+        .ok()
+        .flatten()
+        .or_else(|| crate::config::Config::read_saved(&install_dir).ok().flatten())
+        .unwrap_or_else(|| crate::config::Config::initial(base_hint));
+
+    write_bridge_prefs(&install_dir, &cfg)?;
+
+    let mut save_candidates = vec![install_dir.join("data"), install_dir.clone()];
+    if !cfg.paths.data_dir.as_os_str().is_empty() {
+        save_candidates.push(cfg.paths.data_dir.clone());
+    }
+    if !cfg.paths.game_dir.as_os_str().is_empty() {
+        save_candidates.push(cfg.paths.game_dir.join("data"));
+        save_candidates.push(cfg.paths.game_dir.clone());
+    }
+    emit_progress(
+        app,
+        "backing_up_saves",
+        "Backing up your game saves before upgrading…",
+        0,
+        None,
+    );
+    crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
+        .context("Backing up your game saves before upgrading to DukkanGames Launcher v3")?;
+
+    let client = http_client(Duration::from_secs(600), false)?;
+    let detected_tag = {
+        let v = info.latest_version.trim();
+        if v.starts_with('v') || v.starts_with('V') {
+            format!("v{}", &v[1..])
+        } else if !v.is_empty() {
+            format!("v{v}")
+        } else {
+            BRIDGE_TARGET_TAG.to_owned()
+        }
+    };
+    let stage_dir = std::env::temp_dir().join("dukkangames-bridge-upgrade");
+    fs::create_dir_all(&stage_dir)
+        .with_context(|| format!("Creating bridge staging folder {}", stage_dir.display()))?;
+    let (primary_urls, fallback_urls) = bridge_asset_urls(&detected_tag);
+    let bridge_exe = download_verified_bridge_exe(
+        app,
+        &client,
+        &primary_urls,
+        &detected_tag,
+        &stage_dir,
+    )
+    .or_else(|primary_err| {
+        download_verified_bridge_exe(
+            app,
+            &client,
+            &fallback_urls,
+            &detected_tag,
+            &stage_dir,
+        )
+        .map_err(|fallback_err| {
+            anyhow!("Bridge upgrade failed (CDN: {primary_err:#}; GitHub: {fallback_err:#})")
+        })
+    })?;
+
+    let current_pid = std::process::id();
+    emit_progress(
+        app,
+        "restarting",
+        format!("Launching {BRIDGE_LAUNCHER_EXE} ({detected_tag})…"),
+        0,
+        None,
+    );
+    process::command(&bridge_exe)
+        .args(format_bridge_launch_args(&install_dir, current_pid))
+        .spawn()
+        .with_context(|| format!("Launching {}", bridge_exe.display()))?;
+    app.exit(0);
+    Ok(info.clone())
 }
 
 /// Switch between the `stable` and `experimental` release channels, intentionally bypassing the
@@ -2117,6 +2693,9 @@ pub fn switch_release_channel_with_data_dirs(
     }
 
     let info = fetch_tagged_release(REPO, expected_tag, None, false, UPDATE_PUBLIC_KEY)?;
+    if is_unified_bridge_release(&info) {
+        return run_bridge_upgrade(app, &base_hint, &info);
+    }
     let save_base = base_hint.clone();
     stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, move || {
         cfg.update_channel = norm;
@@ -2823,9 +3402,18 @@ pub struct GameUpdateStatus {
 }
 
 pub fn find_setup_executable(game_dir: &Path) -> Option<PathBuf> {
-    let local_app = std::env::var_os("LOCALAPPDATA")
+    let installed_v3 = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("DukkanGamesLauncher").join("DukkanGamesLauncher.exe"));
+    let local_app_setup = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("DukkanGames").join("Setup").join(BRIDGE_LAUNCHER_EXE));
+    let local_app_legacy = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|p| p.join("DukkanGames").join("Setup").join("DukkanGamesLauncher.exe"));
+    let downloads_setup = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join("Downloads").join(BRIDGE_LAUNCHER_EXE));
     let downloads = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .map(|p| p.join("Downloads").join("DukkanGamesLauncher.exe"));
@@ -2834,10 +3422,18 @@ pub fn find_setup_executable(game_dir: &Path) -> Option<PathBuf> {
         .ok()
         .and_then(|p| p.parent().and_then(Path::parent).map(|d| d.join("DukkanGamesLauncher.exe")));
 
-    [beside_port, beside_game, local_app, downloads]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file())
+    [
+        installed_v3,
+        beside_port,
+        beside_game,
+        local_app_setup,
+        local_app_legacy,
+        downloads_setup,
+        downloads,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
 }
 
 pub fn compare_game_meta(
@@ -3979,5 +4575,130 @@ mod tests {
 
         let stable_only = vec![mk("v0.9.0-dukkangames.1", false, false)];
         assert!(select_latest_experimental_release(&stable_only).is_none());
+    }
+
+    #[test]
+    fn bridge_prefs_serializes_required_fields_without_secrets() {
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.game_dir = PathBuf::from(r"G:\GTA 6\Game Files");
+        cfg.paths.data_dir = PathBuf::from(r"G:\GTA 6\DukkanGames Port\data");
+        cfg.paths.cache_dir = PathBuf::from(r"G:\GTA 6\DukkanGames Port\cache-v06");
+        cfg.arabic_mode = "modern".to_owned();
+        cfg.update_channel = "stable".to_owned();
+        cfg.active_profile = Some("story".to_owned());
+
+        let prefs = build_bridge_prefs(
+            Path::new(r"G:\GTA 6\DukkanGames Port"),
+            &cfg,
+            "v0.8.0-dukkangames.5",
+            "1734770000",
+        );
+        let value = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(value["from_channel"], "stable");
+        assert_eq!(value["from_version"], "v0.8.0-dukkangames.5");
+        assert_eq!(value["port_install_dir"], r"G:\GTA 6\DukkanGames Port");
+        assert_eq!(value["game_dir"], r"G:\GTA 6\Game Files");
+        assert_eq!(value["data_dir"], r"G:\GTA 6\DukkanGames Port\data");
+        assert_eq!(value["cache_dir"], r"G:\GTA 6\DukkanGames Port\cache-v06");
+        assert_eq!(value["arabic_mode"], "modern");
+        assert_eq!(value["update_channel"], "stable");
+        assert_eq!(value["active_profile"], "story");
+        assert_eq!(value["written_at"], "1734770000");
+        assert!(value["bridge_pid"].is_u64());
+        assert!(value.as_object().unwrap().contains_key("arabic_font"));
+        assert!(value.as_object().unwrap().contains_key("mods_dir"));
+        assert!(value.as_object().unwrap().contains_key("larp_exe"));
+
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("receipt"));
+        assert!(!obj.contains_key("secret"));
+        assert!(!obj.contains_key("activation_key"));
+        assert!(!obj.contains_key("key"));
+    }
+
+    #[test]
+    fn bridge_digest_verifies_header_and_rejects_non_matching_manifest() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
+
+        let valid_sums = format!(
+            "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v3.0.0\n{hash}  DukkanGamesLauncher-Setup.exe\n"
+        );
+        let valid_sig: String = key
+            .sign(valid_sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            verified_bridge_digest_with_key(
+                valid_sums.as_bytes(),
+                &valid_sig,
+                BRIDGE_TARGET_TAG,
+                &pub_arr,
+            )
+            .unwrap(),
+            hash
+        );
+
+        let wrong_header_sums = format!(
+            "# DukkanGames Port Lhbsh12/dukkangames-port v3.0.0\n{hash}  DukkanGamesLauncher-Setup.exe\n"
+        );
+        let wrong_header_sig: String = key
+            .sign(wrong_header_sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            verified_bridge_digest_with_key(
+                wrong_header_sums.as_bytes(),
+                &wrong_header_sig,
+                BRIDGE_TARGET_TAG,
+                &pub_arr,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bridge_launch_args_use_silent_nsis_flag() {
+        let args = format_bridge_launch_args(Path::new(r"G:\GTA 6\DukkanGames Port"), 4242);
+        assert_eq!(
+            args,
+            vec!["/S", "/WAITPID", "4242", "/MIGRATEFROM", r"G:\GTA 6\DukkanGames Port"]
+        );
+    }
+
+    #[test]
+    fn bridge_asset_urls_build_cdn_primary_and_github_fallback() {
+        let (primary, fallback) = bridge_asset_urls(BRIDGE_TARGET_TAG);
+        assert_eq!(
+            primary.exe_url,
+            "https://cdn.dukkangames.com/downloads/v3.0.0/DukkanGamesLauncher-Setup.exe"
+        );
+        assert_eq!(
+            primary.sums_url,
+            "https://cdn.dukkangames.com/downloads/v3.0.0/SHA256SUMS.txt"
+        );
+        assert_eq!(
+            primary.sig_url,
+            "https://cdn.dukkangames.com/downloads/v3.0.0/SHA256SUMS.txt.sig"
+        );
+        assert_eq!(
+            fallback.exe_url,
+            "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/v3.0.0/DukkanGamesLauncher-Setup.exe"
+        );
+        assert_eq!(
+            fallback.sums_url,
+            "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/v3.0.0/SHA256SUMS.txt"
+        );
+        assert_eq!(
+            fallback.sig_url,
+            "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/v3.0.0/SHA256SUMS.txt.sig"
+        );
     }
 }
