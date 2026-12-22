@@ -1,6 +1,6 @@
 {
   "name": "dukkangames-port",
-  "version": "0.9.0-exp.5",
+  "version": "0.9.0-exp.6",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.9.0-exp.6 - DukkanGames Launcher v3 Upgrade Bridge (Experimental)
+
+- Adds the CDN-first Ed25519-verified upgrade bridge to unified **DukkanGames Launcher v3+** (`DukkanGamesLauncher-Setup.exe`) with automatic save backups and migration handoff (`bridge-prefs.json` / `/MIGRATEFROM`).
+- Aligns `F10×2` overlay tests with the intentional quick-sheet-to-full-menu handoff introduced in `0.9.0-exp.3`.
+- Keeps `CHANGELOG.md` version aligned with launcher manifests for automated release verification.
+
 ## 0.9.0-exp.4 - Visual, WCAG Contrast, Mods Gallery & Arabic Polish Pass
 
 - Achieved **WCAG AA contrast** (`0` low-contrast failures across all `13` EN/AR views) by darkening `--accent` to `#2563eb` (`5.17:1` with white text) and `--accent-hover` to `#1d4ed8`.

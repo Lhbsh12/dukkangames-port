@@ -430,8 +430,11 @@ fn shift_f10_held_into_the_full_menu_fires_nothing_there_and_fresh_presses_work_
     assert!(h.game.open() && !h.full.open(), "the next fresh F10 is the quick sheet's");
     h.poll(1.7, &[]);
     h.poll(1.8, &[0x79]);
+    assert!(!h.game.open() && h.full.open(), "a second F10 hands off from the quick sheet to the full menu");
+    assert_eq!(h.game.rig.host.full_menus, 2);
+    h.poll(1.9, &[]);
+    h.poll(2.0, &[0x79]);
     assert!(!h.game.open() && !h.full.open());
-    assert_eq!(h.game.rig.host.full_menus, 1);
 }
 
 #[test]
@@ -480,6 +483,9 @@ fn frontend_f10_opens_only_the_quick_sheet_and_passes_start_through_when_closed(
     assert!(h.game.open() && !h.full.open());
     h.poll(0.2, &[]);
     h.poll(0.3, &[0x79]);
+    assert!(!h.game.open() && h.full.open(), "a second F10 hands off from the quick sheet to the full menu");
+    h.poll(0.35, &[]);
+    h.poll(0.38, &[0x79]);
     assert!(!h.game.open() && !h.full.open());
     assert_eq!(h.game.game_buttons(0.4, MENU), MENU);
 }
