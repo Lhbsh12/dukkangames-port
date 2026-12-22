@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.8.0-dukkangames.7 - DukkanGames Launcher v3 Upgrade Bridge
+
+- Adds the CDN-first Ed25519-verified upgrade bridge to unified **DukkanGames Launcher v3+** (`DukkanGamesLauncher-Setup.exe`) with automatic save backups and migration handoff (`bridge-prefs.json` / `/MIGRATEFROM`).
+- Reuses verified signed `DukkanGamesEngine.exe` from `v0.8.0-dukkangames.5`.
+- Keeps `CHANGELOG.md` version aligned with launcher manifests for automated release verification.
+
 ## 0.8.0-dukkangames.5 - Custom Profiles, Arabic Auto-Repair, 6 GB VRAM Tuning & Overlay Fixes
 
 - Added **Custom Profiles** in `Settings → Game` (`profiles/*.json`, protected across every update): save, apply, rename, update, delete, undo last switch, and import/export JSON with optional `bindings.ini` keybinds while preserving all game paths, saves, and activation data.
