@@ -16,6 +16,7 @@ pub mod large_pages;
 pub mod ram_hooks;
 pub mod switch;
 pub mod thread_policy;
+pub mod title_identity;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

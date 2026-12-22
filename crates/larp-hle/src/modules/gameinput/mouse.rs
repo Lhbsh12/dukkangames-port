@@ -297,7 +297,69 @@ static WNDPROC_TID: AtomicU32 = AtomicU32::new(0);
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
+const MIN_AIM_SENS: f32 = 0.00005;
+const MAX_AIM_SENS: f32 = 0.05;
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_AIM_SENSITIVITY.to_bits());
+static HAS_AIM_SENS: AtomicBool = AtomicBool::new(false);
+static HAS_BINDINGS_FILE: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(test, allow(dead_code))]
+const VODKA_DEFAULT_BINDINGS_INI: &str = "\
+Enabled = 1
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+Prompts = auto
+AutoPadLayout = 1
+keyboard_driving = 1
+vehicle_auto_center = auto
+NativeActions = 1
+WheelWeaponSwitch = 1
+Headlights = H
+QuickThrow = G
+SwitchShoulder = X
+Dive = Ctrl
+VehicleAim = Mouse2
+Horn = N
+HalfTrigger = none
+Handbrake = Space
+AircraftYawLeft = Q
+AircraftYawRight = E
+AircraftPitchForward = Shift
+AircraftPitchBack = Ctrl
+AircraftGear = G
+Focus = CapsLock, Mouse4
+RightStickMouse = Alt
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+Sprint = none
+SprintMode = tap
+RT = Mouse1
+LT = Mouse2
+A = Shift, Enter
+B = R, Backspace
+X = Space, X
+Y = F
+LB = Tab
+RB = Q, Mouse5
+LS = Ctrl
+RS = C, Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = E, Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L
+";
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
@@ -975,10 +1037,17 @@ struct LiveStore {
     path: PathBuf,
     #[cfg_attr(test, allow(dead_code))]
     bindings_path: Option<PathBuf>,
+    /// Raw text strictly from `controls.ini` (never `lmb.toml` or `bindings.ini`).
     raw_text: String,
+    /// Raw text strictly from `bindings.ini` (never `lmb.toml` or `controls.ini`).
+    bindings_raw_text: String,
+    /// Merged Layer 1-3 entries (defaults + `bindings.ini` + `controls.ini`) before Layer 4
+    /// explicit `lmb.toml` overrides, used to avoid flattening inherited defaults into `lmb.toml`.
+    inherited_entries: HashMap<String, String>,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
+    aim_sens: Option<f32>,
     invert_y: bool,
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
@@ -1208,7 +1277,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         headlights_vks: optional_keys(&["headlights", "input_veh_headlight_next"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
-        partial_trigger_vks: key_for(&["partial_trigger", "half_trigger", "halftrigger"], b'N'),
+        partial_trigger_vks: optional_keys(&["partial_trigger", "half_trigger", "halftrigger"]),
         flight: FlightBinds {
             throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
             throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
@@ -1285,6 +1354,14 @@ fn sync_atomics(s: &LiveStore) {
     let kb_driving = s.effective_keyboard_driving();
     let enabled = s.effective_enabled();
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    if let Some(aim) = s.aim_sens {
+        AIM_SENS_BITS.store(aim.to_bits(), Ordering::Relaxed);
+        HAS_AIM_SENS.store(true, Ordering::Relaxed);
+    } else {
+        AIM_SENS_BITS.store(DEFAULT_AIM_SENSITIVITY.to_bits(), Ordering::Relaxed);
+        HAS_AIM_SENS.store(false, Ordering::Relaxed);
+    }
+    HAS_BINDINGS_FILE.store(s.bindings_path.is_some(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -1463,6 +1540,7 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             k,
             "sensitivity"
                 | "mouse_sensitivity"
+                | "aim_sensitivity"
                 | "invert_y"
                 | "wheel_invert"
                 | "vehicle_auto_center"
@@ -1496,6 +1574,13 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             let v = rhs.trim();
             if !v.is_empty() {
                 out.insert("invert_y".to_owned(), v.to_owned());
+            }
+            continue;
+        }
+        if key_lc == "aimsensitivity" {
+            let v = rhs.trim();
+            if !v.is_empty() {
+                out.insert("aim_sensitivity".to_owned(), v.to_owned());
             }
             continue;
         }
@@ -1646,8 +1731,14 @@ fn merge_bindings_and_controls(
         suppress_if_unlisted(&mut merged, "pause", &["menu", "start"], b'P');
     }
 
+    let mut controls_sorted: Vec<(&String, &String)> = controls_entries.iter().collect();
+    controls_sorted.sort_by(|(ka, va), (kb, vb)| {
+        let a_none = va.trim().eq_ignore_ascii_case("none") || va.trim().eq_ignore_ascii_case("unbound");
+        let b_none = vb.trim().eq_ignore_ascii_case("none") || vb.trim().eq_ignore_ascii_case("unbound");
+        b_none.cmp(&a_none).then_with(|| ka.cmp(kb))
+    });
     let mut overrides = HashMap::new();
-    for (k, v) in controls_entries {
+    for (k, v) in controls_sorted {
         let key = match k.as_str() {
             "preset" => "profile",
             "inverty" => "invert_y",
@@ -1864,6 +1955,115 @@ fn is_toml_controls_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
 }
 
+fn parse_aim_sensitivity(custom: &HashMap<String, String>) -> Option<f32> {
+    custom
+        .get("aim_sensitivity")
+        .or_else(|| custom.get("aimsensitivity"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(MIN_AIM_SENS, MAX_AIM_SENS))
+}
+
+/// Applies explicit Layer 4 (`lmb.toml`) overrides onto an already-merged Layer 1–3 map
+/// (`VODKA_DEFAULT_BINDINGS_INI` + `bindings.ini` + `controls.ini`).
+/// Uses manual key-presence checks so an omitted key inherits Layers 1–3 while an explicit
+/// `none` / `unbound` overrides a non-empty lower layer.
+fn apply_layer4_overrides(
+    base: &HashMap<String, String>,
+    lmb_overrides: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut lmb_sorted: Vec<(&String, &String)> = lmb_overrides.iter().collect();
+    lmb_sorted.sort_by(|(ka, va), (kb, vb)| {
+        let a_none = va.trim().eq_ignore_ascii_case("none") || va.trim().eq_ignore_ascii_case("unbound");
+        let b_none = vb.trim().eq_ignore_ascii_case("none") || vb.trim().eq_ignore_ascii_case("unbound");
+        b_none.cmp(&a_none).then_with(|| ka.cmp(kb))
+    });
+    let mut out = base.clone();
+    for (raw_k, v) in lmb_sorted {
+        let key = match raw_k.as_str() {
+            "preset" => "profile",
+            "inverty" => "invert_y",
+            "aimsensitivity" => "aim_sensitivity",
+            "input_veh_handbrake" => "handbrake",
+            "input_veh_headlight_next" => "headlights",
+            "input_veh_horn" => "horn",
+            other => other,
+        };
+        if let Some(meta) = CONTROLS
+            .iter()
+            .chain(HIDDEN_BINDS)
+            .find(|m| m.key == key || m.aliases.contains(&key))
+        {
+            out.remove(meta.key);
+            for &alias in meta.aliases {
+                out.remove(alias);
+            }
+        }
+        // Only write the canonical key if no explicit raw entry for it is also present.
+        if key == raw_k.as_str() || !lmb_overrides.contains_key(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    out
+}
+
+/// 4-layer control merge:
+/// - Layer 1: `VODKA_DEFAULT_BINDINGS_INI` (including `HalfTrigger = none`).
+/// - Layer 2: `bindings.ini` on disk (if present).
+/// - Layer 3: `controls.ini` on disk (if present).
+/// - Layer 4: explicit keys from `lmb.toml` `[controls]` / `[controls.bindings]`.
+///
+/// Returns `(inherited_layers_1_to_3, merged_all_4_layers)`.
+fn merge_four_layers(
+    disk_bindings_entries: &HashMap<String, String>,
+    controls_ini_entries: &HashMap<String, String>,
+    lmb_entries: &HashMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut layer12 = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+    let mut disk_sorted: Vec<(&String, &String)> = disk_bindings_entries.iter().collect();
+    disk_sorted.sort_by(|(ka, va), (kb, vb)| {
+        let a_none = va.trim().eq_ignore_ascii_case("none") || va.trim().eq_ignore_ascii_case("unbound");
+        let b_none = vb.trim().eq_ignore_ascii_case("none") || vb.trim().eq_ignore_ascii_case("unbound");
+        b_none.cmp(&a_none).then_with(|| ka.cmp(kb))
+    });
+    for (k, v) in disk_sorted {
+        if let Some(meta) = CONTROLS
+            .iter()
+            .chain(HIDDEN_BINDS)
+            .find(|m| m.key == k.as_str() || m.aliases.contains(&k.as_str()))
+        {
+            layer12.remove(meta.key);
+            for &alias in meta.aliases {
+                layer12.remove(alias);
+            }
+        }
+        layer12.insert(k.clone(), v.clone());
+    }
+    let inherited = merge_bindings_and_controls(&layer12, controls_ini_entries);
+    let merged = if lmb_entries.is_empty() {
+        inherited.clone()
+    } else {
+        apply_layer4_overrides(&inherited, lmb_entries)
+    };
+    (inherited, merged)
+}
+
+/// Computes only the keys in `current` that differ from (or are absent in) `inherited`,
+/// so saving to `lmb.toml` never flattens inherited Layer 1–3 defaults.
+fn diff_overrides_for_lmb(
+    inherited: &HashMap<String, String>,
+    current: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut diff = HashMap::new();
+    for (k, v) in current {
+        let same_as_inherited = inherited.get(k).is_some_and(|base_v| base_v == v);
+        if !same_as_inherited {
+            diff.insert(k.clone(), v.clone());
+        }
+    }
+    diff
+}
+
 /// Format revision written under `[controls] bindings_rev` once `mutate_and_save` clears stale
 /// `[controls.bindings]` keys on preset switches. Pre-v0.7.1 `lmb.toml` files without this marker
 /// could leave abandoned custom bindings behind when switching back to a built-in preset.
@@ -1933,27 +2133,76 @@ fn reload_from_disk_texts(
     bindings_text: Option<&str>,
     controls_text: Option<&str>,
 ) {
-    let (b_entries, c_entries) = if is_toml_controls_path(&s.path) {
-        let parsed = controls_text
-            .map(|text| {
-                let doc = crate::settings::lmb_config::LmbDocument::parse(text);
-                parse_lmb_controls_doc(&doc)
-            })
-            .unwrap_or_default();
-        s.raw_text.clear();
-        parsed
+    let (disk_b_entries, c_ini_entries, lmb_entries, legacy_stale_b) =
+        if is_toml_controls_path(&s.path) {
+            let (stale_b, lmb_c) = controls_text
+                .map(|text| {
+                    let doc = crate::settings::lmb_config::LmbDocument::parse(text);
+                    parse_lmb_controls_doc(&doc)
+                })
+                .unwrap_or_default();
+            // Never stash lmb.toml content in `raw_text` (strictly for `controls.ini`).
+            s.raw_text.clear();
+            let disk_b = if let Some(bt) = bindings_text {
+                s.bindings_raw_text = bt.to_owned();
+                parse_bindings_ini_entries(bt)
+            } else {
+                s.bindings_raw_text.clear();
+                HashMap::new()
+            };
+            (disk_b, HashMap::new(), lmb_c, stale_b)
+        } else {
+            let b = if let Some(bt) = bindings_text {
+                s.bindings_raw_text = bt.to_owned();
+                parse_bindings_ini_entries(bt)
+            } else {
+                s.bindings_raw_text.clear();
+                HashMap::new()
+            };
+            let c = controls_text.map(parse_ini_text).unwrap_or_default();
+            s.raw_text = controls_text.unwrap_or_default().to_owned();
+            (b, c, HashMap::new(), HashMap::new())
+        };
+    let (inherited, mut merged) = if is_toml_controls_path(&s.path)
+        && !legacy_stale_b.is_empty()
+    {
+        // Legacy pre-v0.7.1 `lmb.toml` stub without `bindings_rev`: discard stale `[controls.bindings]`
+        // and seed the explicit built-in preset cleanly without flattening Vodka defaults over it.
+        let merged_legacy = merge_bindings_and_controls(&legacy_stale_b, &lmb_entries);
+        let named = lmb_entries
+            .get("profile")
+            .and_then(|v| Profile::parse(v));
+        let mut seeded = merged_legacy;
+        if let Some(p) = named
+            && !p.preset().is_empty()
+        {
+            for &(k, v) in p.preset() {
+                seeded.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+            }
+        }
+        (HashMap::new(), seeded)
+    } else if is_toml_controls_path(&s.path)
+        && lmb_entries
+            .get("profile")
+            .and_then(|v| Profile::parse(v))
+            .is_some_and(|p| matches!(p, Profile::Modern | Profile::Vodka | Profile::Classic))
+    {
+        // Explicit built-in preset (`default`/`vodka`/`classic`) in `lmb.toml`: keep its preset intact.
+        let mut inherited = HashMap::new();
+        for (k, v) in &disk_b_entries {
+            inherited.insert(k.clone(), v.clone());
+        }
+        let merged = merge_bindings_and_controls(&disk_b_entries, &lmb_entries);
+        (inherited, merged)
     } else {
-        let b = bindings_text.map(parse_bindings_ini_entries).unwrap_or_default();
-        let c = controls_text.map(parse_ini_text).unwrap_or_default();
-        s.raw_text = controls_text.unwrap_or_default().to_owned();
-        (b, c)
+        merge_four_layers(&disk_b_entries, &c_ini_entries, &lmb_entries)
     };
-    let mut merged = merge_bindings_and_controls(&b_entries, &c_entries);
     let was_enabled = s.effective_enabled();
     s.ephemeral_enabled = None;
     s.ephemeral_keyboard_driving = None;
     s.ephemeral_profile = None;
     s.enabled = controls_enabled(controls_mode(), &merged);
+    s.aim_sens = parse_aim_sensitivity(&merged);
     s.invert_y = std::env::var("LARP_MOUSE_INVERT_Y").is_ok_and(|v| parse_on_off(&v));
     s.wheel_invert = std::env::var("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| parse_on_off(&v));
     s.vehicle_auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
@@ -1976,6 +2225,7 @@ fn reload_from_disk_texts(
         PARTIAL_TRIGGER_BITS.store(pressure.to_bits(), Ordering::Relaxed);
     }
     s.profile = profile;
+    s.inherited_entries = inherited;
     s.bindings = Arc::new(build_bindings(&merged));
     s.entries = merged;
     sync_atomics(s);
@@ -2058,57 +2308,77 @@ fn store() -> &'static Mutex<LiveStore> {
 
         let mut bindings_entries: HashMap<String, String> = HashMap::new();
         let mut bindings_path: Option<PathBuf> = None;
+        let mut bindings_raw_text = String::new();
         let mut controls_entries: HashMap<String, String> = HashMap::new();
+        let mut lmb_entries: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
         let mut tried: Vec<String> = Vec::new();
 
+        // Layer 2: `bindings.ini` on disk (if present, overrides Layer 1 Vodka defaults).
+        let b_candidates = bindings_ini_candidates();
+        for path in &b_candidates {
+            if let Some(text) = read_controls(path) {
+                bindings_entries = parse_bindings_ini_entries(&text);
+                bindings_raw_text = text;
+                bindings_path = Some(path.clone());
+                tracing::info!(
+                    path = %path.display(),
+                    entries = bindings_entries.len(),
+                    "loaded bindings.ini"
+                );
+                break;
+            }
+        }
+
+        // Layer 3: `controls.ini` on disk (if present, overrides Layers 1–2).
+        let candidates = controls_ini_candidates();
+        for path in &candidates {
+            tried.push(path.display().to_string());
+            if let Some(text) = read_controls(path) {
+                controls_entries = parse_ini_text(&text);
+                raw_text = text;
+                loaded_path = Some(path.clone());
+                tracing::info!(
+                    path = %path.display(),
+                    entries = controls_entries.len(),
+                    "loaded custom controls.ini"
+                );
+                break;
+            }
+        }
+
+        // Layer 4: explicit keys in `lmb.toml` `[controls]` / `[controls.bindings]`.
+        let mut lmb_legacy_stale: HashMap<String, String> = HashMap::new();
         if let Some(lmb_path) = crate::settings::lmb_config::active_path() {
             tried.push(lmb_path.display().to_string());
             if let Ok(doc) = crate::settings::lmb_config::LmbDocument::load_file(&lmb_path) {
-                (bindings_entries, controls_entries) = parse_lmb_controls_doc(&doc);
-                loaded_path = Some(lmb_path.clone());
+                let (stale_b, lmb_c) = parse_lmb_controls_doc(&doc);
+                lmb_legacy_stale = stale_b;
+                lmb_entries = lmb_c;
                 tracing::info!(
                     path = %lmb_path.display(),
-                    controls = controls_entries.len(),
-                    bindings = bindings_entries.len(),
+                    controls = lmb_entries.len(),
                     "loaded controls from lmb.toml"
                 );
-            } else {
-                loaded_path = Some(lmb_path);
             }
-        } else {
-            let b_candidates = bindings_ini_candidates();
-            for path in &b_candidates {
-                if let Some(text) = read_controls(path) {
-                    bindings_entries = parse_bindings_ini_entries(&text);
-                    bindings_path = Some(path.clone());
-                    tracing::info!(
-                        path = %path.display(),
-                        entries = bindings_entries.len(),
-                        "loaded bindings.ini"
-                    );
-                    break;
-                }
-            }
-
-            let candidates = controls_ini_candidates();
-            for path in &candidates {
-                tried.push(path.display().to_string());
-                if let Some(text) = read_controls(path) {
-                    controls_entries = parse_ini_text(&text);
-                    raw_text = text;
-                    loaded_path = Some(path.clone());
-                    tracing::info!(
-                        path = %path.display(),
-                        entries = controls_entries.len(),
-                        "loaded custom controls.ini"
-                    );
-                    break;
-                }
-            }
+            loaded_path = Some(lmb_path);
         }
-        let mut custom = merge_bindings_and_controls(&bindings_entries, &controls_entries);
+
+        let (inherited_entries, mut custom) = if !lmb_legacy_stale.is_empty() {
+            let merged_legacy = merge_bindings_and_controls(&lmb_legacy_stale, &lmb_entries);
+            (HashMap::new(), merged_legacy)
+        } else if lmb_entries
+            .get("profile")
+            .and_then(|v| Profile::parse(v))
+            .is_some_and(|p| matches!(p, Profile::Modern | Profile::Classic))
+        {
+            let merged = merge_bindings_and_controls(&bindings_entries, &lmb_entries);
+            (bindings_entries.clone(), merged)
+        } else {
+            merge_four_layers(&bindings_entries, &controls_entries, &lmb_entries)
+        };
+        let aim_sens = parse_aim_sensitivity(&custom);
         if custom.is_empty() {
             tracing::warn!(
                 searched = %tried.join("; "),
@@ -2249,9 +2519,12 @@ fn store() -> &'static Mutex<LiveStore> {
             path: save_path,
             bindings_path,
             raw_text,
+            bindings_raw_text,
+            inherited_entries,
             entries: custom,
             bindings,
             sens,
+            aim_sens,
             invert_y,
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
@@ -2319,6 +2592,10 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         // Serialize ONLY the persisted fields (`enabled`, `keyboard_driving`, `profile`, `entries`,
         // `raw_text`) so ephemeral inbox overrides can never leak to `lmb.toml` or `controls.ini`.
         let snap = crate::settings::lmb_config::active_path().map(|p| {
+            // Only persist keys explicitly modified relative to Layers 1–3; never flatten
+            // inherited `VODKA_DEFAULT_BINDINGS_INI` / `bindings.ini` / `controls.ini` defaults
+            // into `lmb.toml`.
+            let diff = diff_overrides_for_lmb(&guard.inherited_entries, &guard.entries);
             (
                 p,
                 guard.enabled,
@@ -2328,7 +2605,7 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
                 guard.wheel_invert,
                 guard.vehicle_auto_center.ini_value(),
                 guard.profile.as_str(),
-                guard.entries.clone(),
+                diff,
             )
         });
         (
@@ -2341,7 +2618,7 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     if disabled {
         clear_latched_input();
     }
-    let res = if let Some((lmb_path, enabled, kb_driving, sens, invert_y, wheel_inv, auto_center, profile, entries)) = lmb_snapshot {
+    let res = if let Some((lmb_path, enabled, kb_driving, sens, invert_y, wheel_inv, auto_center, profile, diff)) = lmb_snapshot {
         crate::settings::lmb_config::update_atomic(&lmb_path, |doc| {
             use crate::settings::lmb_config::{LmbValue, set_control_entry};
             doc.set("controls", "kbm_enabled", LmbValue::Bool(enabled));
@@ -2352,11 +2629,10 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
             doc.set("controls", "vehicle_auto_center", LmbValue::Str(auto_center.to_owned()));
             set_control_entry(doc, "preset", Some(profile));
             doc.set("controls", "bindings_rev", LmbValue::Int(LMB_CONTROLS_BINDINGS_REV));
-            // Clear stale `[controls.bindings]` entries before writing the live set so
-            // switching presets or single-key rebinds cannot leave behind old keys that
-            // shadow or revert bindings on the next watcher reload (#288, #274).
+            // Clear stale `[controls.bindings]` entries before writing ONLY the explicitly
+            // overridden keys so inherited Layer 1–3 defaults are never flattened into `lmb.toml`.
             doc.clear_section("controls.bindings");
-            for (k, v) in &entries {
+            for (k, v) in &diff {
                 if !matches!(
                     k.as_str(),
                     "enabled" | "kbm_enabled" | "keyboard_driving" | "sensitivity" | "mouse_sensitivity"
@@ -2425,6 +2701,49 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
     let _ = set_sensitivity(next);
     next
+}
+
+pub(crate) fn step_aim_sensitivity(factor: f32) -> Option<f32> {
+    if !HAS_AIM_SENS.load(Ordering::Relaxed) && !HAS_BINDINGS_FILE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (next, save_target) = {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        let current = guard.aim_sens.unwrap_or(DEFAULT_AIM_SENSITIVITY);
+        let next = (current.clamp(MIN_AIM_SENS, MAX_AIM_SENS) * factor)
+            .clamp(MIN_AIM_SENS, MAX_AIM_SENS);
+        let val = format!("{next:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned();
+        guard.aim_sens = Some(next);
+        guard
+            .entries
+            .insert("aim_sensitivity".to_owned(), val.clone());
+        guard.rebuild_bindings();
+        sync_atomics(&guard);
+        let target = if let Some(b_path) = guard.bindings_path.clone() {
+            if guard.bindings_raw_text.is_empty() {
+                guard.bindings_raw_text = VODKA_DEFAULT_BINDINGS_INI.to_owned();
+            }
+            guard.bindings_raw_text = upsert_ini_key(
+                &guard.bindings_raw_text,
+                "AimSensitivity",
+                &["MouseSensitivity"],
+                &val,
+            );
+            (b_path, guard.bindings_raw_text.clone())
+        } else {
+            guard.raw_text =
+                upsert_ini_key(&guard.raw_text, "aim_sensitivity", &["AimSensitivity"], &val);
+            (guard.path.clone(), guard.raw_text.clone())
+        };
+        (next, target)
+    };
+    if !is_toml_controls_path(&save_target.0) {
+        let _ = save_atomic(&save_target.0, &save_target.1);
+    }
+    Some(next)
 }
 
 pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
@@ -3950,12 +4269,20 @@ fn window_message(
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
                     if wparam == 0xDB /* '[' */ {
-                        let next = adjust_sensitivity(1.0 / 1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        if let Some(next) = step_aim_sensitivity(1.0 / 1.15) {
+                            tracing::info!(aim_sensitivity = next, "AimSensitivity decreased");
+                        } else {
+                            let next = adjust_sensitivity(1.0 / 1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        }
                         return true;
                     } else if wparam == 0xDD /* ']' */ {
-                        let next = adjust_sensitivity(1.15);
-                        tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        if let Some(next) = step_aim_sensitivity(1.15) {
+                            tracing::info!(aim_sensitivity = next, "AimSensitivity increased");
+                        } else {
+                            let next = adjust_sensitivity(1.15);
+                            tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        }
                         return true;
                     }
                 }
@@ -4754,7 +5081,10 @@ mod tests {
 
     #[test]
     fn partial_trigger_holds_a_pressed_trigger_at_its_level() {
-        assert_eq!(build_bindings(&HashMap::new()).partial_trigger_vks, vec![b'N']);
+        assert!(
+            build_bindings(&HashMap::new()).partial_trigger_vks.is_empty(),
+            "partial_trigger_vks must default to empty/none"
+        );
         let unbound = HashMap::from([("partial_trigger".to_owned(), "none".to_owned())]);
         assert!(build_bindings(&unbound).partial_trigger_vks.is_empty());
 
@@ -4879,8 +5209,24 @@ mod tests {
 
     #[test]
     fn a_partial_trigger_reaches_the_title_at_its_level_through_the_tap_keeper() {
-        let _ = load_config();
-        PARTIAL_TRIGGER_BITS.store(0.6_f32.to_bits(), Ordering::Relaxed);
+        struct Restore(Arc<Bindings>, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+                guard.bindings = Arc::clone(&self.0);
+                PARTIAL_TRIGGER_BITS.store(self.1, Ordering::Relaxed);
+                CONFIG_REV.fetch_add(1, Ordering::Release);
+            }
+        }
+        let prev_bindings = load_config();
+        let prev_bits = PARTIAL_TRIGGER_BITS.load(Ordering::Relaxed);
+        let _restore = Restore(prev_bindings, prev_bits);
+        {
+            let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+            guard.bindings = Arc::new(default_bindings());
+            PARTIAL_TRIGGER_BITS.store(0.6_f32.to_bits(), Ordering::Relaxed);
+            CONFIG_REV.fetch_add(1, Ordering::Release);
+        }
         let mut taps = super::super::taps::Taps::default();
 
         let partial = mnk_pad(&[ks(b'Z'), ks(b'N')], SeatContext::default());
@@ -6045,8 +6391,8 @@ melee = Mouse4
         assert_eq!(space_at_the_wheel(&shipped), A);
 
         let space_for_dpad_right = SHIPPED_BINDINGS_INI
-            .replace("\nA = Space, Enter", "\nA = Enter")
-            .replace("\nDpadRight = Right", "\nDpadRight = Space");
+            .replace("\nX = Space, X", "\nX = X")
+            .replace("\nDpadRight = E, Right", "\nDpadRight = Space");
         let rebound = build_bindings(&loaded(&space_for_dpad_right, ""));
         assert_eq!(rebound.handbrake_vk, 0);
         assert_eq!(space_at_the_wheel(&rebound), RIGHT);
@@ -6080,7 +6426,7 @@ melee = Mouse4
     fn a_handbrake_off_space_keeps_its_key_over_dual_use_binds() {
         for (key, vk, foot_bit) in [
             ("C", b'C', RIGHT_STICK),
-            ("E", b'E', Y),
+            ("E", b'E', RIGHT),
             ("Q", b'Q', RIGHT_SHOULDER),
         ] {
             let cfg = build_bindings(&loaded(
@@ -6567,9 +6913,12 @@ INPUT_RELOAD = "R"
             path: PathBuf::from("lmb.toml"),
             bindings_path: None,
             raw_text: "stale".to_owned(),
+            bindings_raw_text: String::new(),
+            inherited_entries: HashMap::new(),
             entries: HashMap::new(),
             bindings: Arc::new(build_bindings(&HashMap::new())),
             sens: 1.0,
+            aim_sens: None,
             invert_y: false,
             wheel_invert: false,
             vehicle_auto_center: AutoCenterMode::On,
@@ -6623,9 +6972,12 @@ reload = "T"
             path: PathBuf::from("lmb.toml"),
             bindings_path: None,
             raw_text: String::new(),
+            bindings_raw_text: String::new(),
+            inherited_entries: HashMap::new(),
             entries: HashMap::new(),
             bindings: Arc::new(build_bindings(&HashMap::new())),
             sens: 1.0,
+            aim_sens: None,
             invert_y: false,
             wheel_invert: false,
             vehicle_auto_center: AutoCenterMode::On,
@@ -6756,5 +7108,113 @@ reload = "T"
             pressure.apply(ads_fire_focus, PadPressureMode::Auto, false),
             ads_fire_focus
         );
+    }
+
+    #[test]
+    fn vodka_default_bindings_ini_has_expected_defaults() {
+        let parsed = parse_bindings_ini_entries(VODKA_DEFAULT_BINDINGS_INI);
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("0.135"));
+        assert_eq!(parsed.get("aim_sensitivity").map(String::as_str), Some("0.0015"));
+        assert_eq!(parsed.get("invert_y").map(String::as_str), Some("0"));
+        assert_eq!(parsed.get("horn").map(String::as_str), Some("N"));
+        assert_eq!(parsed.get("partial_trigger").map(String::as_str), Some("none"));
+        assert_eq!(parsed.get("dpadright").map(String::as_str), Some("E, Right"));
+
+        let aim = parse_aim_sensitivity(&parsed);
+        assert!((aim.expect("aim_sensitivity parsed") - 0.0015).abs() < 1e-6);
+
+        let b = build_bindings(&parsed);
+        assert!(
+            b.partial_trigger_vks.is_empty(),
+            "HalfTrigger = none must produce empty partial_trigger_vks"
+        );
+    }
+
+    #[test]
+    fn four_layer_precedence_inherits_omitted_and_honors_explicit_none() {
+        let disk_bindings = parse_bindings_ini_entries("Horn = H\nAimSensitivity = 0.0025\n");
+        let controls_ini = parse_ini_text("Sensitivity = 0.5\n");
+        let mut lmb_explicit = HashMap::new();
+        // Explicit `none` must override non-empty lower layer (`Horn = H` from Layer 2).
+        lmb_explicit.insert("horn".to_owned(), "none".to_owned());
+
+        let (inherited, merged) =
+            merge_four_layers(&disk_bindings, &controls_ini, &lmb_explicit);
+
+        // Layer 1 preserved when omitted from Layers 2–4.
+        assert_eq!(merged.get("dpadright").map(String::as_str), Some("E, Right"));
+        // Layer 2 overrides Layer 1.
+        assert_eq!(merged.get("aim_sensitivity").map(String::as_str), Some("0.0025"));
+        assert_eq!(inherited.get("horn").map(String::as_str), Some("H"));
+        // Layer 3 overrides Layer 1–2.
+        assert_eq!(merged.get("sensitivity").map(String::as_str), Some("0.5"));
+        // Layer 4 explicit `none` overrides non-empty Layer 2.
+        assert_eq!(merged.get("horn").map(String::as_str), Some("none"));
+        assert!(build_bindings(&merged).horn_vks.is_empty());
+    }
+
+    #[test]
+    fn raw_text_and_bindings_raw_text_stay_separate() {
+        let mut live = LiveStore {
+            path: PathBuf::from("lmb.toml"),
+            bindings_path: Some(PathBuf::from("bindings.ini")),
+            raw_text: "old_controls_ini = 1\n".to_owned(),
+            bindings_raw_text: String::new(),
+            inherited_entries: HashMap::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(build_bindings(&HashMap::new())),
+            sens: 1.0,
+            aim_sens: None,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Vodka,
+            ephemeral_enabled: None,
+            ephemeral_keyboard_driving: None,
+            ephemeral_profile: None,
+        };
+        let b_ini = "AimSensitivity = 0.002\nHorn = G\n";
+        let toml = "[controls]\nkbm_enabled = true\nsensitivity = 0.25\n";
+        reload_from_disk_texts(&mut live, Some(b_ini), Some(toml));
+        assert!(
+            live.raw_text.is_empty(),
+            "lmb.toml must never be stored in raw_text"
+        );
+        assert_eq!(live.bindings_raw_text, b_ini);
+        assert_eq!(live.aim_sens, Some(0.002));
+        assert!((live.sens - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn diff_overrides_for_lmb_does_not_flatten_inherited_defaults() {
+        let (inherited, mut merged) = merge_four_layers(&HashMap::new(), &HashMap::new(), &HashMap::new());
+        // Simulate user editing only `horn` (to `none`) and `jump` (to `G`).
+        merged.insert("horn".to_owned(), "none".to_owned());
+        merged.insert("jump".to_owned(), "G".to_owned());
+
+        let diff = diff_overrides_for_lmb(&inherited, &merged);
+        assert_eq!(diff.len(), 2, "only edited keys should be persisted: {diff:?}");
+        assert_eq!(diff.get("horn").map(String::as_str), Some("none"));
+        assert_eq!(diff.get("jump").map(String::as_str), Some("G"));
+        assert!(!diff.contains_key("moveup"));
+        assert!(!diff.contains_key("dpadright"));
+        assert!(!diff.contains_key("partial_trigger"));
+    }
+
+    #[test]
+    fn merge_four_layers_preserves_a_over_sprint_none_deterministically() {
+        let disk_ini = "Sprint = none\nA = Shift, Enter\nB = R, Backspace\nX = Space, X\nY = F\n";
+        for _ in 0..64 {
+            let disk = parse_bindings_ini_entries(disk_ini);
+            let (_, merged) = merge_four_layers(&disk, &HashMap::new(), &HashMap::new());
+            assert_eq!(merged.get("a").map(String::as_str), Some("Shift, Enter"));
+            assert!(!merged.contains_key("sprint"));
+            let b = build_bindings(&merged);
+            assert!(b.buttons.contains(&(0x10, A)), "Shift must stay bound to A");
+            assert!(b.buttons.contains(&(0x0D, A)), "Enter must stay bound to A");
+            assert_eq!(b.buttons.len(), 24);
+        }
     }
 }

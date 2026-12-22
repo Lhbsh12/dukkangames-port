@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "DukkanGamesEngine"
+path = "src/main.rs"
+
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
@@ -16,6 +20,7 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 larp-pipeline.workspace = true
 larp-recomp.workspace = true
+larp-modman.workspace = true
 larp-weather.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
@@ -25,6 +30,7 @@ blake3.workspace = true
 iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
+png.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true

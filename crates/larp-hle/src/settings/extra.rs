@@ -84,6 +84,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_FG_BACKEND"),
     },
     Start {
+        key: "fg_camera",
+        store: Store::Menu,
+        values: &[("projection", "projection"), ("synced", "synced"), ("real", "real")],
+        first: Some("LARP_FG_CAMERA"),
+    },
+    Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],

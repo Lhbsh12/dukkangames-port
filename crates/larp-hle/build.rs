@@ -384,13 +384,30 @@ fn archive(objects: &[PathBuf], lib: &Path) {
     assert!(status.success(), "libopus: {archiver} failed");
 }
 
+#[cfg(windows)]
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with(r"UNC\") && rest.encode_utf16().count() < 240 {
+                return std::path::PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    path
+}
+
 fn build_opus(compiler: Compiler, out_dir: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("third-party")
         .join("opus-1.5.2");
-    let root = root.canonicalize().unwrap_or(root);
+    let root = strip_verbatim(root.canonicalize().unwrap_or(root));
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),

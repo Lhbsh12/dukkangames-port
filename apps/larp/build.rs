@@ -53,7 +53,321 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    windows_resources();
     source_commit();
+    build_id();
+    shader_abi();
+}
+
+/// Compiles `resources/engine.rc` (embedded `IDI_ICON1` fallback icon and
+/// `VS_VERSION_INFO` metadata) via Windows SDK `rc.exe` on MSVC Windows targets.
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=resources/engine.rc");
+    println!("cargo:rerun-if-changed=resources/game-icon.ico");
+    println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rc_file = manifest_dir.join("resources").join("engine.rc");
+    let ico_file = manifest_dir.join("resources").join("game-icon.ico");
+    assert!(rc_file.is_file(), "missing Windows resource script: {}", rc_file.display());
+    assert!(ico_file.is_file(), "missing engine icon: {}", ico_file.display());
+
+    let rc_exe = find_rc_exe().unwrap_or_else(|| {
+        panic!("MSVC Windows build requires rc.exe (set RC or WindowsSdkDir, or install Windows 10/11 SDK)")
+    });
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let res_file = out_dir.join("engine.res");
+    let output = Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_file)
+        .arg(&rc_file)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to invoke rc.exe ({}): {e}", rc_exe.display()));
+    assert!(
+        output.status.success(),
+        "rc.exe ({}) failed on {}:\nstdout: {}\nstderr: {}",
+        rc_exe.display(),
+        rc_file.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(res_file.is_file(), "rc.exe did not produce {}", res_file.display());
+    println!("cargo:rustc-link-arg-bin=DukkanGamesEngine={}", res_file.display());
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(target) = std::env::var("TARGET") {
+        let underscored = target.replace('-', "_");
+        for key in [format!("RC_{target}"), format!("RC_{underscored}")] {
+            println!("cargo:rerun-if-env-changed={key}");
+            if let Some(val) = std::env::var_os(&key).filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    if let Some(val) = std::env::var_os("RC").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(val));
+    }
+
+    let arch_dir = match std::env::var("HOST").unwrap_or_default().as_str() {
+        h if h.starts_with("aarch64") => "arm64",
+        h if h.starts_with("x86_64") => "x64",
+        _ => "x86",
+    };
+
+    if let Some(sdk_dir) = std::env::var_os("WindowsSdkDir").filter(|v| !v.is_empty()) {
+        let sdk_bin = PathBuf::from(sdk_dir).join("bin");
+        if let Some(sdk_ver) = std::env::var_os("WindowsSDKVersion").filter(|v| !v.is_empty()) {
+            let ver = sdk_ver.to_string_lossy();
+            let ver = ver.trim_end_matches(['\\', '/']);
+            let candidate = sdk_bin.join(ver).join(arch_dir).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(found) = newest_sdk_tool(&sdk_bin, arch_dir, "rc.exe") {
+            return Some(found);
+        }
+        let direct = sdk_bin.join(arch_dir).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+
+    let kits_10 = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Some(found) = newest_sdk_tool(kits_10, arch_dir, "rc.exe") {
+        return Some(found);
+    }
+
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+        for kit in ["10", "11"] {
+            let kits = PathBuf::from(&pf86).join("Windows Kits").join(kit).join("bin");
+            if let Some(found) = newest_sdk_tool(&kits, arch_dir, "rc.exe") {
+                return Some(found);
+            }
+        }
+    }
+
+    Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+        .then(|| PathBuf::from("rc.exe"))
+}
+
+fn newest_sdk_tool(kits_bin: &Path, arch_dir: &str, tool: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits_bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|version| version.path().join(arch_dir).join(tool))
+        .filter(|exe| exe.is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// Embeds `DUKKAN_PORT_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
+fn build_id() {
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_BUILD_ID");
+    let id = std::env::var("DUKKAN_PORT_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+}
+
+/// Emits `DUKKAN_SHADER_ABI`, a pure-Rust FIPS 180-4 SHA-256 over sorted
+/// relative POSIX paths and CRLF-normalized contents of the shader translator
+/// and cache pipeline sources.
+fn shader_abi() {
+    const ROOTS: &[&str] = &[
+        "crates/larp-shader/src",
+        "crates/larp-gpu/src/pipeline",
+        "crates/larp-gpu/src/pipeline.rs",
+        "crates/larp-gpu/src/shader_cache.rs",
+        "apps/larp/src/shader_cert.rs",
+        "crates/larp-pipeline/src",
+        "shaders/replace",
+    ];
+
+    fn collect(dir: &Path, rel_prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel = format!("{rel_prefix}/{name}");
+            if path.is_dir() {
+                collect(&path, &rel, out);
+            } else if path.is_file() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                out.push((rel, path));
+            }
+        }
+    }
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for root in ROOTS {
+        let full = repo.join(root);
+        if full.is_dir() {
+            collect(&full, root, &mut files);
+        } else if full.is_file() {
+            println!("cargo:rerun-if-changed={}", full.display());
+            files.push(((*root).to_owned(), full));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("shader_abi read {}: {e}", path.display()));
+        let mut norm = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+                norm.push(b'\n');
+                i += 2;
+            } else {
+                norm.push(raw[i]);
+                i += 1;
+            }
+        }
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(norm.len() as u64).to_le_bytes());
+        hasher.update(&norm);
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    println!("cargo:rustc-env=DUKKAN_SHADER_ABI={hex}");
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bits = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
 }
 
 fn source_commit() {

@@ -27,6 +27,7 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static CERT_HITS: AtomicU64 = AtomicU64::new(0);
+static OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Sidecar file beside the shader cache listing pixel shader hashes learned from prior
 /// AMD device removals (`larp_shader::emit::set_learned_no_live_quads`), one 16-hex hash per line.
@@ -57,7 +58,10 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            OPEN_ERRORS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+        }
     }
 }
 
@@ -118,8 +122,13 @@ fn program_inputs_of(flags: u8, rules: &[u8; 32], container: &[u8]) -> [u8; 32] 
 }
 
 /// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
+pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Cache open errors recorded since process start.
+pub fn store_failures() -> u64 {
+    OPEN_ERRORS.load(Ordering::Relaxed)
 }
 
 /// Translations served by migrating an older build's entry through a `VICCERT1` certificate.
@@ -140,6 +149,24 @@ pub fn flush() {
     let (hits, misses) = counts();
     let cert_hits = cert_hits();
     tracing::info!(hits, misses, cert_hits, "shader cache: flushed");
+}
+
+/// Flushes queued shader packfile writes to disk, returning an error if the cache is unopened or flush fails.
+pub fn flush_checked() -> Result<(), String> {
+    match CACHE.get() {
+        Some(cache) => cache.flush().map_err(|e| format!("{e:#}")),
+        None => Err("shader cache is not open".to_owned()),
+    }
+}
+
+/// Initializes host GPU state, DXBC->DXIL build signature, and cert context prior to offline shader cache preparation.
+pub fn prepare_host() -> Result<(), String> {
+    let _ = crate::hdr::hdr_enabled();
+    if crate::host::host().is_none() {
+        return Err("no D3D12 host device".to_owned());
+    }
+    let _ = build();
+    Ok(())
 }
 
 /// Flushes queued translations in the shader packfile within `timeout`.
@@ -571,6 +598,11 @@ impl CacheEntry {
         std::fs::write(&path, &record).unwrap();
         Self { stored: Stored::File(path), key, len: record.len() }
     }
+}
+
+/// Translates (or validates a cached entry for) one console shader container and stores it.
+pub fn warm_container(container: &[u8]) -> Result<(), String> {
+    host_shader(container).map(|_| ())
 }
 
 type Translation = (HostShader, Option<CacheEntry>);

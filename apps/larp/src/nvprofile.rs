@@ -24,13 +24,24 @@ pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// The disk cache size set with the folder unless another is asked for, MiB.
 pub const DEFAULT_DXCACHE_MB: u32 = 16384;
 /// Our profile's name.
-pub const PROFILE: &str = "Larp (shader heap)";
+pub const PROFILE: &str = "DukkanGames (shader heap)";
+/// Legacy profile name kept for lookup/compatibility.
+pub const LEGACY_PROFILE: &str = "Larp (shader heap)";
+/// Primary shipping engine executable name.
+pub const ENGINE_EXE: &str = "DukkanGamesEngine.exe";
+/// Legacy engine executable name.
+pub const LEGACY_ENGINE_EXE: &str = "larp.exe";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 /// The minimum NVIDIA shader heap required for stable runtime operation, MiB.
 pub const REQUIRED_HEAP_MB: u32 = 2048;
 /// Known shipping engine executable file names that share a release `bin\` folder.
-const KNOWN_ENGINE_EXES: [&str; 3] = ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"];
+const KNOWN_ENGINE_EXES: [&str; 4] = [
+    "DukkanGamesEngine.exe",
+    "larp.exe",
+    "larp-znver5.exe",
+    "larp-alderlake.exe",
+];
 
 const MAX_DXCACHE_DIR_UTF16: usize = 230;
 const NVDRS_DWORD_TYPE: u32 = 0;
@@ -268,7 +279,14 @@ fn dxcache_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         return None;
     }
     let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
-    Some(local.join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+    Some(local.join("DukkanGames").join("Port").join("cache-v08").join("dxcache"))
+}
+
+fn should_update_dxcache_cap(existing: Option<u32>, desired: u32) -> bool {
+    match existing {
+        None => true,
+        Some(v) => v < desired,
+    }
 }
 
 fn prepare_dxcache_dir(path: &Path) -> Result<String> {
@@ -491,11 +509,13 @@ impl Drs {
     }
 
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.dword(profile, SHADER_HEAP_SETTING)
+    }
+
+    fn dword(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        match unsafe {
-            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
-        } {
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
             OK => Ok(Some(u32::from_le_bytes(
                 setting.current[..4].try_into().expect("4 bytes"),
             ))),
@@ -780,9 +800,19 @@ fn install(mb: u32, exes: &[String], settings: &[(u32, u32)], heap_only: bool) -
         |name| std::env::var_os(name),
         prepare_dxcache_dir,
     );
+    let cap = default_dxcache_cap(dxcache.is_some(), settings);
     let write = |profile| {
         drs.set_dword(profile, SHADER_HEAP_SETTING, bytes)?;
         for &(id, value) in &dwords {
+            if id == SHADER_DISK_CACHE_MAX_SIZE_SETTING {
+                if let Some((_, default_mb)) = cap {
+                    if value == default_mb
+                        && !should_update_dxcache_cap(drs.dword(profile, id)?, value)
+                    {
+                        continue;
+                    }
+                }
+            }
             drs.set_dword(profile, id, value)?;
         }
         if let Some(path) = &dxcache {
@@ -813,10 +843,7 @@ fn install(mb: u32, exes: &[String], settings: &[(u32, u32)], heap_only: bool) -
         "NVIDIA shader heap set to {mb} MiB for {targets}. Start the game again for it to apply; `.\\{own_exe} nv-profile --remove` takes it away."
     );
     if let Some(path) = &dxcache {
-        let mb = default_dxcache_cap(true, settings).map_or_else(
-            || "the size asked for".to_owned(),
-            |(_, mb)| format!("{mb} MiB"),
-        );
+        let mb = cap.map_or_else(|| "the size asked for".to_owned(), |(_, mb)| format!("{mb} MiB"));
         println!("NVIDIA DXCache: {path}, up to {mb}");
     }
     Ok(())
@@ -1487,7 +1514,7 @@ mod tests {
         let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
         assert_eq!(
             dxcache_dir(env(&local)),
-            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("DukkanGames").join("Port").join("cache-v08").join("dxcache"))
         );
         let bench = [("LOCALAPPDATA", r"C:\fixture\AppData\Local"), ("LARP_CACHE_DIR", r"D:\bench\cache")];
         assert_eq!(dxcache_dir(env(&bench)), None);
@@ -1866,5 +1893,15 @@ mod tests {
         assert!(msg.contains("nv-profile --mb 2048"), "{msg}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND);
         assert!(!is_admin_required_error(&other));
+    }
+
+    #[test]
+    fn should_update_dxcache_cap_never_downgrades_larger_or_unlimited() {
+        assert!(should_update_dxcache_cap(None, DEFAULT_DXCACHE_MB));
+        assert!(should_update_dxcache_cap(Some(4096), DEFAULT_DXCACHE_MB));
+        assert!(should_update_dxcache_cap(Some(DEFAULT_DXCACHE_MB - 1), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(DEFAULT_DXCACHE_MB), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(32768), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(SHADER_DISK_CACHE_UNLIMITED), DEFAULT_DXCACHE_MB));
     }
 }

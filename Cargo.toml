@@ -27,6 +27,7 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-ui = { path = "crates/larp-ui" }
 larp-ui-d3d12 = { path = "crates/larp-ui-d3d12" }
 larp-ingame-ui = { path = "crates/larp-ingame-ui" }
+larp-modman = { path = "crates/larp-modman" }
 larp-weather = { path = "crates/larp-weather" }
 
 # External crates

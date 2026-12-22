@@ -159,7 +159,9 @@ fn is_live_pid_of(pid: u32, started_unix: u64, image_fits: impl Fn(&str) -> bool
 
 fn is_larp_image(image: &str) -> bool {
     let name = image.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
-    name.starts_with("larp") && name.ends_with(".exe") && name != "larp-launcher.exe"
+    let is_engine = name.starts_with("larp") || name.starts_with("dukkangamesengine");
+    let is_launcher = name.starts_with("larp-launcher") || name.starts_with("dukkangameslauncher");
+    is_engine && !is_launcher && name.ends_with(".exe")
 }
 
 #[cfg(windows)]
@@ -953,5 +955,14 @@ mod tests {
         let stamps = raw_stamps(&doc);
         assert_eq!(stamps.len(), 1, "{stamps:?}");
         assert_eq!((stamps[0].key, stamps[0].value), ("async_compute_enabled", 1.0));
+    }
+
+    #[test]
+    fn is_larp_image_accepts_engine_names_and_excludes_launchers() {
+        assert!(is_larp_image(r"C:\Games\DukkanGamesEngine.exe"));
+        assert!(is_larp_image(r"C:\Games\dukkangamesengine-test.exe"));
+        assert!(is_larp_image(r"C:\Games\larp.exe"));
+        assert!(!is_larp_image(r"C:\Games\DukkanGamesLauncher.exe"));
+        assert!(!is_larp_image(r"C:\Games\larp-launcher.exe"));
     }
 }

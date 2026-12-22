@@ -2013,9 +2013,9 @@ impl LmbStartupPlan {
             out.push(StartupEnv::Menu(var, value.clone()));
         }
         if !self
-                .overrides
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("LARP_RR_RT_BLEND"))
+            .overrides
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("LARP_RR_RT_BLEND"))
         {
             out.push(StartupEnv::Menu("LARP_RR_RT_BLEND", "off".to_owned()));
         }
@@ -2745,7 +2745,7 @@ mod tests {
             [meta]\n\
             schema_version = 1 ; inline semicolon comment\n\
             game_dir = \"D:\\Games\\GTA6\\Content\" # unescaped Windows backslashes\n\
-            cache_dir = 'C:\\Users\\Alice\\AppData\\Local\\larp\\cache-v07'\n\
+            cache_dir = 'C:\\Users\\Alice\\AppData\\Local\\larp\\cache-v08'\n\
             setup_done = on\n\
             custom_meta_keep = \"stay\"\n\
             \n\
@@ -2766,7 +2766,7 @@ mod tests {
         assert_eq!(doc.get_str("meta", "game_dir").as_deref(), Some(r"D:\Games\GTA6\Content"));
         assert_eq!(
             doc.get_str("meta", "cache_dir").as_deref(),
-            Some(r"C:\Users\Alice\AppData\Local\larp\cache-v07")
+            Some(r"C:\Users\Alice\AppData\Local\larp\cache-v08")
         );
         assert_eq!(doc.get_bool("meta", "setup_done"), Some(true));
         assert_eq!(doc.get_str("display", "resolution").as_deref(), Some("2560x1080"));
