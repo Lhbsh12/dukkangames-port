@@ -2745,9 +2745,19 @@ function renderReleaseNotesModal(): string {
             ${icons.close}
           </button>
         </header>
-        <div class="port-safe-pill" role="note">
-          ${icons.check}<span>${esc(t('updates.savesProtectedPill'))}</span>
-        </div>
+        ${(() => {
+          const verMajor = Number.parseInt(String(updateInfo.latestVersion ?? '').replace(/^v/i, '').split('.')[0] ?? '', 10)
+          const isUnifiedBridge = (Number.isFinite(verMajor) && verMajor >= 3)
+            || String(updateInfo.assetUrl ?? '').toLowerCase().endsWith('dukkangameslauncher-setup.exe')
+            || String(updateInfo.notes ?? '').includes('# DukkanGames Launcher')
+          return isUnifiedBridge
+            ? `<div class="port-safe-pill" role="note">
+          ${icons.check}<span>${esc(getLang() === 'ar'
+            ? 'إذا كنت مستمتعاً بتجربتك الحالية، يمكنك البقاء على نسختك الحالية — ملفات الحفظ وإعدادات لوحة المفاتيح تبقى آمنة في جميع الأحوال.'
+            : "If you're enjoying your current experience, you can stay on your current port — your saves and keyboard bindings stay safe either way.")}</span>
+        </div>`
+            : ''
+        })()}
         ${spaceBoxHtml}
         <div class="port-release-notes-box">${esc(notesText)}</div>
         <div class="port-modal-actions">
