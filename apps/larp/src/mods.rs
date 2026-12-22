@@ -1917,7 +1917,9 @@ mod fg_choice_tests {
         if let Ok(exe) = std::env::current_exe()
             && let Some(bin_dir) = exe.parent()
         {
-            assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
+            assert!(cands.contains(&bin_dir.join("mfg").join("winmm.dll")));
+            assert!(cands.contains(&bin_dir.join("mfg").join("MFGUnlocker.dll")));
+            assert!(!cands.contains(&bin_dir.join("winmm.dll")));
         }
     }
 

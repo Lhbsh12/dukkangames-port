@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.9.0-exp.7 - DukkanGames Launcher v3 Upgrade Bridge (Experimental)
+
+- Adds the CDN-first Ed25519-verified upgrade bridge to unified **DukkanGames Launcher v3+** (`DukkanGamesLauncher-Setup.exe`) with automatic save backups and migration handoff (`bridge-prefs.json` / `/MIGRATEFROM`).
+- Aligns `mfg_candidates_falls_back_to_winmm_beside_exe` test with `0.9.0-exp.3` (`bc5b751`), which intentionally excludes `winmm.dll` directly beside the executable in favor of `mfg/`.
+- Aligns `F10×2` overlay tests with the intentional quick-sheet-to-full-menu handoff introduced in `0.9.0-exp.3`.
+
 ## 0.9.0-exp.6 - DukkanGames Launcher v3 Upgrade Bridge (Experimental)
 
 - Adds the CDN-first Ed25519-verified upgrade bridge to unified **DukkanGames Launcher v3+** (`DukkanGamesLauncher-Setup.exe`) with automatic save backups and migration handoff (`bridge-prefs.json` / `/MIGRATEFROM`).
