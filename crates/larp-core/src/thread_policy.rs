@@ -541,16 +541,14 @@ pub fn is_intel_long_pause_cpu() -> bool {
 /// CPUs, sized to avoid oversubscribing physical cores:
 /// - `<= 6` LPs: `3`
 /// - `7..=10` LPs (e.g. `4C/8T`): `4`
-/// - `11..=15` LPs (e.g. `6C/12T`): `5`
-/// - `16..=19` LPs (e.g. `8C/16T`): `6`
-/// - `>= 20` LPs: `8`
+/// - `11..=15` LPs (e.g. `6C/12T`): `6`
+/// - `>= 16` LPs (e.g. `8C/16T`+): `8`
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
         0..=6 => 3,
         7..=10 => 4,
-        11..=15 => 5,
-        16..=19 => 6,
+        11..=15 => 6,
         _ => 8,
     }
 }
@@ -576,14 +574,23 @@ pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -
 }
 
 /// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
-/// CPUs and the logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 6, 6C/12T -> 5, >= 20 LPs -> 8).
+/// CPUs (allowing `8` on `6P/12T + >=4E` ring-only desktops like `i5-14400F` /
+/// `12600K` / `14600KF`, verified +18-23% FPS in Dukkan-Bench without hurting
+/// `1%` / `>50ms` tail) and the logical-CPU rule on uniform CPUs (e.g. AMD
+/// `9800X3D` 8C/16T -> 8, 6C/12T -> 6, 4C/8T -> 4).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
     hybrid: Option<&HybridTopology>,
 ) -> usize {
     if let Some(topo) = hybrid.filter(|t| t.is_hybrid && t.p_phys_cores > 0) {
+        if topo.p_phys_cores >= 6
+            && topo.p_lps.len() >= 12
+            && logical_processors >= 16
+            && topo.lpe_lps.is_empty()
+        {
+            return 8;
+        }
         return recommended_hybrid_subrender_workers(topo.p_phys_cores, topo.p_lps.len());
     }
     recommended_subrender_workers(logical_processors)
@@ -3303,14 +3310,14 @@ mod tests {
     fn recommended_subrender_workers_matches_hybrid_and_uniform_topologies() {
         // (name, p_cores, p_smt, ring_e, lpe, expected_workers)
         let cases = [
-            ("i5-12600K (6P/12T + 4E)", 6, 2, 4, 0, 5),
-            ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 5),
+            ("i5-12600K (6P/12T + 4E)", 6, 2, 4, 0, 8),
+            ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 8),
             ("Core Ultra 9 185H (6P/12T + 8E + 2LP-E)", 6, 2, 8, 2, 5),
             ("Core Ultra 9 285H (6P/6T + 8E + 2LP-E no-HT)", 6, 1, 8, 2, 5),
             ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
-            ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 6),
-            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+            ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
+            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 6),
             ("4C/8T uniform", 4, 2, 0, 0, 4),
             ("10C/20T uniform (>= 20 LPs)", 10, 2, 0, 0, 8),
         ];

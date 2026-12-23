@@ -3828,12 +3828,12 @@ mod worker_cap_tests {
     #[test]
     fn worker_cap_respects_explicit_counts_and_reaches_one() {
         for cap in 1..=8 {
-            assert_eq!(worker_count(None, Some(cap), 8, Some(16)), cap.min(6));
+            assert_eq!(worker_count(None, Some(cap), 8, Some(16)), cap);
             for requested in 1..=8 {
                 assert_eq!(worker_count(Some(requested), Some(cap), 8, Some(12)), requested.min(cap));
             }
         }
-        assert_eq!(worker_count(None, None, 8, Some(16)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(16)), 8);
         assert_eq!(worker_count(Some(5), None, 8, Some(16)), 5);
     }
 
@@ -3848,12 +3848,12 @@ mod worker_cap_tests {
     fn direct_start_scales_with_logical_processors_and_respects_cap() {
         assert_eq!(worker_count(None, None, 8, Some(6)), 3);
         assert_eq!(worker_count(None, None, 8, Some(8)), 4);
-        assert_eq!(worker_count(None, None, 8, Some(12)), 5);
-        assert_eq!(worker_count(None, None, 8, Some(13)), 5);
-        assert_eq!(worker_count(None, None, 8, Some(16)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(12)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(13)), 6);
+        assert_eq!(worker_count(None, None, 8, Some(16)), 8);
         assert_eq!(worker_count(None, None, 8, Some(20)), 8);
         assert_eq!(worker_count(None, None, 6, Some(16)), 6);
-        assert_eq!(worker_count(None, Some(7), 8, Some(12)), 5);
+        assert_eq!(worker_count(None, Some(7), 8, Some(12)), 6);
         assert_eq!(worker_count(None, Some(3), 8, Some(12)), 3);
         assert_eq!(worker_count(None, None, 8, None), 8);
     }
@@ -4232,10 +4232,10 @@ mod tests {
         assert_eq!(worker_count_for_topology(None, None, 8, Some(22), Some(&topo_185h)), 5);
         assert_eq!(worker_count_for_topology(Some(7), None, 8, Some(22), Some(&topo_185h)), 7);
 
-        // Ryzen 7 9800X3D: 8C/16T uniform -> 6 workers.
+        // Ryzen 7 9800X3D: 8C/16T uniform -> 8 workers.
         let cores_9800: Vec<(u8, u64)> = (0..8).map(|i| (0, 0b11u64 << (i * 2))).collect();
         let topo_9800 = HybridTopology::from_masks(&cores_9800, &[(96 << 20, 0xFFFF)], 0xFFFF).unwrap();
-        assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_9800)), 6);
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_9800)), 8);
     }
 
     #[test]
