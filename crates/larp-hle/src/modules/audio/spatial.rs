@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioClient_Vtbl, IMMDevice_Vtbl, ISpatialAudioClient, ISpatialAudioClient_Vtbl,
+    IAudioClient, IAudioClient_Vtbl, IMMDevice, IMMDevice_Vtbl, ISpatialAudioClient, ISpatialAudioClient_Vtbl,
     ISpatialAudioObjectBase_Vtbl, ISpatialAudioObjectRenderStream,
     ISpatialAudioObjectRenderStream_Vtbl, ISpatialAudioObjectRenderStreamBase_Vtbl,
     SpatialAudioObjectRenderStreamActivationParams, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -209,6 +209,9 @@ unsafe extern "system" fn activate(
             && !out.is_null()
             && !(*out).is_null()
         {
+            if let Some(dev) = IMMDevice::from_raw_borrowed(&this) {
+                super::apply_device_session_identity(dev);
+            }
             let info = endpoint_info(original, this, context);
             ENDPOINT_RATE
                 .lock()
@@ -413,6 +416,7 @@ unsafe extern "system" fn activate_stream(
         };
 
         if hr >= 0 && is_render_stream && !out.is_null() && !(*out).is_null() {
+            super::apply_spatial_session_identity();
             let format = stream_format(params).unwrap_or_default();
             let endpoint_rate = ENDPOINT_RATE
                 .lock()

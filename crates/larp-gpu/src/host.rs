@@ -22149,18 +22149,14 @@ impl Meter {
 
     #[cold]
     #[inline(never)]
-    fn update_caption(&mut self, hwnd: HWND, fps: f64, ms: f64, draws: f64) {
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+    fn update_caption(&mut self, hwnd: HWND, _fps: f64, _ms: f64, _draws: f64) {
+        let desired = larp_core::title_identity::display_name();
+        let desired_u16: Vec<u16> = desired.encode_utf16().collect();
+        if self.caption.as_deref() == Some(desired_u16.as_slice()) {
+            return;
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        self.caption = Some(desired_u16.clone());
+        let mut text = desired_u16;
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -22170,7 +22166,7 @@ impl Meter {
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
+                .name("title-caption".into())
                 .spawn(|| {
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -26146,7 +26142,12 @@ mod alt_enter_tests {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("larp");
+    const CLASS: PCWSTR = w!("DukkanGamesTitle");
+    let (hicon_big, hicon_small) = larp_core::title_identity::hicons();
+    let title: Vec<u16> = larp_core::title_identity::display_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -26155,6 +26156,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: HICON(hicon_big as *mut _),
+            hIconSm: HICON(hicon_small as *mut _),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -26166,10 +26169,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -26179,7 +26182,16 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        if hicon_big != 0 {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big);
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon_big)));
+        }
+        if hicon_small != 0 {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_small);
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon_small)));
+        }
+        Ok(hwnd)
     }
 }
 

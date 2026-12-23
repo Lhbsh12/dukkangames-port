@@ -213,11 +213,26 @@ struct Span {
     lo: AtomicU64,
     hi: AtomicU64,
     gate: AtomicU64,
+    commit_state: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitOutcome {
+    Won,
+    Ready,
+    Failed,
+    Gone,
 }
 
 impl Span {
     #[allow(clippy::declare_interior_mutable_const)]
-    const EMPTY: Self = Self { seq: AtomicU64::new(0), lo: AtomicU64::new(0), hi: AtomicU64::new(0), gate: AtomicU64::new(0) };
+    const EMPTY: Self = Self {
+        seq: AtomicU64::new(0),
+        lo: AtomicU64::new(0),
+        hi: AtomicU64::new(0),
+        gate: AtomicU64::new(0),
+        commit_state: AtomicU64::new(0),
+    };
 
     fn write(&self, change: impl FnOnce(&Self)) {
         self.seq.fetch_add(1, Relaxed);
@@ -255,6 +270,7 @@ impl Spans {
         self.spans[slot].write(|s| {
             s.hi.store(hi, Relaxed);
             s.gate.store(generation << 1, Relaxed);
+            s.commit_state.store(0, Relaxed);
             s.lo.store(lo, Relaxed);
         });
         Some(Gate { slot, generation })
@@ -265,6 +281,7 @@ impl Spans {
         span.write(|s| {
             s.hi.store(0, Relaxed);
             s.gate.store(0, Relaxed);
+            s.commit_state.store(0, Relaxed);
         });
         span.lo.store(0, Release);
     }
@@ -283,6 +300,48 @@ impl Spans {
     fn demote(&self, gate: Gate) -> bool {
         let live = gate.generation << 1;
         self.spans[gate.slot].gate.compare_exchange(live, live | 1, AcqRel, Acquire).is_ok()
+    }
+
+    /// Lock-free per-span commit claim safe inside a Vectored Exception Handler:
+    /// guarantees exactly one faulting thread runs `VirtualAlloc` + `ResetWriteWatch`,
+    /// while concurrent faults on the same span wait briefly for `Ready` instead of
+    /// returning `Pass` or wiping dirty write-watch bits.
+    fn claim_commit(&self, gate: Gate) -> CommitOutcome {
+        let span = &self.spans[gate.slot];
+        let committing = (gate.generation << 2) | 1;
+        let ready = (gate.generation << 2) | 2;
+        let failed = (gate.generation << 2) | 3;
+        loop {
+            if span.gate.load(Acquire) >> 1 != gate.generation {
+                return CommitOutcome::Gone;
+            }
+            let st = span.commit_state.load(Acquire);
+            if st == ready {
+                return CommitOutcome::Ready;
+            }
+            if st == failed {
+                return CommitOutcome::Failed;
+            }
+            if st == committing {
+                std::hint::spin_loop();
+                continue;
+            }
+            if span
+                .commit_state
+                .compare_exchange(st, committing, AcqRel, Acquire)
+                .is_ok()
+            {
+                return CommitOutcome::Won;
+            }
+        }
+    }
+
+    fn finish_commit(&self, gate: Gate, ok: bool) {
+        let committing = (gate.generation << 2) | 1;
+        let next = (gate.generation << 2) | if ok { 2 } else { 3 };
+        let _ = self.spans[gate.slot]
+            .commit_state
+            .compare_exchange(committing, next, AcqRel, Acquire);
     }
 }
 
@@ -655,14 +714,12 @@ fn commit(lo: u64, hi: u64) -> bool {
     true
 }
 
-static PROMOTE_LOCK: Mutex<()> = Mutex::new(());
-
 fn on_access(mode: Mode, address: u64, rip: u64, write: bool) -> Verdict {
     if mode == Mode::Off {
         return Verdict::Pass;
     }
+    let Some((lo, hi, gate)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
     if mode == Mode::Strict {
-        let Some((lo, hi, _)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
         let _ = SEEN_RIPS.first(rip);
         add(STRICT_FAULTS, 1);
         FAULTS.push(Fault {
@@ -675,24 +732,31 @@ fn on_access(mode: Mode, address: u64, rip: u64, write: bool) -> Verdict {
         });
         return Verdict::Audit;
     }
-    let _guard = PROMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((lo, hi, gate)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
-    let first = SEEN_RIPS.first(rip);
-    if !commit(lo, hi) {
-        return Verdict::Pass;
+    match SPAN_TABLE.claim_commit(gate) {
+        CommitOutcome::Won => {
+            let ok = commit(lo, hi);
+            if !ok {
+                SPAN_TABLE.finish_commit(gate, false);
+                return Verdict::Pass;
+            }
+            let first = SEEN_RIPS.first(rip);
+            promote(gate, hi - lo);
+            SPAN_TABLE.finish_commit(gate, true);
+            if first {
+                FAULTS.push(Fault {
+                    rip,
+                    rva: title_offset(rip as usize),
+                    offset: address - lo,
+                    size: hi - lo,
+                    write,
+                    promoted: true,
+                });
+            }
+            Verdict::Promoted
+        }
+        CommitOutcome::Ready => Verdict::Promoted,
+        CommitOutcome::Failed | CommitOutcome::Gone => Verdict::Pass,
     }
-    promote(gate, hi - lo);
-    if first {
-        FAULTS.push(Fault {
-            rip,
-            rva: title_offset(rip as usize),
-            offset: address - lo,
-            size: hi - lo,
-            write,
-            promoted: true,
-        });
-    }
-    Verdict::Promoted
 }
 
 fn promote(gate: Gate, bytes: u64) -> bool {
