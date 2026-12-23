@@ -1273,6 +1273,7 @@ pub struct Hooks {
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
+    pub population: Option<Population>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
@@ -1417,6 +1418,15 @@ pub struct FrameRing {
     pub page_size: usize,
     /// `DAT_14a943914` (u32 transient page count; stock `0xD8` = 216, fallback `0x20` = 32).
     pub page_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    pub ped_desired_scale: Function,
+    pub ped_density: Function,
+    pub ped_scenario_density: Function,
+    pub vehicle_density: Function,
+    pub vehicle_parked_density: Function,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2178,6 +2188,33 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
         ],
     }),
+    population: Some(Population {
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2793,6 +2830,25 @@ mod tests {
         assert_eq!(av.jumps(), [0x49_6ab6, 0x49_6b51]);
         for (_, bytes) in av.guards {
             assert_eq!(bytes[bytes.len() - 2], 0x75, "guard must end in jne rel8");
+        }
+    }
+
+    #[test]
+    fn population_hooks_have_valid_entries_and_rip_offsets() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.population.as_ref())
+            .expect("1.0.2.1 population table");
+        for f in [
+            p.ped_desired_scale,
+            p.ped_density,
+            p.ped_scenario_density,
+            p.vehicle_density,
+            p.vehicle_parked_density,
+        ] {
+            assert!(f.entry.len() >= 5, "entry must be at least 5 bytes");
+            for &off in f.rip_relative {
+                assert!(off + 4 <= f.entry.len(), "rip_relative offset out of bounds");
+            }
         }
     }
 }

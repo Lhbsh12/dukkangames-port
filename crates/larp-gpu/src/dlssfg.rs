@@ -1619,15 +1619,18 @@ pub(crate) struct XefgInputs {
 
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
-    take_submitted().map(xefg_inputs)
+    let mut x = take_submitted().map(xefg_inputs)?;
+    if inputs_gap() {
+        x.reset = true;
+    }
+    Some(x)
 }
 
 fn xefg_inputs(i: Inputs) -> XefgInputs {
-    let camera = i
-        .camera
-        .as_ref()
-        .and_then(|c| View::of(c, &i))
-        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    let view = fg_camera_mode()
+        .view(i.synced_view, || i.camera.as_ref().and_then(|c| View::of(c, &i)))
+        .or_else(|| View::projection_only(i.planes, i.fov, i.render, i.depth_inverted));
+    let camera = view.map(|v| (single(&v.from_world), single(&v.to_clip)));
     let depth = i.copies.depth.clone();
     let vectors = i.copies.vectors.clone();
     let keep: Arc<dyn std::any::Any + Send + Sync> = i.copies;
@@ -6260,6 +6263,22 @@ mod xefg_keep_tests {
         assert!(keep.downcast_ref::<InputCopies>().is_some_and(|kept| std::ptr::eq(kept, Arc::as_ptr(&copies))));
         drop(keep);
         assert_eq!(Arc::strong_count(&copies), 1);
+    }
+
+    #[test]
+    fn xefg_inputs_falls_back_to_projection_only_and_respects_camera_mode() {
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("a device");
+        let device = device.expect("a device");
+        let copies = Arc::new(InputCopies { depth: buffer(&device), vectors: buffer(&device), made_for: [(256, 1, 0); 2] });
+        let mut input = submitted(copies);
+        input.fov = 1.0;
+        let proj = View::projection_only(input.planes, input.fov, input.render, input.depth_inverted)
+            .expect("valid planes/fov/render produce a projection-only view");
+        let expected = (single(&proj.from_world), single(&proj.to_clip));
+        let XefgInputs { camera, .. } = xefg_inputs(input);
+        assert_eq!(camera, Some(expected));
+        assert!(FgCameraMode::Projection.view(Some(proj), || Some(proj)).is_none());
     }
 
     #[test]

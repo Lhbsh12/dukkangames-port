@@ -55,6 +55,8 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"] }),
         SettingId::TextureBias => Some(&Canon { section: "graphics", key: "texture_bias", tokens: &["auto", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"] }),
         SettingId::ViewDistance => Some(&Canon { section: "graphics", key: "view_distance", tokens: &["0.75", "1", "1.25", "1.5"] }),
+        SettingId::PedDensity => Some(&Canon { section: "graphics", key: "ped_density", tokens: &["0.25", "0.5", "0.75", "1", "1.25"] }),
+        SettingId::VehicleDensity => Some(&Canon { section: "graphics", key: "vehicle_density", tokens: &["0.25", "0.5", "0.75", "1", "1.25"] }),
         SettingId::SoftShadows => Some(&Canon { section: "graphics", key: "soft_shadows", tokens: &["default", "low", "medium", "high", "ultra"] }),
         SettingId::LodScale => Some(&Canon { section: "graphics", key: "lod_scale", tokens: &["default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"] }),
         SettingId::Aniso16 => Some(&Canon { section: "graphics", key: "aniso_16", tokens: &["off", "on"] }),

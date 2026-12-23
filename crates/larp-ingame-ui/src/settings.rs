@@ -143,6 +143,8 @@ pub enum SettingId {
     MixedInput,
     TextureBias,
     ViewDistance,
+    PedDensity,
+    VehicleDensity,
     SoftShadows,
     LodScale,
     Aniso16,
@@ -283,7 +285,7 @@ pub enum SettingId {
     MotionBlurScale,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 205;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -352,6 +354,8 @@ impl SettingId {
         SettingId::MixedInput,
         SettingId::TextureBias,
         SettingId::ViewDistance,
+        SettingId::PedDensity,
+        SettingId::VehicleDensity,
         SettingId::SoftShadows,
         SettingId::LodScale,
         SettingId::Aniso16,
@@ -1531,6 +1535,28 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["75%", "100%", "125%", "150%"],
         default: 1,
         blurb: ["How far out the game keeps full scenery detail.", "Takes effect the next time the game starts."],
+    },
+    SettingSpec {
+        id: SettingId::PedDensity,
+        label: "Pedestrian Density",
+        home: Tab::Graphics,
+        advanced: true,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["25%", "50%", "75%", "100%", "125%"],
+        default: 3,
+        blurb: ["How many pedestrians populate the streets.", "Takes effect the next time the game starts."],
+    },
+    SettingSpec {
+        id: SettingId::VehicleDensity,
+        label: "Vehicle Density",
+        home: Tab::Graphics,
+        advanced: true,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["25%", "50%", "75%", "100%", "125%"],
+        default: 3,
+        blurb: ["How much traffic and parked vehicles spawn.", "Takes effect the next time the game starts."],
     },
     SettingSpec {
         id: SettingId::SoftShadows,

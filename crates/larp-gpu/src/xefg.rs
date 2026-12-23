@@ -221,6 +221,7 @@ fn live_multiplier() -> u32 {
 pub(crate) fn ask_live(generated: u32) {
     let mult = if generated == 0 { 0 } else { generated.saturating_add(1).clamp(2, 4) };
     LIVE_ASKED.store(mult, Relaxed);
+    crate::hudless::update_wanted();
 }
 
 /// Requested generated frames per real frame (`1..=3`, or `0` when toggled off live).
@@ -599,6 +600,7 @@ fn retire(slot: &Mutex<Option<Running>>, presents: &AtomicBool) {
     let was_shown = SHOWN_EACH.swap(0, AcqRel);
     CAPPED_TO.store(0, Relaxed);
     drop(old);
+    crate::hudless::update_wanted();
     if was_shown != 0 {
         crate::frame::settings_facts::note_fg_changed();
     }
@@ -770,6 +772,7 @@ pub(crate) fn swap_chain(
             meter: Meter::new(),
         },
     );
+    crate::hudless::update_wanted();
     Some(swap_chain)
 }
 
@@ -918,6 +921,21 @@ fn sleep(api: &Api, r: &mut Running) {
     }
 }
 
+/// Pauses XeSS FG for the current frame when the interface composite is active
+/// and no HUD-less colour copy is available, retiring any pending input copies
+/// so a HUD-baked frame is never tagged as `RES_HUDLESS_COLOR`.
+pub(crate) fn pause_no_hudless() {
+    if let Some(input) = crate::dlssfg::take_for_xefg() {
+        crate::host::retire(input.keep);
+    }
+    let mut running = held();
+    let Some(r) = running.as_mut() else { return };
+    let Some(api) = api() else { return };
+    r.tagged = false;
+    r.meter.untagged += 1;
+    set_enabled(api, r, false);
+}
+
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
@@ -929,6 +947,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
                 crate::frame::settings_facts::note_fg_changed();
             }
         }
+        crate::hudless::update_wanted();
     }
 }
 
@@ -971,13 +990,25 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
-        if SHOWN_EACH.swap(status.frames_presented, AcqRel) != status.frames_presented {
-            crate::frame::settings_facts::note_fg_changed();
-        }
+    if status.frames_presented > 1
+        && GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0
+    {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    }
+    let shown_each = shown_each_for_present(status.frames_presented, r.enabled);
+    if SHOWN_EACH.swap(shown_each, AcqRel) != shown_each {
+        crate::frame::settings_facts::note_fg_changed();
+    }
+}
+
+#[inline]
+fn shown_each_for_present(frames_presented: u32, enabled: bool) -> u32 {
+    if frames_presented > 1 {
+        frames_presented
+    } else if enabled {
+        1
+    } else {
+        0
     }
 }
 #[cfg(test)]
@@ -1564,5 +1595,16 @@ mod context_tests {
         assert_eq!(asked_from(Some("2"), None, None, None), 2);
         assert_eq!(asked_from(Some("2"), Some("xess"), Some("streamline"), None), 2);
         assert_eq!(asked_from(Some("2"), Some("fsr"), Some("xess"), None), 0);
+    }
+
+    #[test]
+    fn shown_each_resets_when_frames_presented_drops_to_one_or_zero() {
+        assert_eq!(shown_each_for_present(2, true), 2);
+        assert_eq!(shown_each_for_present(3, true), 3);
+        assert_eq!(shown_each_for_present(2, false), 2);
+        assert_eq!(shown_each_for_present(1, true), 1);
+        assert_eq!(shown_each_for_present(0, true), 1);
+        assert_eq!(shown_each_for_present(1, false), 0);
+        assert_eq!(shown_each_for_present(0, false), 0);
     }
 }

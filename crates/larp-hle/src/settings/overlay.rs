@@ -216,6 +216,8 @@ fn link(id: SettingId) -> Link {
         SettingId::HdrTonemap => Link::Opt { key: "hdr_tonemap", picks: &["game", "off", "renodrt", "renodx", "psychov", "aces", "dice", "reinhard"] },
         SettingId::MfgUnlocker => Link::Start { key: "mfg_unlocker", picks: &["auto", "0"] },
         SettingId::ViewDistance
+        | SettingId::PedDensity
+        | SettingId::VehicleDensity
         | SettingId::SoftShadows
         | SettingId::LodScale
         | SettingId::Aniso16

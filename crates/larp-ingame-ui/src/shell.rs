@@ -2913,6 +2913,7 @@ mod tests {
         for _ in 0..crate::telemetry::SPARK_FRAMES {
             r.shell.push_frame_sample(FrameSample {
                 frame_ms: ms,
+                base_ms: 0.0,
                 gpu_ms: Some(ms * 0.8),
                 cpu_ms: 0.0,
             });

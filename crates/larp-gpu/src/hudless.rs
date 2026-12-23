@@ -42,11 +42,18 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 pub(crate) const PQ_OUTPUT: [&str; 2] = ["76cf21306691cd0c", "6c948c6e56430fb7"];
 
 static WANTED: AtomicBool = AtomicBool::new(false);
+static COMPOSITE_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// The draw path only reads the cached capture state.
 #[inline]
 pub(crate) fn wanted() -> bool {
     WANTED.load(Ordering::Relaxed)
+}
+
+/// Whether `before_target_draw` has observed the title's interface composite draw.
+#[inline]
+pub(crate) fn composite_seen() -> bool {
+    COMPOSITE_SEEN.load(Ordering::Relaxed)
 }
 
 /// Called at startup and when FG requests, running counts, or the proxy change.
@@ -72,6 +79,7 @@ pub(crate) fn update_wanted() {
         crate::dlssfg::asked_count(),
         crate::framewarp::wanted(),
         crate::mv_flicker::enabled(),
+        crate::xefg::presents() || crate::xefg::on(),
     );
     WANTED.store(needed, Ordering::Relaxed);
 }
@@ -221,6 +229,7 @@ pub(crate) fn before_target_draw(
     let hashes = || pipeline.stages.iter().map(|s| s.shader.hash.as_str());
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         if triangle && crate::hdr::hdr_active() && names_all(hashes(), &INTERFACE_COMPOSITE) && list.hudless() == 0 {
+            COMPOSITE_SEEN.store(true, Ordering::Relaxed);
             capture_before_interface(list, target);
         }
         return None;
@@ -264,6 +273,7 @@ pub(crate) fn before_target_draw(
         return None;
     }
     HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
+    COMPOSITE_SEEN.store(true, Ordering::Relaxed);
     if list.hudless() != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -538,7 +548,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Alignment = 0;
         let count = if crate::framewarp::wanted() {
             6
-        } else if crate::slfg::ready() {
+        } else if crate::slfg::ready() || crate::xefg::presents() {
             5
         } else {
             4
@@ -682,11 +692,13 @@ fn hudless_needed(
     asked_count: u32,
     framewarp_wanted: bool,
     mv_flicker_enabled: bool,
+    xefg_active: bool,
 ) -> bool {
     !off && (generated_each != 0
         || ((native_armed || slfg_live) && asked_count != 0)
         || framewarp_wanted
-        || mv_flicker_enabled)
+        || mv_flicker_enabled
+        || xefg_active)
 }
 
 #[inline]
@@ -880,20 +892,22 @@ mod tests {
     #[test]
     fn hudless_needed_enables_capture_for_streamline_first_frame_map_pause_and_respects_off() {
         // Streamline live + FG requested enables HUDLess before generated_each becomes non-zero.
-        assert!(hudless_needed(false, 0, false, true, 1, false, false));
+        assert!(hudless_needed(false, 0, false, true, 1, false, false, false));
         // Streamline live with asked_count == 0 keeps HUDLess off.
-        assert!(!hudless_needed(false, 0, false, true, 0, false, false));
+        assert!(!hudless_needed(false, 0, false, true, 0, false, false, false));
         // Native FG paused on Map Screen (generated_each == 0, native_armed == true, asked_count > 0) keeps HUDLess armed!
-        assert!(hudless_needed(false, 0, true, false, 3, false, false));
-        assert!(!hudless_needed(false, 0, true, false, 0, false, false));
+        assert!(hudless_needed(false, 0, true, false, 3, false, false, false));
+        assert!(!hudless_needed(false, 0, true, false, 0, false, false, false));
         // Streamline live + asked_count > 0 enables HUDLess.
-        assert!(hudless_needed(false, 0, false, true, 2, false, false));
+        assert!(hudless_needed(false, 0, false, true, 2, false, false, false));
         // Frame Warp enables HUDLess even with FG off.
-        assert!(hudless_needed(false, 0, false, false, 0, true, false));
+        assert!(hudless_needed(false, 0, false, false, 0, true, false, false));
         // MV flicker watchdog enables HUDLess even with FG/FrameWarp off.
-        assert!(hudless_needed(false, 0, false, false, 0, false, true));
+        assert!(hudless_needed(false, 0, false, false, 0, false, true, false));
+        // XeSS FG enables HUDLess even with other FG paths off.
+        assert!(hudless_needed(false, 0, false, false, 0, false, false, true));
         // Explicit LARP_FG_HUDLESS=0 override always disables capture.
-        assert!(!hudless_needed(true, 2, true, true, 2, true, true));
+        assert!(!hudless_needed(true, 2, true, true, 2, true, true, true));
     }
 
     #[test]

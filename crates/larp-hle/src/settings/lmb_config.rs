@@ -1556,8 +1556,8 @@ pub(super) fn hdr_brightness_choice(raw: f64) -> Option<String> {
 
 pub(super) fn sharpen_mode_choice(raw: &str) -> Option<&'static str> {
     Some(match raw.trim().to_ascii_lowercase().as_str() {
-        "nis" | "nvidia" | "default" => "nis",
-        "cas" | "fidelityfx" | "ffx" => "cas",
+        "nis" | "nvidia" => "nis",
+        "cas" | "fidelityfx" | "ffx" | "default" => "cas",
         _ => return None,
     })
 }
@@ -2323,6 +2323,18 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             push("LARP_LOD_SCALE_DEFAULT", t.to_owned());
         }
     }
+    if let Some(pd) = doc.get_str("graphics", "ped_density") {
+        let t = pd.trim();
+        if !t.is_empty() {
+            push("LARP_PED_DENSITY", t.to_owned());
+        }
+    }
+    if let Some(vd) = doc.get_str("graphics", "vehicle_density") {
+        let t = vd.trim();
+        if !t.is_empty() {
+            push("LARP_VEHICLE_DENSITY", t.to_owned());
+        }
+    }
     if let Some(movies) = doc.get_str("graphics", "movies") {
         match movies.trim().to_ascii_lowercase().as_str() {
             "intro" => push("LARP_SKIP_INTRO", "1".to_owned()),
@@ -2737,7 +2749,7 @@ mod tests {
         for (raw, expected) in [(0.5, Some("0.50")), (4.0, Some("4.00")), (0.2, None), (f64::NAN, None)] {
             assert_eq!(hdr_brightness_choice(raw).as_deref(), expected);
         }
-        for (raw, expected) in [("NIS", Some("nis")), (" fidelityfx ", Some("cas")), ("xess", None)] {
+        for (raw, expected) in [("NIS", Some("nis")), (" fidelityfx ", Some("cas")), ("default", Some("cas")), ("xess", None)] {
             assert_eq!(sharpen_mode_choice(raw), expected);
         }
     }

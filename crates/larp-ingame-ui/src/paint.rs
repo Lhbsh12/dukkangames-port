@@ -1115,9 +1115,14 @@ pub fn rate_line_with_status(stats: &PerfStats, status: &PerfStatus) -> Line<96>
     let mut line = if stats.samples == 0 {
         Line::format(format_args!("-- FPS | -- ms"))
     } else if let Some((base, out)) = base_and_output_fps(stats, status) {
+        let ms = if stats.base_frame_ms.is_finite() && stats.base_frame_ms > 0.0 {
+            stats.base_frame_ms
+        } else {
+            stats.frame_ms
+        };
         Line::format(format_args!(
             "{:.0}->{:.0} FPS ({}x) | {:.1} ms",
-            base, out, status.fg_factor, stats.frame_ms
+            base, out, status.fg_factor, ms
         ))
     } else {
         Line::format(format_args!(
@@ -1329,9 +1334,13 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 
 fn classic_rate_line(v: &View) -> Line<64> {
     if let Some((raw, presented)) = base_and_output_fps(&v.stats, &v.status) {
-        Line::format(format_args!(
-            "{raw:.0}->{presented:.0} FPS · {:.1} ms",
+        let ms = if v.stats.base_frame_ms.is_finite() && v.stats.base_frame_ms > 0.0 {
+            v.stats.base_frame_ms
+        } else {
             v.stats.frame_ms
+        };
+        Line::format(format_args!(
+            "{raw:.0}->{presented:.0} FPS · {ms:.1} ms"
         ))
     } else {
         Line::format(format_args!("{}", rate_line(&v.stats).as_str()))
@@ -2824,7 +2833,9 @@ mod tests {
         v.stats = PerfStats {
             samples: 60,
             fps: 240.0,
+            base_fps: 0.0,
             frame_ms: 4.16,
+            base_frame_ms: 0.0,
             gpu_ms: None,
             cpu_ms: 3.4,
             low1_fps: 200.0,
@@ -3042,8 +3053,10 @@ mod tests {
         let stats = PerfStats {
             samples: 60,
             fps: 240.0,
+            base_fps: 0.0,
             low1_fps: 200.0,
             frame_ms: 4.16,
+            base_frame_ms: 0.0,
             cpu_ms: 3.0,
             gpu_ms: Some(3.5),
             jitter_ms: 0.2,
@@ -3061,6 +3074,31 @@ mod tests {
         );
         assert!(msg.as_str().contains("bug-repro-20261216.zip"), "got: {}", msg.as_str());
         assert!(msg.as_str().contains("nothing is uploaded automatically"), "got: {}", msg.as_str());
+    }
+
+    #[test]
+    fn rate_line_uses_measured_base_fps_and_base_frame_ms_when_present() {
+        use crate::telemetry::{FgHealth, FrameSample, PerfStatus, SPARK_FRAMES, Telemetry};
+
+        let mut t = Telemetry::new();
+        for _ in 0..SPARK_FRAMES {
+            t.push_frame_sample(FrameSample {
+                frame_ms: 16.67,
+                base_ms: 33.33,
+                gpu_ms: Some(25.0),
+                cpu_ms: 10.0,
+            });
+        }
+        let stats = t.stats();
+        let status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 2,
+            ..PerfStatus::default()
+        };
+        assert_eq!(
+            rate_line_with_status(&stats, &status).as_str(),
+            "30->60 FPS (2x) | 33.3 ms"
+        );
     }
 
     #[test]

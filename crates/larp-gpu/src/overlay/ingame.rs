@@ -983,10 +983,11 @@ impl Ingame {
         for at in from..head {
             let (ms, base_ms) = unpack_present_sample(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed));
             if ms.is_finite() && ms > 0.0 {
-                let gpu_interval_ms = if base_ms.is_finite() && base_ms > 0.0 { base_ms } else { ms };
+                let base_ms = if base_ms.is_finite() && base_ms > 0.0 { base_ms } else { ms };
                 self.shell.push_frame_sample(FrameSample {
                     frame_ms: ms,
-                    gpu_ms: busy.map(|b| gpu_interval_ms * b),
+                    base_ms,
+                    gpu_ms: busy.map(|b| base_ms * b),
                     cpu_ms: larp_core::flight::last_cpu_ms(),
                 });
             }

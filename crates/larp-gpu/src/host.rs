@@ -24004,8 +24004,30 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
                 if xefg {
-                    if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
-                        copy.hold(inputs);
+                    if !over.is_empty() {
+                        let _ = crate::hudless::presented(&shown.texture);
+                        if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                            copy.hold(inputs);
+                        }
+                    } else if let Some(h) = crate::hudless::presented(&shown.texture)
+                        .filter(|h| {
+                            let hd = h.GetDesc();
+                            hd.Width == u64::from(width) && hd.Height == height
+                        })
+                    {
+                        let npsr = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        list.ResourceBarrier(&[transition(&h, D3D12_RESOURCE_STATE_COPY_DEST, npsr)]);
+                        if let Some(inputs) = crate::xefg::tag(list, &h, npsr, [width, height]) {
+                            copy.hold(inputs);
+                        }
+                        list.ResourceBarrier(&[transition(&h, npsr, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        copy.hold(Box::new(h));
+                    } else if !crate::hudless::composite_seen() {
+                        if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                            copy.hold(inputs);
+                        }
+                    } else {
+                        crate::xefg::pause_no_hudless();
                     }
                 }
             }
@@ -24016,12 +24038,33 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     if xefg {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
-                            copy.hold(inputs);
-                        }
-                        if !over.is_empty() {
-                            to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        let hudless = if over.is_empty() {
+                            crate::hudless::presented(&shown.texture).filter(|h| {
+                                let hd = h.GetDesc();
+                                hd.Width == u64::from(width) && hd.Height == height
+                            })
+                        } else {
+                            let _ = crate::hudless::presented(&shown.texture);
+                            None
+                        };
+                        if let Some(h) = hudless {
+                            let npsr = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            list.ResourceBarrier(&[transition(&h, D3D12_RESOURCE_STATE_COPY_DEST, npsr)]);
+                            if let Some(inputs) = crate::xefg::tag(list, &h, npsr, [width, height]) {
+                                copy.hold(inputs);
+                            }
+                            list.ResourceBarrier(&[transition(&h, npsr, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                            copy.hold(Box::new(h));
+                        } else if !over.is_empty() || !crate::hudless::composite_seen() {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                                copy.hold(inputs);
+                            }
+                            if !over.is_empty() {
+                                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            }
+                        } else {
+                            crate::xefg::pause_no_hudless();
                         }
                     }
                 }

@@ -255,6 +255,7 @@ pub fn gameplay_samples() -> [FrameSample; 600] {
         let frame = 13.1 + noise * 0.6 + (i as f32 * 0.19).sin() * 0.18;
         FrameSample {
             frame_ms: frame,
+            base_ms: 0.0,
             gpu_ms: Some(frame * 0.83),
             cpu_ms: frame * 0.55,
         }

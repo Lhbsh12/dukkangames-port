@@ -7,6 +7,7 @@ const WORST_MAX: usize = LOW_WINDOW / 100;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameSample {
     pub frame_ms: f32,
+    pub base_ms: f32,
     pub gpu_ms: Option<f32>,
     pub cpu_ms: f32,
 }
@@ -91,7 +92,11 @@ impl Default for PerfStatus {
 pub fn base_and_output_fps(stats: &PerfStats, status: &PerfStatus) -> Option<(f32, f32)> {
     if stats.samples > 0 && status.fg == FgHealth::Active && status.fg_factor > 1 && stats.fps.is_finite() && stats.fps > 0.0 {
         let out = stats.fps;
-        let base = out / f32::from(status.fg_factor);
+        let base = if stats.base_fps.is_finite() && stats.base_fps > 0.0 {
+            stats.base_fps
+        } else {
+            out / f32::from(status.fg_factor)
+        };
         Some((base, out))
     } else {
         None
@@ -106,7 +111,15 @@ pub fn base_and_output_low1_fps(stats: &PerfStats, status: &PerfStatus) -> Optio
         && stats.low1_fps > 0.0
     {
         let out = stats.low1_fps;
-        let base = out / f32::from(status.fg_factor);
+        let base = if stats.base_fps.is_finite()
+            && stats.base_fps > 0.0
+            && stats.fps.is_finite()
+            && stats.fps > 0.0
+        {
+            out * (stats.base_fps / stats.fps)
+        } else {
+            out / f32::from(status.fg_factor)
+        };
         Some((base, out))
     } else {
         None
@@ -127,7 +140,9 @@ impl PerfStatus {
 pub struct PerfStats {
     pub samples: usize,
     pub fps: f32,
+    pub base_fps: f32,
     pub frame_ms: f32,
+    pub base_frame_ms: f32,
     pub gpu_ms: Option<f32>,
     pub cpu_ms: f32,
     pub low1_fps: f32,
@@ -163,7 +178,12 @@ impl Telemetry {
 
     pub fn push_frame_sample(&mut self, s: FrameSample) {
         let ok = |v: f32| v.is_finite() && v >= 0.0;
-        if !(ok(s.frame_ms) && s.frame_ms > 0.0 && s.gpu_ms.is_none_or(ok) && ok(s.cpu_ms)) {
+        if !(ok(s.frame_ms)
+            && s.frame_ms > 0.0
+            && ok(s.base_ms)
+            && s.gpu_ms.is_none_or(ok)
+            && ok(s.cpu_ms))
+        {
             return;
         }
         self.ring[self.head] = s;
@@ -196,13 +216,19 @@ impl Telemetry {
         if n == 0 {
             return PerfStats::default();
         }
-        let (mut frame, mut gpu, mut cpu, mut jitter) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut frame, mut base, mut gpu, mut cpu, mut jitter) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut base_samples = 0;
         let mut gpu_samples = 0;
         let mut cpu_samples = 0;
         let mut prev: Option<f32> = None;
         for age in (0..n).rev() {
             let s = self.ring[(self.head + LOW_WINDOW - 1 - age) % LOW_WINDOW];
             frame += s.frame_ms as f64;
+            if s.base_ms > 0.0 {
+                base += f64::from(s.base_ms);
+                base_samples += 1;
+            }
             if let Some(ms) = s.gpu_ms {
                 gpu += f64::from(ms);
                 gpu_samples += 1;
@@ -231,10 +257,18 @@ impl Telemetry {
         }
         let worst_mean = worst[..k].iter().map(|&v| v as f64).sum::<f64>() / k as f64;
         let mean = frame / n as f64;
+        let (base_fps, base_frame_ms) = if base_samples > 0 {
+            let base_mean = base / f64::from(base_samples);
+            ((1000.0 / base_mean) as f32, base_mean as f32)
+        } else {
+            (0.0, 0.0)
+        };
         PerfStats {
             samples: self.len,
             fps: (1000.0 / mean) as f32,
+            base_fps,
             frame_ms: mean as f32,
+            base_frame_ms,
             gpu_ms: (gpu_samples > 0).then(|| (gpu / f64::from(gpu_samples)) as f32),
             cpu_ms: (cpu / f64::from(cpu_samples.max(1))) as f32,
             low1_fps: (1000.0 / worst_mean) as f32,
@@ -254,6 +288,7 @@ mod tests {
     fn sample(ms: f32) -> FrameSample {
         FrameSample {
             frame_ms: ms,
+            base_ms: 0.0,
             gpu_ms: Some(ms * 0.8),
             cpu_ms: ms * 0.6,
         }
@@ -329,7 +364,20 @@ mod tests {
         }
         t.push_frame_sample(FrameSample {
             frame_ms: 10.0,
+            base_ms: 0.0,
             gpu_ms: Some(f32::NAN),
+            cpu_ms: 1.0,
+        });
+        t.push_frame_sample(FrameSample {
+            frame_ms: 10.0,
+            base_ms: f32::NAN,
+            gpu_ms: Some(8.0),
+            cpu_ms: 1.0,
+        });
+        t.push_frame_sample(FrameSample {
+            frame_ms: 10.0,
+            base_ms: -1.0,
+            gpu_ms: Some(8.0),
             cpu_ms: 1.0,
         });
         assert!(t.is_empty());
@@ -356,5 +404,32 @@ mod tests {
         assert_eq!(s.samples, 1);
         assert!((s.fps - 50.0).abs() < 1e-3);
         assert!((s.low1_fps - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn asymmetric_base_and_output_frame_times_report_measured_base_fps() {
+        let mut t = Telemetry::new();
+        for _ in 0..SPARK_FRAMES {
+            t.push_frame_sample(FrameSample {
+                frame_ms: 16.67,
+                base_ms: 33.33,
+                gpu_ms: Some(28.0),
+                cpu_ms: 12.0,
+            });
+        }
+        let s = t.stats();
+        assert!((s.fps - 1000.0 / 16.67).abs() < 1e-2);
+        assert!((s.base_fps - 1000.0 / 33.33).abs() < 1e-2);
+        assert!((s.frame_ms - 16.67).abs() < 1e-3);
+        assert!((s.base_frame_ms - 33.33).abs() < 1e-3);
+
+        let status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 2,
+            ..PerfStatus::default()
+        };
+        let (base, out) = base_and_output_fps(&s, &status).expect("FG active");
+        assert!((base - s.base_fps).abs() < 1e-3);
+        assert!((out - s.fps).abs() < 1e-3);
     }
 }

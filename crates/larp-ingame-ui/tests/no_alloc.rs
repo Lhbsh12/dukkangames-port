@@ -69,6 +69,7 @@ fn pushing_frame_samples_never_allocates() {
         }
         shell.push_frame_sample(FrameSample {
             frame_ms: f32::NAN,
+            base_ms: 0.0,
             gpu_ms: Some(1.0),
             cpu_ms: 1.0,
         });

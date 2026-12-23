@@ -6868,3 +6868,10 @@ mod ultra_plus_tests {
         assert_eq!(image, before);
     }
 }
+
+pub fn population(blake3_hex: &str, base: usize) {
+    larp_hle::population::apply_env();
+    if let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) {
+        larp_hle::population::install(base, p);
+    }
+}
