@@ -41,10 +41,16 @@ fn logical_core_count() -> usize {
 }
 
 /// Returns `true` when the effective frame interval represents the `>= 1000` fps
-/// unlimited sentinel (`<= 1_000 us`), bypassing EMA pacer math and sleep/spin.
+/// unlimited sentinel (`<= 1_000 us`), bypassing EMA pacer math and sleep/spin
+/// unless an explicit `LARP_FRAME_PACING_FPS` target is active.
 #[inline]
 fn is_unlimited_interval(interval: Duration) -> bool {
     interval <= Duration::from_micros(1_000)
+}
+
+#[inline]
+fn should_bypass_pacing(interval: Duration, explicit_target_us: u64) -> bool {
+    is_unlimited_interval(interval) && explicit_target_us == 0
 }
 
 /// Thread-local high-resolution waitable timer handle (`CreateWaitableTimerExW`
@@ -864,10 +870,11 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         crate::framewaits::Call::EventWait
     });
     let mode = pacing_mode();
-    if is_unlimited_interval(next.interval) {
+    let explicit_target_us = PACING_TARGET_US.load(Ordering::Acquire);
+    if should_bypass_pacing(next.interval, explicit_target_us) {
         next.wait = Duration::ZERO;
     } else if !origin && is_blocking_wait && mode != PacingMode::Cap {
-        let explicit = match PACING_TARGET_US.load(Ordering::Acquire) {
+        let explicit = match explicit_target_us {
             0 => None,
             us => Some(Duration::from_micros(us)),
         };
@@ -1498,5 +1505,9 @@ pub(crate) mod tests {
         assert!(is_unlimited_interval(Duration::from_micros(500)));
         assert!(!is_unlimited_interval(Duration::from_micros(fps_to_interval_us(999))));
         assert!(!is_unlimited_interval(Duration::from_micros(fps_to_interval_us(60))));
+        assert!(should_bypass_pacing(Duration::ZERO, 0));
+        assert!(!should_bypass_pacing(Duration::ZERO, fps_to_interval_us(60)));
+        assert!(!should_bypass_pacing(Duration::from_micros(fps_to_interval_us(1000)), fps_to_interval_us(60)));
+        assert!(!should_bypass_pacing(Duration::from_micros(fps_to_interval_us(60)), 0));
     }
 }
