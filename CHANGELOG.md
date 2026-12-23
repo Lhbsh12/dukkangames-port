@@ -1,5 +1,21 @@
 # DukkanGames Port changelog
 
+## 1.0.3 - Nyquist Mip Bias Default, Identity & VEH Lock-Free Fix, Pacing & Locale Parity
+
+- Defaulted auto mip LOD bias in `sampler.rs` to the **Nyquist anti-shimmer curve** (`-0.585` Quality / `-0.786` Balanced / `-1.0` Performance & Ultra Performance; `LARP_TEXTURE_BIAS=nvidia` remains opt-in). *(Note: measured flat within run-to-run noise vs prior baseline on RTX 3070 8 GB.)*
+- Restored all 6 **`Grand Theft Auto VI`** window/shell/audio session identity hookups (`shell_identity::init`, caption/icons, lifecycle, WASAPI & spatial audio sessions).
+- Replaced global `PROMOTE_LOCK` mutex in `gut_uma.rs` with lock-free per-span atomic commit state (`commit_state: AtomicU64`) to avoid blocking inside the VEH.
+- Raised `<7 GiB` FG stream ceiling to `2880 MiB`, kept process-affinity-aware worker scheduling (`8` subrender workers on `>=16` LP uniform & ring-only 6P hybrid CPUs), and honored explicit `LARP_FRAME_PACING_FPS` even with unlimited sentinel.
+- Added the 6 missing lighting keys across all 9 non-EN locales, pinned LF on `audit/golden.json`, updated `IngameQuicksheetArabic` golden, removed unfulfilled Agility `620` exports from `larp-gpu` lib tests (kept in `DukkanGamesEngine.exe`), and aligned stale `larp-gpu`/`larp-hle` unit tests (`bindings.ini` untouched).
+
+## 1.0.2 - 6 GB/8 GB VRAM Pacing, Lighting Split & FG Stability
+
+- Raised `<7 GiB` FG stream cap, added `LARP_HOST_RAM_FLOOR_MB=512`, `low_spec_8gb` Balanced default, live XeSS FG audit, and native 4-way lighting split for `threads >= 4` (`cache-v08` compatible).
+
+## 1.0.1 - Clean lmb-upstream v0.8.1 Engine Foundation
+
+- Rebased standalone `DukkanGamesEngine.exe` onto clean `lmb-upstream v0.8.1` (`82a3657`) with isolated `cache-v08` shader ABI and GPL-3.0 corresponding source packaging.
+
 ## 0.9.0-exp.4 - Visual, WCAG Contrast, Mods Gallery & Arabic Polish Pass
 
 - Achieved **WCAG AA contrast** (`0` low-contrast failures across all `13` EN/AR views) by darkening `--accent` to `#2563eb` (`5.17:1` with white text) and `--accent-hover` to `#1d4ed8`.
