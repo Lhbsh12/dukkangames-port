@@ -556,7 +556,9 @@ pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
 /// Recording worker budget on hybrid CPUs sized from physical P-cores and P-LPs
 /// so `HIGHEST`-priority Subrender workers do not spill onto slower E-cores or
 /// L3-less LP-E cores at the frame join barrier:
-/// - `<= 6` P-cores (`12600K`/`13600K`/`14600KF`/`185H`/`285H`): `5` workers
+/// - `<= 4` P-cores (e.g. `4P/8T` affinity mask or `4P` mobile parts): matches
+///   [`recommended_subrender_workers`]`(p_lps)` (`4` for `4P/8T`, `3` for `4P/4T`).
+/// - `5..=6` P-cores (`12600K`/`13600K`/`14600KF`/`185H`/`285H`): `5` workers
 ///   (leaves P-core headroom for Render + Main + Audio).
 /// - `8` P-cores without HT (`265`/`275HX`/`285K`, `p_lps < 16`): `6` workers
 ///   (`6` Subrender + `1` Render + `1` Main = `8` P-cores exact).
@@ -564,7 +566,9 @@ pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
 ///   physical P-cores: `8` workers.
 #[must_use]
 pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -> usize {
-    if p_phys_cores <= 6 {
+    if p_phys_cores <= 4 {
+        recommended_subrender_workers(p_lps)
+    } else if p_phys_cores <= 6 {
         5
     } else if p_phys_cores >= 10 || (p_phys_cores >= 8 && p_lps >= 16) {
         8
@@ -573,27 +577,74 @@ pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -
     }
 }
 
-/// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
-/// CPUs (allowing `8` on `6P/12T + >=4E` ring-only desktops like `i5-14400F` /
-/// `12600K` / `14600KF`, verified +18-23% FPS in Dukkan-Bench without hurting
-/// `1%` / `>50ms` tail) and the logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 8, 6C/12T -> 6, 4C/8T -> 4).
+/// Intersect `reported_logical` (e.g. from `std::thread::available_parallelism`,
+/// which on Windows can ignore the process affinity mask) with the active LP
+/// count recorded in `hybrid` (already filtered by `GetProcessAffinityMask`).
+#[must_use]
+pub fn effective_logical_processors(
+    reported_logical: usize,
+    hybrid: Option<&HybridTopology>,
+) -> usize {
+    let masked_lps = hybrid.map_or(0, |t| t.p_lps.len() + t.ring_e_lps.len() + t.lpe_lps.len());
+    if masked_lps == 0 {
+        reported_logical
+    } else if reported_logical == 0 {
+        masked_lps
+    } else {
+        reported_logical.min(masked_lps)
+    }
+}
+
+/// Like [`effective_logical_processors`], and when no canonical single-group
+/// `HybridTopology` is available on Windows, also intersects single-group
+/// processes with `GetProcessAffinityMask`.
+#[must_use]
+pub fn active_logical_processors(
+    reported_logical: usize,
+    hybrid: Option<&HybridTopology>,
+) -> usize {
+    let eff = effective_logical_processors(reported_logical, hybrid);
+    #[cfg(windows)]
+    if hybrid.is_none() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if matches!(query_primary_group(unsafe { GetCurrentProcess() }), GroupQuery::Single(_)) {
+            if let Some(mask) = query_process_affinity_mask() {
+                let mask_lps = mask.count_ones() as usize;
+                if mask_lps > 0 {
+                    return if eff == 0 { mask_lps } else { eff.min(mask_lps) };
+                }
+            }
+        }
+    }
+    eff
+}
+
+/// Topology-aware Subrender worker budget: uses affinity-intersected LP counts
+/// and P-core/P-LP sizing on hybrid CPUs (allowing `8` on unmasked `6P/12T + >=4E`
+/// ring-only desktops like `i5-14400F` / `12600K` / `14600KF`, verified +18-23%
+/// FPS in Dukkan-Bench without hurting `1%` / `>50ms` tail) and the logical-CPU
+/// rule on uniform CPUs or P-only / E-only affinity masks (e.g. `0xFF` -> `4C/8T`
+/// picks `4`, AMD `9800X3D` 8C/16T -> `8`, 6C/12T -> `6`, 4C/8T -> `4`).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
     hybrid: Option<&HybridTopology>,
 ) -> usize {
-    if let Some(topo) = hybrid.filter(|t| t.is_hybrid && t.p_phys_cores > 0) {
+    let effective_lps = effective_logical_processors(logical_processors, hybrid);
+    if let Some(topo) = hybrid.filter(|t| t.is_hybrid) {
+        if topo.p_phys_cores == 0 || (topo.ring_e_lps.is_empty() && topo.lpe_lps.is_empty()) {
+            return recommended_subrender_workers(effective_lps);
+        }
         if topo.p_phys_cores >= 6
             && topo.p_lps.len() >= 12
-            && logical_processors >= 16
+            && effective_lps >= 16
             && topo.lpe_lps.is_empty()
         {
             return 8;
         }
         return recommended_hybrid_subrender_workers(topo.p_phys_cores, topo.p_lps.len());
     }
-    recommended_subrender_workers(logical_processors)
+    recommended_subrender_workers(effective_lps)
 }
 
 /// Emit a single startup `INFO` line summarizing CPU vendor, core topology,
@@ -602,8 +653,9 @@ pub fn log_startup_cpu_topology(placement_mode: &str, subrender_workers: usize) 
     static LOGGED: OnceLock<()> = OnceLock::new();
     LOGGED.get_or_init(|| {
         let vendor = cpu_vendor().as_str();
-        let logical_processors = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let raw_logical = std::thread::available_parallelism().map_or(0, |n| n.get());
         let topo = hybrid_topology();
+        let logical_processors = active_logical_processors(raw_logical, topo);
         let hybrid = topo.is_some_and(|t| t.is_hybrid);
         let p_cores = topo.map_or(0, |t| t.p_phys_cores);
         let p_lps = topo.map_or(0, |t| t.p_lps.len());
@@ -3350,5 +3402,68 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn recommended_subrender_workers_intersects_process_affinity_mask() {
+        // i5-14400F: 6P/12T (LPs 0..11) + 4E (LPs 12..15), L3 covers all 16 LPs.
+        let mut cores: Vec<(u8, u64)> = (0..6u64).map(|i| (1, 0b11u64 << (i * 2))).collect();
+        for lp in 12..16u64 {
+            cores.push((0, 1u64 << lp));
+        }
+        let caches = [(20u64 << 20, 0xFFFFu64)];
+
+        // Unmasked (0xFFFF) on 16-LP host -> still 8 workers.
+        let unmasked = HybridTopology::from_masks(&cores, &caches, 0xFFFF).unwrap();
+        assert_eq!(effective_logical_processors(16, Some(&unmasked)), 16);
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&unmasked)), 8);
+
+        // Masked to 0xFF (4P/8T, LPs 0..7) even when reported logical_processors is 16 -> 4 workers!
+        let masked_4c = HybridTopology::from_masks(&cores, &caches, 0xFF).unwrap();
+        assert!(masked_4c.is_hybrid);
+        assert_eq!(masked_4c.p_phys_cores, 4);
+        assert_eq!(masked_4c.p_lps.len(), 8);
+        assert!(masked_4c.ring_e_lps.is_empty());
+        assert_eq!(effective_logical_processors(16, Some(&masked_4c)), 8);
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&masked_4c)), 4);
+        assert_eq!(recommended_subrender_workers_for_topology(8, Some(&masked_4c)), 4);
+
+        // Masked to 0xFFF (6P/12T, LPs 0..11) with reported 16 -> 6 workers (matches uniform 6C/12T).
+        let masked_6p = HybridTopology::from_masks(&cores, &caches, 0xFFF).unwrap();
+        assert_eq!(effective_logical_processors(16, Some(&masked_6p)), 12);
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&masked_6p)), 6);
+
+        // Masked to 0xF000 (4E only, p_phys_cores = 0) with reported 16 -> 3 workers.
+        let masked_e_only = HybridTopology::from_masks(&cores, &caches, 0xF000).unwrap();
+        assert_eq!(effective_logical_processors(16, Some(&masked_e_only)), 4);
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&masked_e_only)), 3);
+
+        // Hybrid 4P/8T + 2 LP-E (e.g. masked 185H) -> 4 workers (does not oversubscribe 4 P-cores).
+        let masked_4p_lpe = HybridTopology::from_masks(
+            &[
+                (1, 0b11),
+                (1, 0b11 << 2),
+                (1, 0b11 << 4),
+                (1, 0b11 << 6),
+                (0, 1 << 8),
+                (0, 1 << 9),
+            ],
+            &[(18u64 << 20, 0xFF)],
+            0x3FF,
+        )
+        .unwrap();
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&masked_4p_lpe)), 4);
+
+        // Uniform 8C/16T masked to 0xFF (4C/8T) with reported 16 -> 4 workers.
+        let uniform_cores: Vec<(u8, u64)> = (0..8u64).map(|i| (0, 0b11u64 << (i * 2))).collect();
+        let uniform_4c = HybridTopology::from_masks(&uniform_cores, &[(32u64 << 20, 0xFFFF)], 0xFF).unwrap();
+        assert_eq!(effective_logical_processors(16, Some(&uniform_4c)), 8);
+        assert_eq!(recommended_subrender_workers_for_topology(16, Some(&uniform_4c)), 4);
+
+        // Hybrid 4P/4T (no HT) + 4 LP-E -> 3 workers.
+        assert_eq!(recommended_hybrid_subrender_workers(4, 4), 3);
+        assert_eq!(recommended_hybrid_subrender_workers(4, 8), 4);
+        assert_eq!(recommended_hybrid_subrender_workers(5, 10), 5);
+        assert_eq!(recommended_hybrid_subrender_workers(6, 12), 5);
     }
 }

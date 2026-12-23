@@ -3558,12 +3558,16 @@ fn asked(most: usize) -> usize {
         worker_setting("LARP_SUBRENDER_WORKERS", most),
         worker_setting("LARP_RECORDER_WORKERS", most),
     );
+    let hybrid = larp_core::thread_policy::hybrid_topology();
+    let logical = std::thread::available_parallelism()
+        .ok()
+        .map(|n| larp_core::thread_policy::active_logical_processors(n.get(), hybrid));
     worker_count_for_topology(
         count,
         worker_setting("LARP_SUBRENDER_CAP", most),
         most,
-        std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
-        larp_core::thread_policy::hybrid_topology(),
+        logical,
+        hybrid,
     )
 }
 
@@ -4236,6 +4240,14 @@ mod tests {
         let cores_9800: Vec<(u8, u64)> = (0..8).map(|i| (0, 0b11u64 << (i * 2))).collect();
         let topo_9800 = HybridTopology::from_masks(&cores_9800, &[(96 << 20, 0xFFFF)], 0xFFFF).unwrap();
         assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_9800)), 8);
+
+        // i5-14400F: 6P/12T + 4E unmasked -> 8 workers; masked to 0xFF (4P/8T) with reported 16 -> 4 workers.
+        let mut cores_14400: Vec<(u8, u64)> = (0..6).map(|i| (1, 0b11u64 << (i * 2))).collect();
+        cores_14400.extend((12..16).map(|lp| (0, 1u64 << lp)));
+        let topo_14400 = HybridTopology::from_masks(&cores_14400, &[(20 << 20, 0xFFFF)], 0xFFFF).unwrap();
+        let topo_14400_4c = HybridTopology::from_masks(&cores_14400, &[(20 << 20, 0xFFFF)], 0xFF).unwrap();
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_14400)), 8);
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_14400_4c)), 4);
     }
 
     #[test]
