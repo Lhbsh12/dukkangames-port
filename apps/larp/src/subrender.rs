@@ -1380,7 +1380,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     }
                 }
 
-                if a2_first_enabled() && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                if (a2_first_enabled() || LPT_THREADS.load(Ordering::Relaxed) <= BUILT as u32)
+                    && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
+                {
                     let mut a2 = None;
                     let mut b = None;
                     for &(task, weight, _) in &tasks[..count] {
@@ -3210,7 +3212,10 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
             }
         }
 
-        let need_free_hook = (lighting_split_enabled() || p11_split_enabled()) && RUN_PHASES.load(Ordering::Acquire) != 0;
+        let splits_ready = RUN_PHASES.load(Ordering::Acquire) != 0
+            && larp_loader::title_tls_index().is_some()
+            && split_supported_for_workers(threads);
+        let need_free_hook = (lighting_split_enabled() || p11_split_enabled()) && splits_ready;
         let free_ok = if need_free_hook {
             larp_loader::detour_found(
                 base + 0x04EA_5B20,
@@ -3222,7 +3227,7 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
             Ok(())
         };
 
-        if lighting_split_enabled() && RUN_PHASES.load(Ordering::Acquire) != 0 {
+        if lighting_split_enabled() && splits_ready {
             const AT_3F_OLD: [u8; 5] = [0xE8, 0xDA, 0x4E, 0xDB, 0xFE];
             const AT_5120_OLD: [u8; 5] = [0xE8, 0x4B, 0x7A, 0xB1, 0x03];
             const AT_47_OLD: [u8; 5] = [0xE8, 0x9D, 0x41, 0xDB, 0xFE];
@@ -3264,7 +3269,7 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
             }
         }
 
-        if p11_split_enabled() && RUN_PHASES.load(Ordering::Acquire) != 0 {
+        if p11_split_enabled() && splits_ready {
             const P11_AT_58_OLD: [u8; 5] = [0xE8, 0xE9, 0x0E, 0x11, 0xFF];
             const P11_AT_6D_OLD: [u8; 5] = [0xE8, 0x91, 0x09, 0x11, 0xFF];
             let p1 = larp_loader::call_site(base + 0x0125_8B62, &P11_AT_58_OLD, larp_p11_at_58 as *const () as usize);
@@ -3589,6 +3594,36 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Minimum recording-thread count required before installing lighting / P11
+/// phase splits. 4-way lighting splits `phase=1` into four tasks where `B`
+/// waits on `A2` and `C` waits on `A1`, so fewer than four workers risks
+/// starving producers behind waiting consumers.
+const MIN_SPLIT_WORKERS: usize = 4;
+
+fn split_supported_for_workers(threads: usize) -> bool {
+    threads >= MIN_SPLIT_WORKERS
+}
+
+fn native_run_phases_hook_needed(threads: usize, lighting_split: bool, p11_split: bool, has_tls: bool) -> bool {
+    has_tls && split_supported_for_workers(threads) && (lighting_split || p11_split)
+}
+
+fn install_native_run_phases(base: usize, s: &Subrender) -> bool {
+    // SAFETY: `s` matches this image's hash, mapped at `base`, before any title thread runs.
+    let end = unsafe { larp_loader::function_ends(base, &[s.run_phases as u32]) }[0];
+    let Some(end) = end else {
+        tracing::warn!("frame_run_render_phases at title+{:#x} is no function of the image", s.run_phases);
+        return false;
+    };
+    match unsafe { larp_loader::detour_found(base + s.run_phases, base + end as usize, run_phases as *const () as usize, &RUN_PHASES) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("frame_run_render_phases detour unavailable for native thread count: {e}");
+            false
+        }
+    }
+}
+
 fn recording_threads_inner(blake3_hex: &str, base: usize) -> usize {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
@@ -3609,7 +3644,17 @@ fn recording_threads_inner(blake3_hex: &str, base: usize) -> usize {
                 }
             }
         };
-        larp_hle::spin_floor::set_recorders(actual as u32, track_native_phases(base, s));
+        let tracked = if native_run_phases_hook_needed(
+            actual,
+            lighting_split_enabled(),
+            p11_split_enabled(),
+            larp_loader::title_tls_index().is_some(),
+        ) {
+            install_native_run_phases(base, s) || track_native_phases(base, s)
+        } else {
+            track_native_phases(base, s)
+        };
+        larp_hle::spin_floor::set_recorders(actual as u32, tracked);
         install_lpt_scheduler(s, base, actual);
         tracing::info!(threads = actual, "recording thread count");
         return actual;
@@ -4178,5 +4223,28 @@ mod tests {
         let cores_9800: Vec<(u8, u64)> = (0..8).map(|i| (0, 0b11u64 << (i * 2))).collect();
         let topo_9800 = HybridTopology::from_masks(&cores_9800, &[(96 << 20, 0xFFFF)], 0xFFFF).unwrap();
         assert_eq!(worker_count_for_topology(None, None, 8, Some(16), Some(&topo_9800)), 8);
+    }
+
+    #[test]
+    fn native_split_hook_requires_four_workers_tls_and_enabled_split() {
+        for threads in 0..4 {
+            assert!(!split_supported_for_workers(threads));
+            assert!(!native_run_phases_hook_needed(threads, true, true, true));
+        }
+        for threads in 4..=8 {
+            assert!(split_supported_for_workers(threads));
+        }
+        for threads in [4, 5] {
+            assert!(native_run_phases_hook_needed(threads, true, false, true));
+            assert!(native_run_phases_hook_needed(threads, false, true, true));
+            assert!(native_run_phases_hook_needed(threads, true, true, true));
+            assert!(!native_run_phases_hook_needed(threads, false, false, true));
+            assert!(!native_run_phases_hook_needed(threads, true, true, false));
+        }
+        // Producer-first ordering for <=5 workers keeps A2 ahead of B without breaking A1-first.
+        let mut batch = [99, 20 /* B */, 30 /* A2 */, 10 /* A1 */, 40 /* C */];
+        order_lighting_producer(&mut batch, 30, 20);
+        order_lighting_first(&mut batch, 10);
+        assert_eq!(batch, [10, 99, 30, 20, 40]);
     }
 }

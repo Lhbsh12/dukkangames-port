@@ -246,6 +246,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 const AUTO_FLOOR: u64 = 2880 << 20;
+/// Lower ceiling on <7 GiB cards whenever frame generation is active (including 1080p),
+/// keeping ~800+ MiB VRAM headroom for FG surfaces on 6 GB cards.
+const TINY_CARD_FG_AUTO_CEIL: u64 = 2304 << 20;
 const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
 /// Lower ceiling on <=8 GiB cards when frame generation is active at >=1440p,
 /// leaving ~800 MiB VRAM headroom for FG optical-flow & backbuffer surfaces.
@@ -270,7 +273,18 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     auto_stream_budget_for(asked, process_budget, physical, false)
 }
 
+#[cfg(test)]
 fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, fg_highres: bool) -> u64 {
+    auto_stream_budget_with_fg(asked, process_budget, physical, fg_highres, fg_highres)
+}
+
+fn auto_stream_budget_with_fg(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    fg_on: bool,
+    fg_highres: bool,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -279,9 +293,15 @@ fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, fg_hig
     }
     let floor = AUTO_FLOOR.min(process_budget / 2);
     if physical < crate::heaps::TINY_CARD {
-        return (process_budget.min(physical) / 3).max(floor) & !0xFFFF;
+        let base = (process_budget.min(physical) / 3).max(floor);
+        let capped = if fg_on {
+            base.min(TINY_CARD_FG_AUTO_CEIL)
+        } else {
+            base
+        };
+        return capped & !0xFFFF;
     }
-    let ceil = if fg_highres && physical <= EIGHT_GB_VRAM_MAX {
+    let ceil = if fg_on && fg_highres && physical <= EIGHT_GB_VRAM_MAX {
         EIGHT_GB_FG_HIGHRES_AUTO_CEIL
     } else {
         EIGHT_GB_AUTO_CEIL
@@ -347,7 +367,7 @@ fn fg_output_size(
     shown.or(configured).or(live).or_else(display)
 }
 
-fn fg_highres_active() -> bool {
+fn fg_active_and_highres() -> (bool, bool) {
     let fg_on = fg_or_framewarp_requested(
         crate::dlssfg::asked_count(),
         false,
@@ -356,7 +376,7 @@ fn fg_highres_active() -> bool {
         crate::framewarp::wanted(),
     );
     if !fg_on {
-        return false;
+        return (false, false);
     }
     let size = fg_output_size(
         crate::host::shown_client_size(),
@@ -369,7 +389,7 @@ fn fg_highres_active() -> bool {
             (w > 0 && h > 0).then_some([w as u32, h as u32])
         },
     );
-    is_highres_for_fg(size)
+    (true, is_highres_for_fg(size))
 }
 
 fn cap_eight_gb_budget(target: u64, process_budget: u64) -> u64 {
@@ -625,8 +645,8 @@ fn lower_budget() {
             }
         }
     }
-    let fg_highres = fg_highres_active();
-    let asked = auto_stream_budget_for(asked, process, physical, fg_highres);
+    let (fg_on, fg_highres) = fg_active_and_highres();
+    let asked = auto_stream_budget_with_fg(asked, process, physical, fg_on, fg_highres);
     if asked == 0 {
         return;
     }
@@ -2484,6 +2504,14 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 8 << 30), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // On <7 GiB cards with FG active at 1080p OR >=1440p, cap fallback at 2304 MiB.
+        assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, true, false), 2304 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, true, true), 2304 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, false, false), 2560 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 4 << 30, 4 << 30, true, false), 2 << 30);
+        // On 8 GiB cards at 1080p with FG active, keep the existing 4000 MiB ceiling.
+        assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, true, false), EIGHT_GB_AUTO_CEIL);
+        assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, true, true), EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
     }
 
     #[test]

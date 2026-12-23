@@ -1203,20 +1203,33 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     layer_value_in(&text, key)
 }
 
-/// Whether the run starts with Skodar frame generation: `LARP_FRAME_GENERATOR` when it names a generator, else the settings file's `frame_generator`, without frame warp.
+/// Whether the run starts with Skodar frame generation: `LARP_FRAME_GENERATOR` when it names a generator, else the settings file's `frame_generator` (falling back to `fg_backend`), without frame warp.
 pub fn skodar_at_start(settings: &Path) -> bool {
     let env = std::env::var("LARP_FRAME_GENERATOR").ok();
     if let Some(lmb_path) = lmb_config::active_path() {
         if let Ok(doc) = lmb_config::LmbDocument::load_file(&lmb_path) {
-            let chosen = env.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| {
-                doc.get_str("graphics", "frame_generator")
-            });
-            return chosen.is_some_and(|v| v.eq_ignore_ascii_case("skodar") || v == "5")
+            return skodar_chosen_in_lmb(env.as_deref(), &doc)
                 && !larp_gpu::framewarp::wanted();
         }
     }
     let text = std::fs::read_to_string(settings).unwrap_or_default();
     skodar_chosen_in(env.as_deref(), &text) && !larp_gpu::framewarp::wanted()
+}
+
+fn skodar_chosen_in_lmb(env: Option<&str>, doc: &lmb_config::LmbDocument) -> bool {
+    let chosen = env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            doc.get_str("graphics", "frame_generator")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| doc.get_str("graphics", "fg_backend").filter(|s| !s.trim().is_empty()))
+        });
+    chosen.is_some_and(|v| {
+        let t = v.trim();
+        t.eq_ignore_ascii_case("skodar") || t == "5"
+    })
 }
 
 fn skodar_chosen_in(env: Option<&str>, text: &str) -> bool {
@@ -1248,7 +1261,18 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in, skodar_chosen_in};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in, lmb_config, skodar_chosen_in, skodar_chosen_in_lmb};
+
+    #[test]
+    fn skodar_at_start_lmb_checks_fg_backend_fallback() {
+        let canonical = lmb_config::LmbDocument::parse("[graphics]\nfg_backend = \"skodar\"\n");
+        assert!(skodar_chosen_in_lmb(None, &canonical));
+        assert!(!skodar_chosen_in_lmb(Some("dlss"), &canonical));
+        let xess = lmb_config::LmbDocument::parse("[graphics]\nfg_backend = \"xess\"\n");
+        assert!(!skodar_chosen_in_lmb(None, &xess));
+        let override_fg = lmb_config::LmbDocument::parse("[graphics]\nframe_generator = \"dlss\"\nfg_backend = \"skodar\"\n");
+        assert!(!skodar_chosen_in_lmb(None, &override_fg));
+    }
 
     #[test]
     fn skodar_at_start_follows_the_generator_variable_then_the_files_last_valid_line() {

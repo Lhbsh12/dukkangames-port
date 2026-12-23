@@ -246,3 +246,60 @@ fn raw_block_counts_track_accepted_and_refused_entries() {
     assert_eq!(raw_block_counts(&doc), RawBlockCounts { total: 4, refused: 2 });
     assert_eq!(raw_block_counts(&LmbDoc::new()), RawBlockCounts { total: 0, refused: 0 });
 }
+
+#[test]
+fn fg_actual_reports_xess_and_dlss_backends() {
+    use larp_gpu::dlssfg::Generator;
+    use super::resolve_fg_actual;
+    assert_eq!(
+        resolve_fg_actual(None, 0, false, true, 2),
+        FgActual { active: true, backend: "xess".to_owned(), effective_multiplier: 2 }
+    );
+    assert_eq!(
+        resolve_fg_actual(None, 0, false, true, 3),
+        FgActual { active: true, backend: "xess".to_owned(), effective_multiplier: 3 }
+    );
+    assert_eq!(
+        resolve_fg_actual(None, 0, false, true, 0),
+        FgActual { active: false, backend: "off".to_owned(), effective_multiplier: 1 }
+    );
+    assert_eq!(
+        resolve_fg_actual(Some(Generator::Dlss), 1, true, false, 0),
+        FgActual { active: true, backend: "dlss_streamline".to_owned(), effective_multiplier: 2 }
+    );
+    assert_eq!(
+        resolve_fg_actual(Some(Generator::Dlss), 1, false, false, 0),
+        FgActual { active: true, backend: "dlss_ngx".to_owned(), effective_multiplier: 2 }
+    );
+    assert_eq!(
+        resolve_fg_actual(None, 0, false, false, 0),
+        FgActual { active: false, backend: "off".to_owned(), effective_multiplier: 1 }
+    );
+}
+
+#[test]
+fn fg_changed_writes_audit_file_asynchronously_when_armed() {
+    let dir = std::env::temp_dir().join(format!("larp-audit-fg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let audit_file = dir.join("settings_audit.json");
+    {
+        *super::held(&super::TARGET) = Some(audit_file.clone());
+    }
+    super::fg_changed();
+    let mut found = false;
+    for _ in 0..100 {
+        if audit_file.is_file() {
+            found = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let body = std::fs::read_to_string(&audit_file).unwrap_or_default();
+    {
+        *super::held(&super::TARGET) = None;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(found, "fg_changed should write settings_audit.json asynchronously");
+    assert!(body.contains("\"fg_actual\""), "{body}");
+}

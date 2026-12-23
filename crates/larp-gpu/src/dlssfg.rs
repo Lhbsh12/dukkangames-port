@@ -617,6 +617,7 @@ fn set_generated_each(each: u32) -> u32 {
     let previous = GENERATED_EACH.swap(each, Relaxed);
     if previous != each {
         crate::hudless::update_wanted();
+        crate::frame::settings_facts::note_fg_changed();
     }
     previous
 }

@@ -135,11 +135,43 @@ pub fn write(path: &Path, audit: &Audit) -> std::io::Result<()> {
 static TARGET: Mutex<Option<PathBuf>> = Mutex::new(None);
 static GUARDED: Mutex<Option<Guarded>> = Mutex::new(None);
 static WAITING: AtomicBool = AtomicBool::new(false);
+static FG_DIRTY: AtomicBool = AtomicBool::new(false);
+static FG_WRITING: AtomicBool = AtomicBool::new(false);
 
 /// Turns the audit on for this boot when [`audit_path`] names a file.
 pub fn arm(bench: bool) {
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
-    *held(&TARGET) = audit_path(bench, std::env::var_os(PATH_VAR).as_deref(), &exe_dir);
+    let path = audit_path(bench, std::env::var_os(PATH_VAR).as_deref(), &exe_dir);
+    let enabled = path.is_some();
+    *held(&TARGET) = path;
+    if enabled {
+        larp_gpu::frame::settings_facts::set_fg_change_hook(fg_changed);
+    }
+}
+
+/// Schedules a coalesced background audit rewrite after live FG state transitions
+/// so presenting threads never block on disk I/O or lock `xefg`/`dlssfg` state.
+fn fg_changed() {
+    FG_DIRTY.store(true, Ordering::Release);
+    if FG_WRITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("settings audit fg".into()).spawn(|| {
+        loop {
+            while FG_DIRTY.swap(false, Ordering::AcqRel) {
+                if held(&TARGET).is_some() {
+                    refresh();
+                }
+            }
+            FG_WRITING.store(false, Ordering::Release);
+            if !FG_DIRTY.load(Ordering::Acquire) || FG_WRITING.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    });
+    if spawned.is_err() {
+        FG_WRITING.store(false, Ordering::Release);
+    }
 }
 
 /// Rewrites the audit after the settings changed through F10 or a hot swap.
@@ -272,18 +304,39 @@ fn bias_curve(offset: f32, nvidia: bool) -> &'static str {
     }
 }
 
-fn fg_actual() -> FgActual {
+fn resolve_fg_actual(
+    running: Option<larp_gpu::dlssfg::Generator>,
+    generated: u32,
+    streamline: bool,
+    xefg_presents: bool,
+    xefg_shown: u32,
+) -> FgActual {
     use larp_gpu::dlssfg::Generator;
-    let running = larp_gpu::dlssfg::running();
-    let generated = larp_gpu::dlssfg::generated_each();
+    if xefg_presents {
+        return if xefg_shown > 1 {
+            FgActual { active: true, backend: "xess".to_owned(), effective_multiplier: xefg_shown }
+        } else {
+            FgActual { active: false, backend: "off".to_owned(), effective_multiplier: 1 }
+        };
+    }
     let active = running.is_some() && generated > 0;
     let backend = match running {
         None => "off".to_owned(),
-        Some(Generator::Dlss) if larp_gpu::slfg::backend_streamline() => "dlss_streamline".to_owned(),
+        Some(Generator::Dlss) if streamline => "dlss_streamline".to_owned(),
         Some(Generator::Dlss) => "dlss_ngx".to_owned(),
         Some(other) => snake(&format!("{other:?}")),
     };
     FgActual { active, backend, effective_multiplier: if active { generated + 1 } else { 1 } }
+}
+
+fn fg_actual() -> FgActual {
+    resolve_fg_actual(
+        larp_gpu::dlssfg::running(),
+        larp_gpu::dlssfg::generated_each(),
+        larp_gpu::slfg::backend_streamline(),
+        larp_gpu::xefg::presents(),
+        larp_gpu::xefg::shown_each(),
+    )
 }
 
 /// The registry rows and raw block keys the file names, as `section.key`.

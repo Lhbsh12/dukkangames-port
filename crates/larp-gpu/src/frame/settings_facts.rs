@@ -1,4 +1,19 @@
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static FG_CHANGE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback invoked when active frame-generation state or multiplier changes.
+/// Callbacks run on the transition thread and should defer any blocking I/O.
+pub fn set_fg_change_hook(hook: fn()) {
+    let _ = FG_CHANGE_HOOK.set(hook);
+}
+
+pub(crate) fn note_fg_changed() {
+    if let Some(hook) = FG_CHANGE_HOOK.get() {
+        hook();
+    }
+}
 
 /// What the swap chain and its next present do now, read on demand so nothing runs per frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

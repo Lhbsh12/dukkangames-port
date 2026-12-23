@@ -1946,7 +1946,7 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
 }
 
 /// The variables `[graphics] low_memory = "on"` sets, the same bundle the launcher applies for Low RAM.
-pub const LOW_MEMORY_VARS: [(&str, &str); 7] = [
+pub const LOW_MEMORY_VARS: [(&str, &str); 8] = [
     ("LARP_KEEP_DRAWN_PIPELINES", "1"),
     ("LARP_KEEP_LASTING_PIPELINES", "0"),
     ("LARP_SHED_DXIL", "1"),
@@ -1954,6 +1954,7 @@ pub const LOW_MEMORY_VARS: [(&str, &str); 7] = [
     ("LARP_TEX_UPLOAD_BOUND_MB", "64"),
     ("LARP_COPY_SLABS_MB", "64"),
     ("LARP_WC_KEEP", "16"),
+    ("LARP_HOST_RAM_FLOOR_MB", "512"),
 ];
 
 /// One change startup makes to the process environment, in order.
@@ -2154,11 +2155,14 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
     }
 
-    let frame_generator = doc
-        .get_str("graphics", "frame_generator")
-        .unwrap_or_else(|| "dlss".to_owned())
-        .trim()
-        .to_ascii_lowercase();
+    let graphics_token = |key: &str| {
+        doc.get_str("graphics", key)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    let frame_generator = graphics_token("frame_generator")
+        .or_else(|| graphics_token("fg_backend"))
+        .unwrap_or_else(|| "dlss".to_owned());
     let frame_warp_on = doc
         .get_str("graphics", "frame_warp")
         .and_then(|s| parse_tolerant_bool(&s))
@@ -2258,9 +2262,8 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
     }
 
-    let fg_explicit = doc
-        .get_str("graphics", "frame_generation")
-        .map(|s| s.trim().to_ascii_lowercase());
+    let fg_explicit = graphics_token("frame_generation")
+        .or_else(|| graphics_token("fg_multiplier"));
     let xess_mult = match fg_explicit.as_deref() {
         Some("off" | "0") => Some("0"),
         Some("2x" | "2") => Some("2"),
@@ -3189,10 +3192,12 @@ vignette = true
 
     #[test]
     fn low_memory_applies_the_launcher_bundle_and_prewarm_off_is_kept() {
+        assert!(LOW_MEMORY_VARS.contains(&("LARP_HOST_RAM_FLOOR_MB", "512")));
         let low = startup("[graphics]\nlow_memory = \"on\"\nprewarm_tier = \"full\"\n", &["LARP_COPY_SLABS_MB"]);
         for (var, value) in LOW_MEMORY_VARS.into_iter().filter(|(var, _)| *var != "LARP_COPY_SLABS_MB") {
             assert_eq!(set_by(&low, var).as_deref(), Some(value), "{var}");
         }
+        assert_eq!(set_by(&low, "LARP_HOST_RAM_FLOOR_MB").as_deref(), Some("512"));
         assert_eq!(set_by(&low, "LARP_COPY_SLABS_MB"), None);
         assert_eq!(set_by(&low, "LARP_PREWARM_TIER").as_deref(), Some("essential"));
         let auto = startup("[graphics]\nlow_memory = \"auto\"\nprewarm_tier = \"full\"\n", &[]);
@@ -3723,6 +3728,26 @@ vignette = true
         assert_eq!(
             xess_var("[graphics]\nxess_fg = \"off\"\nframe_generation = \"4x\"\n"),
             Some("0".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nfg_backend = \"xess\"\nfg_multiplier = \"2x\"\n"),
+            Some("2".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nfg_backend = \"xess\"\nfg_multiplier = \"3x\"\n"),
+            Some("3".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nfg_backend = \"xess\"\nfg_multiplier = \"4x\"\n"),
+            Some("4".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nfg_backend = \"xess\"\nfg_multiplier = \"off\"\n"),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nfg_backend = \"xess\"\n"),
+            Some("2".to_owned())
         );
     }
 

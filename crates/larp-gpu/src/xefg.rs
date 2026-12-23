@@ -17,7 +17,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
@@ -235,7 +235,7 @@ pub(crate) fn on() -> bool {
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
-pub(crate) fn presents() -> bool {
+pub fn presents() -> bool {
     PRESENTS.load(Acquire)
 }
 
@@ -249,7 +249,7 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn shown_each() -> u32 {
+pub fn shown_each() -> u32 {
     SHOWN_EACH.load(Relaxed)
 }
 
@@ -596,9 +596,12 @@ fn in_turn(steps: &mut [&mut dyn FnMut() -> i32]) -> i32 {
 fn retire(slot: &Mutex<Option<Running>>, presents: &AtomicBool) {
     let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     presents.store(false, Release);
-    SHOWN_EACH.store(0, Relaxed);
+    let was_shown = SHOWN_EACH.swap(0, AcqRel);
     CAPPED_TO.store(0, Relaxed);
     drop(old);
+    if was_shown != 0 {
+        crate::frame::settings_facts::note_fg_changed();
+    }
 }
 
 fn install(slot: &Mutex<Option<Running>>, presents: &AtomicBool, running: Running) {
@@ -922,7 +925,9 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
-            SHOWN_EACH.store(0, Relaxed);
+            if SHOWN_EACH.swap(0, AcqRel) != 0 {
+                crate::frame::settings_facts::note_fg_changed();
+            }
         }
     }
 }
@@ -970,7 +975,9 @@ pub(crate) fn after_present() {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        if SHOWN_EACH.swap(status.frames_presented, AcqRel) != status.frames_presented {
+            crate::frame::settings_facts::note_fg_changed();
+        }
     }
 }
 #[cfg(test)]
