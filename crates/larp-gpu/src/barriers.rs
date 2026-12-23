@@ -2781,6 +2781,7 @@ pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
 fn card_copy_barriers_before(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
+    src_uav: bool,
     dst: *mut core::ffi::c_void,
     dst_was_readable: bool,
 ) -> ([Buffer; 2], usize) {
@@ -2788,10 +2789,10 @@ fn card_copy_barriers_before(
     // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
     // requires SYNC_DRAW on direct lists in addition to shader/compute/RT stages.
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies) — never SYNC_ALL / ACCESS_COMMON.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    // Scope source waits strictly to GPU buffer writers (UAV shaders + ClearUAV when
+    // the resource allows UAV, plus prior copies) — never SYNC_ALL / ACCESS_COMMON.
+    let writer_sync = if src_uav { shader_sync | SYNC_CLEAR_UAV | SYNC_COPY } else { SYNC_COPY };
+    let writer_access = if src_uav { ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST } else { ACCESS_COPY_DEST };
     let mut barriers = [Buffer {
         sync: [0, 0],
         access: [0, 0],
@@ -2826,12 +2827,13 @@ fn card_copy_barriers_before(
 fn card_copy_barriers_after(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
+    src_uav: bool,
     dst: *mut core::ffi::c_void,
 ) -> ([Buffer; 2], usize) {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_ALL_SHADING };
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let writer_sync = if src_uav { shader_sync | SYNC_CLEAR_UAV | SYNC_COPY } else { SYNC_COPY };
+    let writer_access = if src_uav { ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST } else { ACCESS_COPY_DEST };
     let mut barriers = [Buffer {
         sync: [SYNC_COPY, dst_read_sync],
         access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
@@ -2853,6 +2855,13 @@ fn card_copy_barriers_after(
     (barriers, count)
 }
 
+fn buffer_allows_uav(resource: &ID3D12Resource) -> bool {
+    // SAFETY: plain descriptor query on a live buffer.
+    unsafe { resource.GetDesc() }
+        .Flags
+        .contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
 /// Synchronizes GPU-written source buffer and destination constant slab ahead of
 /// a card-side `CopyBufferRegion` (`HostList::card_constants_at`), avoiding
 /// legacy UAV barriers that miss `SYNC_COPY / ACCESS_COPY_SOURCE` visibility and
@@ -2866,9 +2875,11 @@ pub(crate) fn card_copy_before(
     // SAFETY: plain type query on a live command list.
     let compute = unsafe { list.list7.GetType() }
         == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let src_uav = src.is_some_and(buffer_allows_uav);
     let (barriers, count) = card_copy_barriers_before(
         compute,
         src.map(ID3D12Resource::as_raw),
+        src_uav,
         dst.as_raw(),
         dst_was_readable,
     );
@@ -2881,7 +2892,8 @@ pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst
     // SAFETY: plain type query on a live command list.
     let compute = unsafe { list.list7.GetType() }
         == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    let (barriers, count) = card_copy_barriers_after(compute, src.map(ID3D12Resource::as_raw), dst.as_raw());
+    let src_uav = src.is_some_and(buffer_allows_uav);
+    let (barriers, count) = card_copy_barriers_after(compute, src.map(ID3D12Resource::as_raw), src_uav, dst.as_raw());
     record_buffers(list, &barriers[..count]);
 }
 
@@ -6628,14 +6640,20 @@ mod tests {
             assert_eq!(expected_writer_sync & SYNC_ALL, 0);
             assert_eq!(expected_dst_read_sync & SYNC_ALL, 0);
 
-            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
+            let (before, n) = card_copy_barriers_before(compute, Some(src), true, dst, false);
             assert_eq!(n, 1);
             assert!(buffer_legal(&before[0]));
             assert_eq!(before[0].resource, src);
             assert_eq!(before[0].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[0].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            let (before, n) = card_copy_barriers_before(compute, Some(src), dst, true);
+            let (before_non_uav, n) = card_copy_barriers_before(compute, Some(src), false, dst, false);
+            assert_eq!(n, 1);
+            assert!(buffer_legal(&before_non_uav[0]));
+            assert_eq!(before_non_uav[0].sync, [SYNC_COPY, SYNC_COPY]);
+            assert_eq!(before_non_uav[0].access, [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+
+            let (before, n) = card_copy_barriers_before(compute, Some(src), true, dst, true);
             assert_eq!(n, 2);
             assert!(buffer_legal(&before[0]) && buffer_legal(&before[1]));
             assert_eq!(before[0].resource, dst);
@@ -6645,7 +6663,7 @@ mod tests {
             assert_eq!(before[1].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[1].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
+            let (after, n) = card_copy_barriers_after(compute, Some(src), true, dst);
             assert_eq!(n, 2);
             assert!(buffer_legal(&after[0]) && buffer_legal(&after[1]));
             assert_eq!(after[0].resource, dst);
@@ -6654,6 +6672,12 @@ mod tests {
             assert_eq!(after[1].resource, src);
             assert_eq!(after[1].sync, [SYNC_COPY, expected_writer_sync]);
             assert_eq!(after[1].access, [ACCESS_COPY_SOURCE, writer_access]);
+
+            let (after_non_uav, n) = card_copy_barriers_after(compute, Some(src), false, dst);
+            assert_eq!(n, 2);
+            assert!(buffer_legal(&after_non_uav[0]) && buffer_legal(&after_non_uav[1]));
+            assert_eq!(after_non_uav[1].sync, [SYNC_COPY, SYNC_COPY]);
+            assert_eq!(after_non_uav[1].access, [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST]);
         }
     }
 

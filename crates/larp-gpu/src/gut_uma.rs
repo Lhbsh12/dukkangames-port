@@ -638,27 +638,59 @@ enum Verdict {
 }
 
 fn commit(lo: u64, hi: u64) -> bool {
-    !unsafe { VirtualAlloc(lo as *const c_void, (hi - lo) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    if unsafe { VirtualAlloc(lo as *const c_void, (hi - lo) as usize, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        return false;
+    }
+    // Fault in newly committed zero pages and clear any demand-zero write-watch dirtiness
+    // before the faulting write retries, so subsequent `GetWriteWatch` checks see only real writes.
+    let mut p = lo as usize;
+    let end = hi as usize;
+    while p < end {
+        // SAFETY: `lo..hi` was just committed `PAGE_READWRITE`.
+        let _ = unsafe { std::ptr::read_volatile(p as *const u8) };
+        p = p.saturating_add(crate::watch::PAGE.min(4096));
+    }
+    unsafe { ResetWriteWatch(lo as *const c_void, (hi - lo) as usize) };
+    true
 }
+
+static PROMOTE_LOCK: Mutex<()> = Mutex::new(());
 
 fn on_access(mode: Mode, address: u64, rip: u64, write: bool) -> Verdict {
     if mode == Mode::Off {
         return Verdict::Pass;
     }
-    let Some((lo, hi, gate)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
-    let first = SEEN_RIPS.first(rip);
-    let fault = |promoted| Fault { rip, rva: title_offset(rip as usize), offset: address - lo, size: hi - lo, write, promoted };
     if mode == Mode::Strict {
+        let Some((lo, hi, _)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
+        let _ = SEEN_RIPS.first(rip);
         add(STRICT_FAULTS, 1);
-        FAULTS.push(fault(false));
+        FAULTS.push(Fault {
+            rip,
+            rva: title_offset(rip as usize),
+            offset: address - lo,
+            size: hi - lo,
+            write,
+            promoted: false,
+        });
         return Verdict::Audit;
     }
+    let _guard = PROMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((lo, hi, gate)) = SPAN_TABLE.find(address) else { return Verdict::Pass };
+    let first = SEEN_RIPS.first(rip);
     if !commit(lo, hi) {
         return Verdict::Pass;
     }
     promote(gate, hi - lo);
     if first {
-        FAULTS.push(fault(true));
+        FAULTS.push(Fault {
+            rip,
+            rva: title_offset(rip as usize),
+            offset: address - lo,
+            size: hi - lo,
+            write,
+            promoted: true,
+        });
     }
     Verdict::Promoted
 }

@@ -16380,19 +16380,6 @@ mod tests {
         assert_eq!(advance_hud_radar_group(0, false, false, false, false), (0, false));
     }
 
-    #[repr(transparent)]
-    pub struct TestAgilityPath(*const u8);
-    // SAFETY: points to a static NUL-terminated ASCII string.
-    unsafe impl Sync for TestAgilityPath {}
-
-    #[unsafe(no_mangle)]
-    #[used]
-    pub static D3D12SDKVersion: u32 = 620;
-
-    #[unsafe(no_mangle)]
-    #[used]
-    pub static D3D12SDKPath: TestAgilityPath = TestAgilityPath(c".\\D3D12\\".as_ptr().cast());
-
     #[test]
     fn table_constants_return_the_full_resource_width() {
         let Some(gpu) = crate::host::host() else {

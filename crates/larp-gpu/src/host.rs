@@ -29429,7 +29429,7 @@ mod zero_frame_alloc_host_tests {
         impl Drop for Completion {
             fn drop(&mut self) {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
-                if DRAINING_HERE.with(std::cell::Cell::get) {
+                if DRAINING_HERE.try_with(std::cell::Cell::get).unwrap_or(false) {
                     self.dropped_while_draining.fetch_add(1, Ordering::SeqCst);
                 }
             }

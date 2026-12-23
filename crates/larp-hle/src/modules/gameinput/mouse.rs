@@ -6391,8 +6391,8 @@ melee = Mouse4
         assert_eq!(space_at_the_wheel(&shipped), A);
 
         let space_for_dpad_right = SHIPPED_BINDINGS_INI
-            .replace("\nX = Space, X", "\nX = X")
-            .replace("\nDpadRight = E, Right", "\nDpadRight = Space");
+            .replace("\nA = Space, Enter", "\nA = Enter")
+            .replace("\nDpadRight = Right", "\nDpadRight = Space");
         let rebound = build_bindings(&loaded(&space_for_dpad_right, ""));
         assert_eq!(rebound.handbrake_vk, 0);
         assert_eq!(space_at_the_wheel(&rebound), RIGHT);
@@ -6426,7 +6426,7 @@ melee = Mouse4
     fn a_handbrake_off_space_keeps_its_key_over_dual_use_binds() {
         for (key, vk, foot_bit) in [
             ("C", b'C', RIGHT_STICK),
-            ("E", b'E', RIGHT),
+            ("E", b'E', Y),
             ("Q", b'Q', RIGHT_SHOULDER),
         ] {
             let cfg = build_bindings(&loaded(

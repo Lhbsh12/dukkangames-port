@@ -3434,8 +3434,8 @@ vignette = true
             async_writer_loop_with(
                 &bg_writer,
                 Some(&bg_stop),
-                Duration::from_millis(60),
-                Duration::from_millis(240),
+                Duration::from_millis(120),
+                Duration::from_millis(960),
                 move |_p, _bytes| {
                     bg_attempts.fetch_add(1, Ordering::Relaxed);
                     if bg_allow.load(Ordering::Acquire) {
@@ -3453,17 +3453,33 @@ vignette = true
             );
         });
 
-        // Over ~220ms with 60ms -> 120ms -> 240ms backoff, persistent failure must only
-        // attempt ~2-3 times (never hot-spin hundreds/thousands of times).
-        std::thread::sleep(Duration::from_millis(220));
+        // Wait deterministically for the initial write + first backoff retry (120ms -> 240ms)
+        // to fail and record `consecutive_errors >= 2`, then verify no hot-spinning occurs during
+        // the 240ms backoff window and `slot.deadline` remains in the future under parallel load.
+        let wait_start = Instant::now();
+        loop {
+            let errors = {
+                let guard = writer.state.lock().unwrap();
+                guard.get(&path).unwrap().consecutive_errors
+            };
+            if errors >= 2 {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for two backoff failure attempts"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(60));
         let count_during_failure = attempts.load(Ordering::Relaxed);
         let warns_during_failure = warns.load(Ordering::Relaxed);
         assert!(
-            (1..=4).contains(&count_during_failure),
-            "expected exponential backoff (1..=4 attempts), got {count_during_failure}"
+            (2..=4).contains(&count_during_failure),
+            "expected exponential backoff (2..=4 attempts), got {count_during_failure}"
         );
         assert!(
-            (1..=count_during_failure).contains(&warns_during_failure),
+            (2..=count_during_failure).contains(&warns_during_failure),
             "expected warnings on first failure and post-backoff only, got {warns_during_failure}"
         );
         // Slot stays dirty so a final sync flush on exit can still make one last attempt.
@@ -3471,7 +3487,7 @@ vignette = true
             let guard = writer.state.lock().unwrap();
             let slot = guard.get(&path).unwrap();
             assert!(slot.dirty);
-            assert!(slot.consecutive_errors >= 1);
+            assert!(slot.consecutive_errors >= 2);
             assert!(slot.deadline > Instant::now());
         }
 

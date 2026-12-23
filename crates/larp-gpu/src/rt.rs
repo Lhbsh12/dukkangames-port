@@ -10795,6 +10795,26 @@ mod live_parts_tests {
 
     #[test]
     fn refused_blas_propagates_only_to_snapshot_dependent_tlas_by_job_index() {
+        const CHILD: &str = "LARP_TEST_LIVE_PARTS_REFIT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rt::live_parts_tests::refused_blas_propagates_only_to_snapshot_dependent_tlas_by_job_index",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_RT_TL_REFIT", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         use super::{Slots, live_table_contains_any, plan_size_slots, strip_dependent_tlas_builds_by_index};
 
         let (slots, total) = plan_size_slots(&[true, false, true, false, true]);

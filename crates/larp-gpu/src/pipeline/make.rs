@@ -4975,7 +4975,8 @@ mod tests {
                     .arg("pipeline::make::tests::blocking_graphics_hydrate_blobs_unless_disabled_or_low_on_commit")
                     .env(CHILD, mode)
                     .env("LARP_KEEP_DRAWN_PIPELINES", "0")
-                    .env("LARP_PRELOAD", if mode == "preload" { "1" } else { "0 " })
+                    .env("LARP_LOW_MEMORY", "0")
+                    .env("LARP_PRELOAD", if mode == "preload" { "1" } else { "0" })
                     .env_remove("LARP_KEEP_LASTING_PIPELINES")
                     .env_remove("LARP_SHADOW_WAIT")
                     .env_remove("LARP_CULL_FIRST");

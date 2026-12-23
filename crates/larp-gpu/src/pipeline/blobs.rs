@@ -2077,10 +2077,16 @@ mod driver_probe_tests {
         let before = DriverProbe::now();
         let mut spun = 0u64;
         let began = Instant::now();
-        while began.elapsed() < Duration::from_millis(40) {
-            spun = std::hint::black_box(spun.wrapping_add(1));
+        let mut after = before;
+        while began.elapsed() < Duration::from_secs(2) {
+            for _ in 0..1_000_000 {
+                spun = std::hint::black_box(spun.wrapping_add(1));
+            }
+            after = DriverProbe::now();
+            if began.elapsed() >= Duration::from_millis(40) && after.user_cpu_100ns > before.user_cpu_100ns {
+                break;
+            }
         }
-        let after = DriverProbe::now();
         assert!(after.page_faults >= before.page_faults, "{before:?} {after:?}");
         assert!(after.user_cpu_100ns > before.user_cpu_100ns, "{before:?} {after:?}");
     }

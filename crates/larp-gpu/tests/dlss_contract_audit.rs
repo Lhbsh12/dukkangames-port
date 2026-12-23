@@ -161,14 +161,14 @@ fn contract_query_phase_count_follows_the_area_ratio_under_dlss_and_rr() {
 
 #[test]
 fn contract_sr_and_rr_preset_defaults_and_explicit_overrides() {
-    // SR PRESET_DEFAULT (0) -> K (11) for DLAA..Balanced, M (13) for Performance, L (12) for UltraPerformance.
+    // SR PRESET_DEFAULT (0) -> K (11) for DLAA..Quality, M (13) for Balanced/Performance, L (12) for UltraPerformance.
     assert_eq!(dlss::parse_sr_preset(None), dlss::PRESET_DEFAULT);
     assert_eq!(dlss::parse_sr_preset(Some("default")), dlss::PRESET_DEFAULT);
     let sr_hints = dlss::sr_preset_hints(dlss::PRESET_DEFAULT);
     assert_eq!(sr_hints[0].1, dlss::PRESET_K); // DLAA
     assert_eq!(sr_hints[1].1, dlss::PRESET_K); // UltraQuality
     assert_eq!(sr_hints[2].1, dlss::PRESET_K); // Quality
-    assert_eq!(sr_hints[3].1, dlss::PRESET_K); // Balanced
+    assert_eq!(sr_hints[3].1, dlss::PRESET_M); // Balanced
     assert_eq!(sr_hints[4].1, dlss::PRESET_M); // Performance
     assert_eq!(sr_hints[5].1, dlss::PRESET_L); // UltraPerformance
 
@@ -220,7 +220,7 @@ fn contract_reactive_and_0x108_transparency_mask_offsets_default_off_per_dlss_gu
         .collect();
     assert_eq!(
         default_presets,
-        [dlss::PRESET_K, dlss::PRESET_K, dlss::PRESET_K, dlss::PRESET_K, dlss::PRESET_M, dlss::PRESET_L]
+        [dlss::PRESET_K, dlss::PRESET_K, dlss::PRESET_K, dlss::PRESET_M, dlss::PRESET_M, dlss::PRESET_L]
     );
     for preset in default_presets {
         assert!(!ReactiveMode::PresetF.binds(false, preset), "Transformer {preset} must not get the bias mask");

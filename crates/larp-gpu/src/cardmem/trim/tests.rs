@@ -293,7 +293,7 @@ fn made_again_soon_doubles_stretch_and_quiet_seconds_decay_to_1x() {
 }
 
 #[test]
-fn tier_over_bypasses_stretch_and_back_protection() {
+fn tier_over_honors_reduced_protect_floors_and_stretch_backoff() {
     let now = moment(5_000, 5_000);
     // 3 s / 90 frames old, previously remade (`back = true`), kept mip (`Kind::Mips` < 10s floor).
     let recent_back_tex = Candidate {

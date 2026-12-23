@@ -246,9 +246,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 const AUTO_FLOOR: u64 = 2880 << 20;
-/// Lower ceiling on <7 GiB cards whenever frame generation is active (including 1080p).
-/// 2304 MiB starved the title streaming pool (25k-99k pager refusals/min and 0.6-2.6 s pauses);
-/// 2880 MiB eliminates refusals while retaining ~700-860 MiB VRAM headroom under a 5611 MiB cap.
+/// Automatic ceiling on <7 GiB cards whenever frame generation is active (including 1080p).
+/// Deliberately equals `AUTO_FLOOR` (`2880 MiB`): 2304 MiB starved the title streaming pool
+/// (25k-99k pager refusals/min and 0.6-2.6 s pauses), whereas `2880 MiB` eliminates refusals
+/// while retaining ~700-860 MiB VRAM headroom under a 5611 MiB cap. Any `avail / 3` above
+/// `2880 MiB` on `<7 GiB` + FG is still clamped to `2880 MiB` (while `process_budget / 2`
+/// continues to cap smaller process budgets).
 const TINY_CARD_FG_AUTO_CEIL: u64 = 2880 << 20;
 const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
 /// Lower ceiling on <=8 GiB cards when frame generation is active at 1080p,
@@ -298,6 +301,8 @@ fn auto_stream_budget_with_fg(
     let floor = AUTO_FLOOR.min(process_budget / 2);
     if physical < crate::heaps::TINY_CARD {
         let base = (process_budget.min(physical) / 3).max(floor);
+        // `TINY_CARD_FG_AUTO_CEIL == AUTO_FLOOR` (`2880 MiB`) pins `<7 GiB` FG auto budgets at
+        // `min(2880 MiB, process_budget / 2)` so FG retains VRAM headroom without starving the pool.
         let capped = if fg_on {
             base.min(TINY_CARD_FG_AUTO_CEIL)
         } else {
@@ -2512,12 +2517,19 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 8 << 30), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-        // On <7 GiB cards with FG active, allow up to 2880 MiB (still capped at process_budget / 2),
-        // preventing the 25k-99k pager refusals/min observed at 2304 MiB while keeping 4 GiB at 2 GiB.
+        // On <7 GiB cards, `TINY_CARD_FG_AUTO_CEIL == AUTO_FLOOR` (2880 MiB):
+        // - With ample process headroom (`>= 5760 MiB`), both `fg_on = true` and `fg_on = false`
+        //   land at `2880 MiB`, preventing the 25k-99k pager refusals/min observed at 2304 MiB.
+        // - Under tighter process budgets (`5611 MiB`, `5 GiB`, `4 GiB`), `process_budget / 2` caps both.
+        assert_eq!(auto_stream_budget_with_fg(0, 6 << 30, (7 << 30) - 1, false, false), 2880 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 6 << 30, (7 << 30) - 1, true, false), 2880 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 6 << 30, (7 << 30) - 1, true, true), 2880 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 5611 * MIB, 6 << 30, false, false), (5611 * MIB / 2) & !0xFFFF);
+        assert_eq!(auto_stream_budget_with_fg(0, 5611 * MIB, 6 << 30, true, false), (5611 * MIB / 2) & !0xFFFF);
         assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, true, false), 2560 * MIB);
         assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, true, true), 2560 * MIB);
-        assert_eq!(auto_stream_budget_with_fg(0, 5611 * MIB, 6 << 30, true, false), (5611 * MIB / 2) & !0xFFFF);
         assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, false, false), 2560 * MIB);
+        assert_eq!(auto_stream_budget_with_fg(0, 4 << 30, 4 << 30, false, false), 2 << 30);
         assert_eq!(auto_stream_budget_with_fg(0, 4 << 30, 4 << 30, true, false), 2 << 30);
         // On 8 GiB cards, FG at 1080p reserves headroom (3584 MiB); FG off stays at 4000 MiB.
         assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, false, false), EIGHT_GB_AUTO_CEIL);

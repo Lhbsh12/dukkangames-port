@@ -167,11 +167,15 @@ pub(crate) enum Count {
 const COUNTS: usize = Count::GuestReadBytes as usize + 1;
 
 static TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+#[cfg(test)]
+static TEST_TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline(always)]
 pub(crate) fn count(what: Count) {
     if STATS_GATE.on() {
         TOTALS[what as usize].fetch_add(1, Relaxed);
+        #[cfg(test)]
+        TEST_TOTALS[what as usize].fetch_add(1, Relaxed);
     }
 }
 
@@ -185,7 +189,11 @@ pub(crate) fn guest_read(len: usize, fast: bool) {
 #[cold]
 #[inline(never)]
 fn guest_read_counted(len: usize, fast: bool) {
-    let add = |what: Count, n: u64| TOTALS[what as usize].fetch_add(n, Relaxed);
+    let add = |what: Count, n: u64| {
+        TOTALS[what as usize].fetch_add(n, Relaxed);
+        #[cfg(test)]
+        TEST_TOTALS[what as usize].fetch_add(n, Relaxed);
+    };
     add(Count::GuestReads, 1);
     add(Count::GuestReadsFast, u64::from(fast));
     add(Count::GuestReadBytes, len as u64);
@@ -198,7 +206,7 @@ fn guest_read_counted(len: usize, fast: bool) {
 
 #[cfg(test)]
 pub(crate) fn counted(what: Count) -> u64 {
-    TOTALS[what as usize].load(Relaxed)
+    TEST_TOTALS[what as usize].load(Relaxed)
 }
 
 pub(crate) fn line(frames: f64) {

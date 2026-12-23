@@ -384,6 +384,14 @@ fn take(
     taken: bool,
     home: Option<&Arc<Home<Arc<Pooled>>>>,
 ) -> windows::core::Result<Arc<Pooled>> {
+    // Initialize `free()` policy OnceLocks while on a live thread so `Taken::drop`
+    // during TLS teardown never invokes `tracing::info!` after TLS destruction.
+    let _ = (
+        allocator_trim_on(),
+        allocator_recycle_on(),
+        allocator_pool_opt_on(),
+        allocator_affine_on(),
+    );
     let kept = if let Some(h) = home {
         h.pop(kind, &HOME_FREE_COUNT)
     } else if !allocator_affine_on() {

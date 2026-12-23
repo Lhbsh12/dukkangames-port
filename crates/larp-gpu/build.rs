@@ -6,8 +6,6 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
-    println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
     cc::Build::new()
         .cpp(true)
         .std("c++17")

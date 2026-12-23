@@ -862,7 +862,7 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
     let origin = kind == ORIGIN;
     let mut next = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let is_blocking_wait = limit >= next.interval;
+    let is_blocking_wait = limit > Duration::ZERO && limit >= next.interval;
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if !is_blocking_wait {
         crate::framewaits::Call::EventPoll
@@ -1509,5 +1509,36 @@ pub(crate) mod tests {
         assert!(!should_bypass_pacing(Duration::ZERO, fps_to_interval_us(60)));
         assert!(!should_bypass_pacing(Duration::from_micros(fps_to_interval_us(1000)), fps_to_interval_us(60)));
         assert!(!should_bypass_pacing(Duration::from_micros(fps_to_interval_us(60)), 0));
+    }
+
+    #[test]
+    fn zero_timeout_poll_with_zero_interval_and_explicit_pacing_fps_does_not_enter_pacer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        calm_schedule();
+        let old_clock = clock().replace(Clock::new(Instant::now(), Duration::ZERO, 0, 1));
+        let old_last = last(2).swap(0, Ordering::Relaxed);
+        let old_mode = PACING_MODE.load(Ordering::Acquire);
+        let old_target = PACING_TARGET_US.load(Ordering::Acquire);
+
+        for mode in [PacingMode::Smooth, PacingMode::Static] {
+            set_pacing(mode, Some(60.0));
+            SLEPT.with(|s| s.borrow_mut().clear());
+
+            let hr = wait_for(2, 0, 0, |_| panic!("flip poll begins no frame"));
+            assert_eq!(hr, TIMEOUT, "timeout_ms == 0 poll must return TIMEOUT for {mode:?}");
+            let slept = SLEPT.with(|s| std::mem::take(&mut *s.borrow_mut()));
+            assert_eq!(slept, vec![(Duration::ZERO, false)], "timeout_ms == 0 poll must not sleep for {mode:?}");
+
+            let pacer = PACER.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(pacer.smooth_last, None, "poll must not enter smooth pacer");
+            assert_eq!(pacer.static_deadline, None, "poll must not enter static pacer");
+        }
+
+        PACING_MODE.store(old_mode, Ordering::Release);
+        PACING_TARGET_US.store(old_target, Ordering::Release);
+        PACER.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        last(2).store(old_last, Ordering::Relaxed);
+        *clock() = old_clock;
+        calm_schedule();
     }
 }

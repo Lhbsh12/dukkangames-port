@@ -3029,7 +3029,7 @@ mod bench_lock_tests {
         let hub = Hub::new(Box::new(NullHost));
         let held = vec![
             KeyState { virtual_key: b'W', ..KeyState::default() },
-            KeyState { virtual_key: b'Z', ..KeyState::default() },
+            KeyState { virtual_key: b'F', ..KeyState::default() },
         ];
         let neutral = PadState::default();
         let host_input = PadState { left_y: 0.4, right_trigger: 0.25, ..neutral };
@@ -3052,7 +3052,7 @@ mod bench_lock_tests {
         poll(Some(neutral), held.clone(), false, false);
         assert_eq!(
             current(0, GAMEPAD_KIND),
-            Value::Pad(PadState { left_y: 1.0, left_trigger: 1.0, ..neutral }),
+            Value::Pad(PadState { left_y: 1.0, buttons: Y, ..neutral }),
         );
         poll(Some(host_input), held.clone(), true, false);
         assert_eq!(current(0, GAMEPAD_KIND), Value::Pad(neutral));

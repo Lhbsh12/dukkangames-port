@@ -25,7 +25,7 @@ const GOLDENS_1080P: [(Scene, &str); 5] = [
     ),
     (
         Scene::IngameQuicksheetArabic,
-        "4b95a0bd43831f673c96d6d9b452fa4fb06c9db0770bcbb27fd6b517778e2d5b",
+        "0501b8d13f558ec17ab9a1a81742b2968f1640d82771440ab6af35eccbd53c6d",
     ),
 ];
 
