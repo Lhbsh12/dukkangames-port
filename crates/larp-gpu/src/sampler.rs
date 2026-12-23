@@ -125,7 +125,7 @@ enum AutoCurve {
 
 impl AutoCurve {
     fn select(nvidia_asked: bool, nyquist_asked: bool) -> Self {
-        if nyquist_asked && !nvidia_asked { Self::Nyquist } else { Self::Nvidia }
+        if nvidia_asked && !nyquist_asked { Self::Nvidia } else { Self::Nyquist }
     }
 
     fn name(self) -> &'static str {
@@ -204,10 +204,10 @@ fn upscaler_bias_offset() -> f32 {
                 "samplers: explicit upscaler mip LOD bias offset active (LARP_TEXTURE_BIAS)"
             ),
             (None, AutoCurve::Nvidia) => {
-                tracing::info!("samplers: auto mip LOD bias follows the NVIDIA DLSS guide curve (default)")
+                tracing::info!("samplers: auto mip LOD bias follows the NVIDIA DLSS guide curve (LARP_TEXTURE_BIAS=nvidia opt-in)")
             }
             (None, AutoCurve::Nyquist) => {
-                tracing::info!("samplers: auto mip LOD bias follows the soft Nyquist curve (LARP_TEXTURE_BIAS=nyquist opt-in)")
+                tracing::info!("samplers: auto mip LOD bias follows the Nyquist anti-shimmer curve (default)")
             }
         }
     });
@@ -655,29 +655,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_auto_curve_follows_the_nvidia_dlss_guide() {
-        for env in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO "), Some("nvidia"), Some("Nvidia\r\n"), Some("nv")] {
-            assert_eq!(startup_curve(env), AutoCurve::Nvidia, "{env:?}");
-            assert_eq!(parse_fixed_offset(env), None, "{env:?}");
-            assert_eq!(sampler_bias(env, None, DLAA), 0.0, "{env:?}");
-            assert_bias(sampler_bias(env, None, 0.6667), -1.535, "Quality 0.6667x");
-            assert_bias(sampler_bias(env, None, QUALITY), -1.535, "Quality 2/3");
-            assert_bias(sampler_bias(env, None, BALANCED), -1.736, "Balanced");
-            assert_bias(sampler_bias(env, None, PERFORMANCE), -1.95, "Performance");
-            assert_bias(sampler_bias(env, None, ULTRA_PERFORMANCE), -2.535, "Ultra Performance");
-        }
-        assert_eq!(startup_curve(Some("0.5")), AutoCurve::Nvidia);
-        assert_eq!(AutoCurve::select(false, false), AutoCurve::Nvidia);
-        assert_eq!(AutoCurve::select(true, false), AutoCurve::Nvidia);
-        assert_eq!(AutoCurve::select(true, true), AutoCurve::Nvidia);
-        assert_eq!(AutoCurve::Nvidia.name(), "nvidia");
-        assert_eq!(AutoCurve::Nvidia.effective_bias(DLAA), 0.0);
-        assert_eq!(AutoCurve::Nvidia.effective_bias(f32::NAN), 0.0);
-    }
-
-    #[test]
-    fn nyquist_or_soft_opts_the_auto_curve_back_into_nyquist() {
-        for env in [Some("nyquist"), Some(" NYQUIST "), Some("soft"), Some("Soft\r\n")] {
+    fn the_default_auto_curve_follows_nyquist_to_prevent_shimmer() {
+        for env in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO "), Some("nyquist"), Some(" NYQUIST "), Some("soft"), Some("Soft\r\n"), Some("nv")] {
             assert_eq!(startup_curve(env), AutoCurve::Nyquist, "{env:?}");
             assert_eq!(parse_fixed_offset(env), None, "{env:?}");
             assert_eq!(sampler_bias(env, None, DLAA), 0.0, "{env:?}");
@@ -687,10 +666,31 @@ mod tests {
             assert_bias(sampler_bias(env, None, PERFORMANCE), -1.0, "Performance");
             assert_bias(sampler_bias(env, None, ULTRA_PERFORMANCE), -1.0, "Ultra Performance");
         }
+        assert_eq!(startup_curve(Some("0.5")), AutoCurve::Nyquist);
+        assert_eq!(AutoCurve::select(false, false), AutoCurve::Nyquist);
         assert_eq!(AutoCurve::select(false, true), AutoCurve::Nyquist);
+        assert_eq!(AutoCurve::select(true, true), AutoCurve::Nyquist);
         assert_eq!(AutoCurve::Nyquist.name(), "nyquist");
         assert_eq!(AutoCurve::Nyquist.effective_bias(DLAA), 0.0);
         assert_eq!(AutoCurve::Nyquist.effective_bias(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn nvidia_opts_the_auto_curve_into_the_aggressive_dlss_guide() {
+        for env in [Some("nvidia"), Some("Nvidia\r\n")] {
+            assert_eq!(startup_curve(env), AutoCurve::Nvidia, "{env:?}");
+            assert_eq!(parse_fixed_offset(env), None, "{env:?}");
+            assert_eq!(sampler_bias(env, None, DLAA), 0.0, "{env:?}");
+            assert_bias(sampler_bias(env, None, 0.6667), -1.535, "Quality 0.6667x");
+            assert_bias(sampler_bias(env, None, QUALITY), -1.535, "Quality 2/3");
+            assert_bias(sampler_bias(env, None, BALANCED), -1.736, "Balanced");
+            assert_bias(sampler_bias(env, None, PERFORMANCE), -1.95, "Performance");
+            assert_bias(sampler_bias(env, None, ULTRA_PERFORMANCE), -2.535, "Ultra Performance");
+        }
+        assert_eq!(AutoCurve::select(true, false), AutoCurve::Nvidia);
+        assert_eq!(AutoCurve::Nvidia.name(), "nvidia");
+        assert_eq!(AutoCurve::Nvidia.effective_bias(DLAA), 0.0);
+        assert_eq!(AutoCurve::Nvidia.effective_bias(f32::NAN), 0.0);
     }
 
     #[test]
