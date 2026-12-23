@@ -118,12 +118,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 rcpWeightRGB = rcp(1.0f + 4.0f * wRGB);
 
     float3 sharpened = saturate(((b + d + f + h) * wRGB + e) * rcpWeightRGB);
-    float3 outU = lerp(e, sharpened, s);
 
 #if CAS_HDR_MODE == 1
-    float3 outRgb = CasExpandHdr(outU);
+    float3 outRgb = CasExpandHdr(sharpened);
 #else
-    float3 outRgb = saturate(outU);
+    float3 outRgb = saturate(sharpened);
 #endif
 
     out_texture[pos] = float4(outRgb, centerRaw.a);

@@ -2821,10 +2821,13 @@ impl Store {
         let Some(free) = free_block_bytes(large, crate::texheap::bytes, crate::texheap::empty_bytes) else { return };
         let short = kept_deficit(asked, self.going_bytes, free);
         let floor = kept_floor().min(self.limit);
-        self.drop_for(frame, short, floor);
+        self.drop_for(frame, short, floor, force);
     }
 
-    fn drop_for(&mut self, frame: u64, mut short: u64, floor: u64) -> u64 {
+    fn drop_for(&mut self, frame: u64, mut short: u64, floor: u64, force: bool) -> u64 {
+        if !force {
+            short = short.min(128 * 1024 * 1024);
+        }
         let mut dropped = 0;
         while short > 0 && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -4031,6 +4034,32 @@ mod compaction_tests {
         assert!(store.enter(n(1), [0; 14], &re_hosted, None));
         assert!(store.by_name[&n(1)].back, "re-entered trimmed mip must carry back=true protection");
         drop(h_held);
+    }
+
+    #[test]
+    fn non_forced_trim_caps_single_pass_at_128_mib_while_forced_drains_deficit() {
+        const MIB: u64 = 1024 * 1024;
+        const UNFORCED_CAP: u64 = 128 * MIB;
+        let short = 512 * MIB;
+        let n = |path| Name { path, index: 0, first: 0 };
+
+        let mut unforced = Store { limit: 1024 * MIB, ..Store::default() };
+        for path in 0..8 {
+            let h = stored(&mut unforced, n(path), 1, 0, 64 * MIB);
+            drop(h);
+        }
+        let dropped = unforced.drop_for(1, short, 0, false);
+        assert_eq!(dropped, UNFORCED_CAP);
+        assert_eq!(unforced.kept_bytes, 384 * MIB, "non-forced trim must leave remainder for the next frame");
+
+        let mut forced = Store { limit: 1024 * MIB, ..Store::default() };
+        for path in 0..8 {
+            let h = stored(&mut forced, n(path), 1, 0, 64 * MIB);
+            drop(h);
+        }
+        let drained = forced.drop_for(1, short, 0, true);
+        assert_eq!(drained, short);
+        assert_eq!(forced.kept_bytes, 0, "forced trim must drain the full deficit");
     }
 
     #[test]

@@ -250,6 +250,9 @@ const AUTO_FLOOR: u64 = 2880 << 20;
 /// keeping ~800+ MiB VRAM headroom for FG surfaces on 6 GB cards.
 const TINY_CARD_FG_AUTO_CEIL: u64 = 2304 << 20;
 const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
+/// Lower ceiling on <=8 GiB cards when frame generation is active at 1080p,
+/// leaving ~416 MiB extra VRAM headroom for FG surfaces compared to 4000 MiB.
+const EIGHT_GB_FG_AUTO_CEIL: u64 = 3584 << 20;
 /// Lower ceiling on <=8 GiB cards when frame generation is active at >=1440p,
 /// leaving ~800 MiB VRAM headroom for FG optical-flow & backbuffer surfaces.
 const EIGHT_GB_FG_HIGHRES_AUTO_CEIL: u64 = 3200 << 20;
@@ -262,7 +265,7 @@ const STREAM_POOL_12G_MIN_RAM: u64 = 24 << 30;
 /// The pool budget to lower the title's to. An explicit budget takes precedence.
 /// Without one, cards under 7 GiB start at a third of the available budget.
 /// Cards from 7 to under 10 GiB start at three fifths, limited to 4000 MiB
-/// (or 3200 MiB on <=8 GiB cards when frame generation is active at >=1440p).
+/// (3584 MiB on <=8 GiB cards with frame generation at 1080p, or 3200 MiB at >=1440p).
 /// Both tiers target a 2880 MiB floor, capped at half the process budget.
 /// The 7 to under 10 GiB tier also caps the result at two thirds of the
 /// process budget. On larger cards the title's own budget stands.
@@ -301,8 +304,12 @@ fn auto_stream_budget_with_fg(
         };
         return capped & !0xFFFF;
     }
-    let ceil = if fg_on && fg_highres && physical <= EIGHT_GB_VRAM_MAX {
-        EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+    let ceil = if fg_on && physical <= EIGHT_GB_VRAM_MAX {
+        if fg_highres {
+            EIGHT_GB_FG_HIGHRES_AUTO_CEIL
+        } else {
+            EIGHT_GB_FG_AUTO_CEIL
+        }
     } else {
         EIGHT_GB_AUTO_CEIL
     };
@@ -2509,10 +2516,12 @@ mod tests {
         assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, true, true), 2304 * MIB);
         assert_eq!(auto_stream_budget_with_fg(0, 5 << 30, 6 << 30, false, false), 2560 * MIB);
         assert_eq!(auto_stream_budget_with_fg(0, 4 << 30, 4 << 30, true, false), 2 << 30);
-        // On 8 GiB cards at 1080p with FG active, keep the existing 4000 MiB ceiling.
-        assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, true, false), EIGHT_GB_AUTO_CEIL);
+        // On 8 GiB cards, FG at 1080p reserves headroom (3584 MiB); FG off stays at 4000 MiB.
+        assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, false, false), EIGHT_GB_AUTO_CEIL);
+        assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, true, false), EIGHT_GB_FG_AUTO_CEIL);
         assert_eq!(auto_stream_budget_with_fg(0, 7200 * MIB, 8192 * MIB, true, true), EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
     }
+
 
     #[test]
     fn auto_stream_budget_scales_the_eight_gib_tier_with_process_headroom() {

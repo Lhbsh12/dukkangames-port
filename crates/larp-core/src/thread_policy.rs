@@ -538,12 +538,19 @@ pub fn is_intel_long_pause_cpu() -> bool {
 }
 
 /// Recording worker budget by logical processor count for uniform (non-hybrid)
-/// CPUs, matching the launcher's automatic rule.
+/// CPUs, sized to avoid oversubscribing physical cores:
+/// - `<= 6` LPs: `3`
+/// - `7..=10` LPs (e.g. `4C/8T`): `4`
+/// - `11..=15` LPs (e.g. `6C/12T`): `5`
+/// - `16..=19` LPs (e.g. `8C/16T`): `6`
+/// - `>= 20` LPs: `8`
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
-        0..=12 => 5,
-        13..=15 => 6,
+        0..=6 => 3,
+        7..=10 => 4,
+        11..=15 => 5,
+        16..=19 => 6,
         _ => 8,
     }
 }
@@ -569,8 +576,8 @@ pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -
 }
 
 /// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
-/// CPUs and preserves the exact logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 8, 6C/12T -> 5).
+/// CPUs and the logical-CPU rule on uniform CPUs (e.g. AMD
+/// `9800X3D` 8C/16T -> 6, 6C/12T -> 5, >= 20 LPs -> 8).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
@@ -3302,8 +3309,10 @@ mod tests {
             ("Core Ultra 9 285H (6P/6T + 8E + 2LP-E no-HT)", 6, 1, 8, 2, 5),
             ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
-            ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
+            ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 6),
             ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+            ("4C/8T uniform", 4, 2, 0, 0, 4),
+            ("10C/20T uniform (>= 20 LPs)", 10, 2, 0, 0, 8),
         ];
 
         for (name, p_cores, p_smt, ring_e, lpe, expected) in cases {

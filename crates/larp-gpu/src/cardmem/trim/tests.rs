@@ -358,6 +358,22 @@ fn tier_over_bypasses_stretch_and_back_protection() {
         1,
         128 * MIB,
     );
+    assert_eq!(rules::effective_stretch(Tier::Over, 4), STRETCH_MOST);
+    let many_over: Vec<Candidate> = (0..64u64)
+        .map(|i| Candidate {
+            kind: Kind::Texture,
+            key: [100 + i, 0],
+            used: moment(10 + i, 10 + i),
+            bytes: 16 * MIB,
+            held: false,
+            back: false,
+        })
+        .collect();
+    let capped_over = rules::choose(&many_over, now, Tier::Over, 1, 512 * MIB);
+    let capped_over_bytes: u64 = capped_over.iter().map(|c| c.bytes).sum();
+    assert!(capped_over.len() <= 24, "Tier::Over single pass must cap object count at <= 24");
+    assert!(capped_over_bytes <= 256 * MIB, "Tier::Over single pass must cap bytes at <= 256 MiB");
+
     assert_eq!(over_chosen.len(), 3, "Tier::Over must still reclaim genuinely idle over-budget memory");
     // Under max thrash backoff (stretch=4x -> 8 s / 240 f), 3 s / 6 s items wait while 20 s item still yields.
     let backed_off = rules::choose(

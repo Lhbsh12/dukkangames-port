@@ -20,7 +20,7 @@ pub(crate) enum Tier {
     /// `>= 88%` of budget: trim items untouched for `5 s`.
     Critical,
     /// `>= 100%` of budget (or draining back to target): trim items untouched
-    /// for `2 s`, bypassing thrash backoff.
+    /// for `2 s`, respecting thrash backoff (`effective_stretch`).
     Over,
 }
 
@@ -93,11 +93,12 @@ impl Tier {
             Tier::Over => Pass {
                 idle_ms: 2_000,
                 idle_frames: 60,
-                most: 64,
-                most_bytes: 512 * MB,
+                most: 24,
+                most_bytes: 256 * MB,
                 every: 1,
             },
         }
+
     }
 }
 

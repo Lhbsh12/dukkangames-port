@@ -818,19 +818,19 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default`: split defaults (K for DLAA..Balanced, M for Performance, L for UltraPerformance).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default`: split defaults (K for DLAA..Quality, M for Balanced/Performance, L for UltraPerformance).
 #[doc(hidden)]
 pub const PRESET_DEFAULT: u32 = 0;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_F`: the only preset that reads `DLSS.Input.Bias.Current.Color.Mask`.
 #[doc(hidden)]
 pub const PRESET_F: u32 = 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: default for DLAA, UltraQuality, Quality, and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: default for DLAA, UltraQuality, and Quality.
 #[doc(hidden)]
 pub const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: default for UltraPerformance.
 #[doc(hidden)]
 pub const PRESET_L: u32 = 12;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: default for Performance.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: default for Balanced and Performance.
 #[doc(hidden)]
 pub const PRESET_M: u32 = 13;
 
@@ -1419,15 +1419,15 @@ pub fn parse_sr_preset(raw: Option<&str>) -> u32 {
     }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or number), else `0` (K through Balanced, M for Performance, L for UltraPerformance).
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or number), else `0` (K through Quality, M for Balanced/Performance, L for UltraPerformance).
 fn preset() -> u32 {
     parse_sr_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
 }
 
 /// Maps `LARP_DLSS_PRESET` to the 6 NGX Super Resolution render preset hints.
-/// When unset/default (`0`), uses Preset K (`11`) for DLAA/UltraQuality/Quality/Balanced
+/// When unset/default (`0`), uses Preset K (`11`) for DLAA/UltraQuality/Quality
 /// (avoiding Preset M over-sharpening/greasy skin at DLAA, #46), Preset M (`13`)
-/// for Performance, and Preset L (`12`) for UltraPerformance.
+/// for Balanced/Performance, and Preset L (`12`) for UltraPerformance.
 #[doc(hidden)]
 pub fn sr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
     let (hi, perf, ultra_perf) = if preset == PRESET_DEFAULT {
@@ -1439,7 +1439,7 @@ pub fn sr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
         (c"DLSS.Hint.Render.Preset.DLAA", hi),
         (c"DLSS.Hint.Render.Preset.UltraQuality", hi),
         (c"DLSS.Hint.Render.Preset.Quality", hi),
-        (c"DLSS.Hint.Render.Preset.Balanced", hi),
+        (c"DLSS.Hint.Render.Preset.Balanced", perf),
         (c"DLSS.Hint.Render.Preset.Performance", perf),
         (c"DLSS.Hint.Render.Preset.UltraPerformance", ultra_perf),
     ]
@@ -5036,7 +5036,7 @@ mod tests {
         for (ratio, want) in [
             (1.0_f32, PRESET_K),
             (0.667, PRESET_K),
-            (0.58, PRESET_K),
+            (0.58, PRESET_M),
             (0.5, PRESET_M),
             (0.333, PRESET_L),
         ] {
@@ -5221,7 +5221,7 @@ mod rr_tests {
         assert_eq!(default_hints[0].1, PRESET_K, "DLAA");
         assert_eq!(default_hints[1].1, PRESET_K, "UltraQuality");
         assert_eq!(default_hints[2].1, PRESET_K, "Quality");
-        assert_eq!(default_hints[3].1, PRESET_K, "Balanced");
+        assert_eq!(default_hints[3].1, PRESET_M, "Balanced");
         assert_eq!(default_hints[4].1, PRESET_M, "Performance");
         assert_eq!(default_hints[5].1, 12, "UltraPerformance");
 

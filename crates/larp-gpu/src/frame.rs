@@ -19,11 +19,33 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
-/// Spin tail after a high-resolution waitable timer wakes: Windows high-res
-/// waitable timers still exhibit ~0.3–0.6 ms wake jitter, so waking ~1.2 ms
-/// early and spinning to the exact `Instant` achieves sub-50 us frame pacing
-/// while sleeping ~93% of a 16.67 ms interval.
+/// Spin tail fallback when high-resolution waitable timers are unavailable.
 const SPIN_TAIL: Duration = Duration::from_micros(1_200);
+
+/// Picks the post-wait spin tail so low-core CPUs do not busy-spin 1.2 ms per frame
+/// when a high-resolution waitable timer is available.
+fn spin_tail_for(has_hires_timer: bool, logical_cores: usize) -> Duration {
+    if !has_hires_timer {
+        SPIN_TAIL
+    } else if logical_cores <= 8 {
+        Duration::from_micros(250)
+    } else {
+        Duration::from_micros(500)
+    }
+}
+
+fn logical_core_count() -> usize {
+    static CORES: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
+    *CORES
+}
+
+/// Returns `true` when the effective frame interval represents the `>= 1000` fps
+/// unlimited sentinel (`<= 1_000 us`), bypassing EMA pacer math and sleep/spin.
+#[inline]
+fn is_unlimited_interval(interval: Duration) -> bool {
+    interval <= Duration::from_micros(1_000)
+}
 
 /// Thread-local high-resolution waitable timer handle (`CreateWaitableTimerExW`
 /// with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+). Falls back
@@ -91,12 +113,16 @@ fn sleep_precise(dur: Duration) {
         return;
     }
     let deadline = Instant::now() + dur;
-    if dur > SPIN_TAIL {
-        let coarse = dur - SPIN_TAIL;
+    let has_hires = WAIT_TIMER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(HighResTimer::open).is_some()
+    });
+    let spin_tail = spin_tail_for(has_hires, logical_core_count());
+    if dur > spin_tail {
+        let coarse = dur - spin_tail;
         let waited = WAIT_TIMER.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let timer = slot.get_or_insert_with(HighResTimer::open);
-            timer.as_ref().is_some_and(|t| t.wait(coarse))
+            let slot = cell.borrow();
+            slot.as_ref().and_then(|t| t.as_ref()).is_some_and(|t| t.wait(coarse))
         });
         if !waited {
             // Fallback for environments without high-resolution waitable timers:
@@ -110,10 +136,10 @@ fn sleep_precise(dur: Duration) {
             }
         }
     }
-    // Cap the spin loop to `2 * SPIN_TAIL` in case a fallback sleep returned
+    // Cap the spin loop to `2 * spin_tail` in case a fallback sleep returned
     // unexpectedly early, so we never burn CPU indefinitely.
     let mut now = Instant::now();
-    if deadline.saturating_duration_since(now) <= SPIN_TAIL * 2 {
+    if deadline.saturating_duration_since(now) <= spin_tail * 2 {
         while now < deadline {
             std::hint::spin_loop();
             now = Instant::now();
@@ -838,7 +864,9 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         crate::framewaits::Call::EventWait
     });
     let mode = pacing_mode();
-    if !origin && is_blocking_wait && mode != PacingMode::Cap {
+    if is_unlimited_interval(next.interval) {
+        next.wait = Duration::ZERO;
+    } else if !origin && is_blocking_wait && mode != PacingMode::Cap {
         let explicit = match PACING_TARGET_US.load(Ordering::Acquire) {
             0 => None,
             us => Some(Duration::from_micros(us)),
@@ -1451,5 +1479,24 @@ pub(crate) mod tests {
         assert_eq!(wait_for(2, 100, 0, |_| {}), S_OK);
         assert!(take().iter().all(|&(d, slow)| d <= cap && !slow));
         calm_schedule();
+    }
+
+    #[test]
+    fn spin_tail_scales_by_timer_and_core_count() {
+        assert_eq!(spin_tail_for(false, 4), SPIN_TAIL);
+        assert_eq!(spin_tail_for(false, 16), SPIN_TAIL);
+        assert_eq!(spin_tail_for(true, 4), Duration::from_micros(250));
+        assert_eq!(spin_tail_for(true, 8), Duration::from_micros(250));
+        assert_eq!(spin_tail_for(true, 9), Duration::from_micros(500));
+        assert_eq!(spin_tail_for(true, 16), Duration::from_micros(500));
+    }
+
+    #[test]
+    fn unlimited_interval_bypass_matches_1000_fps_sentinel() {
+        assert!(is_unlimited_interval(Duration::ZERO));
+        assert!(is_unlimited_interval(Duration::from_micros(fps_to_interval_us(1000))));
+        assert!(is_unlimited_interval(Duration::from_micros(500)));
+        assert!(!is_unlimited_interval(Duration::from_micros(fps_to_interval_us(999))));
+        assert!(!is_unlimited_interval(Duration::from_micros(fps_to_interval_us(60))));
     }
 }

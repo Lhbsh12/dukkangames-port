@@ -1192,7 +1192,10 @@ mod tests {
         assert_eq!((cfg.width, cfg.height, cfg.hdr_mode), (3840, 2160, 1));
         assert!((cfg.sharpness - 0.65).abs() < 1e-6);
         assert_eq!(cas_config(f32::NAN, 1920, 1080, false).sharpness, 0.0);
+        assert_eq!(cas_config(f32::INFINITY, 1920, 1080, false).sharpness, 0.0);
+        assert_eq!(cas_config(-0.5, 1920, 1080, false).sharpness, 0.0);
         assert_eq!(cas_config(2.5, 1920, 1080, false).sharpness, 1.0);
+        assert_eq!(super::resolve_mode(None, None), Mode::Cas);
     }
 
     #[test]
