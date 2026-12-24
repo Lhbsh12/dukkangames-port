@@ -93,6 +93,13 @@ const STANDARD_COMPANIONS: &[StandardCompanionSpec] = &[
 
 const VISE_HOST_DLL: &str = "xinput1_4.dll";
 const EXCLUSIVE_MOD_MENUS: &[&str] = &["vise-menu.asi", "MangoMenu.asi"];
+const STANDARD_MOD_FILES: &[&str] = &[VISE_HOST_DLL, "vise-menu.asi", "MangoMenu.asi"];
+
+fn is_standard_mod(name: &str) -> bool {
+    STANDARD_MOD_FILES
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+}
 
 fn is_exclusive_mod_menu(name: &str) -> bool {
     EXCLUSIVE_MOD_MENUS
@@ -165,17 +172,39 @@ fn auto_manage_vise_host(
         .find(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(VISE_HOST_DLL));
 
     if any_asi {
-        if enable_if_needed && let Some(h) = host {
-            if !h.enabled {
-                larp_modman::enable(dir, VISE_HOST_DLL)?;
-                if let Err(err) = sync_companions_on_enable(dir, presets_dir, VISE_HOST_DLL) {
-                    let _ = stash_companions_on_disable(dir, VISE_HOST_DLL);
-                    let _ = larp_modman::disable(dir, VISE_HOST_DLL);
-                    return Err(err);
+        if enable_if_needed {
+            match host {
+                Some(h) if !h.enabled => {
+                    larp_modman::enable(dir, VISE_HOST_DLL)?;
+                    if let Err(err) = sync_companions_on_enable(dir, presets_dir, VISE_HOST_DLL) {
+                        let _ = stash_companions_on_disable(dir, VISE_HOST_DLL);
+                        let _ = larp_modman::disable(dir, VISE_HOST_DLL);
+                        return Err(err);
+                    }
+                    return Ok(true);
                 }
-                return Ok(true);
+                Some(_) => {
+                    sync_companions_on_enable(dir, presets_dir, VISE_HOST_DLL)?;
+                }
+                None => {
+                    if let Some(payload) = find_standard_payload(presets_dir, VISE_HOST_DLL)? {
+                        if let Some(spec) = companion_spec(VISE_HOST_DLL) {
+                            verify_companion_preset(presets_dir, spec)?;
+                        }
+                        larp_modman::ensure_writable_dir(dir)?;
+                        let host_dst = dir.join(VISE_HOST_DLL);
+                        copy_file_atomic(&payload, &host_dst)?;
+                        if let Err(err) =
+                            sync_companions_on_enable(dir, presets_dir, VISE_HOST_DLL)
+                        {
+                            let _ = stash_companions_on_disable(dir, VISE_HOST_DLL);
+                            let _ = std::fs::remove_file(&host_dst);
+                            return Err(err);
+                        }
+                        return Ok(true);
+                    }
+                }
             }
-            sync_companions_on_enable(dir, presets_dir, VISE_HOST_DLL)?;
         }
         return Ok(false);
     }
@@ -841,6 +870,13 @@ pub fn mods_disable_many(config: Config, names: Vec<String>) -> Reply<ModList> {
 #[tauri::command]
 pub fn mods_remove(config: Config, name: String) -> Reply<ModList> {
     reply((|| {
+        if is_standard_mod(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is a built-in mod and cannot be removed"),
+            )
+            .into());
+        }
         let dir = mods_dir(&config)?;
         let presets = standard_mods_dir(&config)?;
         larp_modman::remove(&dir, &name)?;
@@ -857,6 +893,13 @@ pub fn mods_remove_with_dependents(
     dependents: Vec<String>,
 ) -> Reply<ModList> {
     reply((|| {
+        if is_standard_mod(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is a built-in mod and cannot be removed"),
+            )
+            .into());
+        }
         let dir = mods_dir(&config)?;
         let presets = standard_mods_dir(&config)?;
         let existing = larp_modman::list(&dir)?;
@@ -1568,7 +1611,9 @@ mod tests {
         assert!(idempotent.mods.iter().all(|m| !m.enabled));
 
         mods_enable(config.clone(), "xinput1_4.dll".into()).unwrap();
-        mods_remove(config, "xinput1_4.dll".into()).unwrap();
+        assert!(mods_remove(config.clone(), "xinput1_4.dll".into()).is_err());
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        mods_disable(config, "xinput1_4.dll".into()).unwrap();
         assert!(!mods_dir.join("ViceHook.dll").exists());
         assert!(!mods_dir.join("vise_core.dll").exists());
         assert!(!mods_dir.join("vise-bundle.json").exists());
@@ -1823,9 +1868,10 @@ mod tests {
         assert!(after_add.mods.iter().any(|m| m.name == "vise-menu.asi" && m.enabled));
 
         mods_enable(config.clone(), "custom.asi".into()).unwrap();
-        let after_remove_menu = mods_remove(config.clone(), "vise-menu.asi".into()).unwrap();
-        assert!(after_remove_menu.mods.iter().any(|m| m.name == "xinput1_4.dll" && m.enabled));
-        assert!(after_remove_menu.mods.iter().any(|m| m.name == "custom.asi" && m.enabled));
+        assert!(mods_remove(config.clone(), "vise-menu.asi".into()).is_err());
+        let after_disable_menu = mods_disable(config.clone(), "vise-menu.asi".into()).unwrap();
+        assert!(after_disable_menu.mods.iter().any(|m| m.name == "xinput1_4.dll" && m.enabled));
+        assert!(after_disable_menu.mods.iter().any(|m| m.name == "custom.asi" && m.enabled));
         assert!(mods_dir.join("ViceHook.dll").is_file());
 
         let after_disable_custom = mods_disable(config.clone(), "custom.asi".into()).unwrap();
@@ -1839,6 +1885,40 @@ mod tests {
         let after_all_on_idle = mods_set_all_off(config, false).unwrap();
         assert!(after_all_on_idle.mods.iter().any(|m| m.name == "xinput1_4.dll" && !m.enabled));
         assert!(!mods_dir.join("ViceHook.dll").exists());
+    }
+
+    #[test]
+    fn standard_mods_cannot_be_removed_and_missing_host_auto_restores() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        fs::create_dir_all(&disabled).unwrap();
+        let presets = root.path().join("presets").join("standard-mods");
+        fs::create_dir_all(&presets).unwrap();
+        fs::write(presets.join("xinput1_4.dll"), b"proxy").unwrap();
+        seed_vise_host_preset(root.path());
+        fs::write(disabled.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(disabled.join("MangoMenu.asi"), b"mango").unwrap();
+
+        for name in ["xinput1_4.dll", "vise-menu.asi", "MangoMenu.asi", "VISE-MENU.ASI"] {
+            assert!(
+                mods_remove(config.clone(), name.into()).is_err(),
+                "expected {name} removal to be rejected"
+            );
+            assert!(
+                mods_remove_with_dependents(config.clone(), name.into(), vec![]).is_err(),
+                "expected {name} removal with dependents to be rejected"
+            );
+        }
+
+        // Enabling a mod menu with xinput1_4.dll missing from mods/ silently restores & enables it.
+        assert!(!mods_dir.join("xinput1_4.dll").exists());
+        let enabled = mods_enable(config, "vise-menu.asi".into()).unwrap();
+        assert!(enabled.mods.iter().any(|m| m.name == "vise-menu.asi" && m.enabled));
+        assert!(enabled.mods.iter().any(|m| m.name == "xinput1_4.dll" && m.enabled));
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise_core.dll").is_file());
     }
 
     #[test]

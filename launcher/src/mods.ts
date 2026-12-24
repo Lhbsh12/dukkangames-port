@@ -119,16 +119,15 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     pendingReplaceLabel = undefined
   }
 
+  function isHiddenSupportMod(mod: ModRow): boolean {
+    if (mod.managedBy !== null) return false
+    const lower = mod.name.toLowerCase()
+    return !!findStandardMod(lower)?.isHost || VISE_MANAGED_COMPANIONS.has(lower)
+  }
+
   function getVisibleUserMods(list: ModList | undefined): ModRow[] {
     if (!list) return []
-    const hasViseHost = list.mods.some(
-      mod => mod.managedBy === null && mod.name.toLowerCase() === 'xinput1_4.dll',
-    )
-    return list.mods.filter(
-      mod =>
-        mod.managedBy === null &&
-        !(hasViseHost && VISE_MANAGED_COMPANIONS.has(mod.name.toLowerCase())),
-    )
+    return list.mods.filter(mod => mod.managedBy === null && !isHiddenSupportMod(mod))
   }
 
   function emitCounts(): void {
@@ -187,40 +186,44 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     allOff: boolean,
   ): string {
     const safeName = esc(spec.fileName)
-    const isHost = !!spec.isHost
+    const isActive = !!mod?.enabled
     const title = esc(pickText(spec.displayName))
     const hotkeyText = pickText(spec.hotkey)
-    const showHotkey = hotkeyText !== '—'
-    const dotClass = !mod || !mod.enabled ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
+    const hotkeyChips = hotkeyText !== '—'
+      ? hotkeyText
+          .split(' · ')
+          .map(part => part.trim())
+          .filter(Boolean)
+          .map(part => `<kbd class="mods-hotkey" dir="auto">${esc(part)}</kbd>`)
+          .join('')
+      : ''
+    const dotClass = !isActive ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
     const lockAttr = locked ? 'disabled' : ''
     const peerSpec = spec.exclusiveGroup
       ? STANDARD_MODS.find(item => item.exclusiveGroup === spec.exclusiveGroup && item.id !== spec.id)
       : undefined
     const exclBadge = spec.exclusiveGroup === 'mod-menu'
-      ? mod?.enabled
+      ? isActive
         ? `<span class="mods-excl-badge is-active">${esc(pickText({ en: 'Active', ar: 'نشط' }))}</span>`
-        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(pickText({ en: `Turns off ${peerSpec.displayName.en}`, ar: `يوقف ${peerSpec.displayName.ar}` }))}"` : ''}>${esc(pickText({ en: 'Exclusive', ar: 'بديل حصري' }))}</span>`
+        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(pickText({ en: `Switches off ${peerSpec.displayName.en}`, ar: `يوقف ${peerSpec.displayName.ar}` }))}"` : ''}>${esc(pickText({ en: 'Exclusive', ar: 'بديل حصري' }))}</span>`
       : ''
     const controls = mod
-      ? `<button type="button" class="btn sm ghost is-subtle-remove" data-mod-remove="${safeName}" ${lockAttr}>${esc(t('mods.removeBtn'))}</button>
-         <label class="switch">
-           <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${mod.enabled ? 'checked' : ''} ${lockAttr}>
+      ? `<label class="switch">
+           <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${isActive ? 'checked' : ''} ${lockAttr}>
            <span class="switch-track"></span>
          </label>`
       : `<button type="button" class="btn sm mods-restore-btn" data-mod-restore="${safeName}" ${lockAttr}>${esc(t('mods.restoreDefault'))}</button>`
 
     return `
-      <article class="mods-builtin-card${mod ? '' : ' is-restorable'}">
+      <article class="mods-builtin-card${isActive ? ' is-active' : ''}${mod ? '' : ' is-restorable'}">
         <div class="mods-card-head">
           <div class="mods-card-title-group">
             <div class="mods-title-line">
               <span class="dot ${dotClass}"></span>
               <h3 class="mods-name">${title}</h3>
-              <span class="mods-standard-badge">${esc(t('mods.standardBadge'))}</span>
               ${exclBadge}
-              ${isHost ? `<span class="mods-host-badge">${esc(t('mods.pluginHostBadge'))}</span>` : ''}
             </div>
-            ${showHotkey ? `<kbd class="mods-hotkey" dir="auto">${esc(hotkeyText)}</kbd>` : ''}
+            ${hotkeyChips ? `<div class="mods-hotkey-row">${hotkeyChips}</div>` : ''}
           </div>
           <div class="mods-actions">${controls}</div>
         </div>
@@ -296,26 +299,26 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       const installedByName = new Map(userMods.map(mod => [mod.name.toLowerCase(), mod]))
       const restorableSet = new Set(standardAvailable.map(name => name.toLowerCase()))
       const builtinEntries: { mod: ModRow | undefined; spec: StandardModSpec }[] = STANDARD_MODS
+        .filter(spec => !spec.isHost)
         .map(spec => ({
           spec,
           mod: installedByName.get(spec.fileName.toLowerCase()),
         }))
         .filter(({ spec, mod }) => !!mod || restorableSet.has(spec.fileName.toLowerCase()))
 
-      const hostCards = builtinEntries
-        .filter(({ spec }) => !!spec.isHost)
-        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff, list.allOff))
       const featureCards = builtinEntries
-        .filter(({ spec }) => !spec.isHost)
         .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff, list.allOff))
       const customMods = userMods.filter(mod => !findStandardMod(mod.name))
 
       const builtinTitle = esc(t('mods.sectionBuiltin'))
-      const builtinSection = hostCards.length || featureCards.length
+      const builtinHint = esc(t('mods.sectionBuiltinHint'))
+      const builtinSection = featureCards.length
         ? `<section class="mods-section" aria-label="${builtinTitle}">
-             <h2 class="mods-section-title">${builtinTitle}</h2>
-             ${hostCards.length ? `<div class="mods-host-strip">${hostCards.join('')}</div>` : ''}
-             ${featureCards.length ? `<div class="mods-builtin-grid">${featureCards.join('')}</div>` : ''}
+             <div class="mods-section-head">
+               <h2 class="mods-section-title">${builtinTitle}</h2>
+               <span class="mods-section-hint">${builtinHint}</span>
+             </div>
+             <div class="mods-builtin-grid">${featureCards.join('')}</div>
            </section>`
         : ''
 
@@ -505,24 +508,6 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     }
   }
 
-  function isHostEnabled(list: ModList | undefined, hostName = 'xinput1_4.dll'): boolean {
-    return !!list?.mods.some(
-      mod => mod.managedBy === null && mod.name.toLowerCase() === hostName.toLowerCase() && mod.enabled,
-    )
-  }
-
-  function enabledDependents(hostName: string): ModRow[] {
-    const std = findStandardMod(hostName)
-    if (!std?.isHost || !modList) return []
-    const lowerHost = hostName.toLowerCase()
-    return modList.mods.filter(
-      mod =>
-        mod.managedBy === null &&
-        mod.enabled &&
-        findStandardMod(mod.name)?.requiresHost?.toLowerCase() === lowerHost,
-    )
-  }
-
   function exclusiveConflicts(name: string): ModRow[] {
     const std = findStandardMod(name)
     if (!std?.exclusiveGroup || !modList) return []
@@ -587,23 +572,12 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       }
       if (button.dataset.modRemove) {
         const name = button.dataset.modRemove
-        const deps = enabledDependents(name)
-        if (deps.length > 0) {
-          const depNames = deps.map(d => d.name)
-          if (await change('mods_remove_with_dependents', { name, dependents: depNames })) {
-            notify(t('mods.hostAutoDisabledNotice', { host: name, deps: depNames.join(', ') }))
-          }
+        if (findStandardMod(name)) {
+          notify(t('mods.standardProtectedError', { name }), true)
           return
         }
-        const std = findStandardMod(name)
-        const hostName = std?.requiresHost ?? 'xinput1_4.dll'
-        const wasHostOn = !std?.isHost && isHostEnabled(modList, hostName)
         if (await change('mods_remove', { name })) {
-          if (wasHostOn && !isHostEnabled(modList, hostName)) {
-            notify(`${t('mods.removedNotice', { name })} ${t('mods.hostAutoDisabledIdleNotice', { host: hostName })}`)
-          } else {
-            notify(t('mods.removedNotice', { name }))
-          }
+          notify(t('mods.removedNotice', { name }))
         }
         return
       }
@@ -623,7 +597,6 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     if (!target || !target.dataset.modToggle || !container.contains(target)) return
     const name = target.dataset.modToggle
     if (target.checked) {
-      const std = findStandardMod(name)
       const conflicts = exclusiveConflicts(name)
       const conflictNames = conflicts
         .map(c => {
@@ -636,47 +609,11 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           en: `Switched menu: turned off ${conflictNames} because only one mod menu can be active.`,
           ar: `تم التبديل: أُوقفت ${conflictNames} لأن قائمة واحدة فقط يمكن تفعيلها.`,
         })
-      if (std?.requiresHost && modList) {
-        const hostName = std.requiresHost
-        const hostRow = modList.mods.find(
-          mod => mod.managedBy === null && mod.name.toLowerCase() === hostName.toLowerCase(),
-        )
-        if (hostRow && !hostRow.enabled) {
-          if (await change('mods_enable_many', { names: [hostRow.name, name] })) {
-            notify(
-              conflicts.length > 0
-                ? `${t('mods.hostAutoEnabledNotice', { host: hostRow.name, name })} ${switchedNotice()}`
-                : t('mods.hostAutoEnabledNotice', { host: hostRow.name, name }),
-            )
-          }
-          return
-        }
-        if (!hostRow) {
-          notify(t('mods.hostMissingError', { name, host: hostName }), true)
-          target.checked = false
-          return
-        }
-      }
       if (await change('mods_enable', { name }) && conflicts.length > 0) {
         notify(switchedNotice())
       }
     } else {
-      const deps = enabledDependents(name)
-      if (deps.length > 0) {
-        const depNames = deps.map(d => d.name)
-        if (await change('mods_disable_many', { names: [...depNames, name] })) {
-          notify(t('mods.hostAutoDisabledNotice', { host: name, deps: depNames.join(', ') }))
-        }
-        return
-      }
-      const std = findStandardMod(name)
-      const hostName = std?.requiresHost ?? 'xinput1_4.dll'
-      const wasHostOn = !std?.isHost && isHostEnabled(modList, hostName)
-      if (await change('mods_disable', { name })) {
-        if (wasHostOn && !isHostEnabled(modList, hostName)) {
-          notify(t('mods.hostAutoDisabledIdleNotice', { host: hostName }))
-        }
-      }
+      await change('mods_disable', { name })
     }
   }
 
