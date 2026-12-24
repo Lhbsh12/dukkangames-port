@@ -71,7 +71,7 @@ fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
 }
 
 #[test]
-fn contract_default_mip_bias_follows_the_nvidia_dlss_guide_and_nyquist_stays_opt_in() {
+fn contract_default_mip_bias_uses_nyquist_and_nvidia_stays_opt_in() {
     let effective_bias = |env: Option<&str>, scale: f32| {
         let sec = (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
         sampler::level_bias_with_offset(0.0, sec, sampler::auto_offset_for_env(env, scale, sec))
@@ -80,16 +80,16 @@ fn contract_default_mip_bias_follows_the_nvidia_dlss_guide_and_nyquist_stays_opt
     let guide = [0.0_f32, -1.535, -1.736, -1.95];
     let nyquist = [0.0_f32, -0.585, -0.786, -1.0];
 
-    for env in [None, Some(""), Some("auto"), Some("nvidia")] {
-        for (scale, want) in scales.into_iter().zip(guide) {
-            let eff = effective_bias(env, scale);
-            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs guide {want}");
-        }
-    }
-    for env in [Some("nyquist"), Some("soft")] {
+    for env in [None, Some(""), Some("auto"), Some("nyquist"), Some("soft")] {
         for (scale, want) in scales.into_iter().zip(nyquist) {
             let eff = effective_bias(env, scale);
             assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs nyquist {want}");
+        }
+    }
+    for env in [Some("nvidia")] {
+        for (scale, want) in scales.into_iter().zip(guide) {
+            let eff = effective_bias(env, scale);
+            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs guide {want}");
         }
     }
 }
