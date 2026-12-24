@@ -54,10 +54,13 @@ export const STANDARD_MODS: readonly StandardModSpec[] = [
     defaultEnabled: false,
     requiresHost: 'xinput1_4.dll',
     exclusiveGroup: 'mod-menu',
-    hotkey: { en: 'Insert / F4 · RB + D-Pad Left', ar: 'Insert / F4 · RB + يسار' },
+    hotkey: {
+      en: 'Insert / F4 · LB+RB or L1+R1 + D-Pad Left',
+      ar: 'Insert / F4 · LB+RB أو L1+R1 + يسار',
+    },
     description: {
-      en: 'Spawn any car, God Mode, teleport, weapons, weather, and player cheats. Open with Insert / F4 on keyboard or RB + D-Pad Left (L1 + Right) on controller. Mutually exclusive with Mango Menu.',
-      ar: 'استدعاء أي مركبة، عدم الموت، الانتقال السريع، الأسلحة، الطقس، وخدع اللاعب. تُفتح عبر Insert / F4 أو RB + يسار (أو L1 + يمين) على يد التحكم. تعمل بالتناوب مع قائمة مانجو (لا يعملان معاً).',
+      en: 'Vehicles, God Mode, wanted level, teleport, weapons, outfits, objects, weather, noclip & freecam. Open: Insert / F4 · Xbox: LB + RB + D-Pad Left · PlayStation: L1 + R1 + D-Pad Left. Only one mod menu can be active at a time.',
+      ar: 'مركبات، عدم الموت، مستوى المطاردة، انتقال سريع، أسلحة، ملابس، مجسمات، طقس، اختراق الجدران وكاميرا حرة. الفتح: Insert / F4 · إكسبوكس: LB + RB + يسار · بلايستيشن: L1 + R1 + يسار. تعمل قائمة تعديل واحدة فقط في كل مرة.',
     },
   },
   {
@@ -73,10 +76,13 @@ export const STANDARD_MODS: readonly StandardModSpec[] = [
     defaultEnabled: false,
     requiresHost: 'xinput1_4.dll',
     exclusiveGroup: 'mod-menu',
-    hotkey: { en: 'F4 · LB + RB + D-Pad Down', ar: 'F4 · LB + RB + أسفل' },
+    hotkey: {
+      en: 'F4 · LB+RB or L1+R1 + D-Pad Down',
+      ar: 'F4 · LB+RB أو L1+R1 + أسفل',
+    },
     description: {
-      en: 'Compact story-mode menu with player physics, vehicle/weapon workshops, outfits, FUN powers, and presets. Open with F4 or LB + RB + D-Pad Down. Mutually exclusive with Trainer & Cheats Menu.',
-      ar: 'قائمة طور قصة متكاملة مع تعديل المركبات والأسلحة والأزياء وقدرات المرح. تُفتح عبر F4 أو LB + RB + أسفل على يد التحكم. تعمل بالتناوب مع قائمة الغش والتدريب (لا يعملان معاً).',
+      en: 'Story-mode trainer with player options, God Mode, vehicles, weapons, outfits, teleport, time & weather, and noclip. Open: F4 · Xbox: LB + RB + D-Pad Down · PlayStation: L1 + R1 + D-Pad Down. Only one mod menu can be active at a time.',
+      ar: 'مدرب لطور القصة يضم خيارات اللاعب، عدم الموت، مركبات، أسلحة، أزياء، انتقال سريع، الوقت والطقس، واختراق الجدران. الفتح: F4 · إكسبوكس: LB + RB + أسفل · بلايستيشن: L1 + R1 + أسفل. تعمل قائمة تعديل واحدة فقط في كل مرة.',
     },
   },
 ] as const

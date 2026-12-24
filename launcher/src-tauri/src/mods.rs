@@ -278,8 +278,78 @@ fn sync_companions_on_enable(dir: &Path, presets_dir: &Path, name: &str) -> io::
             copy_file_atomic(&src, &active)?;
         }
     }
+    if name.eq_ignore_ascii_case(VISE_HOST_DLL) {
+        repair_vise_plugins_dir(dir)?;
+    }
     if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
+    }
+    Ok(())
+}
+
+fn dir_has_asi(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let p = entry.path();
+        p.is_file()
+            && p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("asi"))
+    })
+}
+
+/// Repairs a legacy `0.9.x` `plugins_dir = plugins` setting inside `mods\vise.ini`
+/// back to `plugins_dir = .` when `mods\plugins\` contains no `.asi` files, so
+/// root-level `mods\*.asi` menus load instead of failing silently with `loaded=0`.
+fn repair_vise_plugins_dir(dir: &Path) -> io::Result<()> {
+    let ini_path = dir.join("vise.ini");
+    let Ok(raw) = std::fs::read_to_string(&ini_path) else {
+        return Ok(());
+    };
+    if dir_has_asi(&dir.join("plugins")) {
+        return Ok(());
+    }
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = raw.ends_with('\n');
+    let mut in_vise = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_vise = trimmed.eq_ignore_ascii_case("[vise]");
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_vise
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("plugins_dir")
+        {
+            let clean = val.trim().trim_matches('"').trim_end_matches(['/', '\\']);
+            if clean.eq_ignore_ascii_case("plugins") {
+                let prefix_len = line.len() - val.len();
+                let ws_len = val.len() - val.trim_start().len();
+                let leading_ws = &val[..ws_len];
+                out_lines.push(format!("{}{leading_ws}.", &line[..prefix_len]));
+                changed = true;
+                continue;
+            }
+        }
+        out_lines.push(line.to_owned());
+    }
+    if !changed {
+        return Ok(());
+    }
+    let mut updated = out_lines.join(eol);
+    if trailing_newline {
+        updated.push_str(eol);
+    }
+    let tmp = ini_path.with_file_name("vise.ini.part");
+    std::fs::write(&tmp, updated)?;
+    if let Err(err) = std::fs::rename(&tmp, &ini_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
 }
@@ -364,6 +434,9 @@ fn seed_companions_on_restore(dir: &Path, presets_dir: &Path, name: &str) -> io:
         if src.is_file() {
             copy_file_atomic(&src, &active)?;
         }
+    }
+    if name.eq_ignore_ascii_case(VISE_HOST_DLL) {
+        repair_vise_plugins_dir(dir)?;
     }
     if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
@@ -1956,5 +2029,43 @@ mod tests {
         assert!(ini_text.contains("menu_pad=LB+RB+Down"), "{ini_text}");
         assert!(ini_text.contains("menu_key=F4"), "{ini_text}");
         assert!(!ini_text.contains("RB+Left"), "{ini_text}");
+    }
+
+    #[test]
+    fn enabling_vise_host_repairs_stale_plugins_dir_only_when_plugins_folder_has_no_asi() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        fs::create_dir_all(&disabled).unwrap();
+        seed_vise_host_preset(root.path());
+        fs::write(disabled.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(disabled.join("MangoMenu.asi"), b"mango").unwrap();
+        fs::write(
+            mods_dir.join("vise.ini"),
+            "[vise]\r\ntick_hz = 60\r\nplugins_dir = plugins\r\n",
+        )
+        .unwrap();
+
+        mods_enable(config.clone(), "MangoMenu.asi".into()).unwrap();
+        let repaired = fs::read_to_string(mods_dir.join("vise.ini")).unwrap();
+        assert_eq!(
+            repaired,
+            "[vise]\r\ntick_hz = 60\r\nplugins_dir = .\r\n"
+        );
+
+        // If user genuinely keeps an .asi under mods\plugins\, preserve plugins_dir = plugins.
+        let plugins_dir = mods_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(plugins_dir.join("custom.asi"), b"custom").unwrap();
+        fs::write(
+            mods_dir.join("vise.ini"),
+            "[vise]\nplugins_dir = plugins\n",
+        )
+        .unwrap();
+        mods_disable(config.clone(), "MangoMenu.asi".into()).unwrap();
+        mods_enable(config, "MangoMenu.asi".into()).unwrap();
+        let kept = fs::read_to_string(mods_dir.join("vise.ini")).unwrap();
+        assert_eq!(kept, "[vise]\nplugins_dir = plugins\n");
     }
 }
