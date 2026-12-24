@@ -2445,7 +2445,6 @@ function renderSmartTuneCard(): string {
         <div class="tune-title-wrap">
           <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
           <span class="tune-gpu-pill" id="tune-summary-pill" dir="auto">${tuneSummaryLabelHtml()}</span>
-          ${renderQuickProfilePill()}
         </div>
       </div>
       <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
@@ -7435,9 +7434,6 @@ function wireEvents(): void {
     if (target instanceof HTMLSelectElement && target.id === 'profile-select') {
       selectedProfileId = target.value
       if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-    } else if (target instanceof HTMLSelectElement && target.id === 'quick-profile-select') {
-      selectedProfileId = target.value
-      if (selectedProfileId) void applyUserProfile(selectedProfileId)
     } else if (target instanceof HTMLInputElement && target.id === 'profile-modal-include-kb') {
       profileModalIncludeKeybinds = target.checked
     } else if (target instanceof HTMLInputElement && target.id === 'auto-update') {
@@ -8091,18 +8087,6 @@ async function main(): Promise<void> {
 /* ============================================================================
  * Custom Profiles & Experimental Channel Gate
  * ============================================================================ */
-
-function renderQuickProfilePill(): string {
-  if (!profileList.profiles.length) return ''
-  const currentId = selectedProfileId || profileList.activeProfile || ''
-  return `
-    <select class="select sm tune-profile-select" id="quick-profile-select" aria-label="${esc(t('profiles.label'))}">
-      <option value="">${esc(t('profiles.emptyOption'))}</option>
-      ${profileList.profiles
-        .map(p => `<option value="${esc(p.id)}"${p.id === currentId ? ' selected' : ''}>${esc(p.name)}</option>`)
-        .join('')}
-    </select>`
-}
 
 function renderProfileSwitcherCard(): string {
   const currentId = selectedProfileId || profileList.activeProfile || profileList.profiles[0]?.id || ''
