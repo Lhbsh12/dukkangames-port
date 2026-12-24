@@ -632,11 +632,11 @@ fn sync_vise_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
     Ok(())
 }
 
-fn should_migrate_mango_pad(raw_val: &str, vise_menu_enabled: bool) -> bool {
+fn should_migrate_mango_pad(raw_val: &str) -> bool {
     let clean = raw_val.split(['#', ';']).next().unwrap_or("").trim();
     clean.is_empty()
         || clean.eq_ignore_ascii_case("auto")
-        || (vise_menu_enabled && clean.eq_ignore_ascii_case("RB+Left"))
+        || clean.eq_ignore_ascii_case("RB+Left")
 }
 
 fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
@@ -646,7 +646,6 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
     }
     let ini_path = mango_dir.join("settings.ini");
     let lang_code = if is_full_arabic { "ar-SA" } else { "en-US" };
-    let vise_menu_enabled = has_mod_file(mods_dir, "vise-menu.asi");
     if ini_path.is_file() {
         let raw = fs::read_to_string(&ini_path)?;
         let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -683,7 +682,7 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
                         continue;
                     } else if clean_key.eq_ignore_ascii_case("menu_pad") {
                         saw_menu_pad = true;
-                        if should_migrate_mango_pad(val, vise_menu_enabled) {
+                        if should_migrate_mango_pad(val) {
                             lines.push("menu_pad=LB+RB+Down".to_owned());
                         } else {
                             lines.push(line.to_owned());
@@ -736,7 +735,7 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
 }
 
 /// Ensures `MangoMenu/settings.ini` uses the non-colliding `menu_pad=LB+RB+Down`
-/// default when missing, empty, `auto`, or `RB+Left` while `vise-menu.asi` is active.
+/// default when missing, empty, `auto`, or `RB+Left`.
 #[allow(dead_code)]
 pub fn ensure_mango_menu_pad_default(mods_dir: &Path) -> Result<()> {
     sync_mango_menu_locale(mods_dir, is_full_arabic_active(mods_dir))
@@ -1081,21 +1080,18 @@ mod tests {
             assert!(text.contains("language = en-US"), "{val}: {text}");
         }
 
-        // 3. RB+Left is preserved while vise-menu.asi is NOT enabled, but migrated once vise-menu.asi is enabled.
-        fs::write(&ini_path, "menu_key=F4\nmenu_pad=RB+Left\nlanguage=en-US\n").unwrap();
-        sync_mango_menu_locale(&mods, true).unwrap();
-        let text_no_vise = fs::read_to_string(&ini_path).unwrap();
-        assert!(text_no_vise.contains("menu_pad=RB+Left"), "{text_no_vise}");
-        assert!(text_no_vise.contains("language = ar-SA"), "{text_no_vise}");
-
-        fs::write(mods.join("vise-menu.asi"), b"vise").unwrap();
-        sync_mango_menu_locale(&mods, false).unwrap();
-        let text_with_vise = fs::read_to_string(&ini_path).unwrap();
-        assert!(text_with_vise.contains("menu_pad=LB+RB+Down"), "{text_with_vise}");
-        assert!(text_with_vise.contains("menu_key=F4"), "{text_with_vise}");
-        assert!(text_with_vise.contains("language = en-US"), "{text_with_vise}");
+        // 3. RB+Left migrates unconditionally to LB+RB+Down (even when vise-menu.asi is disabled).
+        for val in ["RB+Left", "rb+left"] {
+            fs::write(&ini_path, format!("menu_key=F4\nmenu_pad={val}\nlanguage=en-US\n")).unwrap();
+            sync_mango_menu_locale(&mods, true).unwrap();
+            let text_migrated = fs::read_to_string(&ini_path).unwrap();
+            assert!(text_migrated.contains("menu_pad=LB+RB+Down"), "{val}: {text_migrated}");
+            assert!(text_migrated.contains("menu_key=F4"), "{val}: {text_migrated}");
+            assert!(text_migrated.contains("language = ar-SA"), "{val}: {text_migrated}");
+        }
 
         // 4. Explicit custom bind is preserved even when vise-menu.asi is enabled.
+        fs::write(mods.join("vise-menu.asi"), b"vise").unwrap();
         fs::write(&ini_path, "menu_key=F4\nmenu_pad=LB+X\nlanguage=en-US\n").unwrap();
         sync_mango_menu_locale(&mods, true).unwrap();
         let text_custom = fs::read_to_string(&ini_path).unwrap();

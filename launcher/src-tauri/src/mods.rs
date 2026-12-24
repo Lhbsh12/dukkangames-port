@@ -1927,4 +1927,34 @@ mod tests {
         assert!(after_off.mods.iter().any(|m| m.name == "MangoMenu.asi" && !m.enabled));
         assert!(!mods_dir.join("ViceHook.dll").exists());
     }
+
+    #[test]
+    fn switching_from_vise_menu_to_mango_menu_migrates_legacy_rb_left_pad_bind() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let mods_dir = root.path().join("mods");
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        let mango_dir = mods_dir.join("MangoMenu");
+        fs::create_dir_all(&disabled).unwrap();
+        fs::create_dir_all(&mango_dir).unwrap();
+        seed_vise_host_preset(root.path());
+        fs::write(mods_dir.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(disabled.join("MangoMenu.asi"), b"mango").unwrap();
+        fs::write(
+            mango_dir.join("settings.ini"),
+            "menu_key=F4\nmenu_pad=RB+Left\nlanguage=en-US\n",
+        )
+        .unwrap();
+
+        let after_mango = mods_enable(config, "MangoMenu.asi".into()).unwrap();
+        assert!(after_mango.mods.iter().any(|m| m.name == "MangoMenu.asi" && m.enabled));
+        assert!(after_mango.mods.iter().any(|m| m.name == "vise-menu.asi" && !m.enabled));
+        assert!(after_mango.mods.iter().any(|m| m.name == "xinput1_4.dll" && m.enabled));
+
+        let ini_text = fs::read_to_string(mango_dir.join("settings.ini")).unwrap();
+        assert!(ini_text.contains("menu_pad=LB+RB+Down"), "{ini_text}");
+        assert!(ini_text.contains("menu_key=F4"), "{ini_text}");
+        assert!(!ini_text.contains("RB+Left"), "{ini_text}");
+    }
 }
