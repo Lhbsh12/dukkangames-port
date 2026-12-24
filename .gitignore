@@ -11,6 +11,9 @@ node_modules/
 *.part
 *.zip
 *.dll
+!presets/standard-mods/xinput1_4.dll
+!presets/standard-mods/companions/vise-host/ViceHook.dll
+!presets/standard-mods/companions/vise-host/vise_core.dll
 *.exe
 *.pdb
 *.dmp
