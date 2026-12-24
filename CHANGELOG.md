@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 0.8.1-dukkangames.1 - Complete Arabic Mod Menus, Locked Standards, Data Preservation & One-Click Rollback
+
+- Completed full **Arabic UI localization** for both built-in mod menus across submenus, descriptions, and toasts: **`vise-menu.asi`** (`locales/ar.json`, **4,381** UI strings + `_name`, up from `190`) and **`MangoMenu.asi`** (`MangoMenu/locales/ar-SA.ini`, **3,266** `text.*` strings, up from `340` — 100% of `en-US.ini` UI keys with verified printf placeholders).
+- Added **legacy-hash auto-upgrade** for shipped companion Arabic locale files (`upgrade_installed_companion_locales` in `mods.rs` / `main.rs`), upgrading existing users on legacy LF/CRLF `ar.json` and `ar-SA.ini` automatically on startup, Arabic mode switch, and Play preflight without overwriting custom translations, `vise-menu-settings.json`, or `MangoMenu/settings.ini`. Added `ar-SA.ini` to `scripts/build-release.ps1` required release checks.
+- Simplified the **Mods** tab: hid internal host engine/support files (`xinput1_4.dll`, `ViceHook.dll`, `vise_core.dll`) from UI cards and counts while keeping VISE auto-managed, and locked standard built-in mod menus (`xinput1_4.dll`, `vise-menu.asi`, `MangoMenu.asi`) against removal (`PermissionDenied` in backend + toggle-only cards in UI).
+- Added **one-click title-bar rollback** to the previous in-app update (`previous-update-backup/`, distinct from Classic rollback) and hardened update/rollback/startup paths so settings, saves, key bindings, and controller mappings remain intact.
+- Fixed **`vise.ini` `plugins_dir` auto-repair**, unconditional legacy `RB+Left` **`menu_pad`** migration for `MangoMenu.asi`, accurate **Xbox & PlayStation** shortcut labels (`Insert / F4 · LB+RB / L1+R1 + Left` and `F4 · LB+RB / L1+R1 + Down`), removed **Custom Profiles** UI/dropdown while preserving all 6 **Smart PC Auto-Tune** cards, and hardened `apps/larp` + `crates/larp-modman` companion handling.
+
 ## 0.8.0-dukkangames.5 - Custom Profiles, Arabic Auto-Repair, 6 GB VRAM Tuning & Overlay Fixes
 
 - Overhauled the **Mods** tab with built-in **Mod Engine (`xinput1_4.dll` / VISE)** auto-management, stale `plugins_dir = plugins` → `.` auto-repair for migrated `vise.ini` files, mutually exclusive Arabic-enabled **`vise-menu.asi`** (`Insert / F4` / `LB + RB + D-Pad Left`) and **`MangoMenu.asi`** (`F4` / `LB + RB + D-Pad Down`) mod menus with one-click Restore Default, and hardened **VISE/`larp-modman`** companion loading, directory pruning, `LoadLibraryExW` resolution, and `LARP_MODS_DIR` handling.
