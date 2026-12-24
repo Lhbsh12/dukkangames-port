@@ -1282,7 +1282,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
                 | "THIRD-PARTY.txt",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "presets", Some(_)) => Some(clean),
         ("shader-replace", Some(part)) => {
             let name = part.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -3190,6 +3190,15 @@ mod tests {
             allowed_release_entry("THIRD-PARTY.txt"),
             Some(PathBuf::from("THIRD-PARTY.txt"))
         );
+        assert_eq!(
+            allowed_release_entry("presets/standard-mods/vise-menu.asi"),
+            Some(PathBuf::from("presets/standard-mods/vise-menu.asi"))
+        );
+        assert_eq!(
+            allowed_release_entry("presets/standard-mods/companions/mango-menu/MangoMenu/settings.ini"),
+            Some(PathBuf::from("presets/standard-mods/companions/mango-menu/MangoMenu/settings.ini"))
+        );
+        assert!(allowed_release_entry("presets").is_none());
         assert_eq!(
             allowed_release_entry("shader-replace/6_10/0123456789abcdef.pixel.dxil"),
             Some(PathBuf::from("shader-replace/6_10/0123456789abcdef.pixel.dxil"))

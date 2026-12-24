@@ -4727,6 +4727,11 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
       void refreshArabicMod()
+      if (tab === 'Mods') void modsController?.refresh()
+    }
+    if (key === 'modsDir') {
+      void refreshArabicMod()
+      if (tab === 'Mods') void modsController?.refresh()
     }
     if (key !== 'bindings') {
       shaderAutoAttempted = false
@@ -5825,6 +5830,7 @@ async function applyArabicLocalization(mode: ArabicMode, font?: ArabicFont): Pro
     arabicStatus = status
     config.arabicMode = status.activeMode
     config.arabicFont = status.activeFont
+    modsEnvOff = await isEnvModsOff(config)
     const modeLabel =
       status.activeMode === 'full'
         ? t('play.arabicFull')
@@ -6446,6 +6452,8 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
+  } else if (next === 'Mods') {
+    void modsController?.refresh()
   }
   if (focus) el('tab-' + next)?.focus()
 }

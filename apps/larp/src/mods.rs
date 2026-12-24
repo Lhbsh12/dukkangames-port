@@ -51,14 +51,39 @@ fn without_load_dialogs<T>(load: impl FnOnce() -> Result<T, u32>) -> Result<T, u
 }
 
 #[cfg(windows)]
+fn is_abs_wide_path(path: &[u16]) -> bool {
+    path.len() >= 3
+        && (path[1] == b':' as u16 || (path[0] == b'\\' as u16 && path[1] == b'\\' as u16))
+}
+
+#[cfg(windows)]
 fn load_library_wide(path: &[u16]) -> Result<windows_sys::Win32::Foundation::HMODULE, u32> {
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+        LoadLibraryW,
+    };
 
     assert_eq!(path.last(), Some(&0));
+    let is_abs = is_abs_wide_path(path);
     without_load_dialogs(|| {
         // SAFETY: the UTF-16 name or path is NUL-terminated.
-        let handle = unsafe { LoadLibraryW(path.as_ptr()) };
+        let handle = if is_abs {
+            let ex = unsafe {
+                LoadLibraryExW(
+                    path.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            };
+            if ex.is_null() {
+                unsafe { LoadLibraryW(path.as_ptr()) }
+            } else {
+                ex
+            }
+        } else {
+            unsafe { LoadLibraryW(path.as_ptr()) }
+        };
         if handle.is_null() {
             Err(unsafe { GetLastError() })
         } else {
@@ -93,11 +118,28 @@ fn configured_plugin_host() -> Option<String> {
 /// Matches an XInput forwarding proxy that tries to bootstrap a delegated
 /// plugin host early, using both UTF-16 marker literals so unrelated XInput
 /// proxies keep their startup behavior.
-fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -> bool {
-    [loader_log, host_dll].into_iter().all(|text| {
-        let marker: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(marker.len()).any(|window| window == marker)
+fn contains_utf16le_ascii_icase(bytes: &[u8], needle: &str) -> bool {
+    let want: Vec<u16> = needle
+        .encode_utf16()
+        .map(|u| if u < 128 { (u as u8).to_ascii_lowercase() as u16 } else { u })
+        .collect();
+    if want.is_empty() {
+        return true;
+    }
+    let byte_len = want.len() * 2;
+    bytes.windows(byte_len).any(|window| {
+        want.iter().enumerate().all(|(i, &w)| {
+            let u = u16::from_le_bytes([window[i * 2], window[i * 2 + 1]]);
+            let folded = if u < 128 { (u as u8).to_ascii_lowercase() as u16 } else { u };
+            folded == w
+        })
     })
+}
+
+fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -> bool {
+    [loader_log, host_dll]
+        .into_iter()
+        .all(|text| contains_utf16le_ascii_icase(bytes, text))
 }
 
 /// Select XInput while it is still delay-loaded. If a forwarding proxy would
@@ -115,11 +157,18 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
     if !proxy.is_file() {
         return Ok(());
     }
-    let bytes = std::fs::read(&proxy)?;
     let skip_proxy = configured_plugin_host().is_some_and(|host| {
-        let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
-        let log = format!("{stem}Loader.log");
-        is_plugin_host_xinput_proxy(&bytes, &host, &log)
+        match std::fs::read(&proxy) {
+            Ok(bytes) => {
+                let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
+                let log = format!("{stem}Loader.log");
+                is_plugin_host_xinput_proxy(&bytes, &host, &log)
+            }
+            Err(err) => {
+                tracing::warn!(path = %proxy.display(), error = %err, "could not inspect xinput1_4.dll for plugin host markers");
+                false
+            }
+        }
     });
     if skip_proxy {
         let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
@@ -569,6 +618,16 @@ fn plan_mod_inputs(
             for (path, name) in unique {
                 if name == host_name {
                     host_path = Some(path);
+                } else if larp_modman::ASI_HOSTS
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(&name))
+                {
+                    tracing::warn!(
+                        skipped = %path.display(),
+                        active_host = %host_name,
+                        "skipping secondary ASI plugin host to avoid double-loading plugins"
+                    );
+                    plan.skipped.push(path);
                 } else if has_ext(&path, "asi") {
                     asi_plugins.push(path);
                 } else if is_proxy_dll(&name) {
@@ -899,11 +958,23 @@ fn plan_from_dirs(
     plan_mod_inputs(inputs, off_marker, false, plugin_host, forwards_host)
 }
 
+fn parse_mods_dir_env(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    (!unquoted.is_empty()).then(|| PathBuf::from(unquoted))
+}
+
 fn plan_installed_mods() -> ModPlan {
     let exe = std::env::current_exe().ok();
     let bin_dir = exe.as_deref().and_then(Path::parent);
     let dirs = mod_dirs_from(
-        std::env::var_os("LARP_MODS_DIR").map(PathBuf::from),
+        std::env::var("LARP_MODS_DIR")
+            .ok()
+            .and_then(|raw| parse_mods_dir_env(&raw)),
         bin_dir,
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
     );
@@ -1255,6 +1326,11 @@ mod mod_phase_tests {
             "PluginHost.dll",
             "PluginHostLoader.log",
         ));
+        assert!(is_plugin_host_xinput_proxy(
+            &wide("PluginHost.dll\0path\\PluginHostLoader.log\0"),
+            "pluginhost.dll",
+            "pluginhostloader.log",
+        ));
     }
 
     #[test]
@@ -1524,6 +1600,55 @@ mod mod_phase_tests {
         assert!(!larp_modman::is_all_off(&mods));
         run_cli_with(&mods, crate::ModsAction::Remove { name: "sample.dll".into() }, false, &mut out).unwrap();
         assert!(mods.join("removed/sample.dll").is_file());
+    }
+
+    #[test]
+    fn secondary_asi_host_in_same_folder_is_skipped() {
+        let plan = plan_mods_with(
+            [folder("mods", &["ViceHook.dll", "vise.dll", "Menu.asi", "extra.dll"])],
+            None,
+            |_| false,
+        );
+        assert!(plan.early.is_empty());
+        assert_eq!(plan.skipped, folder("mods", &["vise.dll"]));
+        let mut events = Vec::new();
+        plan.late.load_with_events(|_| Ok(()), |e| events.push(e));
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Loaded(Path::new("mods").join("ViceHook.dll")),
+                ModEvent::LeftToHost {
+                    asi: Path::new("mods").join("Menu.asi"),
+                    host: Path::new("mods").join("ViceHook.dll"),
+                },
+                ModEvent::Loaded(Path::new("mods").join("extra.dll")),
+                ModEvent::Summary { loaded: 2, failed: 0, disabled: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mods_dir_env_strips_surrounding_quotes_and_whitespace() {
+        assert_eq!(
+            parse_mods_dir_env("  \"C:\\Games\\GTA 6\\mods\"  "),
+            Some(PathBuf::from("C:\\Games\\GTA 6\\mods"))
+        );
+        assert_eq!(
+            parse_mods_dir_env("C:\\Games\\mods"),
+            Some(PathBuf::from("C:\\Games\\mods"))
+        );
+        assert_eq!(parse_mods_dir_env("   \"\"   "), None);
+        assert_eq!(parse_mods_dir_env("   "), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn abs_wide_path_detects_drive_and_unc_prefixes_for_load_library_ex() {
+        let to_wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        assert!(is_abs_wide_path(&to_wide(r"C:\mods\xinput1_4.dll")));
+        assert!(is_abs_wide_path(&to_wide(r"\\server\share\mods\xinput1_4.dll")));
+        assert!(!is_abs_wide_path(&to_wide("winmm.dll")));
+        assert!(!is_abs_wide_path(&to_wide(r"mods\x.dll")));
     }
 }
 

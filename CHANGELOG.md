@@ -2,6 +2,7 @@
 
 ## 0.8.0-dukkangames.5 - Custom Profiles, Arabic Auto-Repair, 6 GB VRAM Tuning & Overlay Fixes
 
+- Overhauled the **Mods** tab with built-in **Mod Engine (`xinput1_4.dll` / VISE)** auto-management, mutually exclusive Arabic-enabled **`vise-menu.asi`** (`Insert` / `RB + D-Pad Left`) and **`MangoMenu.asi`** (`F4` / `LB + RB + D-Pad Down`) mod menus with one-click Restore Default, and hardened **VISE/`larp-modman`** companion loading, directory pruning, `LoadLibraryExW` resolution, and `LARP_MODS_DIR` handling.
 - Added **Custom Profiles** in `Settings → Game` (`profiles/*.json`, protected across every update): save, apply, rename, update, delete, undo last switch, and import/export JSON with optional `bindings.ini` keybinds while preserving all game paths, saves, and activation data.
 - Hardened **Arabic localization** (`arabic_mod.rs`): respects custom `mods_dir`, verifies/repairs the active DLL via SHA-256, prevents startup-vs-Play race conditions (`arabicBusy`), fails fast when offline, and auto-installs/repairs before launch.
 - Upgraded the **`6 GB VRAM`** preset (`2 levels down` textures + `2×` Frame Generation by GPU tier), added safe RTX 40 `2×`/`3×`/`4×` MFG selector handling, and fixed **`Apply recommended`** clearing setup warnings reliably.

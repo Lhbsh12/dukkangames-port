@@ -625,7 +625,7 @@
     "envOffTitle": "LARP_NO_MODS=1 is set.",
     "envOffBody": "100% of mods—including Arabic localization—stay disabled until you remove LARP_NO_MODS and restart the launcher.",
     "allOffTitle": "Third-party user mods are off (all-off.txt).",
-    "allOffBody": "User .dll/.asi plugins and vicehook.dll are skipped on launch. Active Arabic localization stays enabled.",
+    "allOffBody": "User .dll/.asi plugins and xinput1_4.dll (Mod Engine / VISE) are skipped on launch. Active Arabic localization stays enabled.",
     "readOnlyTitle": "Read only.",
     "readOnlyBody": "DukkanGamesEngine.exe sits inside the game folder, where DukkanGames Port never writes. Move the engine to a folder of its own to manage mods here.",
     "replaceTitle": "{name} is already installed.",
@@ -649,7 +649,18 @@
     "arabicProtectedError": "{name} is managed by Arabic Localization. Use the Arabic Selector to switch or disable it.",
     "dialogTitle": "Add a mod (only from a source you trust)",
     "dialogFilter": "Mods (.dll, .asi, .zip)",
-    "listAriaLabel": "Installed mods"
+    "listAriaLabel": "Installed mods",
+    "sectionBuiltin": "Built-in Mods",
+    "sectionArabic": "Arabic Localization",
+    "sectionCustom": "Custom Mods",
+    "standardBadge": "Standard",
+    "hostAutoEnabledNotice": "Enabled {host} automatically so {name} can load.",
+    "hostAutoDisabledNotice": "Also disabled {deps} because {host} was turned off.",
+    "hostAutoDisabledIdleNotice": "Turned off {host} automatically because no mod menu or .asi plugin is active.",
+    "hostMissingError": "{name} requires {host}, which is not installed.",
+    "restoreDefault": "Restore default",
+    "restoredNotice": "Restored {name} (disabled by default).",
+    "creditsLabel": "by {author} ({license})"
   },
   "exact": {},
   "process": {

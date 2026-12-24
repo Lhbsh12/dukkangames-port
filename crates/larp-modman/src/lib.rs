@@ -44,7 +44,7 @@ pub const ARABIC_MANAGED_FILES: &[&str] = &[
 /// Active Arabic localization DLLs that may be loaded first by the engine.
 pub const ARABIC_MOD_DLLS: &[&str] = &["gta6_arabic_fr.dll", "gta6_arabic_subs.dll"];
 /// Plugin host DLLs that own neighboring `.asi` files inside the same folder.
-pub const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+pub const ASI_HOSTS: &[&str] = &["vicehook.dll", "vise.dll"];
 
 /// Game executable and package descriptor used to identify the game install folder.
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
@@ -671,12 +671,27 @@ fn remove_package_companions(dir: &Path, mod_name: &str) {
     let Ok(raw) = fs::read_to_string(&manifest) else {
         return;
     };
+    let mut parents = Vec::new();
     for rel in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Ok(clean) = validate_archive_rel_path(rel) {
             let target = dir.join(&clean);
-            if target.is_file() && check_not_link(&target).is_ok() {
-                let _ = move_to_removed(dir, &target);
+            if target.is_file() && check_not_link(&target).is_ok() && move_to_removed(dir, &target).is_ok()
+                && let Some(parent) = target.parent()
+            {
+                parents.push(parent.to_path_buf());
             }
+        }
+    }
+    for start in parents {
+        let mut cur = Some(start.as_path());
+        while let Some(parent) = cur {
+            if parent == dir || !parent.starts_with(dir) {
+                break;
+            }
+            if check_not_link(parent).is_err() || fs::remove_dir(parent).is_err() {
+                break;
+            }
+            cur = parent.parent();
         }
     }
     let _ = fs::remove_file(&manifest);
@@ -1313,5 +1328,34 @@ mod tests {
         assert!(temp.has("mods/removed/phonemod-v6.dll"));
         assert!(temp.has("mods/removed/pandamart.ini"));
         assert!(temp.has("mods/removed/car.png"));
+        assert!(!temp.has("mods/catalog/vehicles"));
+        assert!(!temp.has("mods/catalog"));
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn remove_prunes_empty_companion_dirs_only_and_keeps_nonempty_siblings() {
+        let temp = Temp::new();
+        let dir = temp.mods();
+        temp.file("mods/pack.dll", "dll");
+        temp.file("mods/pack_data/empty_sub/a.txt", "a");
+        temp.file("mods/pack_data/empty_sub/b.txt", "b");
+        temp.file("mods/pack_data/keep_sub/user_note.txt", "keep");
+        temp.file(
+            "mods/.manifests/pack.dll.txt",
+            "pack_data/empty_sub/a.txt\r\npack_data/empty_sub/b.txt\r\n",
+        );
+
+        remove(&dir, "pack.dll").unwrap();
+        assert!(!temp.has("mods/pack_data/empty_sub"));
+        assert!(temp.has("mods/pack_data/keep_sub/user_note.txt"));
+        assert!(temp.has("mods/removed/a.txt"));
+        assert!(temp.has("mods/removed/b.txt"));
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn asi_hosts_include_vicehook_and_vise() {
+        assert_eq!(ASI_HOSTS, &["vicehook.dll", "vise.dll"]);
     }
 }

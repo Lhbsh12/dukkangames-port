@@ -1396,12 +1396,9 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             if kind == Kind::Play
-                && config.arabic_mode != crate::arabic_mod::MODE_OFF
-                && larp_modman::env_off()
+                && let Some(warning) = larp_no_mods_warning(&config, &root)
             {
-                output.note(
-                    "Warning: LARP_NO_MODS=1 is set in the environment; Arabic subtitles and mods are disabled for this launch.",
-                );
+                output.note(warning);
             }
             let result = runner.run(first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play {
@@ -2758,6 +2755,62 @@ mod tests {
         );
         assert!(generic.contains("+0x123456"), "{generic}");
         assert!(generic.contains("0x80000003"), "{generic}");
+    }
+
+    #[test]
+    fn larp_no_mods_warning_triggers_for_arabic_or_user_mods() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("engine");
+        let mods = root.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let mut config = Config::default();
+        config.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        config.arabic_mode = crate::arabic_mod::MODE_OFF.to_owned();
+
+        // No env_off -> no warning.
+        assert!(larp_no_mods_warning_for(&config, &root, false).is_none());
+        // env_off + Arabic off + empty mods_dir -> no warning.
+        assert!(larp_no_mods_warning_for(&config, &root, true).is_none());
+
+        // env_off + Arabic active -> warning.
+        config.arabic_mode = crate::arabic_mod::MODE_SUBTITLES.to_owned();
+        assert!(larp_no_mods_warning_for(&config, &root, true).is_some());
+
+        // env_off + Arabic off + user mod present in custom mods_dir -> warning.
+        config.arabic_mode = crate::arabic_mod::MODE_OFF.to_owned();
+        let custom_mods = temp.path().join("custom-mods");
+        std::fs::create_dir_all(&custom_mods).unwrap();
+        std::fs::write(custom_mods.join("MangoMenu.asi"), b"asi").unwrap();
+        config.paths.mods_dir = custom_mods;
+        assert!(larp_no_mods_warning_for(&config, &root, true).is_some());
+    }
+}
+
+fn larp_no_mods_warning(config: &Config, root: &Path) -> Option<&'static str> {
+    larp_no_mods_warning_for(config, root, larp_modman::env_off())
+}
+
+fn larp_no_mods_warning_for(
+    config: &Config,
+    root: &Path,
+    env_off: bool,
+) -> Option<&'static str> {
+    if !env_off {
+        return None;
+    }
+    let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
+        .then_some(config.paths.mods_dir.as_path());
+    let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(root), custom_mods)
+        .unwrap_or_else(|| root.join("mods"));
+    let has_user_mods =
+        larp_modman::mod_files(&mods_dir).is_ok_and(|mods| !mods.is_empty());
+    if config.arabic_mode != crate::arabic_mod::MODE_OFF || has_user_mods {
+        Some(
+            "Warning: LARP_NO_MODS=1 is set in the environment; Arabic subtitles and mods are disabled for this launch.",
+        )
+    } else {
+        None
     }
 }
 

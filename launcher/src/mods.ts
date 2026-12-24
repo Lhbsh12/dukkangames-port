@@ -2,6 +2,13 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { icons } from './controls'
 import { t } from './i18n'
+import {
+  findStandardMod,
+  pickText,
+  STANDARD_MODS,
+  VISE_MANAGED_COMPANIONS,
+  type StandardModSpec,
+} from './standardMods'
 import type { Config } from './types'
 import './styles/mods.css'
 
@@ -63,11 +70,17 @@ function baseName(path: string): string {
   return clean.split(/[\\/]/).pop() || clean
 }
 
+function extractInstalledConflictName(msg: string): string | undefined {
+  const match = msg.match(/^(?:.*:\s*)?(.+?)\s+is already installed\b/i)
+  const extracted = match?.[1]?.trim()
+  return extracted || undefined
+}
+
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '') + ' GiB'
-  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '') + ' MiB'
-  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KiB'
-  return bytes + ' B'
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '') + '\u00A0GiB'
+  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '') + '\u00A0MiB'
+  if (bytes >= 1024) return Math.round(bytes / 1024) + '\u00A0KiB'
+  return bytes + '\u00A0B'
 }
 
 export async function fetchModList(config: Config): Promise<ModList> {
@@ -87,9 +100,13 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   const { container, getConfig, onNotice, onOpenArabicSelector, onCountChange } = options
 
   let modList: ModList | undefined
+  let standardAvailable: string[] = []
   let modsError: string | undefined
   let modsBusy = false
+  let pendingRefresh = false
+  let pickingMod = false
   let pendingReplace: string | undefined
+  let pendingReplaceLabel: string | undefined
   let modsRequest = 0
   let unmounted = false
 
@@ -97,9 +114,26 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     onNotice?.(message, isError)
   }
 
+  function clearPendingReplace(): void {
+    pendingReplace = undefined
+    pendingReplaceLabel = undefined
+  }
+
+  function getVisibleUserMods(list: ModList | undefined): ModRow[] {
+    if (!list) return []
+    const hasViseHost = list.mods.some(
+      mod => mod.managedBy === null && mod.name.toLowerCase() === 'xinput1_4.dll',
+    )
+    return list.mods.filter(
+      mod =>
+        mod.managedBy === null &&
+        !(hasViseHost && VISE_MANAGED_COMPANIONS.has(mod.name.toLowerCase())),
+    )
+  }
+
   function emitCounts(): void {
     if (!modList) return
-    const userMods = modList.mods.filter(mod => mod.managedBy === null)
+    const userMods = getVisibleUserMods(modList)
     const enabledCount = userMods.filter(mod => mod.enabled).length
     onCountChange?.(enabledCount, userMods.length, modList.allOff || modList.envOff)
   }
@@ -121,36 +155,94 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       </div>`
   }
 
-  function renderModRow(mod: ModRow, enabledUserCount: number, locked: boolean, envOff: boolean): string {
+  function renderArabicRow(mod: ModRow, envOff: boolean): string {
     const safeName = esc(mod.name)
     const sizeHtml = `<span class="mods-ltr">${esc(formatBytes(mod.size))}</span>`
+    const dotClass = envOff ? 'warn' : 'ok'
+    const jumpBtn = onOpenArabicSelector
+      ? `<button type="button" class="btn sm" data-mod-arabic-selector="1">
+           ${icons.translate}<span>${esc(t('mods.arabicSelectorBtn'))}</span><span class="mods-arabic-link-icon">${icons.arrowRight}</span>
+         </button>`
+      : ''
+    return `
+      <article class="mods-row is-arabic-managed">
+        <div class="mods-row-info">
+          <div class="mods-title-line">
+            <span class="dot ${dotClass}"></span>
+            <h3 class="mods-name mods-ltr" title="${esc(mod.path)}">${safeName}</h3>
+            <span class="mods-kind-tag">${esc(mod.kind.toUpperCase())}</span>
+            <span class="mods-arabic-badge">${esc(t('mods.arabicManagedBadge'))}</span>
+          </div>
+          <p class="mods-detail">${esc(t('mods.arabicManagedDetail'))} · ${sizeHtml}</p>
+        </div>
+        <div class="mods-actions">${jumpBtn}</div>
+      </article>`
+  }
 
-    if (mod.managedBy === 'arabic_localization') {
-      const dotClass = envOff ? 'warn' : 'ok'
-      const jumpBtn = onOpenArabicSelector
-        ? `<button type="button" class="btn sm" data-mod-arabic-selector="1">
-             ${icons.translate}<span>${esc(t('mods.arabicSelectorBtn'))}</span><span class="mods-arabic-link-icon">${icons.arrowRight}</span>
-           </button>`
-        : ''
-      return `
-        <article class="mods-row is-arabic-managed">
-          <div class="mods-row-info">
+  function renderStandardCard(
+    spec: StandardModSpec,
+    mod: ModRow | undefined,
+    locked: boolean,
+    envOff: boolean,
+    allOff: boolean,
+  ): string {
+    const safeName = esc(spec.fileName)
+    const isHost = !!spec.isHost
+    const title = esc(pickText(spec.displayName))
+    const hotkeyText = pickText(spec.hotkey)
+    const showHotkey = hotkeyText !== '—'
+    const dotClass = !mod || !mod.enabled ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
+    const lockAttr = locked ? 'disabled' : ''
+    const peerSpec = spec.exclusiveGroup
+      ? STANDARD_MODS.find(item => item.exclusiveGroup === spec.exclusiveGroup && item.id !== spec.id)
+      : undefined
+    const exclBadge = spec.exclusiveGroup === 'mod-menu'
+      ? mod?.enabled
+        ? `<span class="mods-excl-badge is-active">${esc(pickText({ en: 'Active', ar: 'نشط' }))}</span>`
+        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(pickText({ en: `Turns off ${peerSpec.displayName.en}`, ar: `يوقف ${peerSpec.displayName.ar}` }))}"` : ''}>${esc(pickText({ en: 'Exclusive', ar: 'بديل حصري' }))}</span>`
+      : ''
+    const controls = mod
+      ? `<button type="button" class="btn sm ghost is-subtle-remove" data-mod-remove="${safeName}" ${lockAttr}>${esc(t('mods.removeBtn'))}</button>
+         <label class="switch">
+           <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${mod.enabled ? 'checked' : ''} ${lockAttr}>
+           <span class="switch-track"></span>
+         </label>`
+      : `<button type="button" class="btn sm mods-restore-btn" data-mod-restore="${safeName}" ${lockAttr}>${esc(t('mods.restoreDefault'))}</button>`
+
+    return `
+      <article class="mods-builtin-card${mod ? '' : ' is-restorable'}">
+        <div class="mods-card-head">
+          <div class="mods-card-title-group">
             <div class="mods-title-line">
               <span class="dot ${dotClass}"></span>
-              <h2 class="mods-name mods-ltr" title="${esc(mod.path)}">${safeName}</h2>
-              <span class="mods-kind-tag">${esc(mod.kind.toUpperCase())}</span>
-              <span class="mods-arabic-badge">${esc(t('mods.arabicManagedBadge'))}</span>
+              <h3 class="mods-name">${title}</h3>
+              <span class="mods-standard-badge">${esc(t('mods.standardBadge'))}</span>
+              ${exclBadge}
+              ${isHost ? `<span class="mods-host-badge">${esc(t('mods.pluginHostBadge'))}</span>` : ''}
             </div>
-            <p class="mods-detail">${esc(t('mods.arabicManagedDetail'))} · ${sizeHtml}</p>
+            ${showHotkey ? `<kbd class="mods-hotkey" dir="auto">${esc(hotkeyText)}</kbd>` : ''}
           </div>
-          <div class="mods-actions">${jumpBtn}</div>
-        </article>`
-    }
+          <div class="mods-actions">${controls}</div>
+        </div>
+        <p class="mods-meta">${esc(pickText(spec.description))}</p>
+        <p class="mods-detail mods-card-footer">
+          <bdi dir="ltr" class="mods-ltr" title="${esc(mod?.path ?? spec.fileName)}">${safeName}</bdi> · <bdi dir="auto">${esc(t('mods.creditsLabel', { author: spec.author, license: spec.license }))}</bdi>${mod ? ` · <bdi dir="ltr" class="mods-ltr">${esc(formatBytes(mod.size))}</bdi>` : ''}
+        </p>
+      </article>`
+  }
 
+  function renderCustomRow(
+    mod: ModRow,
+    enabledUserCount: number,
+    locked: boolean,
+    envOff: boolean,
+    allOff: boolean,
+  ): string {
+    const safeName = esc(mod.name)
+    const sizeHtml = `<span class="mods-ltr">${esc(formatBytes(mod.size))}</span>`
     const lockAttr = locked ? 'disabled' : ''
     const pos = mod.position ?? 0
-    const isHost = mod.name.toLowerCase() === 'vicehook.dll'
-    const dotClass = !mod.enabled ? 'hollow' : envOff ? 'warn' : 'ok'
+    const dotClass = !mod.enabled ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
     const detail = mod.enabled
       ? esc(t('mods.loadsPosition', { position: pos, total: enabledUserCount }))
       : esc(t('mods.disabledDetail'))
@@ -166,9 +258,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         <div class="mods-row-info">
           <div class="mods-title-line">
             <span class="dot ${dotClass}"></span>
-            <h2 class="mods-name mods-ltr" title="${esc(mod.path)}">${safeName}</h2>
+            <h3 class="mods-name mods-ltr" title="${esc(mod.path)}">${safeName}</h3>
             <span class="mods-kind-tag">${esc(mod.kind.toUpperCase())}</span>
-            ${isHost ? `<span class="mods-host-badge">${esc(t('mods.pluginHostBadge'))}</span>` : ''}
           </div>
           <p class="mods-detail">${detail} · ${sizeHtml}</p>
         </div>
@@ -187,7 +278,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     if (unmounted) return
     const list = modList
     const locked = modsBusy || !list || !!list.gameFolder
-    const userMods = list ? list.mods.filter(mod => mod.managedBy === null) : []
+    const userMods = getVisibleUserMods(list)
     const arabicMods = list ? list.mods.filter(mod => mod.managedBy === 'arabic_localization') : []
     const enabledUserCount = userMods.filter(mod => mod.enabled).length
     const off = !!list && (list.allOff || list.envOff)
@@ -200,14 +291,56 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       else summary = t('mods.summaryCounts', { enabled: enabledUserCount, total: userMods.length })
     }
 
-    let rows = `<div class="mods-empty-state">${esc(modsError ?? t('mods.summaryReading'))}</div>`
+    let body = `<section class="mods-list-card" aria-label="${esc(t('mods.listAriaLabel'))}"><div class="mods-empty-state">${esc(modsError ?? t('mods.summaryReading'))}</div></section>`
     if (list) {
-      rows = list.mods.length
-        ? list.mods.map(mod => renderModRow(mod, enabledUserCount, locked, list.envOff)).join('')
+      const installedByName = new Map(userMods.map(mod => [mod.name.toLowerCase(), mod]))
+      const restorableSet = new Set(standardAvailable.map(name => name.toLowerCase()))
+      const builtinEntries: { mod: ModRow | undefined; spec: StandardModSpec }[] = STANDARD_MODS
+        .map(spec => ({
+          spec,
+          mod: installedByName.get(spec.fileName.toLowerCase()),
+        }))
+        .filter(({ spec, mod }) => !!mod || restorableSet.has(spec.fileName.toLowerCase()))
+
+      const hostCards = builtinEntries
+        .filter(({ spec }) => !!spec.isHost)
+        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff, list.allOff))
+      const featureCards = builtinEntries
+        .filter(({ spec }) => !spec.isHost)
+        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff, list.allOff))
+      const customMods = userMods.filter(mod => !findStandardMod(mod.name))
+
+      const builtinTitle = esc(t('mods.sectionBuiltin'))
+      const builtinSection = hostCards.length || featureCards.length
+        ? `<section class="mods-section" aria-label="${builtinTitle}">
+             <h2 class="mods-section-title">${builtinTitle}</h2>
+             ${hostCards.length ? `<div class="mods-host-strip">${hostCards.join('')}</div>` : ''}
+             ${featureCards.length ? `<div class="mods-builtin-grid">${featureCards.join('')}</div>` : ''}
+           </section>`
+        : ''
+
+      const arabicTitle = esc(t('mods.sectionArabic'))
+      const arabicSection = arabicMods.length
+        ? `<section class="mods-section" aria-label="${arabicTitle}">
+             <h2 class="mods-section-title">${arabicTitle}</h2>
+             <div class="mods-arabic-list">${arabicMods.map(mod => renderArabicRow(mod, list.envOff)).join('')}</div>
+           </section>`
+        : ''
+
+      const customTitle = esc(t('mods.sectionCustom'))
+      const customRows = customMods.length
+        ? customMods.map(mod => renderCustomRow(mod, enabledUserCount, locked, list.envOff, list.allOff)).join('')
         : `<div class="mods-empty-state">${esc(t('mods.emptyState'))}</div>`
+      const customSection = `
+        <section class="mods-section" aria-label="${customTitle}">
+          <h2 class="mods-section-title">${customTitle}</h2>
+          <div class="mods-list-card">${customRows}</div>
+        </section>`
+
+      body = `${builtinSection}${arabicSection}${customSection}`
     }
 
-    const replaceName = pendingReplace ? baseName(pendingReplace) : ''
+    const replaceName = pendingReplace ? (pendingReplaceLabel ?? baseName(pendingReplace)) : ''
 
     container.innerHTML = `
       <div class="mods-stack">
@@ -237,22 +370,47 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           `<button type="button" class="btn sm primary" data-mods-action="replace-confirm" ${locked ? 'disabled' : ''}>${esc(t('mods.replaceBtn'))}</button>
            <button type="button" class="btn sm ghost" data-mods-action="replace-cancel">${esc(t('mods.cancelBtn'))}</button>`,
         ) : ''}
-        <section class="mods-list-card" aria-label="${esc(t('mods.listAriaLabel'))}">${rows}</section>
+        ${body}
       </div>`
   }
 
+  function clearStalePendingReplace(): void {
+    if (!pendingReplace || !modList) return
+    const label = pendingReplaceLabel ?? baseName(pendingReplace)
+    if (label.includes('/') || label.includes('\\') || !/\.(?:dll|asi)$/i.test(label)) {
+      return
+    }
+    const lower = label.toLowerCase()
+    if (!modList.mods.some(mod => mod.managedBy === null && mod.name.toLowerCase() === lower)) {
+      clearPendingReplace()
+    }
+  }
+
   async function refresh(): Promise<void> {
+    if (modsBusy) {
+      pendingRefresh = true
+      return
+    }
     const request = ++modsRequest
     try {
-      const next = await fetchModList(getConfig())
+      const config = getConfig()
+      const [next, available] = await Promise.all([
+        fetchModList(config),
+        invoke<string[]>('mods_standard_available', { config }).catch(() => [] as string[]),
+      ])
       if (unmounted || request !== modsRequest) return
       modList = next
+      standardAvailable = available
       modsError = undefined
+      clearStalePendingReplace()
       emitCounts()
     } catch (error) {
       if (unmounted || request !== modsRequest) return
       modList = undefined
+      standardAvailable = []
+      clearPendingReplace()
       modsError = String(error)
+      onCountChange?.(0, 0, true)
     }
     render()
   }
@@ -269,13 +427,15 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       if (!unmounted && request === modsRequest) {
         modList = next
         modsError = undefined
+        clearStalePendingReplace()
         emitCounts()
       }
     } catch (error) {
       notify(String(error), true)
     }
     modsBusy = false
-    if (!changed && !unmounted) {
+    if ((!changed || pendingRefresh) && !unmounted) {
+      pendingRefresh = false
       await refresh()
     } else {
       render()
@@ -284,7 +444,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   }
 
   async function addMod(source: string, overwrite: boolean): Promise<void> {
-    pendingReplace = undefined
+    const previousLabel = pendingReplaceLabel
+    clearPendingReplace()
     if (modsBusy || unmounted) return
     modsBusy = true
     render()
@@ -295,40 +456,84 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         modList = next
         modsError = undefined
         emitCounts()
-        notify(t('mods.addedNotice', { name: baseName(source) }))
+        notify(t('mods.addedNotice', { name: previousLabel ?? baseName(source) }))
       }
     } catch (error) {
       const msg = String(error)
       if (!overwrite && /already installed/i.test(msg)) {
         pendingReplace = source
+        pendingReplaceLabel = extractInstalledConflictName(msg) ?? baseName(source)
       } else {
         notify(msg, true)
       }
     }
     modsBusy = false
-    render()
+    if (pendingRefresh && !unmounted) {
+      pendingRefresh = false
+      await refresh()
+    } else {
+      render()
+    }
   }
 
   async function pickMod(): Promise<void> {
-    const chosen = await open({
-      title: t('mods.dialogTitle'),
-      directory: false,
-      multiple: false,
-      filters: [{ name: t('mods.dialogFilter'), extensions: ['dll', 'asi', 'zip'] }],
-    })
-    if (typeof chosen !== 'string' || unmounted) return
-    const fileName = baseName(chosen)
-    const lower = fileName.toLowerCase()
-    if (ARABIC_MANAGED_NAMES.has(lower)) {
-      notify(t('mods.arabicProtectedError', { name: fileName }), true)
-      return
+    if (pickingMod || modsBusy || unmounted) return
+    pickingMod = true
+    try {
+      const chosen = await open({
+        title: t('mods.dialogTitle'),
+        directory: false,
+        multiple: false,
+        filters: [{ name: t('mods.dialogFilter'), extensions: ['dll', 'asi', 'zip'] }],
+      })
+      if (typeof chosen !== 'string' || unmounted) return
+      const fileName = baseName(chosen)
+      const lower = fileName.toLowerCase()
+      if (ARABIC_MANAGED_NAMES.has(lower)) {
+        notify(t('mods.arabicProtectedError', { name: fileName }), true)
+        return
+      }
+      if (modList?.mods.some(mod => mod.managedBy === null && mod.name.toLowerCase() === lower)) {
+        pendingReplace = chosen
+        pendingReplaceLabel = fileName
+        render()
+        return
+      }
+      await addMod(chosen, false)
+    } finally {
+      pickingMod = false
     }
-    if (modList?.mods.some(mod => mod.managedBy === null && mod.name.toLowerCase() === lower)) {
-      pendingReplace = chosen
-      render()
-      return
-    }
-    await addMod(chosen, false)
+  }
+
+  function isHostEnabled(list: ModList | undefined, hostName = 'xinput1_4.dll'): boolean {
+    return !!list?.mods.some(
+      mod => mod.managedBy === null && mod.name.toLowerCase() === hostName.toLowerCase() && mod.enabled,
+    )
+  }
+
+  function enabledDependents(hostName: string): ModRow[] {
+    const std = findStandardMod(hostName)
+    if (!std?.isHost || !modList) return []
+    const lowerHost = hostName.toLowerCase()
+    return modList.mods.filter(
+      mod =>
+        mod.managedBy === null &&
+        mod.enabled &&
+        findStandardMod(mod.name)?.requiresHost?.toLowerCase() === lowerHost,
+    )
+  }
+
+  function exclusiveConflicts(name: string): ModRow[] {
+    const std = findStandardMod(name)
+    if (!std?.exclusiveGroup || !modList) return []
+    const lower = name.toLowerCase()
+    return modList.mods.filter(
+      mod =>
+        mod.enabled &&
+        mod.managedBy === null &&
+        mod.name.toLowerCase() !== lower &&
+        findStandardMod(mod.name)?.exclusiveGroup === std.exclusiveGroup,
+    )
   }
 
   async function onClick(event: MouseEvent): Promise<void> {
@@ -367,7 +572,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             if (pendingReplace) await addMod(pendingReplace, true)
             break
           case 'replace-cancel':
-            pendingReplace = undefined
+            clearPendingReplace()
             render()
             break
         }
@@ -382,8 +587,30 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       }
       if (button.dataset.modRemove) {
         const name = button.dataset.modRemove
+        const deps = enabledDependents(name)
+        if (deps.length > 0) {
+          const depNames = deps.map(d => d.name)
+          if (await change('mods_remove_with_dependents', { name, dependents: depNames })) {
+            notify(t('mods.hostAutoDisabledNotice', { host: name, deps: depNames.join(', ') }))
+          }
+          return
+        }
+        const std = findStandardMod(name)
+        const hostName = std?.requiresHost ?? 'xinput1_4.dll'
+        const wasHostOn = !std?.isHost && isHostEnabled(modList, hostName)
         if (await change('mods_remove', { name })) {
-          notify(t('mods.removedNotice', { name }))
+          if (wasHostOn && !isHostEnabled(modList, hostName)) {
+            notify(`${t('mods.removedNotice', { name })} ${t('mods.hostAutoDisabledIdleNotice', { host: hostName })}`)
+          } else {
+            notify(t('mods.removedNotice', { name }))
+          }
+        }
+        return
+      }
+      if (button.dataset.modRestore) {
+        const name = button.dataset.modRestore
+        if (await change('mods_restore_standard_mod', { name })) {
+          notify(t('mods.restoredNotice', { name }))
         }
       }
     } catch (error) {
@@ -394,8 +621,63 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   async function onChange(event: Event): Promise<void> {
     const target = event.target as HTMLInputElement | null
     if (!target || !target.dataset.modToggle || !container.contains(target)) return
-    const command = target.checked ? 'mods_enable' : 'mods_disable'
-    await change(command, { name: target.dataset.modToggle })
+    const name = target.dataset.modToggle
+    if (target.checked) {
+      const std = findStandardMod(name)
+      const conflicts = exclusiveConflicts(name)
+      const conflictNames = conflicts
+        .map(c => {
+          const cSpec = findStandardMod(c.name)
+          return cSpec ? pickText(cSpec.displayName) : c.name
+        })
+        .join(', ')
+      const switchedNotice = () =>
+        pickText({
+          en: `Switched menu: turned off ${conflictNames} because only one mod menu can be active.`,
+          ar: `تم التبديل: أُوقفت ${conflictNames} لأن قائمة واحدة فقط يمكن تفعيلها.`,
+        })
+      if (std?.requiresHost && modList) {
+        const hostName = std.requiresHost
+        const hostRow = modList.mods.find(
+          mod => mod.managedBy === null && mod.name.toLowerCase() === hostName.toLowerCase(),
+        )
+        if (hostRow && !hostRow.enabled) {
+          if (await change('mods_enable_many', { names: [hostRow.name, name] })) {
+            notify(
+              conflicts.length > 0
+                ? `${t('mods.hostAutoEnabledNotice', { host: hostRow.name, name })} ${switchedNotice()}`
+                : t('mods.hostAutoEnabledNotice', { host: hostRow.name, name }),
+            )
+          }
+          return
+        }
+        if (!hostRow) {
+          notify(t('mods.hostMissingError', { name, host: hostName }), true)
+          target.checked = false
+          return
+        }
+      }
+      if (await change('mods_enable', { name }) && conflicts.length > 0) {
+        notify(switchedNotice())
+      }
+    } else {
+      const deps = enabledDependents(name)
+      if (deps.length > 0) {
+        const depNames = deps.map(d => d.name)
+        if (await change('mods_disable_many', { names: [...depNames, name] })) {
+          notify(t('mods.hostAutoDisabledNotice', { host: name, deps: depNames.join(', ') }))
+        }
+        return
+      }
+      const std = findStandardMod(name)
+      const hostName = std?.requiresHost ?? 'xinput1_4.dll'
+      const wasHostOn = !std?.isHost && isHostEnabled(modList, hostName)
+      if (await change('mods_disable', { name })) {
+        if (wasHostOn && !isHostEnabled(modList, hostName)) {
+          notify(t('mods.hostAutoDisabledIdleNotice', { host: hostName }))
+        }
+      }
+    }
   }
 
   const clickListener = (event: MouseEvent) => {

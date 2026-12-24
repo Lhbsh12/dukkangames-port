@@ -607,6 +607,7 @@ if ($IncludeZnver5) { $rootFiles += 'DukkanGamesEngine-znver5.exe' }
 $subfolders = [ordered]@{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$'
+    'presets' = '^$'
 }
 if ($shaderMode -ne 'native') {
     $subfolders['shader-replace'] = $shaderFileRegex
@@ -624,6 +625,67 @@ $copies = [ordered]@{
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
     'licenses/Inter-LICENSE.txt' = 'crates\larp-ui\assets\fonts\Inter-LICENSE.txt'
     'licenses/IBMPlexSansArabic-LICENSE.txt' = 'crates\larp-ui\assets\fonts\IBMPlexSansArabic-LICENSE.txt'
+}
+
+$requiredStandardModFiles = @(
+    'xinput1_4.dll'
+    'vise-menu.asi'
+    'MangoMenu.asi'
+    'companions/vise-host/ViceHook.dll'
+    'companions/vise-host/vise_core.dll'
+    'companions/vise-host/vise-bundle.json'
+    'companions/vise-host/vise.ini'
+    'companions/vise-host/profiles/1.0.2.1.json'
+    'companions/vise-host/profiles/natives.1.0.2.1.json'
+    'companions/vise-menu/locales/ar.json'
+    'companions/vise-menu/vise-menu-settings.json'
+    'companions/mango-menu/MangoMenu/settings.ini'
+)
+$requiredStandardModLicenses = @(
+    'MangoMenu-MIT.txt'
+    'ViceHook-MIT.txt'
+    'VISE-MIT.txt'
+)
+
+$standardModsSource = Join-Path $repo 'presets\standard-mods'
+if (-not (Test-Path -LiteralPath $standardModsSource -PathType Container)) {
+    throw "Required standard-mods directory missing at '$standardModsSource'."
+}
+$standardModFiles = @()
+$standardModsRoot = $standardModsSource.TrimEnd('\', '/')
+foreach ($file in Get-ChildItem -LiteralPath $standardModsRoot -File -Recurse -Force) {
+    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Unexpected reparse point in standard-mods source: '$($file.FullName)'."
+    }
+    $rel = $file.FullName.Substring($standardModsRoot.Length + 1).Replace('\', '/')
+    $copies["presets/standard-mods/$rel"] = "presets\standard-mods\$($rel.Replace('/', '\'))"
+    $standardModFiles += $rel
+}
+$missingStandardMods = @($requiredStandardModFiles | Where-Object { $_ -notin $standardModFiles })
+if ($missingStandardMods.Count -gt 0) {
+    throw "Missing required standard-mods file(s) in '$standardModsSource': $($missingStandardMods -join ', ')."
+}
+
+$standardModLicensesSource = Join-Path $repo 'licenses\standard-mods'
+if (-not (Test-Path -LiteralPath $standardModLicensesSource -PathType Container)) {
+    throw "Required standard-mods licenses directory missing at '$standardModLicensesSource'."
+}
+$standardModLicenseFiles = @()
+$standardModLicensePattern = @()
+foreach ($file in Get-ChildItem -LiteralPath $standardModLicensesSource -File -Force) {
+    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Unexpected reparse point in standard-mods licenses source: '$($file.FullName)'."
+    }
+    $copies["licenses/$($file.Name)"] = "licenses\standard-mods\$($file.Name)"
+    $standardModLicenseFiles += $file.Name
+    $standardModLicensePattern += [regex]::Escape($file.Name)
+}
+$missingStandardLicenses = @($requiredStandardModLicenses | Where-Object { $_ -notin $standardModLicenseFiles })
+if ($missingStandardLicenses.Count -gt 0) {
+    throw "Missing required standard-mods license file(s) in '$standardModLicensesSource': $($missingStandardLicenses -join ', ')."
+}
+if ($standardModLicensePattern.Count -gt 0) {
+    $subfolders['licenses'] = "^(?:D3D12MA-(?:LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$|^($($standardModLicensePattern -join '|'))$"
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -656,6 +718,30 @@ if (Test-Path -LiteralPath $release) {
                             throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
                         }
                     }
+                }
+                continue
+            }
+            if ($item.Name -eq 'presets') {
+                foreach ($entry in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                    }
+                    if ($entry.PSIsContainer -and $entry.Name -eq 'standard-mods') {
+                        $modRoot = $entry.FullName.TrimEnd('\', '/')
+                        foreach ($modEntry in Get-ChildItem -LiteralPath $modRoot -Recurse -Force) {
+                            if ($modEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                                throw "Move '$($modEntry.FullName)' out of the release folder before rebuilding."
+                            }
+                            if (-not $modEntry.PSIsContainer) {
+                                $modRel = $modEntry.FullName.Substring($modRoot.Length + 1).Replace('\', '/')
+                                if ($modRel -notin $standardModFiles) {
+                                    throw "Move '$($modEntry.FullName)' out of the release folder before rebuilding."
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
                 }
                 continue
             }
@@ -692,6 +778,19 @@ try {
         Copy-Item -LiteralPath $entry.File.FullName -Destination $dest
     }
 
+    $requiredZipEntries = @($requiredStandardModFiles | ForEach-Object { "presets/standard-mods/$_" }) +
+        @($requiredStandardModLicenses | ForEach-Object { "licenses/$_" })
+    foreach ($reqEntry in $requiredZipEntries) {
+        $reqPath = Join-Path $payload ($reqEntry.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+            throw "Staged release payload is missing required file '$reqEntry'."
+        }
+        $reqItem = Get-Item -LiteralPath $reqPath -Force
+        if (($reqItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $reqItem.Length -le 0) {
+            throw "Staged release payload has invalid or empty required file '$reqEntry'."
+        }
+    }
+
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
@@ -721,6 +820,12 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
+        $missingRequiredZip = @($requiredZipEntries | Where-Object {
+            -not $entries.ContainsKey($_) -or $entries[$_].Length -le 0
+        })
+        if ($missingRequiredZip) {
+            throw "The zip is missing or has empty required standard-mods/license entry: $($missingRequiredZip -join ', ')."
+        }
         foreach ($name in $exeChecks.Keys) {
             $memory = New-Object IO.MemoryStream
             try {

@@ -623,7 +623,7 @@
     "envOffTitle": "المتغير LARP_NO_MODS=1 مفعّل.",
     "envOffBody": "تبقى جميع الإضافات—بما فيها التعريب العربي—معطّلة حتى تزيل LARP_NO_MODS وتعيد تشغيل المشغّل.",
     "allOffTitle": "إضافات المستخدم متوقفة عبر all-off.txt.",
-    "allOffBody": "يتم تخطي إضافات .dll/.asi و vicehook.dll عند التشغيل، بينما يبقى التعريب العربي النشط مفعّلاً.",
+    "allOffBody": "يتم تخطي إضافات .dll/.asi و xinput1_4.dll (محرك الإضافات VISE) عند التشغيل، بينما يبقى التعريب العربي النشط مفعّلاً.",
     "readOnlyTitle": "للقراءة فقط.",
     "readOnlyBody": "يوجد DukkanGamesEngine.exe داخل مجلد اللعبة حيث لا يكتب دكّان الألعاب بورت أبداً. انقله إلى مجلد مستقل لإدارة الإضافات هنا.",
     "replaceTitle": "الإضافة {name} مثبّتة بالفعل.",
@@ -647,7 +647,18 @@
     "arabicProtectedError": "الملف {name} مُدار بواسطة قسم التعريب العربي. استخدم محدّد التعريب لتغييره أو إيقافه.",
     "dialogTitle": "إضافة إضافة جديدة (من مصدر موثوق فقط)",
     "dialogFilter": "ملفات الإضافات (.dll, .asi, .zip)",
-    "listAriaLabel": "الإضافات المثبّتة"
+    "listAriaLabel": "الإضافات المثبّتة",
+    "sectionBuiltin": "الإضافات المدمجة",
+    "sectionArabic": "التعريب العربي",
+    "sectionCustom": "الإضافات المخصّصة",
+    "standardBadge": "قياسي",
+    "hostAutoEnabledNotice": "تم تفعيل {host} تلقائياً حتى تعمل الإضافة {name}.",
+    "hostAutoDisabledNotice": "تم إيقاف {deps} تلقائياً أيضاً بسبب إيقاف {host}.",
+    "hostAutoDisabledIdleNotice": "تم إيقاف {host} تلقائياً لعدم وجود قائمة غش أو إضافة .asi نشطة.",
+    "hostMissingError": "الإضافة {name} تتطلب {host} وهو غير مثبّت.",
+    "restoreDefault": "استعادة الافتراضي",
+    "restoredNotice": "تمت استعادة {name} (معطّلة افتراضياً).",
+    "creditsLabel": "بواسطة {author} ({license})"
   },
   "exact": {
     "1": "1",
