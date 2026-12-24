@@ -638,6 +638,7 @@ $requiredStandardModFiles = @(
     'companions/vise-host/profiles/1.0.2.1.json'
     'companions/vise-host/profiles/natives.1.0.2.1.json'
     'companions/vise-menu/locales/ar.json'
+    'companions/mango-menu/MangoMenu/locales/ar-SA.ini'
     'companions/vise-menu/vise-menu-settings.json'
     'companions/mango-menu/MangoMenu/settings.ini'
 )

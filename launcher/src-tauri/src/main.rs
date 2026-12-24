@@ -443,6 +443,12 @@ async fn set_arabic_mod(
                 .then_some(current_cfg.paths.mods_dir.as_path());
             let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
                 .unwrap_or_else(|| root.join("mods"));
+            if let Err(err) = mods::upgrade_installed_companion_locales(
+                &mods_dir,
+                &root.join("presets").join("standard-mods"),
+            ) {
+                eprintln!("Companion locale upgrade warning: {err}");
+            }
             let target_mode = arabic_mod::normalize_mode(&mode);
             let target_font = arabic_mod::normalize_font(
                 font.as_deref().unwrap_or(arabic_mod::DEFAULT_FONT),
@@ -690,7 +696,13 @@ async fn ensure_arabic_mod(
             let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
                 .then_some(cfg.paths.mods_dir.as_path());
             let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
-                            .unwrap_or_else(|| root.join("mods"));
+                .unwrap_or_else(|| root.join("mods"));
+            if let Err(err) = mods::upgrade_installed_companion_locales(
+                &mods_dir,
+                &root.join("presets").join("standard-mods"),
+            ) {
+                eprintln!("Companion locale upgrade warning: {err}");
+            }
             arabic_mod::ensure_installed_for_mode(
                 &app,
                 &mods_dir,
@@ -1011,13 +1023,19 @@ fn main() {
                 let bg_base = app.state::<Launcher>().base.clone();
                 std::thread::spawn(move || {
                     let cfg = Config::load(&bg_base).unwrap_or_else(|_| Config::initial(&bg_base));
+                    let root = process::runtime_dir(&cfg.paths.larp_exe)
+                        .unwrap_or_else(|_| bg_base.clone());
+                    let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
+                        .then_some(cfg.paths.mods_dir.as_path());
+                    let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
+                        .unwrap_or_else(|| root.join("mods"));
+                    if let Err(err) = mods::upgrade_installed_companion_locales(
+                        &mods_dir,
+                        &root.join("presets").join("standard-mods"),
+                    ) {
+                        eprintln!("Companion locale upgrade warning: {err}");
+                    }
                     if cfg.arabic_mode != arabic_mod::MODE_OFF {
-                        let root = process::runtime_dir(&cfg.paths.larp_exe)
-                            .unwrap_or_else(|_| bg_base.clone());
-                        let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
-                            .then_some(cfg.paths.mods_dir.as_path());
-                        let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
-                            .unwrap_or_else(|| root.join("mods"));
                         let _ = arabic_mod::ensure_installed_for_mode(
                             &bg_app,
                             &mods_dir,

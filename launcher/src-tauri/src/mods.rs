@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{config::Config, process};
 
@@ -55,6 +56,16 @@ fn mods_dir(config: &Config) -> Result<PathBuf> {
 
 const COMPANIONS_STASH_DIR: &str = ".companions";
 
+const LEGACY_VISE_AR_SHA256: &[&str] = &[
+    "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa", // LF
+    "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e", // CRLF
+];
+
+const LEGACY_MANGO_AR_SHA256: &[&str] = &[
+    "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e", // LF
+    "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5", // CRLF
+];
+
 struct StandardCompanionSpec {
     mod_name: &'static str,
     companion_dir: &'static str,
@@ -62,6 +73,10 @@ struct StandardCompanionSpec {
     runtime_files: &'static [&'static str],
     /// Config/seed files copied once on enable/restore if missing (preserving user edits).
     seed_files: &'static [&'static str],
+    /// Copy any missing files from the companion preset tree on enable/restore.
+    copy_missing_tree: bool,
+    /// Bundled locale files `(rel_path, legacy_shipped_sha256s)` upgraded only when missing or matching a legacy shipped hash.
+    managed_locale_files: &'static [(&'static str, &'static [&'static str])],
 }
 
 const STANDARD_COMPANIONS: &[StandardCompanionSpec] = &[
@@ -76,18 +91,24 @@ const STANDARD_COMPANIONS: &[StandardCompanionSpec] = &[
             "profiles/natives.1.0.2.1.json",
         ],
         seed_files: &["vise.ini"],
+        copy_missing_tree: false,
+        managed_locale_files: &[],
     },
     StandardCompanionSpec {
         mod_name: "vise-menu.asi",
         companion_dir: "vise-menu",
         runtime_files: &[],
-        seed_files: &["locales/ar.json", "vise-menu-settings.json"],
+        seed_files: &["vise-menu-settings.json"],
+        copy_missing_tree: false,
+        managed_locale_files: &[("locales/ar.json", LEGACY_VISE_AR_SHA256)],
     },
     StandardCompanionSpec {
         mod_name: "MangoMenu.asi",
         companion_dir: "mango-menu",
         runtime_files: &[],
         seed_files: &[],
+        copy_missing_tree: true,
+        managed_locale_files: &[("MangoMenu/locales/ar-SA.ini", LEGACY_MANGO_AR_SHA256)],
     },
 ];
 
@@ -264,6 +285,73 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sync_managed_locale_file(
+    src: &Path,
+    dst: &Path,
+    legacy_sha256s: &[&str],
+) -> io::Result<bool> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    if !dst.is_file() {
+        copy_file_atomic(src, dst)?;
+        return Ok(true);
+    }
+    let src_len = std::fs::metadata(src)?.len();
+    let dst_len = std::fs::metadata(dst)?.len();
+    let dst_bytes = std::fs::read(dst)?;
+    if src_len == dst_len {
+        let src_bytes = std::fs::read(src)?;
+        if src_bytes == dst_bytes {
+            return Ok(false);
+        }
+    }
+    let dst_hash = sha256_hex(&dst_bytes);
+    if legacy_sha256s
+        .iter()
+        .any(|legacy| legacy.eq_ignore_ascii_case(&dst_hash))
+    {
+        copy_file_atomic(src, dst)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn upgrade_installed_companion_locales(
+    mods_dir: &Path,
+    presets_dir: &Path,
+) -> io::Result<usize> {
+    let mut upgraded = 0usize;
+    for spec in STANDARD_COMPANIONS {
+        if spec.managed_locale_files.is_empty() {
+            continue;
+        }
+        let installed = mods_dir.join(spec.mod_name).is_file()
+            || mods_dir
+                .join(larp_modman::DISABLED_DIR)
+                .join(spec.mod_name)
+                .is_file()
+            || spec
+                .managed_locale_files
+                .iter()
+                .any(|(rel, _)| mods_dir.join(rel).is_file());
+        if !installed {
+            continue;
+        }
+        let master = presets_dir.join("companions").join(spec.companion_dir);
+        for (rel, legacy_sha256s) in spec.managed_locale_files {
+            if sync_managed_locale_file(&master.join(rel), &mods_dir.join(rel), legacy_sha256s)? {
+                upgraded += 1;
+            }
+        }
+    }
+    Ok(upgraded)
+}
+
 fn move_file_replace(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
@@ -310,8 +398,11 @@ fn sync_companions_on_enable(dir: &Path, presets_dir: &Path, name: &str) -> io::
     if name.eq_ignore_ascii_case(VISE_HOST_DLL) {
         repair_vise_plugins_dir(dir)?;
     }
-    if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
+    if spec.copy_missing_tree && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
+    }
+    for (rel, legacy_sha256s) in spec.managed_locale_files {
+        sync_managed_locale_file(&master.join(rel), &dir.join(rel), legacy_sha256s)?;
     }
     Ok(())
 }
@@ -467,8 +558,11 @@ fn seed_companions_on_restore(dir: &Path, presets_dir: &Path, name: &str) -> io:
     if name.eq_ignore_ascii_case(VISE_HOST_DLL) {
         repair_vise_plugins_dir(dir)?;
     }
-    if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
+    if spec.copy_missing_tree && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
+    }
+    for (rel, legacy_sha256s) in spec.managed_locale_files {
+        sync_managed_locale_file(&master.join(rel), &dir.join(rel), legacy_sha256s)?;
     }
     Ok(())
 }
@@ -2147,5 +2241,70 @@ mod tests {
         mods_enable(config, "MangoMenu.asi".into()).unwrap();
         let kept = fs::read_to_string(mods_dir.join("vise.ini")).unwrap();
         assert_eq!(kept, "[vise]\nplugins_dir = plugins\n");
+    }
+
+    #[test]
+    fn upgrade_installed_companion_locales_upgrades_legacy_preserves_custom_and_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        let presets = root.path().join("presets").join("standard-mods");
+        let vise_src = presets
+            .join("companions")
+            .join("vise-menu")
+            .join("locales")
+            .join("ar.json");
+        let mango_src = presets
+            .join("companions")
+            .join("mango-menu")
+            .join("MangoMenu")
+            .join("locales")
+            .join("ar-SA.ini");
+        fs::create_dir_all(vise_src.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_src.parent().unwrap()).unwrap();
+        fs::write(&vise_src, b"new-vise-ar").unwrap();
+        fs::write(&mango_src, b"new-mango-ar").unwrap();
+
+        let vise_dst = mods_dir.join("locales").join("ar.json");
+        let mango_dst = mods_dir.join("MangoMenu").join("locales").join("ar-SA.ini");
+        let vise_settings = mods_dir.join("vise-menu-settings.json");
+        let mango_settings = mods_dir.join("MangoMenu").join("settings.ini");
+        fs::create_dir_all(vise_dst.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_dst.parent().unwrap()).unwrap();
+        let disabled_dir = mods_dir.join(larp_modman::DISABLED_DIR);
+        fs::create_dir_all(&disabled_dir).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(disabled_dir.join("MangoMenu.asi"), b"mango").unwrap();
+        fs::write(&vise_settings, b"{\"user\":true}").unwrap();
+        fs::write(&mango_settings, b"menu_key=F8\n").unwrap();
+
+        // Missing locale files are copied when the mod is installed.
+        let count = upgrade_installed_companion_locales(&mods_dir, &presets).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fs::read(&vise_dst).unwrap(), b"new-vise-ar");
+        assert_eq!(fs::read(&mango_dst).unwrap(), b"new-mango-ar");
+
+        // Legacy shipped hashes (LF and CRLF) are upgraded automatically.
+        let legacy_lf = b"legacy-lf-content";
+        let legacy_crlf = b"legacy-crlf\r\ncontent";
+        let legacy_lf_hash = sha256_hex(legacy_lf);
+        let legacy_crlf_hash = sha256_hex(legacy_crlf);
+        fs::write(&vise_dst, legacy_lf).unwrap();
+        assert!(sync_managed_locale_file(&vise_src, &vise_dst, &[&legacy_lf_hash]).unwrap());
+        assert_eq!(fs::read(&vise_dst).unwrap(), b"new-vise-ar");
+        fs::write(&mango_dst, legacy_crlf).unwrap();
+        assert!(sync_managed_locale_file(&mango_src, &mango_dst, &[&legacy_crlf_hash]).unwrap());
+        assert_eq!(fs::read(&mango_dst).unwrap(), b"new-mango-ar");
+
+        // Custom user-edited locale files are never overwritten.
+        fs::write(&vise_dst, b"user-custom-vise").unwrap();
+        fs::write(&mango_dst, b"user-custom-mango").unwrap();
+        let count = upgrade_installed_companion_locales(&mods_dir, &presets).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(fs::read(&vise_dst).unwrap(), b"user-custom-vise");
+        assert_eq!(fs::read(&mango_dst).unwrap(), b"user-custom-mango");
+
+        // User settings files remain completely untouched.
+        assert_eq!(fs::read(&vise_settings).unwrap(), b"{\"user\":true}");
+        assert_eq!(fs::read(&mango_settings).unwrap(), b"menu_key=F8\n");
     }
 }
