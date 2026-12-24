@@ -83,8 +83,6 @@ import type {
   Paths,
   PlayGateReason,
   PortActivationResult,
-  ProfileApplyResult,
-  ProfileListResult,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -102,7 +100,6 @@ import type {
   TunePresetId,
   UpdateInfo,
   UpdateProgress,
-  UserProfile,
   Values,
 } from './types'
 import './theme.css'
@@ -283,14 +280,6 @@ let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 let quickModalOpen = false
-
-let profileList: ProfileListResult = { profiles: [], activeProfile: null, hasUndoSnapshot: false }
-let selectedProfileId = ''
-let profileModal: { mode: 'save' | 'rename' | 'delete'; targetId?: string } | null = null
-let profileModalName = ''
-let profileModalIncludeKeybinds = true
-let profileModalError = ''
-let profileBusy = false
 
 let experimentalUnlocked = false
 let experimentalUnlockClicks = 0
@@ -2766,13 +2755,6 @@ function syncQuickModal(preserveFocus = false): void {
     return
   }
 
-  if (profileModal) {
-    root.hidden = false
-    root.innerHTML = renderProfileModal()
-    if (!preserveFocus) el('profile-modal-name-input')?.focus({ preventScroll: true })
-    return
-  }
-
   if (!quickModalOpen || tab !== 'Play') {
     root.hidden = true
     root.innerHTML = ''
@@ -3948,7 +3930,6 @@ function drawSettingsTabContent(): void {
         { target: 'game-paths', label: t('settings.jumpPaths') },
       ])}
       <div class="flat-rows" id="game-general">
-        ${renderProfileSwitcherCard()}
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       ${renderAppearanceSection()}
@@ -6845,55 +6826,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
-    case 'profile-apply': {
-      const targetId = triggerBtn?.dataset.profileId || selectedProfileId
-      if (targetId) await applyUserProfile(targetId)
-      break
-    }
-    case 'profile-open-save':
-      profileModal = { mode: 'save' }
-      profileModalName = ''
-      profileModalIncludeKeybinds = true
-      profileModalError = ''
-      syncQuickModal()
-      break
-    case 'profile-update-current':
-      if (profileList.activeProfile) await updateActiveProfile(profileList.activeProfile)
-      break
-    case 'profile-open-rename': {
-      const target = profileList.profiles.find(p => p.id === (selectedProfileId || profileList.activeProfile))
-      if (!target) break
-      profileModal = { mode: 'rename', targetId: target.id }
-      profileModalName = target.name
-      profileModalError = ''
-      syncQuickModal()
-      break
-    }
-    case 'profile-open-delete': {
-      const target = profileList.profiles.find(p => p.id === (selectedProfileId || profileList.activeProfile))
-      if (!target) break
-      profileModal = { mode: 'delete', targetId: target.id }
-      profileModalError = ''
-      syncQuickModal()
-      break
-    }
-    case 'profile-modal-cancel':
-      profileModal = null
-      profileModalError = ''
-      syncQuickModal()
-      break
-    case 'profile-modal-confirm':
-      await confirmProfileModal()
-      break
-    case 'profile-undo':
-      await undoLastProfileSwitch()
-      break
-    case 'profile-export':
-      await exportSelectedProfile()
-      break
-    case 'profile-import':
-      await importProfileFromFile()
-      break
     case 'check-exp-channel':
       await checkReleaseChannel('experimental')
       break
@@ -7252,13 +7184,6 @@ function wireEvents(): void {
       return
     }
 
-    if (target.id === 'profile-modal-backdrop') {
-      profileModal = null
-      profileModalError = ''
-      syncQuickModal()
-      return
-    }
-
     if (target.id === 'channel-modal-backdrop') {
       experimentalChannelModalOpen = false
       experimentalChannelError = ''
@@ -7431,12 +7356,7 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target instanceof HTMLSelectElement && target.id === 'profile-select') {
-      selectedProfileId = target.value
-      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-    } else if (target instanceof HTMLInputElement && target.id === 'profile-modal-include-kb') {
-      profileModalIncludeKeybinds = target.checked
-    } else if (target instanceof HTMLInputElement && target.id === 'auto-update') {
+    if (target instanceof HTMLInputElement && target.id === 'auto-update') {
       try {
         localStorage.setItem(AUTO_UPDATE_KEY, target.checked ? '1' : '0')
       } catch {
@@ -8035,7 +7955,6 @@ async function main(): Promise<void> {
       }
     })
     .catch(() => {})
-  void refreshProfiles()
   window.setTimeout(() => {
     if (boot.updatesEnabled) void checkForUpdates(false)
     if (config.paths.gameDir) {
@@ -8085,81 +8004,8 @@ async function main(): Promise<void> {
 }
 
 /* ============================================================================
- * Custom Profiles & Experimental Channel Gate
+ * Experimental Channel Gate
  * ============================================================================ */
-
-function renderProfileSwitcherCard(): string {
-  const currentId = selectedProfileId || profileList.activeProfile || profileList.profiles[0]?.id || ''
-  const active = profileList.profiles.find(p => p.id === profileList.activeProfile)
-  const hasSelection = Boolean(currentId && profileList.profiles.some(p => p.id === currentId))
-  return `
-    <div class="setting-row profile-switcher-card" id="profile-switcher-card">
-      <div class="setting-info">
-        <div class="setting-label-row">
-          <span class="setting-label">${esc(t('profiles.title'))}</span>
-          ${active ? `<span class="tune-gpu-pill" dir="auto">${esc(t('profiles.activeBadge', { name: active.name }))}</span>` : ''}
-        </div>
-        <p class="setting-desc">${esc(t('profiles.note'))}</p>
-      </div>
-      <div class="setting-control-cell profile-switcher-controls" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center;">
-        <select class="select" id="profile-select" aria-label="${esc(t('profiles.label'))}"${profileBusy ? ' disabled' : ''}>
-          <option value="">${esc(t('profiles.emptyOption'))}</option>
-          ${profileList.profiles
-            .map(p => `<option value="${esc(p.id)}"${p.id === currentId ? ' selected' : ''}>${esc(p.name)}</option>`)
-            .join('')}
-        </select>
-        <button type="button" class="btn sm primary" data-action="profile-apply" data-profile-id="${esc(currentId)}"${!hasSelection || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.applyBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-open-save"${profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.saveNewBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-update-current"${!active || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.updateCurrentBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-open-rename"${!hasSelection || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.renameBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-open-delete"${!hasSelection || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.deleteBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-undo"${!profileList.hasUndoSnapshot || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.undoBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-export"${!hasSelection || profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.exportBtn'))}</span></button>
-        <button type="button" class="btn sm" data-action="profile-import"${profileBusy ? ' disabled' : ''}><span>${esc(t('profiles.importBtn'))}</span></button>
-      </div>
-    </div>`
-}
-
-function renderProfileModal(): string {
-  if (!profileModal) return ''
-  const target = profileList.profiles.find(p => p.id === profileModal?.targetId)
-  const title =
-    profileModal.mode === 'save'
-      ? t('profiles.saveModalTitle')
-      : profileModal.mode === 'rename'
-        ? t('profiles.renameModalTitle')
-        : t('profiles.deleteModalTitle')
-  const body =
-    profileModal.mode === 'delete'
-      ? `<p class="setting-desc">${esc(t('profiles.deleteConfirm', { name: target?.name ?? '' }))}</p>`
-      : `<label class="setting-label" for="profile-modal-name-input">${esc(t('profiles.nameLabel'))}</label>
-         <input type="text" class="input" id="profile-modal-name-input" maxlength="80" value="${esc(profileModalName)}" autocomplete="off">
-         ${
-           profileModal.mode === 'save'
-             ? `<label class="setting-desc" style="display:flex;gap:8px;align-items:center;margin-top:8px;">
-                  <input type="checkbox" id="profile-modal-include-kb"${profileModalIncludeKeybinds ? ' checked' : ''}>
-                  <span>${esc(t('profiles.includeKeybinds'))}</span>
-                </label>`
-             : ''
-         }`
-  return `
-    <div class="quick-modal-backdrop" id="profile-modal-backdrop">
-      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-        <header class="quick-modal-head">
-          <h2 class="quick-modal-title" style="margin:0;">${esc(title)}</h2>
-          <button type="button" class="btn sm icon-only ghost" data-action="profile-modal-cancel" aria-label="${esc(t('channel.cancelBtn'))}">${icons.close}</button>
-        </header>
-        <div class="flat-rows" style="display:flex;flex-direction:column;gap:8px;">
-          ${body}
-          ${profileModalError ? `<p class="settings-activation-msg is-error" role="alert">${esc(profileModalError)}</p>` : ''}
-        </div>
-        <div class="port-modal-actions">
-          <button type="button" class="btn" data-action="profile-modal-cancel"${profileBusy ? ' disabled' : ''}><span>${esc(t('channel.cancelBtn'))}</span></button>
-          <button type="button" class="btn primary" data-action="profile-modal-confirm"${profileBusy ? ' disabled' : ''}><span>${esc(t('channel.confirmBtn'))}</span></button>
-        </div>
-      </section>
-    </div>`
-}
 
 function renderExperimentalChannelCard(): string {
   const isExperimental = config.updateChannel === 'experimental' || /-exp\./i.test(boot.appVersion)
@@ -8207,182 +8053,6 @@ function renderExperimentalChannelModal(): string {
         </div>
       </section>
     </div>`
-}
-
-async function refreshProfiles(): Promise<void> {
-  try {
-    const list = await invoke<ProfileListResult>('list_profiles')
-    profileList = list
-    if (!selectedProfileId || !list.profiles.some(p => p.id === selectedProfileId)) {
-      selectedProfileId = list.activeProfile || list.profiles[0]?.id || ''
-    }
-    if (tab === 'Play') renderPane()
-    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  } catch {
-    // Keep last known profile list if unavailable.
-  }
-}
-
-async function reloadAfterProfileChange(): Promise<void> {
-  try {
-    const freshBoot = await invoke<Bootstrap>('bootstrap')
-    config = freshBoot.config
-    definitions = new Map(freshBoot.definitions.map(def => [def.key, def]))
-  } catch {
-    // Ignore bootstrap reload errors.
-  }
-  await Promise.allSettled([refreshSettings(true), refreshBindings(true), refreshProfiles()])
-  if (tab === 'Play') renderPane()
-  else if (tab === 'Settings') drawSettingsTabContent()
-}
-
-async function applyUserProfile(id: string): Promise<void> {
-  if (profileBusy || !id) return
-  profileBusy = true
-  try {
-    const res = await invoke<ProfileApplyResult>('apply_profile', { id })
-    selectedProfileId = res.profile.id
-    await reloadAfterProfileChange()
-    flashSaved(t('profiles.appliedNotice'))
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
-    profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  }
-}
-
-async function updateActiveProfile(id: string): Promise<void> {
-  if (profileBusy || !id) return
-  profileBusy = true
-  try {
-    const existing = profileList.profiles.find(p => p.id === id)
-    await invoke<UserProfile>('save_profile', {
-      name: existing?.name ?? id,
-      id,
-      includeKeybinds: existing?.includeKeybinds ?? true,
-    })
-    await refreshProfiles()
-    flashSaved(t('profiles.updatedNotice'))
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
-    profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  }
-}
-
-async function confirmProfileModal(): Promise<void> {
-  if (!profileModal || profileBusy) return
-  if (profileModal.mode === 'delete') {
-    const targetId = profileModal.targetId
-    if (!targetId) return
-    profileBusy = true
-    try {
-      await invoke<void>('delete_profile', { id: targetId })
-      profileModal = null
-      selectedProfileId = ''
-      await refreshProfiles()
-      flashSaved(t('profiles.deletedNotice'))
-    } catch (error) {
-      profileModalError = String(error)
-    } finally {
-      profileBusy = false
-      syncQuickModal()
-      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-    }
-    return
-  }
-
-  const nameInput = el<HTMLInputElement>('profile-modal-name-input')
-  const name = (nameInput?.value ?? profileModalName).trim()
-  if (!name) {
-    profileModalError = t('profiles.nameRequired')
-    syncQuickModal()
-    return
-  }
-  const kbInput = el<HTMLInputElement>('profile-modal-include-kb')
-  const includeKeybinds = kbInput ? kbInput.checked : profileModalIncludeKeybinds
-
-  profileBusy = true
-  try {
-    if (profileModal.mode === 'save') {
-      const created = await invoke<UserProfile>('save_profile', { name, includeKeybinds })
-      selectedProfileId = created.id
-      profileModal = null
-      await refreshProfiles()
-      flashSaved(t('profiles.savedNotice'))
-    } else if (profileModal.targetId) {
-      await invoke<UserProfile>('rename_profile', { id: profileModal.targetId, newName: name })
-      profileModal = null
-      await refreshProfiles()
-      flashSaved(t('profiles.renamedNotice'))
-    }
-  } catch (error) {
-    profileModalError = String(error)
-  } finally {
-    profileBusy = false
-    syncQuickModal()
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  }
-}
-
-async function undoLastProfileSwitch(): Promise<void> {
-  if (profileBusy || !profileList.hasUndoSnapshot) return
-  profileBusy = true
-  try {
-    await invoke<void>('undo_last_profile_switch')
-    await reloadAfterProfileChange()
-    flashSaved(t('profiles.undoneNotice'))
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
-    profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  }
-}
-
-async function exportSelectedProfile(): Promise<void> {
-  const target = profileList.profiles.find(p => p.id === (selectedProfileId || profileList.activeProfile))
-  if (!target || profileBusy) return
-  const destPath = await save({
-    title: t('profiles.exportTitle'),
-    defaultPath: `${target.name.replace(/[^\w.-]+/g, '_')}.json`,
-    filters: [{ name: 'JSON', extensions: ['json'] }],
-  })
-  if (typeof destPath !== 'string' || !destPath) return
-  profileBusy = true
-  try {
-    await invoke<void>('export_profile', { id: target.id, destPath })
-    flashSaved(t('profiles.exportedNotice'))
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
-    profileBusy = false
-  }
-}
-
-async function importProfileFromFile(): Promise<void> {
-  if (profileBusy) return
-  const srcPath = await open({
-    title: t('profiles.importTitle'),
-    multiple: false,
-    directory: false,
-    filters: [{ name: 'JSON', extensions: ['json'] }],
-  })
-  if (typeof srcPath !== 'string' || !srcPath) return
-  profileBusy = true
-  try {
-    const imported = await invoke<UserProfile>('import_profile', { srcPath })
-    selectedProfileId = imported.id
-    await refreshProfiles()
-    flashSaved(t('profiles.importedNotice'))
-  } catch (error) {
-    setNotice(error, true)
-  } finally {
-    profileBusy = false
-    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-  }
 }
 
 async function checkReleaseChannel(channel: 'experimental' | 'stable'): Promise<void> {

@@ -2112,9 +2112,6 @@ pub fn switch_release_channel_with_data_dirs(
                 .unwrap_or_default()
         });
     let mut cfg = crate::config::Config::load(&base_hint)?;
-    if let Err(err) = crate::profiles::backup_for_channel_switch(&base_hint, &cfg) {
-        eprintln!("Warning: profile backup before channel switch failed: {err:#}");
-    }
 
     let info = fetch_tagged_release(REPO, expected_tag, None, false, UPDATE_PUBLIC_KEY)?;
     let save_base = base_hint.clone();
