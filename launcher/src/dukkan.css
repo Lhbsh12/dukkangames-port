@@ -246,6 +246,67 @@
   height: 14px;
 }
 
+.titlebar-rollback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-inline-size: 24px;
+  min-block-size: 25px;
+  padding: 2px 9px;
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  border-radius: 7px;
+  background: linear-gradient(180deg var(--in-oklab), rgba(40, 29, 14, 0.88), rgba(22, 17, 10, 0.94));
+  color: #fde68a;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: var(--glass-highlight);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-rollback[hidden] {
+  display: none;
+}
+
+.titlebar-rollback svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.titlebar-rollback.is-busy {
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fef3c7;
+}
+
+.titlebar-rollback:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+@media (hover: hover) {
+  .titlebar-rollback:hover:not(:disabled) {
+    border-color: rgba(251, 191, 36, 0.78);
+    background: linear-gradient(180deg var(--in-oklab), rgba(58, 41, 16, 0.95), rgba(30, 22, 12, 0.98));
+    color: #ffffff;
+    transform: translateY(-1px);
+    box-shadow: var(--glass-highlight), 0 4px 12px rgba(245, 158, 11, 0.22);
+  }
+}
+
+.titlebar-rollback:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .titlebar-rollback {
+    transition: border-color 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease), transform 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+}
+
 /* Primary & Launch buttons — restrained electric-cobalt depth + specular edge */
 .btn.primary,
 .btn.primary.btn-launch {
@@ -1890,6 +1951,8 @@ body.game-playing *::after {
   .tune-preset-btn:active:not(:disabled),
   .titlebar-brand:hover,
   .titlebar-brand:active,
+  .titlebar-rollback:hover,
+  .titlebar-rollback:active,
   .titlebar-audio:hover,
   .titlebar-audio:active,
   .dukkan-lang-toggle:hover,

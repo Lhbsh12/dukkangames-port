@@ -54,6 +54,7 @@ struct Bootstrap {
     updates_enabled: bool,
     language: Option<String>,
     audio_muted: bool,
+    has_saved_config: bool,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -62,13 +63,26 @@ struct Bootstrap {
     saves_recovered: usize,
 }
 
-#[tauri::command]
-fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let dukkan_cfg = dukkan_config::load_default();
-    let saved_language = dukkan_config::saved_language_default();
-    let (mut config, notice) = match Config::load(&state.base) {
+fn bootstrap_with_options(
+    base: &Path,
+    fallback_game_override: Option<PathBuf>,
+    allow_global_io: bool,
+    allow_config_save: bool,
+) -> Bootstrap {
+    let has_saved_config = Config::read_saved(base).ok().flatten().is_some();
+    let dukkan_cfg = if allow_global_io {
+        dukkan_config::load_default()
+    } else {
+        dukkan_config::DukkanConfig::default()
+    };
+    let saved_language = if allow_global_io {
+        dukkan_config::saved_language_default()
+    } else {
+        None
+    };
+    let (mut config, notice) = match Config::load(base) {
         Ok(config) => (config, None),
-        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+        Err(error) => (Config::initial(base), Some(format!("{error:#}"))),
     };
     let beside_game = std::env::current_exe()
         .ok()
@@ -77,24 +91,28 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         && config.paths.game_dir.join(config::GAME_EXE).is_file();
     if config.paths.game_dir.as_os_str().is_empty() || !current_valid {
         let dukkan_game_dir = PathBuf::from(dukkan_cfg.game_path.trim());
-        let fallback_game_dir = if !dukkan_game_dir.as_os_str().is_empty()
-            && dukkan_game_dir.join(config::GAME_EXE).is_file()
-        {
-            Some(dukkan_game_dir)
-        } else {
-            beside_game
-                .filter(|d| d.join(config::GAME_EXE).is_file())
-                .or_else(|| {
-                    if cfg!(test) {
-                        None
-                    } else {
-                        pcsetup::auto_find_game_dir(Some(&state.base))
-                    }
-                })
-        };
+        let fallback_game_dir = fallback_game_override
+            .filter(|d| d.join(config::GAME_EXE).is_file())
+            .or_else(|| {
+                if !dukkan_game_dir.as_os_str().is_empty()
+                    && dukkan_game_dir.join(config::GAME_EXE).is_file()
+                {
+                    Some(dukkan_game_dir)
+                } else {
+                    beside_game
+                        .filter(|d| d.join(config::GAME_EXE).is_file())
+                        .or_else(|| {
+                            if !allow_global_io || cfg!(test) {
+                                None
+                            } else {
+                                pcsetup::auto_find_game_dir(Some(base))
+                            }
+                        })
+                }
+            });
         if let Some(found_game_dir) = fallback_game_dir {
             config.paths.game_dir = found_game_dir.clone();
-            if !cfg!(test) {
+            if allow_global_io && !cfg!(test) {
                 let _ = dukkan_config::sync_game_path_default(&found_game_dir);
             }
             let game_data = found_game_dir.join("data");
@@ -103,7 +121,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             if !current_has_saves
                 && game_has_saves
                 && (config.paths.data_dir.as_os_str().is_empty()
-                    || config.paths.data_dir == state.base.join("data"))
+                    || config.paths.data_dir == base.join("data"))
                 && game_data.is_dir()
             {
                 config.paths.data_dir = game_data;
@@ -112,16 +130,16 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
             if config.paths.bindings.as_os_str().is_empty() && game_bindings.is_file() {
                 config.paths.bindings = game_bindings;
             }
-            if !cfg!(test) && !config.paths.data_dir.as_os_str().is_empty() {
-                let _ = config.save(&state.base);
+            if allow_config_save && !config.paths.data_dir.as_os_str().is_empty() {
+                let _ = config.save(base);
             }
         }
     }
-    let saves_recovered = if !config.paths.data_dir.as_os_str().is_empty() {
+    let saves_recovered = if allow_global_io && !config.paths.data_dir.as_os_str().is_empty() {
         let recovery_sources = [
-            state.base.join("data"),
+            base.join("data"),
             config.paths.game_dir.join("data"),
-            state.base.clone(),
+            base.to_path_buf(),
         ];
         let restored = pcsetup::auto_recover_saves_from_vault(&config.paths.data_dir, &recovery_sources)
             .unwrap_or(0);
@@ -135,13 +153,19 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         updates_enabled: !updater::REPO.is_empty(),
         language: saved_language,
         audio_muted: dukkan_cfg.audio_muted,
+        has_saved_config,
         config,
-        config_path: state.base.join("launcher-config.json"),
+        config_path: base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
         saves_recovered,
     }
+}
+
+#[tauri::command]
+fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+    bootstrap_with_options(&state.base, None, !cfg!(test), !cfg!(test))
 }
 
 #[tauri::command]
@@ -505,6 +529,44 @@ async fn install_update(
                 }
             }
             updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn previous_update_status(state: State<'_, Launcher>) -> updater::PreviousUpdateStatus {
+    updater::previous_update_status(&state.base)
+}
+
+#[tauri::command]
+async fn rollback_to_previous_update(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop GTA VI before rolling back to the previous update so your saves finish cleanly."
+            );
+            let mut extra_data_dirs = vec![state.base.join("data")];
+            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
+                if !saved.paths.data_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.data_dir);
+                }
+                if !saved.paths.game_dir.as_os_str().is_empty() {
+                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
+                }
+            }
+            updater::rollback_to_previous_update(&app, &state.base, &larp_exe, &extra_data_dirs)
         })())
     })
     .await
@@ -934,6 +996,7 @@ fn main() {
                 app.path().app_config_dir()?
             };
             let _ = updater::capture_classic_snapshot(&base);
+            updater::sweep_previous_update_temp_dirs(&base);
             let _ = updater::retire_legacy_shaders_on_boot(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
@@ -1036,6 +1099,8 @@ fn main() {
             check_update,
             check_update_space,
             install_update,
+            previous_update_status,
+            rollback_to_previous_update,
             classic_rollback_status,
             confirm_new_port_upgrade,
             rollback_to_classic_port,
@@ -1113,5 +1178,32 @@ mod webview_tests {
             assert_eq!(result, expected);
             assert_eq!(attempts, if exists { vec![false] } else { vec![false, true] });
         }
+    }
+
+    #[test]
+    fn bootstrap_records_has_saved_config_before_fallback_game_dir_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let game_dir = dir.path().join("game");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join(super::config::GAME_EXE), b"MZ-game").unwrap();
+
+        let boot = super::bootstrap_with_options(&base, Some(game_dir.clone()), false, true);
+        assert!(
+            !boot.has_saved_config,
+            "fresh base must report has_saved_config == false even when fallback discovery saves launcher-config.json"
+        );
+        assert_eq!(boot.config.paths.game_dir, game_dir);
+        assert!(
+            base.join("launcher-config.json").is_file(),
+            "fallback discovery should have written launcher-config.json"
+        );
+
+        let boot_existing = super::bootstrap_with_options(&base, Some(game_dir), false, true);
+        assert!(
+            boot_existing.has_saved_config,
+            "subsequent bootstrap with existing launcher-config.json must report has_saved_config == true"
+        );
     }
 }

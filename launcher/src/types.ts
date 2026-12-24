@@ -150,6 +150,7 @@ export interface Bootstrap {
   updatesEnabled: boolean
   language?: 'en' | 'ar'
   audioMuted?: boolean
+  hasSavedConfig?: boolean
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
@@ -206,6 +207,13 @@ export interface ClassicRollbackStatus {
   classicTag: string
   confirmedUpgrade: boolean
   hasClassicCache: boolean
+  capturedAtUnix: number | null
+}
+
+export interface PreviousUpdateStatus {
+  available: boolean
+  previousVersion: string
+  targetVersion: string
   capturedAtUnix: number | null
 }
 

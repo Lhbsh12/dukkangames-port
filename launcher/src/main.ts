@@ -83,6 +83,7 @@ import type {
   Paths,
   PlayGateReason,
   PortActivationResult,
+  PreviousUpdateStatus,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
@@ -108,6 +109,7 @@ import './shell.css'
 import './dukkan.css'
 import { getLang, setLang, t, trExact } from './i18n'
 import { isEnvModsOff, mountModsView, type ModsViewController } from './mods'
+import { hasSettingsOverrides, shouldAutoTuneOnStartup } from './startupGuard'
 
 const TABS: { id: Tab; icon: string }[] = [
   { id: 'Play', icon: icons.home },
@@ -211,6 +213,8 @@ let classicRollbackStatus: ClassicRollbackStatus | undefined
 let classicModalOpen = false
 let classicModalError = ''
 let classicRollbackBusy = false
+let previousUpdateStatus: PreviousUpdateStatus | undefined
+let previousRollbackBusy = false
 let releaseNotesModalOpen = false
 let updateSpaceCheck: SpacePreflight | null = null
 let checkingUpdateSpace = false
@@ -232,6 +236,7 @@ let modsEnvOff = false
 let settingsRequest = 0
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<void> = Promise.resolve()
+let bindingsQueue: Promise<void> = Promise.resolve()
 let pendingSettingWrites: Values = {}
 let settingFlushTimer: number | undefined
 let savingCount = 0
@@ -1153,6 +1158,33 @@ function getPlayGateState(): {
   }
 }
 
+function updateTitlebarRollbackUi(): void {
+  const btn = el<HTMLButtonElement>('titlebar-rollback-btn')
+  if (!btn) return
+  if (!previousUpdateStatus?.available) {
+    btn.hidden = true
+    btn.disabled = true
+    btn.classList.remove('is-busy')
+    return
+  }
+  const version = previousUpdateStatus.previousVersion
+  const label = previousRollbackBusy
+    ? t('updates.titlebarRollbackBusy', { version })
+    : t('updates.titlebarRollbackBtn', { version })
+  const tip = t('updates.titlebarRollbackTip', { version })
+  const stateKey = `${previousRollbackBusy ? '1' : '0'}|${version}|${label}`
+  if (btn.dataset.stateKey !== stateKey) {
+    btn.dataset.stateKey = stateKey
+    btn.innerHTML = `${icons.revert}<span>${esc(label)}</span>`
+  }
+  btn.hidden = false
+  btn.title = tip
+  btn.setAttribute('aria-label', tip)
+  btn.classList.toggle('is-busy', previousRollbackBusy)
+  btn.disabled =
+    previousRollbackBusy || isBusyProcess() || runtimeBusy || updateInstalling || classicRollbackBusy
+}
+
 function updateAudioButtonUi(): void {
   const btn = el<HTMLButtonElement>('titlebar-audio-btn')
   if (!btn) return
@@ -1383,6 +1415,7 @@ function updateChrome(): void {
   updateHeroShaderDock()
   updateSyncPill()
   updateSetupBadge()
+  updateTitlebarRollbackUi()
   drawUpdateUi()
 
   const footShaders = document.querySelector<HTMLButtonElement>('.actionbar [data-process="shaders"]')
@@ -3322,7 +3355,8 @@ async function persistBindings(label = t('status.autoSaved')): Promise<void> {
   if (!bindingsState) return
   savingCount++
   updateSyncPill()
-  try {
+  const write = bindingsQueue.then(async () => {
+    if (!bindingsState) return
     const payload = await invoke<BindingsPayload>('save_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
@@ -3338,17 +3372,33 @@ async function persistBindings(label = t('status.autoSaved')): Promise<void> {
       void refreshReady()
     }
     flashSaved(label)
-  } catch (error) {
+  })
+  bindingsQueue = write.catch(error => {
     setNotice(error, true)
+  })
+  try {
+    await bindingsQueue
   } finally {
     savingCount = Math.max(0, savingCount - 1)
     updateSyncPill()
   }
 }
 
+async function flushPendingStateBeforeRestart(): Promise<void> {
+  if (bindingsSaveTimer !== undefined) {
+    window.clearTimeout(bindingsSaveTimer)
+    bindingsSaveTimer = undefined
+    await persistBindings(t('status.autoSaved'))
+  }
+  await bindingsQueue
+  await flushSettingWrites()
+  await Promise.all([configQueue, settingsQueue, bindingsQueue])
+}
+
 function scheduleBindingsSave(label = t('status.saved'), delay = 180): void {
   window.clearTimeout(bindingsSaveTimer)
   bindingsSaveTimer = window.setTimeout(() => {
+    bindingsSaveTimer = undefined
     void persistBindings(label)
   }, delay)
 }
@@ -6882,6 +6932,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'classic-rollback':
       await rollbackToClassicPort()
       break
+    case 'previous-update-rollback':
+      await rollbackToPreviousUpdate()
+      break
     case 'open-quick-modal':
       quickModalOpen = true
       syncQuickModal()
@@ -6970,7 +7023,7 @@ async function confirmNewPortUpgrade(): Promise<void> {
 }
 
 async function rollbackToClassicPort(): Promise<void> {
-  if (classicRollbackBusy) return
+  if (classicRollbackBusy || previousRollbackBusy || updateInstalling) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
     return
@@ -6986,16 +7039,58 @@ async function rollbackToClassicPort(): Promise<void> {
   classicModalError = ''
   const classicVersion = classicRollbackStatus?.classicVersion ?? ''
   setNotice(t('updates.classicRollbackBusy', { version: classicVersion }))
+  updateTitlebarRollbackUi()
   syncQuickModal()
   if (tab === 'Settings') drawSettingsTabContent()
   try {
+    await flushPendingStateBeforeRestart()
     await invoke('rollback_to_classic_port', { larpExe: config.paths.larpExe })
   } catch (error) {
     classicRollbackBusy = false
     classicModalError = String(error)
     setNotice(error, true)
+    updateTitlebarRollbackUi()
     syncQuickModal()
     if (tab === 'Settings') drawSettingsTabContent()
+  }
+}
+
+async function refreshPreviousUpdateStatus(): Promise<void> {
+  try {
+    previousUpdateStatus = await invoke<PreviousUpdateStatus>('previous_update_status')
+  } catch {
+    previousUpdateStatus = undefined
+  }
+  updateTitlebarRollbackUi()
+}
+
+async function rollbackToPreviousUpdate(): Promise<void> {
+  if (previousRollbackBusy || classicRollbackBusy || updateInstalling) return
+  if (isBusyProcess()) {
+    setNotice(t('updates.stopFirst'), true)
+    return
+  }
+  if (runtimeBusy) {
+    setNotice(t('updates.waitRuntimes'), true)
+    return
+  }
+  if (!previousUpdateStatus?.available) return
+  try {
+    localStorage.removeItem(AUTO_UPDATE_KEY)
+  } catch {}
+  previousRollbackBusy = true
+  const prevVer = previousUpdateStatus.previousVersion
+  setNotice(t('updates.titlebarRollbackBusy', { version: prevVer }))
+  updateTitlebarRollbackUi()
+  updateChrome()
+  try {
+    await flushPendingStateBeforeRestart()
+    await invoke<UpdateInfo>('rollback_to_previous_update', { larpExe: config.paths.larpExe })
+  } catch (error) {
+    previousRollbackBusy = false
+    updateTitlebarRollbackUi()
+    updateChrome()
+    setNotice(error, true)
   }
 }
 
@@ -7110,6 +7205,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
     updateSpaceCheck = info.spaceCheck ?? null
+    void refreshPreviousUpdateStatus()
     if (info.updateAvailable) {
       updateDismissed = false
       const spaceOk = info.spaceCheck ? info.spaceCheck.ok : true
@@ -7138,7 +7234,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
 }
 
 async function installUpdate(): Promise<void> {
-  if (updateInstalling) return
+  if (updateInstalling || previousRollbackBusy || classicRollbackBusy) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
     return
@@ -7152,6 +7248,7 @@ async function installUpdate(): Promise<void> {
   updateProgress = { stage: 'checking', message: t('updates.starting'), bytes: 0, total: null }
   updateChrome()
   try {
+    await flushPendingStateBeforeRestart()
     await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
   } catch (error) {
     updateInstalling = false
@@ -7668,6 +7765,7 @@ function mountShell(): void {
           <span>${esc(t('brand.websitePill'))}</span>
         </button>
         <div class="titlebar-right">
+          <button type="button" class="titlebar-rollback" id="titlebar-rollback-btn" data-action="previous-update-rollback" hidden></button>
           <button type="button" class="titlebar-audio${audioMuted ? ' is-muted' : ''}" id="titlebar-audio-btn" data-action="toggle-audio" title="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-label="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-pressed="${audioMuted}">
             ${audioMuted ? icons.volumeOff : icons.volumeOn}
           </button>
@@ -7771,6 +7869,7 @@ function mountShell(): void {
     </div>
     <div id="modal-root" hidden></div>`
   syncQuickModal(true)
+  updateTitlebarRollbackUi()
 }
 
 
@@ -7927,6 +8026,7 @@ async function main(): Promise<void> {
   const readyPromise = refreshReady()
   void refreshActivationStatus()
   void refreshClassicRollbackStatus()
+  void refreshPreviousUpdateStatus()
   const settingsReady = refreshSettings().then(() => {
     settingsLoaded = true
   })
@@ -7981,13 +8081,27 @@ async function main(): Promise<void> {
       await settingsReady
       await resolveHardwareProfile()
       const sig = `v6|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
-      if (settingsLoaded && config.autoTuneMode !== 'custom' && config.autoTunedSignature !== sig) {
-        const normalized = normalizeTuneMode(config.autoTuneMode)
-        const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
-        await applyHardwareTune(targetMode, { silent: true, signature: sig })
-      } else if (settingsLoaded && config.autoTuneMode === 'custom' && config.autoTunedSignature !== sig) {
-        config.autoTunedSignature = sig
-        void saveConfig()
+      if (settingsLoaded) {
+        const overrides = hasSettingsOverrides(
+          values,
+          config.launch as unknown as Record<string, unknown>,
+          boot.defaultLaunch as unknown as Record<string, unknown>,
+        )
+        const decision = shouldAutoTuneOnStartup({
+          hasSavedConfig: Boolean(boot.hasSavedConfig),
+          autoTuneMode: config.autoTuneMode,
+          savedSignature: config.autoTunedSignature,
+          currentSignature: sig,
+          hasSettingsOverrides: overrides,
+        })
+        if (decision === 'apply') {
+          const normalized = normalizeTuneMode(config.autoTuneMode)
+          const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
+          await applyHardwareTune(targetMode, { silent: true, signature: sig })
+        } else if (decision === 'refresh-sig') {
+          config.autoTunedSignature = sig
+          void saveConfig()
+        }
       }
       if (tab === 'Play') {
         renderPane()
@@ -8076,11 +8190,12 @@ async function checkReleaseChannel(channel: 'experimental' | 'stable'): Promise<
 
 async function confirmSwitchReleaseChannel(): Promise<void> {
   const info = experimentalChannelInfo
-  if (!info || experimentalChannelBusy || !experimentalUnlocked) return
+  if (!info || experimentalChannelBusy || !experimentalUnlocked || previousRollbackBusy || classicRollbackBusy || updateInstalling) return
   experimentalChannelBusy = true
   experimentalChannelError = ''
   syncQuickModal()
   try {
+    await flushPendingStateBeforeRestart()
     await invoke<void>('switch_release_channel', {
       larpExe: config.paths.larpExe,
       channel: info.channel,
