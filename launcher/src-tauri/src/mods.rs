@@ -9,7 +9,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -57,13 +60,21 @@ fn mods_dir(config: &Config) -> Result<PathBuf> {
 const COMPANIONS_STASH_DIR: &str = ".companions";
 
 const LEGACY_VISE_AR_SHA256: &[&str] = &[
-    "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa", // LF
-    "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e", // CRLF
+    "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa", // v0.8.0 LF
+    "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e", // v0.8.0 CRLF
+    "4b67bdde6fdaed1f2ab16a48a893926ca8e0b3d3c69d4c9a34437f3b6f95417c", // v0.8.1 LF
+    "c1fdda501437d69f2a892874edf262a1c72b1c52d7ce55cea63f14cdaed9f481", // v0.8.1 CRLF
+    "e0a4d1314d64cda4de031ea536140a789a79c380841a118908767907fd7ce9c3", // v0.8.2-pre-audit LF
+    "76db4c15908dbe8404f48c50cecb77c975bf447906a1895b36ec16f0a6e538b8", // v0.8.2-pre-audit CRLF
 ];
 
 const LEGACY_MANGO_AR_SHA256: &[&str] = &[
-    "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e", // LF
-    "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5", // CRLF
+    "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e", // v0.8.0 LF
+    "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5", // v0.8.0 CRLF
+    "b7b8db309b5400cae485a1187e32a7cac870bca83f3e7f9fb46b02b6b62c31fb", // v0.8.1 LF
+    "6f5ed853f8dbf0253c2b5b79d4144ab95902ae3d577b40d36be6c63ce2078aaa", // v0.8.1 CRLF
+    "602aa4a3f5cbdbbae5881b410ccf885d2b88cfbd7db8966fc4af4f90538031eb", // v0.8.2-pre-audit LF
+    "c476884042ba2cf83442c34bd969a963c3d5a038e3e30cdcb9fc4899157114a2", // v0.8.2-pre-audit CRLF
 ];
 
 struct StandardCompanionSpec {
@@ -113,6 +124,7 @@ const STANDARD_COMPANIONS: &[StandardCompanionSpec] = &[
 ];
 
 const VISE_HOST_DLL: &str = "xinput1_4.dll";
+const HIDDEN_RUNTIME_DLLS: &[&str] = &["ViceHook.dll", "vise_core.dll"];
 const EXCLUSIVE_MOD_MENUS: &[&str] = &["vise-menu.asi", "MangoMenu.asi"];
 const STANDARD_MOD_FILES: &[&str] = &[VISE_HOST_DLL, "vise-menu.asi", "MangoMenu.asi"];
 
@@ -120,6 +132,25 @@ fn is_standard_mod(name: &str) -> bool {
     STANDARD_MOD_FILES
         .iter()
         .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn is_hidden_support_mod(name: &str) -> bool {
+    name.eq_ignore_ascii_case(VISE_HOST_DLL)
+        || HIDDEN_RUNTIME_DLLS
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn is_protected_standard_file(name: &str) -> bool {
+    is_standard_mod(name)
+        || HIDDEN_RUNTIME_DLLS
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn is_managed_locale_rel_path(rel_norm: &str) -> bool {
+    rel_norm.eq_ignore_ascii_case("locales/ar.json")
+        || rel_norm.eq_ignore_ascii_case("MangoMenu/locales/ar-SA.ini")
 }
 
 fn is_exclusive_mod_menu(name: &str) -> bool {
@@ -270,14 +301,25 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let tmp_name = format!(
-        "{}.part",
+        ".{}.{pid}.{seq}.part",
         dst.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "companion".into())
     );
     let tmp = dst.with_file_name(tmp_name);
     std::fs::copy(src, &tmp)?;
+    if dst.is_file() {
+        if let Ok(meta) = std::fs::metadata(dst) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(dst, perms);
+            }
+        }
+    }
     if let Err(err) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -289,10 +331,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn sync_managed_locale_file(
+fn sync_managed_locale_file_with(
     src: &Path,
     dst: &Path,
     legacy_sha256s: &[&str],
+    hash_fn: fn(&[u8]) -> String,
 ) -> io::Result<bool> {
     if !src.is_file() {
         return Ok(false);
@@ -310,22 +353,33 @@ fn sync_managed_locale_file(
             return Ok(false);
         }
     }
-    let dst_hash = sha256_hex(&dst_bytes);
-    if legacy_sha256s
-        .iter()
-        .any(|legacy| legacy.eq_ignore_ascii_case(&dst_hash))
-    {
+    let dst_bytes_no_bom = dst_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&dst_bytes);
+    let dst_hash = hash_fn(&dst_bytes);
+    let dst_hash_no_bom = hash_fn(dst_bytes_no_bom);
+    if legacy_sha256s.iter().any(|legacy| {
+        legacy.eq_ignore_ascii_case(&dst_hash) || legacy.eq_ignore_ascii_case(&dst_hash_no_bom)
+    }) {
         copy_file_atomic(src, dst)?;
         return Ok(true);
     }
     Ok(false)
 }
 
-pub fn upgrade_installed_companion_locales(
+fn sync_managed_locale_file(
+    src: &Path,
+    dst: &Path,
+    legacy_sha256s: &[&str],
+) -> io::Result<bool> {
+    sync_managed_locale_file_with(src, dst, legacy_sha256s, sha256_hex)
+}
+
+fn upgrade_installed_companion_locales_with(
     mods_dir: &Path,
     presets_dir: &Path,
+    hash_fn: fn(&[u8]) -> String,
 ) -> io::Result<usize> {
     let mut upgraded = 0usize;
+    let mut last_err: Option<io::Error> = None;
     for spec in STANDARD_COMPANIONS {
         if spec.managed_locale_files.is_empty() {
             continue;
@@ -344,12 +398,29 @@ pub fn upgrade_installed_companion_locales(
         }
         let master = presets_dir.join("companions").join(spec.companion_dir);
         for (rel, legacy_sha256s) in spec.managed_locale_files {
-            if sync_managed_locale_file(&master.join(rel), &mods_dir.join(rel), legacy_sha256s)? {
-                upgraded += 1;
+            match sync_managed_locale_file_with(
+                &master.join(rel),
+                &mods_dir.join(rel),
+                legacy_sha256s,
+                hash_fn,
+            ) {
+                Ok(true) => upgraded += 1,
+                Ok(false) => {}
+                Err(err) => last_err = Some(err),
             }
         }
     }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
     Ok(upgraded)
+}
+
+pub fn upgrade_installed_companion_locales(
+    mods_dir: &Path,
+    presets_dir: &Path,
+) -> io::Result<usize> {
+    upgrade_installed_companion_locales_with(mods_dir, presets_dir, sha256_hex)
 }
 
 fn move_file_replace(src: &Path, dst: &Path) -> io::Result<()> {
@@ -712,7 +783,7 @@ pub fn mods_set_all_off(config: Config, off: bool) -> Reply<ModList> {
                     let _ = larp_modman::enable(&dir, peer);
                 }
                 let _ = larp_modman::set_all_off(&dir, true);
-                return Err(anyhow::Error::new(err).context("Updating VISE host state"));
+                return Err(anyhow::Error::new(err).context("Updating mod engine state"));
             }
             crate::arabic_mod::sync_mod_locales_for_mode(
                 &dir,
@@ -932,6 +1003,16 @@ pub fn mods_restore_standard_mod(config: Config, name: String) -> Reply<ModList>
 #[tauri::command]
 pub fn mods_disable(config: Config, name: String) -> Reply<ModList> {
     reply((|| {
+        if HIDDEN_RUNTIME_DLLS
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(&name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is managed automatically by the mod engine"),
+            )
+            .into());
+        }
         let dir = mods_dir(&config)?;
         let presets = standard_mods_dir(&config)?;
         larp_modman::disable(&dir, &name)?;
@@ -944,6 +1025,16 @@ pub fn mods_disable(config: Config, name: String) -> Reply<ModList> {
 #[tauri::command]
 pub fn mods_disable_many(config: Config, names: Vec<String>) -> Reply<ModList> {
     reply((|| {
+        if let Some(protected) = names
+            .iter()
+            .find(|n| HIDDEN_RUNTIME_DLLS.iter().any(|e| e.eq_ignore_ascii_case(n)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{protected} is managed automatically by the mod engine"),
+            )
+            .into());
+        }
         let dir = mods_dir(&config)?;
         let presets = standard_mods_dir(&config)?;
         let existing = larp_modman::list(&dir)?;
@@ -964,7 +1055,7 @@ pub fn mods_disable_many(config: Config, names: Vec<String>) -> Reply<ModList> {
 #[tauri::command]
 pub fn mods_remove(config: Config, name: String) -> Reply<ModList> {
     reply((|| {
-        if is_standard_mod(&name) {
+        if is_protected_standard_file(&name) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{name} is a built-in mod and cannot be removed"),
@@ -987,10 +1078,17 @@ pub fn mods_remove_with_dependents(
     dependents: Vec<String>,
 ) -> Reply<ModList> {
     reply((|| {
-        if is_standard_mod(&name) {
+        if is_protected_standard_file(&name) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{name} is a built-in mod and cannot be removed"),
+            )
+            .into());
+        }
+        if dependents.iter().any(|d| is_protected_standard_file(d)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Built-in mods cannot be removed",
             )
             .into());
         }
@@ -1049,10 +1147,19 @@ pub fn mods_add(config: Config, source: PathBuf, overwrite: bool) -> Reply<ModLi
         {
             add_zip_package(&dir, &presets, &source, overwrite)?;
         } else {
+            if let Some(added_name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if is_hidden_support_mod(&added_name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{added_name} is managed automatically by the mod engine and cannot be overwritten"),
+                    )
+                    .into());
+                }
+            }
             larp_modman::add(&dir, &source, overwrite).map(drop)?;
             if let Some(added_name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 disable_exclusive_peers(&dir, &added_name)?;
-                if is_exclusive_mod_menu(&added_name) {
+                if is_asi_name(&added_name) {
                     auto_manage_vise_host(&dir, &presets, true)?;
                 }
             }
@@ -1147,7 +1254,20 @@ fn add_zip_package(
             continue;
         }
         let clean_rel = larp_modman::validate_archive_rel_path(stripped)?;
-        if !seen_rel.insert(clean_rel.to_string_lossy().to_ascii_lowercase()) {
+        let clean_rel_norm = clean_rel.to_string_lossy().replace('\\', "/");
+        if clean_rel.components().count() == 1 && is_hidden_support_mod(&clean_rel_norm) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{stripped} is managed automatically by the mod engine and cannot be overwritten"),
+            ));
+        }
+        if is_managed_locale_rel_path(&clean_rel_norm) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{stripped} is a managed localization file and cannot be overwritten"),
+            ));
+        }
+        if !seen_rel.insert(clean_rel_norm.to_ascii_lowercase()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Duplicate archive entry: {stripped}"),
@@ -1323,6 +1443,8 @@ fn add_zip_package(
         .find(|name| !exclusive_peers(name).is_empty())
     {
         disable_exclusive_peers(dir, added_name)?;
+    }
+    if top_mods.iter().any(|name| is_asi_name(name)) {
         auto_manage_vise_host(dir, presets, true)?;
     }
     drop(backup);
@@ -1332,7 +1454,31 @@ fn add_zip_package(
 #[tauri::command]
 pub fn mods_set_order(config: Config, name: String, position: usize) -> Reply<ModList> {
     reply(change(&config, |dir| {
-        larp_modman::set_order(dir, &name, position)
+        if is_hidden_support_mod(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is managed automatically by the mod engine"),
+            ));
+        }
+        let entries = larp_modman::list(dir)?;
+        let mut enabled: Vec<(usize, String)> = entries
+            .into_iter()
+            .filter(|m| m.managed_by.is_none() && m.enabled)
+            .filter_map(|m| m.position.map(|p| (p, m.name)))
+            .collect();
+        enabled.sort_by_key(|(p, _)| *p);
+        let visible_slots: Vec<usize> = enabled
+            .iter()
+            .filter(|(_, mname)| !is_hidden_support_mod(mname))
+            .map(|(p, _)| *p)
+            .collect();
+        let target_pos = if visible_slots.is_empty() {
+            position
+        } else {
+            let clamped = position.clamp(1, visible_slots.len());
+            visible_slots[clamped - 1]
+        };
+        larp_modman::set_order(dir, &name, target_pos)
     }))
 }
 
@@ -2306,5 +2452,271 @@ mod tests {
         // User settings files remain completely untouched.
         assert_eq!(fs::read(&vise_settings).unwrap(), b"{\"user\":true}");
         assert_eq!(fs::read(&mango_settings).unwrap(), b"menu_key=F8\n");
+    }
+
+    #[test]
+    fn legacy_locale_hashes_include_v080_and_v081_lf_and_crlf_and_auto_upgrade() {
+        let expected_vise = [
+            "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa",
+            "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e",
+            "4b67bdde6fdaed1f2ab16a48a893926ca8e0b3d3c69d4c9a34437f3b6f95417c",
+            "c1fdda501437d69f2a892874edf262a1c72b1c52d7ce55cea63f14cdaed9f481",
+            "e0a4d1314d64cda4de031ea536140a789a79c380841a118908767907fd7ce9c3",
+            "76db4c15908dbe8404f48c50cecb77c975bf447906a1895b36ec16f0a6e538b8",
+        ];
+        assert_eq!(LEGACY_VISE_AR_SHA256.len(), expected_vise.len());
+        for h in expected_vise {
+            assert!(
+                LEGACY_VISE_AR_SHA256.contains(&h),
+                "missing LEGACY_VISE_AR_SHA256 entry {h}"
+            );
+        }
+
+        let expected_mango = [
+            "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e",
+            "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5",
+            "b7b8db309b5400cae485a1187e32a7cac870bca83f3e7f9fb46b02b6b62c31fb",
+            "6f5ed853f8dbf0253c2b5b79d4144ab95902ae3d577b40d36be6c63ce2078aaa",
+            "602aa4a3f5cbdbbae5881b410ccf885d2b88cfbd7db8966fc4af4f90538031eb",
+            "c476884042ba2cf83442c34bd969a963c3d5a038e3e30cdcb9fc4899157114a2",
+        ];
+        assert_eq!(LEGACY_MANGO_AR_SHA256.len(), expected_mango.len());
+        for h in expected_mango {
+            assert!(
+                LEGACY_MANGO_AR_SHA256.contains(&h),
+                "missing LEGACY_MANGO_AR_SHA256 entry {h}"
+            );
+        }
+
+        fn mock_legacy_hash(bytes: &[u8]) -> String {
+            match bytes {
+                b"vise-v080-lf" => {
+                    "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa".to_owned()
+                }
+                b"vise-v080-crlf" => {
+                    "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e".to_owned()
+                }
+                b"vise-v081-lf" => {
+                    "4b67bdde6fdaed1f2ab16a48a893926ca8e0b3d3c69d4c9a34437f3b6f95417c".to_owned()
+                }
+                b"vise-v081-crlf" => {
+                    "c1fdda501437d69f2a892874edf262a1c72b1c52d7ce55cea63f14cdaed9f481".to_owned()
+                }
+                b"vise-v082-pre-lf" => {
+                    "e0a4d1314d64cda4de031ea536140a789a79c380841a118908767907fd7ce9c3".to_owned()
+                }
+                b"vise-v082-pre-crlf" => {
+                    "76db4c15908dbe8404f48c50cecb77c975bf447906a1895b36ec16f0a6e538b8".to_owned()
+                }
+                b"mango-v080-lf" => {
+                    "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e".to_owned()
+                }
+                b"mango-v080-crlf" => {
+                    "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5".to_owned()
+                }
+                b"mango-v081-lf" => {
+                    "b7b8db309b5400cae485a1187e32a7cac870bca83f3e7f9fb46b02b6b62c31fb".to_owned()
+                }
+                b"mango-v081-crlf" => {
+                    "6f5ed853f8dbf0253c2b5b79d4144ab95902ae3d577b40d36be6c63ce2078aaa".to_owned()
+                }
+                b"mango-v082-pre-lf" => {
+                    "602aa4a3f5cbdbbae5881b410ccf885d2b88cfbd7db8966fc4af4f90538031eb".to_owned()
+                }
+                b"mango-v082-pre-crlf" => {
+                    "c476884042ba2cf83442c34bd969a963c3d5a038e3e30cdcb9fc4899157114a2".to_owned()
+                }
+                other => sha256_hex(other),
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        let presets = root.path().join("presets").join("standard-mods");
+        let vise_src = presets
+            .join("companions")
+            .join("vise-menu")
+            .join("locales")
+            .join("ar.json");
+        let mango_src = presets
+            .join("companions")
+            .join("mango-menu")
+            .join("MangoMenu")
+            .join("locales")
+            .join("ar-SA.ini");
+        fs::create_dir_all(vise_src.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_src.parent().unwrap()).unwrap();
+        fs::write(&vise_src, b"v082-vise-ar").unwrap();
+        fs::write(&mango_src, b"v082-mango-ar").unwrap();
+
+        let vise_dst = mods_dir.join("locales").join("ar.json");
+        let mango_dst = mods_dir.join("MangoMenu").join("locales").join("ar-SA.ini");
+        let vise_settings = mods_dir.join("vise-menu-settings.json");
+        let mango_settings = mods_dir.join("MangoMenu").join("settings.ini");
+        fs::create_dir_all(vise_dst.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_dst.parent().unwrap()).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vise").unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), b"mango").unwrap();
+        fs::write(&vise_settings, b"{\"ui\":{\"language\":\"ar\",\"toggle_vk\":45}}").unwrap();
+        fs::write(&mango_settings, b"menu_key=F4\nmenu_pad=LB+RB+Down\nlanguage = ar-SA\n")
+            .unwrap();
+
+        let pairs: [(&[u8], &[u8]); 6] = [
+            (b"vise-v080-lf", b"mango-v080-lf"),
+            (b"vise-v080-crlf", b"mango-v080-crlf"),
+            (b"vise-v081-lf", b"mango-v081-lf"),
+            (b"vise-v081-crlf", b"mango-v081-crlf"),
+            (b"vise-v082-pre-lf", b"mango-v082-pre-lf"),
+            (b"vise-v082-pre-crlf", b"mango-v082-pre-crlf"),
+        ];
+        for (vise_legacy, mango_legacy) in pairs {
+            fs::write(&vise_dst, vise_legacy).unwrap();
+            fs::write(&mango_dst, mango_legacy).unwrap();
+            let count =
+                upgrade_installed_companion_locales_with(&mods_dir, &presets, mock_legacy_hash)
+                    .unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(fs::read(&vise_dst).unwrap(), b"v082-vise-ar");
+            assert_eq!(fs::read(&mango_dst).unwrap(), b"v082-mango-ar");
+        }
+
+        // User-customized locale files and settings stay untouched.
+        fs::write(&vise_dst, b"user-custom-vise-ar").unwrap();
+        fs::write(&mango_dst, b"user-custom-mango-ar").unwrap();
+        let count =
+            upgrade_installed_companion_locales_with(&mods_dir, &presets, mock_legacy_hash)
+                .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(fs::read(&vise_dst).unwrap(), b"user-custom-vise-ar");
+        assert_eq!(fs::read(&mango_dst).unwrap(), b"user-custom-mango-ar");
+        assert_eq!(
+            fs::read(&vise_settings).unwrap(),
+            b"{\"ui\":{\"language\":\"ar\",\"toggle_vk\":45}}"
+        );
+        assert_eq!(
+            fs::read(&mango_settings).unwrap(),
+            b"menu_key=F4\nmenu_pad=LB+RB+Down\nlanguage = ar-SA\n"
+        );
+    }
+
+    #[test]
+    fn protected_standard_and_hidden_dlls_cannot_be_removed_disabled_or_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        let mut config = Config::default();
+        config.paths.mods_dir = mods_dir.clone();
+
+        for name in ["ViceHook.dll", "vise_core.dll", "XINPUT1_4.DLL", "vise-menu.asi", "mangomenu.asi"] {
+            let src = root.path().join(name);
+            fs::write(&src, b"fake").unwrap();
+            if is_hidden_support_mod(name) {
+                assert!(mods_add(config.clone(), src, true).is_err(), "mods_add should reject hidden engine DLL {name}");
+            }
+            assert!(mods_remove(config.clone(), name.to_owned()).is_err(), "mods_remove should reject {name}");
+            assert!(
+                mods_remove_with_dependents(config.clone(), "custom.dll".to_owned(), vec![name.to_owned()]).is_err(),
+                "mods_remove_with_dependents should reject dependent {name}"
+            );
+        }
+        for hidden in ["ViceHook.dll", "VISE_CORE.DLL"] {
+            assert!(mods_disable(config.clone(), hidden.to_owned()).is_err(), "mods_disable should reject {hidden}");
+            assert!(mods_disable_many(config.clone(), vec![hidden.to_owned()]).is_err());
+            assert!(mods_set_order(config.clone(), hidden.to_owned(), 1).is_err());
+        }
+
+        // ZIP package targeting managed locale or hidden DLL must be rejected.
+        let presets = root.path().join("presets");
+        fs::create_dir_all(&presets).unwrap();
+        for bad_entry in ["ViceHook.dll", "locales/ar.json", "MangoMenu/locales/ar-SA.ini"] {
+            let zpath = root.path().join("bad.zip");
+            {
+                let f = fs::File::create(&zpath).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file("custom.dll", opts).unwrap();
+                use std::io::Write;
+                zw.write_all(b"ok").unwrap();
+                zw.start_file(bad_entry, opts).unwrap();
+                zw.write_all(b"evil").unwrap();
+                zw.finish().unwrap();
+            }
+            assert!(
+                add_zip_package(&mods_dir, &presets, &zpath, true).is_err(),
+                "add_zip_package should reject {bad_entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn mods_set_order_maps_visible_positions_across_hidden_support_dlls() {
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        let mut config = Config::default();
+        config.paths.mods_dir = mods_dir.clone();
+
+        fs::write(mods_dir.join("xinput1_4.dll"), b"h").unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(mods_dir.join("vise_core.dll"), b"vc").unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vm").unwrap();
+        fs::write(mods_dir.join("z_custom.dll"), b"zc").unwrap();
+
+        let listed = mods_set_order(config.clone(), "z_custom.dll".to_owned(), 1).unwrap();
+        let pos_custom = listed.mods.iter().find(|m| m.name == "z_custom.dll").unwrap().position.unwrap();
+        let pos_vise = listed.mods.iter().find(|m| m.name == "vise-menu.asi").unwrap().position.unwrap();
+        assert!(pos_custom < pos_vise, "z_custom ({pos_custom}) should load before vise-menu ({pos_vise})");
+
+        let listed2 = mods_set_order(config, "z_custom.dll".to_owned(), 2).unwrap();
+        let pos_custom2 = listed2.mods.iter().find(|m| m.name == "z_custom.dll").unwrap().position.unwrap();
+        let pos_vise2 = listed2.mods.iter().find(|m| m.name == "vise-menu.asi").unwrap().position.unwrap();
+        assert!(pos_custom2 > pos_vise2, "z_custom ({pos_custom2}) should load after vise-menu ({pos_vise2})");
+    }
+
+    #[test]
+    fn upgrade_installed_companion_locales_handles_bom_and_readonly() {
+        fn mock_hash(bytes: &[u8]) -> String {
+            match bytes {
+                b"legacy-vise" => {
+                    "14a1c7e0659794abec328391925000141f562f9a49118432b238d932f42a45aa".to_owned()
+                }
+                b"legacy-mango" => {
+                    "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e".to_owned()
+                }
+                other => sha256_hex(other),
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mods_dir = root.path().join("mods");
+        let presets = root.path().join("presets").join("standard-mods");
+        let vise_src = presets.join("companions/vise-menu/locales/ar.json");
+        let mango_src = presets.join("companions/mango-menu/MangoMenu/locales/ar-SA.ini");
+        fs::create_dir_all(vise_src.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_src.parent().unwrap()).unwrap();
+        fs::write(&vise_src, b"new-vise").unwrap();
+        fs::write(&mango_src, b"new-mango").unwrap();
+
+        let vise_dst = mods_dir.join("locales/ar.json");
+        let mango_dst = mods_dir.join("MangoMenu/locales/ar-SA.ini");
+        fs::create_dir_all(vise_dst.parent().unwrap()).unwrap();
+        fs::create_dir_all(mango_dst.parent().unwrap()).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), b"vm").unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), b"mm").unwrap();
+
+        // BOM-prefixed legacy file + read-only legacy file both upgrade cleanly.
+        let mut bom_legacy = vec![0xEF, 0xBB, 0xBF];
+        bom_legacy.extend_from_slice(b"legacy-vise");
+        fs::write(&vise_dst, &bom_legacy).unwrap();
+        fs::write(&mango_dst, b"legacy-mango").unwrap();
+        let mut perms = fs::metadata(&mango_dst).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&mango_dst, perms).unwrap();
+
+        let upgraded =
+            upgrade_installed_companion_locales_with(&mods_dir, &presets, mock_hash).unwrap();
+        assert_eq!(upgraded, 2);
+        assert_eq!(fs::read(&vise_dst).unwrap(), b"new-vise");
+        assert_eq!(fs::read(&mango_dst).unwrap(), b"new-mango");
     }
 }

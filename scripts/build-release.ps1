@@ -638,6 +638,7 @@ $requiredStandardModFiles = @(
     'companions/vise-host/profiles/1.0.2.1.json'
     'companions/vise-host/profiles/natives.1.0.2.1.json'
     'companions/vise-menu/locales/ar.json'
+    'companions/mango-menu/MangoMenu/locales/en-US.ini'
     'companions/mango-menu/MangoMenu/locales/ar-SA.ini'
     'companions/vise-menu/vise-menu-settings.json'
     'companions/mango-menu/MangoMenu/settings.ini'
@@ -651,6 +652,12 @@ $requiredStandardModLicenses = @(
 $standardModsSource = Join-Path $repo 'presets\standard-mods'
 if (-not (Test-Path -LiteralPath $standardModsSource -PathType Container)) {
     throw "Required standard-mods directory missing at '$standardModsSource'."
+}
+if (-not $AllowDirty) {
+    $untrackedPresets = @(& git -C $repo ls-files --others --exclude-standard -- presets/standard-mods)
+    if ($untrackedPresets.Count -gt 0) {
+        throw "Untracked stray file(s) inside presets/standard-mods: $($untrackedPresets -join ', '). Remove or commit them before packaging."
+    }
 }
 $standardModFiles = @()
 $standardModsRoot = $standardModsSource.TrimEnd('\', '/')

@@ -42,3 +42,10 @@ node_modules/
 *.vkt
 *.vkt.*.partial
 /replay-output/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.tsv
+*.jsonl
+tools/arabic/*.bin

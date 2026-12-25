@@ -24,13 +24,13 @@ use zip::ZipArchive;
 use crate::settings;
 
 pub const ARCHIVE_CDN_URL: &str =
-    "https://cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.zip";
+    "https://cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.2.zip";
 pub const ARCHIVE_GITHUB_URL: &str =
-    "https://github.com/Tetn5/GTA6-Arabic/releases/download/v0.8/GTA6-Arabic-v0.8.zip";
+    "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.8.2-dukkangames.1/GTA6-Arabic-v0.8.2.zip";
 #[allow(dead_code)]
 pub const ARCHIVE_URL: &str = ARCHIVE_CDN_URL;
 pub const ARCHIVE_SHA256: &str =
-    "bdea2a9a2c2792ed7522e6519132589c8e8c04c6ba8347860b2092fed06645b9";
+    "e9084e9dc93c4426cb5a338a6f3b924ee715a427e82c6648db529c4377901337";
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
 const MAX_MEMBER: u64 = 96 * 1024 * 1024;
 
@@ -46,6 +46,8 @@ struct ModFileSpec {
     rel_dest: &'static str,
     bytes: u64,
     sha256: &'static str,
+    allow_local_lar1: bool,
+    legacy_bytes: Option<u64>,
 }
 
 const MOD_FILES: &[ModFileSpec] = &[
@@ -54,42 +56,56 @@ const MOD_FILES: &[ModFileSpec] = &[
         rel_dest: "arabic_data/gta6_arabic.dll.bin",
         bytes: 183_808,
         sha256: "8696bb8869827b5781dc2e3aa6abd26ddfecb843ac5fe8ac9389d42b07d7f338",
+        allow_local_lar1: false,
+        legacy_bytes: None,
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_strings_packed.bin",
         rel_dest: "arabic_data/ar_strings_packed.bin",
-        bytes: 55_636_148,
-        sha256: "b0c2dacedadf910fe2ae9e23b9b4c332d24d6d3cdb2ddc74aaa98cf4358d62a8",
+        bytes: 49_729_793,
+        sha256: "36aab8160294bc8cb1dd13ff79c07829c7a716ca98b8ae0123972407ecb5cb63",
+        allow_local_lar1: true,
+        legacy_bytes: Some(55_636_148),
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_subtitles_only.bin",
         rel_dest: "arabic_data/ar_subtitles_only.bin",
-        bytes: 24_697_249,
-        sha256: "3b4050dccf30d5c8835c094489b528bad00890aa5c43b195feee809ba63ecce2",
+        bytes: 41_076_373,
+        sha256: "68d10ef3ac0e8ab43e8ee70404a2616655f6a6c4fca622256b22547c0e4b77b9",
+        allow_local_lar1: true,
+        legacy_bytes: Some(24_697_249),
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_ibm_plex.bin",
         rel_dest: "arabic_data/fonts/ar_font_ibm_plex.bin",
         bytes: 926_819,
         sha256: "379b07b93e0c4aaa1a8d47758c1beb9cfec40e049f46514f53f7710ebff1116a",
+        allow_local_lar1: false,
+        legacy_bytes: None,
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_tahoma.bin",
         rel_dest: "arabic_data/fonts/ar_font_tahoma.bin",
         bytes: 926_819,
         sha256: "a6a39a6a3562b376766e7c7a856c55ae8d889a77a29bff923ded757b642ee433",
+        allow_local_lar1: false,
+        legacy_bytes: None,
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_sans.bin",
         rel_dest: "arabic_data/fonts/ar_font_thmanyah_sans.bin",
         bytes: 926_819,
         sha256: "04092d4fd769c5978a8f44ddf5a322ef2cae3637d73f25d9b9963f53dfb3b6b1",
+        allow_local_lar1: false,
+        legacy_bytes: None,
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_serif.bin",
         rel_dest: "arabic_data/fonts/ar_font_thmanyah_serif.bin",
         bytes: 926_819,
         sha256: "55389a562a1333f0386e6a6fda9ad76dc637c7e96c901ab43214987a240dcf62",
+        allow_local_lar1: false,
+        legacy_bytes: None,
     },
 ];
 
@@ -316,7 +332,7 @@ fn read_ini_values(path: &Path) -> (Option<bool>, Option<String>, Option<bool>) 
 fn write_mod_ini(path: &Path, subtitles_only: bool, font: &str) -> Result<()> {
     let normalized_font = normalize_font(font);
     let content = format!(
-        "# Managed automatically by DukkanGames Port (Tetn5/GTA6-Arabic v0.8)\r\n\
+        "# Managed automatically by DukkanGames Port (Arabic Localization)\r\n\
          [arabic]\r\n\
          enabled = true\r\n\
          target_language = all\r\n\
@@ -326,12 +342,96 @@ fn write_mod_ini(path: &Path, subtitles_only: bool, font: &str) -> Result<()> {
     settings::atomic_write(path, content.as_bytes())
 }
 
+fn has_valid_lar1_header(path: &Path, file_len: u64) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[0..4] != b"LAR1" {
+        return false;
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != 1 {
+        return false;
+    }
+    let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
+    if count == 0 {
+        return false;
+    }
+    let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    if flags > 1 {
+        return false;
+    }
+    let Some(blob_start) = count
+        .checked_mul(12)
+        .and_then(|table_bytes| table_bytes.checked_add(16))
+    else {
+        return false;
+    };
+    if file_len < blob_start {
+        return false;
+    }
+    let blob_len = file_len - blob_start;
+    let table_len = (blob_start - 16) as usize;
+    let mut table = vec![0u8; table_len];
+    if file.read_exact(&mut table).is_err() {
+        return false;
+    }
+    let mut prev_hash: Option<u32> = None;
+    let mut sample_byte = [0u8; 1];
+    let mut check_nul_at: Vec<u64> = Vec::with_capacity(3);
+    for (i, chunk) in table.chunks_exact(12).enumerate() {
+        let h = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let off = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        let ln = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as u64;
+        if let Some(prev) = prev_hash {
+            if h <= prev {
+                return false;
+            }
+        }
+        prev_hash = Some(h);
+        let Some(end) = off.checked_add(ln) else {
+            return false;
+        };
+        if end >= blob_len {
+            return false;
+        }
+        if i == 0 || i == (count as usize) / 2 || i + 1 == count as usize {
+            check_nul_at.push(blob_start + end);
+        }
+    }
+    for pos in check_nul_at {
+        if file.seek(SeekFrom::Start(pos)).is_err()
+            || file.read_exact(&mut sample_byte).is_err()
+            || sample_byte[0] != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn fast_pack_present(mods_dir: &Path) -> (bool, usize) {
     let mut missing = 0usize;
     for spec in MOD_FILES {
         let candidate = mods_dir.join(spec.rel_dest);
-        let ok = fs::metadata(&candidate)
-            .map(|meta| meta.is_file() && meta.len() == spec.bytes)
+        let ok = fs::symlink_metadata(&candidate)
+            .map(|meta| {
+                if !meta.file_type().is_file() {
+                    return false;
+                }
+                let len = meta.len();
+                if spec.allow_local_lar1 {
+                    spec.legacy_bytes != Some(len)
+                        && (16..=MAX_MEMBER).contains(&len)
+                        && has_valid_lar1_header(&candidate, len)
+                } else {
+                    len == spec.bytes
+                }
+            })
             .unwrap_or(false);
         if !ok {
             missing += 1;
@@ -409,7 +509,7 @@ fn extract_verified_archive(mut archive_file: impl Read + Seek, mods_dir: &Path)
     verify_hash(
         &hash_stream(&mut archive_file, MAX_DOWNLOAD)?,
         ARCHIVE_SHA256,
-        "GTA6-Arabic-v0.8.zip",
+        "GTA6-Arabic-v0.8.2.zip",
     )?;
     archive_file.seek(SeekFrom::Start(0))?;
     let mut archive =
@@ -614,19 +714,22 @@ fn sync_vise_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
         settings::atomic_write(&vise_settings, &encoded)?;
         return Ok(());
     }
-    let raw = fs::read_to_string(&vise_settings)?;
-    let mut json: serde_json::Value = serde_json::from_str(&raw)?;
-    if let Some(root) = json.as_object_mut() {
-        let ui = root
-            .entry("ui")
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if let Some(ui_obj) = ui.as_object_mut() {
-            ui_obj.insert(
-                "language".to_owned(),
-                serde_json::Value::String(lang.to_owned()),
-            );
-        }
-    }
+    let raw_full = fs::read_to_string(&vise_settings)?;
+    let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
+    let mut json: serde_json::Value = serde_json::from_str(raw)?;
+    let Some(root) = json.as_object_mut() else {
+        return Ok(());
+    };
+    let ui = root
+        .entry("ui")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(ui_obj) = ui.as_object_mut() else {
+        return Ok(());
+    };
+    ui_obj.insert(
+        "language".to_owned(),
+        serde_json::Value::String(lang.to_owned()),
+    );
     let encoded = serde_json::to_vec_pretty(&json)?;
     settings::atomic_write(&vise_settings, &encoded)?;
     Ok(())
@@ -647,7 +750,8 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
     let ini_path = mango_dir.join("settings.ini");
     let lang_code = if is_full_arabic { "ar-SA" } else { "en-US" };
     if ini_path.is_file() {
-        let raw = fs::read_to_string(&ini_path)?;
+        let raw_full = fs::read_to_string(&ini_path)?;
+        let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
         let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
         let mut updated_lang = false;
         let mut saw_menu_pad = false;
@@ -675,7 +779,7 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
                     let clean_key = key.trim();
                     if clean_key.eq_ignore_ascii_case("language") {
                         updated_lang = true;
-                        lines.push(format!("language = {lang_code}"));
+                        lines.push(format!("language={lang_code}"));
                         if current_section.as_deref() == Some("general") {
                             general_end_idx = Some(lines.len());
                         }
@@ -701,7 +805,7 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
         }
         let mut insert_at = general_end_idx.or(first_section_idx);
         if !updated_lang {
-            let entry = format!("language = {lang_code}");
+            let entry = format!("language={lang_code}");
             if let Some(pos) = insert_at {
                 lines.insert(pos, entry);
                 insert_at = Some(pos + 1);
@@ -725,10 +829,10 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
     } else if has_mod_file(mods_dir, "MangoMenu.asi")
         || has_mod_file(&mods_dir.join(larp_modman::DISABLED_DIR), "MangoMenu.asi")
     {
-        let content = format!("menu_key=F4\nmenu_pad=LB+RB+Down\nlanguage = {lang_code}\n");
+        let content = format!("menu_key=F4\nmenu_pad=LB+RB+Down\nlanguage={lang_code}\n");
         settings::atomic_write(&ini_path, content.as_bytes())?;
     } else if is_full_arabic {
-        let content = "language = ar-SA\n";
+        let content = "language=ar-SA\n";
         settings::atomic_write(&ini_path, content.as_bytes())?;
     }
     Ok(())
@@ -828,8 +932,14 @@ mod tests {
         for (idx, spec) in MOD_FILES.iter().enumerate() {
             let dest = mods.join(spec.rel_dest);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            let file = std::fs::File::create(&dest).unwrap();
-            file.set_len(spec.bytes).unwrap();
+            if spec.allow_local_lar1 {
+                let mut bytes = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+                bytes.resize(spec.bytes as usize, 0);
+                fs::write(&dest, &bytes).unwrap();
+            } else {
+                let file = std::fs::File::create(&dest).unwrap();
+                file.set_len(spec.bytes).unwrap();
+            }
             if idx == 0 {
                 let reader = fs::File::open(&dest).unwrap();
                 fake_dll_sha = hash_stream(reader, MAX_MEMBER).unwrap();
@@ -997,7 +1107,7 @@ mod tests {
         assert_eq!(vise_ar["godmode"], true);
         assert_eq!(
             fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
-            "language = ar-SA\n"
+            "language=ar-SA\n"
         );
 
         sync_mod_locales_for_mode(&mods, false);
@@ -1007,7 +1117,7 @@ mod tests {
         assert_eq!(vise_en["godmode"], true);
         assert_eq!(
             fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
-            "language = en-US\nmenu_pad=LB+RB+Down\n"
+            "language=en-US\nmenu_pad=LB+RB+Down\n"
         );
 
         // Malformed vise-menu-settings.json must not abort MangoMenu/settings.ini sync,
@@ -1021,7 +1131,7 @@ mod tests {
         sync_mod_locales_for_mode(&mods, true);
         assert_eq!(
             fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
-            "language = ar-SA\r\nmenu_pad=LB+RB+Down\r\n[other]\r\nlanguage = fr-FR\r\n"
+            "language=ar-SA\r\nmenu_pad=LB+RB+Down\r\n[other]\r\nlanguage = fr-FR\r\n"
         );
     }
 
@@ -1067,7 +1177,7 @@ mod tests {
         sync_mango_menu_locale(&mods, true).unwrap();
         let text = fs::read_to_string(&ini_path).unwrap();
         assert!(text.contains("menu_key=F4"), "{text}");
-        assert!(text.contains("language = ar-SA"), "{text}");
+        assert!(text.contains("language=ar-SA"), "{text}");
         assert!(text.contains("menu_pad=LB+RB+Down"), "{text}");
 
         // 2. Empty or auto menu_pad -> migrated to LB+RB+Down.
@@ -1077,7 +1187,7 @@ mod tests {
             let text = fs::read_to_string(&ini_path).unwrap();
             assert!(text.contains("menu_pad=LB+RB+Down"), "{val}: {text}");
             assert!(text.contains("menu_key=F4"), "{val}: {text}");
-            assert!(text.contains("language = en-US"), "{val}: {text}");
+            assert!(text.contains("language=en-US"), "{val}: {text}");
         }
 
         // 3. RB+Left migrates unconditionally to LB+RB+Down (even when vise-menu.asi is disabled).
@@ -1087,7 +1197,7 @@ mod tests {
             let text_migrated = fs::read_to_string(&ini_path).unwrap();
             assert!(text_migrated.contains("menu_pad=LB+RB+Down"), "{val}: {text_migrated}");
             assert!(text_migrated.contains("menu_key=F4"), "{val}: {text_migrated}");
-            assert!(text_migrated.contains("language = ar-SA"), "{val}: {text_migrated}");
+            assert!(text_migrated.contains("language=ar-SA"), "{val}: {text_migrated}");
         }
 
         // 4. Explicit custom bind is preserved even when vise-menu.asi is enabled.
@@ -1097,6 +1207,207 @@ mod tests {
         let text_custom = fs::read_to_string(&ini_path).unwrap();
         assert!(text_custom.contains("menu_pad=LB+X"), "{text_custom}");
         assert!(text_custom.contains("menu_key=F4"), "{text_custom}");
-        assert!(text_custom.contains("language = ar-SA"), "{text_custom}");
+        assert!(text_custom.contains("language=ar-SA"), "{text_custom}");
+    }
+
+    fn make_lar1_bytes(magic: &[u8; 4], version: u32, count: u32, flags: u32, extra: usize) -> Vec<u8> {
+        let mut pool = vec![0u8; extra.max(count as usize * 2)];
+        let mut out = Vec::with_capacity(16 + (count as usize) * 12 + pool.len());
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        for i in 0..count {
+            let h = i + 1;
+            let off = (i as usize * 2) as u32;
+            let ln = 1u32;
+            pool[off as usize] = b'a';
+            pool[off as usize + 1] = 0;
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&ln.to_le_bytes());
+        }
+        out.extend_from_slice(&pool);
+        out
+    }
+
+    #[test]
+    fn rebuilt_lar1_packs_pass_fast_pack_inspect_and_apply_without_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+
+        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        let full_bytes = make_lar1_bytes(b"LAR1", 1, 3, 1, 24);
+        let subs_bytes = make_lar1_bytes(b"LAR1", 1, 2, 0, 12);
+        assert_ne!(full_bytes.len() as u64, MOD_FILES[1].bytes);
+        assert_ne!(subs_bytes.len() as u64, MOD_FILES[2].bytes);
+        fs::write(&full_path, &full_bytes).unwrap();
+        fs::write(&subs_path, &subs_bytes).unwrap();
+
+        let (present, missing) = fast_pack_present(&mods);
+        assert!(present);
+        assert_eq!(missing, 0);
+
+        let inspected = inspect_in_dir_with_expected_sha(Some(&mods), DEFAULT_FONT, &fake_sha);
+        assert!(inspected.installed);
+        assert_eq!(inspected.missing_count, 0);
+
+        let subs =
+            apply_mode_in_dir_with_expected_sha(&mods, MODE_SUBTITLES, "ibm_plex", &fake_sha)
+                .unwrap();
+        assert!(subs.installed);
+        assert_eq!(subs.active_mode, MODE_SUBTITLES);
+
+        let full =
+            apply_mode_in_dir_with_expected_sha(&mods, MODE_FULL, "thmanyah_sans", &fake_sha)
+                .unwrap();
+        assert!(full.installed);
+        assert_eq!(full.active_mode, MODE_FULL);
+
+        // Verify rebuilt LAR1 packs were not overwritten.
+        assert_eq!(fs::read(&full_path).unwrap(), full_bytes);
+        assert_eq!(fs::read(&subs_path).unwrap(), subs_bytes);
+    }
+
+    #[test]
+    fn invalid_lar1_headers_and_wrong_sized_non_lar1_files_fail_fast_pack_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+
+        // Keep ar_subtitles_only.bin as valid rebuilt LAR1 throughout while mutating ar_strings_packed.bin.
+        fs::write(&subs_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
+
+        let invalid_cases: [(&str, Vec<u8>); 6] = [
+            ("bad_magic", make_lar1_bytes(b"LAR2", 1, 2, 1, 8)),
+            ("bad_version_0", make_lar1_bytes(b"LAR1", 0, 2, 1, 8)),
+            ("bad_version_2", make_lar1_bytes(b"LAR1", 2, 2, 1, 8)),
+            ("bad_flags_2", make_lar1_bytes(b"LAR1", 1, 2, 2, 8)),
+            ("zero_count", make_lar1_bytes(b"LAR1", 1, 0, 1, 8)),
+            ("truncated_table", make_lar1_bytes(b"LAR1", 1, 5, 1, 0)[..16 + 12].to_vec()),
+        ];
+
+        for (label, bytes) in invalid_cases {
+            fs::write(&full_path, &bytes).unwrap();
+            let (present, missing) = fast_pack_present(&mods);
+            assert!(!present, "{label} should fail fast_pack_present");
+            assert_eq!(missing, 1, "{label} missing_count");
+
+            let status = inspect_in_dir_with_expected_sha(Some(&mods), DEFAULT_FONT, &fake_sha);
+            assert!(!status.installed, "{label} should report installed=false");
+            assert_eq!(status.missing_count, 1, "{label} status.missing_count");
+        }
+
+        // Too short (< 16 bytes) also fails.
+        fs::write(&full_path, b"LAR1").unwrap();
+        assert!(!fast_pack_present(&mods).0);
+
+        // Non-LAR1 files (DLL and fonts) must still require exact byte length even with LAR1 header.
+        fs::write(&full_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
+        let font_path = mods.join("arabic_data/fonts/ar_font_ibm_plex.bin");
+        fs::write(&font_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
+        let (present, missing) = fast_pack_present(&mods);
+        assert!(!present, "font with arbitrary LAR1 size must not pass");
+        assert_eq!(missing, 1);
+    }
+
+    #[test]
+    fn invalid_lar1_truncated_body_and_exact_size_zeroes_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let _fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        fs::write(&subs_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
+
+        // 28-byte fake header claiming 1 entry with zero payload bytes.
+        let mut fake28 = Vec::new();
+        fake28.extend_from_slice(b"LAR1");
+        fake28.extend_from_slice(&1u32.to_le_bytes());
+        fake28.extend_from_slice(&1u32.to_le_bytes());
+        fake28.extend_from_slice(&1u32.to_le_bytes());
+        fake28.extend_from_slice(&[0u8; 12]);
+        fs::write(&full_path, &fake28).unwrap();
+        assert!(!has_valid_lar1_header(&full_path, fake28.len() as u64));
+        assert!(!fast_pack_present(&mods).0);
+
+        // Exact-size file of zeroes must not bypass validation.
+        fs::write(&full_path, vec![0u8; 4096]).unwrap();
+        assert!(!has_valid_lar1_header(&full_path, 4096));
+    }
+
+    #[test]
+    fn sync_mango_menu_locale_strips_bom_without_corrupting_other_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        let mango_dir = mods.join("MangoMenu");
+        fs::create_dir_all(&mango_dir).unwrap();
+        let ini_path = mango_dir.join("settings.ini");
+
+        fs::write(&ini_path, "\u{FEFF}[Other]\nlanguage=fr-FR\n").unwrap();
+        sync_mango_menu_locale(&mods, true).unwrap();
+        let out = fs::read_to_string(&ini_path).unwrap();
+        assert!(!out.starts_with('\u{FEFF}'));
+        assert!(out.contains("[Other]\nlanguage=fr-FR"), "must preserve [Other] language: {out}");
+        assert!(out.contains("language=ar-SA"), "{out}");
+
+        fs::write(&ini_path, "\u{FEFF}language=en-US\nmenu_pad=LB+RB+Down\n").unwrap();
+        sync_mango_menu_locale(&mods, true).unwrap();
+        let out2 = fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(out2.matches("language=").count(), 1, "must not duplicate language=: {out2}");
+        assert!(out2.contains("language=ar-SA"), "{out2}");
+    }
+
+    #[test]
+    fn sync_vise_menu_locale_strips_bom_and_skips_non_object_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let settings_path = mods.join("vise-menu-settings.json");
+
+        fs::write(&settings_path, "\u{FEFF}{\"version\":1,\"ui\":{\"language\":\"en\",\"toggle_vk\":45}}").unwrap();
+        sync_vise_menu_locale(&mods, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(parsed["ui"]["language"], "ar");
+        assert_eq!(parsed["ui"]["toggle_vk"], 45);
+
+        for raw in ["[]", "{\"ui\":null}"] {
+            fs::write(&settings_path, raw).unwrap();
+            sync_vise_menu_locale(&mods, true).unwrap();
+            assert_eq!(fs::read_to_string(&settings_path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn legacy_tetn5_v08_packs_fail_fast_pack_present_to_trigger_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let _fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+
+        // Current v0.8.2 packs pass.
+        assert!(fast_pack_present(&mods).0);
+
+        // Old Tetn5 v0.8 full pack size triggers auto-upgrade even with a valid LAR1 header.
+        let mut legacy_full = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+        legacy_full.resize(55_636_148, 0);
+        fs::write(&full_path, &legacy_full).unwrap();
+        assert!(!fast_pack_present(&mods).0);
+        assert_eq!(fast_pack_present(&mods).1, 1);
+
+        // Restore full pack, replace subtitles with old Tetn5 v0.8 size -> also triggers auto-upgrade.
+        let mut new_full = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+        new_full.resize(49_729_793, 0);
+        fs::write(&full_path, &new_full).unwrap();
+        let mut legacy_subs = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+        legacy_subs.resize(24_697_249, 0);
+        fs::write(&subs_path, &legacy_subs).unwrap();
+        assert!(!fast_pack_present(&mods).0);
+        assert_eq!(fast_pack_present(&mods).1, 1);
     }
 }

@@ -194,7 +194,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           .split(' · ')
           .map(part => part.trim())
           .filter(Boolean)
-          .map(part => `<kbd class="mods-hotkey" dir="auto">${esc(part)}</kbd>`)
+          .map(part => `<kbd class="mods-hotkey" dir="ltr">${esc(part)}</kbd>`)
           .join('')
       : ''
     const dotClass = !isActive ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
@@ -202,10 +202,12 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const peerSpec = spec.exclusiveGroup
       ? STANDARD_MODS.find(item => item.exclusiveGroup === spec.exclusiveGroup && item.id !== spec.id)
       : undefined
-    const exclBadge = spec.exclusiveGroup === 'mod-menu'
+    const exclBadge = spec.exclusiveGroup === 'mod-menu' && mod
       ? isActive
-        ? `<span class="mods-excl-badge is-active">${esc(pickText({ en: 'Active', ar: 'نشط' }))}</span>`
-        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(pickText({ en: `Switches off ${peerSpec.displayName.en}`, ar: `يوقف ${peerSpec.displayName.ar}` }))}"` : ''}>${esc(pickText({ en: 'Exclusive', ar: 'بديل حصري' }))}</span>`
+        ? envOff || allOff
+          ? `<span class="mods-excl-badge is-peer">${esc(t('mods.exclPaused'))}</span>`
+          : `<span class="mods-excl-badge is-active">${esc(t('mods.exclActive'))}</span>`
+        : `<span class="mods-excl-badge is-peer"${peerSpec ? ` title="${esc(t('mods.exclTooltip', { peer: pickText(peerSpec.displayName) }))}"` : ''}>${esc(t('mods.exclPeer'))}</span>`
       : ''
     const controls = mod
       ? `<label class="switch">
@@ -236,6 +238,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
 
   function renderCustomRow(
     mod: ModRow,
+    visiblePos: number,
     enabledUserCount: number,
     locked: boolean,
     envOff: boolean,
@@ -244,7 +247,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const safeName = esc(mod.name)
     const sizeHtml = `<span class="mods-ltr">${esc(formatBytes(mod.size))}</span>`
     const lockAttr = locked ? 'disabled' : ''
-    const pos = mod.position ?? 0
+    const pos = visiblePos
     const dotClass = !mod.enabled ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
     const detail = mod.enabled
       ? esc(t('mods.loadsPosition', { position: pos, total: enabledUserCount }))
@@ -307,8 +310,14 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         .filter(({ spec, mod }) => !!mod || restorableSet.has(spec.fileName.toLowerCase()))
 
       const featureCards = builtinEntries
-        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked, list.envOff, list.allOff))
+        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked || off, list.envOff, list.allOff))
       const customMods = userMods.filter(mod => !findStandardMod(mod.name))
+      const enabledVisibleOrdered = userMods
+        .filter(mod => mod.enabled)
+        .sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER))
+      const visiblePosByName = new Map(
+        enabledVisibleOrdered.map((mod, idx) => [mod.name.toLowerCase(), idx + 1]),
+      )
 
       const builtinTitle = esc(t('mods.sectionBuiltin'))
       const builtinHint = esc(t('mods.sectionBuiltinHint'))
@@ -332,7 +341,18 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
 
       const customTitle = esc(t('mods.sectionCustom'))
       const customRows = customMods.length
-        ? customMods.map(mod => renderCustomRow(mod, enabledUserCount, locked, list.envOff, list.allOff)).join('')
+        ? customMods
+            .map(mod =>
+              renderCustomRow(
+                mod,
+                visiblePosByName.get(mod.name.toLowerCase()) ?? 0,
+                enabledUserCount,
+                locked,
+                list.envOff,
+                list.allOff,
+              ),
+            )
+            .join('')
         : `<div class="mods-empty-state">${esc(t('mods.emptyState'))}</div>`
       const customSection = `
         <section class="mods-section" aria-label="${customTitle}">
@@ -384,7 +404,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       return
     }
     const lower = label.toLowerCase()
-    if (!modList.mods.some(mod => mod.managedBy === null && mod.name.toLowerCase() === lower)) {
+    if (!getVisibleUserMods(modList).some(mod => mod.name.toLowerCase() === lower)) {
       clearPendingReplace()
     }
   }
@@ -434,7 +454,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         emitCounts()
       }
     } catch (error) {
-      notify(String(error), true)
+      if (!unmounted) notify(String(error), true)
     }
     modsBusy = false
     if ((!changed || pendingRefresh) && !unmounted) {
@@ -467,7 +487,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         pendingReplace = source
         pendingReplaceLabel = extractInstalledConflictName(msg) ?? baseName(source)
       } else {
-        notify(msg, true)
+        if (!unmounted) notify(msg, true)
       }
     }
     modsBusy = false
@@ -496,7 +516,11 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         notify(t('mods.arabicProtectedError', { name: fileName }), true)
         return
       }
-      if (modList?.mods.some(mod => mod.managedBy === null && mod.name.toLowerCase() === lower)) {
+      if (!!findStandardMod(lower) || VISE_MANAGED_COMPANIONS.has(lower)) {
+        notify(t('mods.standardProtectedError', { name: fileName }), true)
+        return
+      }
+      if (getVisibleUserMods(modList).some(mod => mod.name.toLowerCase() === lower)) {
         pendingReplace = chosen
         pendingReplaceLabel = fileName
         render()
@@ -588,7 +612,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         }
       }
     } catch (error) {
-      notify(String(error), true)
+      if (!unmounted) notify(String(error), true)
     }
   }
 
@@ -604,11 +628,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           return cSpec ? pickText(cSpec.displayName) : c.name
         })
         .join(', ')
-      const switchedNotice = () =>
-        pickText({
-          en: `Switched menu: turned off ${conflictNames} because only one mod menu can be active.`,
-          ar: `تم التبديل: أُوقفت ${conflictNames} لأن قائمة واحدة فقط يمكن تفعيلها.`,
-        })
+      const switchedNotice = () => t('mods.switchedMenuNotice', { names: conflictNames })
       if (await change('mods_enable', { name }) && conflicts.length > 0) {
         notify(switchedNotice())
       }

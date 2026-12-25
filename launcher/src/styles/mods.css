@@ -119,37 +119,6 @@
   color: var(--fg-subtle);
 }
 
-.mods-host-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.mods-host-strip .mods-builtin-card {
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  margin-bottom: 4px;
-}
-
-.mods-host-strip .mods-card-head {
-  flex: 1 1 100%;
-}
-
-.mods-host-strip .mods-meta {
-  flex: 1 1 320px;
-  min-width: 0;
-}
-
-.mods-host-strip .mods-card-footer {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: 0;
-  flex: none;
-}
-
 .mods-builtin-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -218,19 +187,6 @@
   border-top: 0;
   flex: none;
   margin-inline-start: auto;
-}
-
-.mods-builtin-card .mods-actions .btn.ghost,
-.mods-builtin-card .mods-actions .is-subtle-remove {
-  color: var(--fg-muted);
-  opacity: 0.72;
-  transition: opacity 140ms ease, color 140ms ease;
-}
-
-.mods-builtin-card .mods-actions .btn.ghost:hover:not(:disabled),
-.mods-builtin-card .mods-actions .is-subtle-remove:hover:not(:disabled) {
-  opacity: 1;
-  color: var(--danger);
 }
 
 .mods-card-head .switch {
@@ -344,8 +300,6 @@
 
 .mods-kind-tag,
 .mods-arabic-badge,
-.mods-host-badge,
-.mods-standard-badge,
 .mods-excl-badge {
   display: inline-flex;
   align-items: center;
@@ -369,18 +323,13 @@
   color: var(--fg-muted);
 }
 
-.mods-standard-badge {
-  background: rgba(56, 189, 248, 0.12);
-  border: 1px solid rgba(56, 189, 248, 0.30);
-  color: var(--accent-text);
-}
-
 .mods-hotkey-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   max-width: 100%;
+  min-width: 0;
 }
 
 .mods-hotkey,
@@ -442,12 +391,6 @@
   color: var(--ok);
 }
 
-.mods-host-badge {
-  background: var(--accent-soft);
-  border: 1px solid rgba(147, 197, 253, 0.34);
-  color: var(--accent-text);
-}
-
 .mods-detail {
   margin: 0;
   font-size: 12.2px;
@@ -500,8 +443,6 @@
 
 :root[dir="rtl"] .mods-section-title,
 :root[dir="rtl"] .mods-arabic-badge,
-:root[dir="rtl"] .mods-host-badge,
-:root[dir="rtl"] .mods-standard-badge,
 :root[dir="rtl"] .mods-excl-badge {
   letter-spacing: 0;
   font-family: var(--font-sans);
@@ -514,26 +455,28 @@
 }
 
 :root[dir="rtl"] .mods-hotkey {
+  direction: ltr;
+  unicode-bidi: isolate;
   letter-spacing: 0;
-  font-family: inherit;
+  font-family: var(--font-mono);
 }
 
 :root[dir="rtl"] .mods-arabic-link-icon {
   transform: scaleX(-1);
 }
 
-@media (max-width: 720px) {
-  .mods-host-strip .mods-builtin-card {
-    flex-direction: column;
-    align-items: stretch;
+@media (max-width: 900px) {
+  .mods-builtin-grid {
+    grid-template-columns: 1fr;
   }
+}
 
+@media (max-width: 720px) {
   .mods-row.is-arabic-managed {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .mods-builtin-grid,
   .mods-list-card {
     grid-template-columns: 1fr;
   }

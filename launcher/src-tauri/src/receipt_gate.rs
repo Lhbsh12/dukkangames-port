@@ -899,7 +899,7 @@ pub fn activate_code_with_api(
                     retry: false,
                     code_prefix: Some(prefix),
                     whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
-                    message_en: "Could not save activation receipt to your local profile folder.".to_owned(),
+                    message_en: "Could not save activation receipt to your local user data folder.".to_owned(),
                     message_ar: "تعذر حفظ ملف التفعيل داخل مجلد البيانات المحلي.".to_owned(),
                     activation: updated,
                 };

@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 0.8.2-dukkangames.1 - Full Arabic Overhaul, Challenger Audit Fixes & R2 Pack Auto-Upgrade
+
+- Upgraded **Arabic localization** pack hosting to **`GTA6-Arabic-v0.8.2.zip`** (Cloudflare R2 CDN + GitHub Release fallback) with verified rebuilt **`LAR1`** packs (`575,038` full entries / `490,370` subtitle-only entries, `6` clean-room spacing/punctuation overrides, `0` tag or `printf` mismatches) and automatic upgrade off legacy `Tetn5 v0.8` pack sizes.
+- Expanded **`vise-menu.asi`** (`locales/ar.json`, **10,282** keys) and **`MangoMenu.asi`** (`MangoMenu/locales/ar-SA.ini`, **17,413** keys in exact `en-US.ini` order, **100%** UI & item names) with clean-room QA tooling (`tools/arabic/`) and legacy-hash auto-upgrade covering `v0.8.0`, `v0.8.1`, BOM-prefixed, and read-only files.
+- Fixed **Mods** tab P0/P1 audit findings: visible 1-based custom mod load-order mapping across hidden engine DLLs (`xinput1_4.dll`, `ViceHook.dll`, `vise_core.dll`), hard backend/UI protection against removing/disabling/overwriting hidden engine DLLs and managed Arabic locales, locked menu switches + `Paused` badge under All-Off/Safe Mode, `auto_manage_vise_host` for custom `.asi` installs, unique atomic temp filenames during locale upgrades, and `unmounted` notification guards.
+- Fixed **EN/AR RTL UX polish**: wrapped `Subtitles Only` description so `(490k lines)` / `(490 ألف سطر)` is never clipped, removed duplicate `ar.json` GPU message key, scrubbed stale `"Arabic Transcription"` phrasing, added bidi isolates for `PlayStation:` / `Xbox:` shortcut labels and version tags, fixed `sync_mango_menu_locale()` (`language=ar-SA` without spaces + BOM stripping) and `sync_vise_menu_locale()` (BOM stripping + non-object guard), and hardened `has_valid_lar1_header()` (`symlink_metadata`, sorted table bounds, sampled NUL terminators).
+- Hardened `.gitignore`, `.gitattributes` (LF `ar.json`, CRLF `ar-SA.ini`), and `scripts/build-release.ps1` (`en-US.ini` required + block stray untracked preset files).
+
 ## 0.8.1-dukkangames.1 - Complete Arabic Mod Menus, Locked Standards, Data Preservation & One-Click Rollback
 
 - Completed full **Arabic UI localization** for both built-in mod menus across submenus, descriptions, and toasts: **`vise-menu.asi`** (`locales/ar.json`, **4,381** UI strings + `_name`, up from `190`) and **`MangoMenu.asi`** (`MangoMenu/locales/ar-SA.ini`, **3,266** `text.*` strings, up from `340` — 100% of `en-US.ini` UI keys with verified printf placeholders).
