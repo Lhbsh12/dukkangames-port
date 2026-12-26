@@ -2384,14 +2384,27 @@ function tuneSummaryLabelHtml(): string {
 }
 
 function normalizeTuneMode(raw?: string): TuneMode {
-  switch (raw) {
+  switch ((raw ?? '').trim().toLowerCase()) {
     case 'smooth':
     case 'dukkan-special':
     case 'dukkan_special':
     case 'dukkan-enhanced':
+    case 'dukkan-enhanced-1':
+    case 'dukkan_enhanced_1':
+    case 'enhanced-1':
+    case 'enhanced1':
+    case 'dukkan-classic':
+    case 'dukkan_classic':
+    case 'dukkan enhanced':
+    case 'dukkan enhanced 1':
+    case 'dukkan classic':
       return 'dukkan-enhanced'
     case 'dukkan-enhanced-2':
     case 'dukkan_enhanced_2':
+    case 'dukkan-enhanced-performance':
+    case 'dukkan_enhanced_performance':
+    case 'dukkan enhanced 2':
+    case 'dukkan enhanced performance':
     case 'enhanced-2':
     case 'enhanced2':
     case 'low-pc':
@@ -2402,13 +2415,23 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case '6gb-vram':
     case '6gb_vram':
       return 'dukkan-enhanced-2'
+    case 'dukkan-enhanced-visuals':
+    case 'dukkan_enhanced_visuals':
+    case 'dukkan-enhanced-3':
+    case 'dukkan_enhanced_3':
+    case 'enhanced-3':
+    case 'enhanced3':
+    case 'dukkan enhanced visuals':
+    case 'dukkan enhanced 3':
+    case '1080p balanced':
+    case '1080p-balanced':
     case 'balanced':
     case 'auto':
     case 'optimized':
     case 'series-s':
     case 'xss':
     case 'xbox-s':
-      return 'series-s'
+      return 'dukkan-enhanced-visuals'
     case 'series-x':
     case 'xsx':
     case 'xbox-x':
@@ -2431,8 +2454,11 @@ function normalizeTuneMode(raw?: string): TuneMode {
 
 function renderSmartTuneCard(): string {
   const mode = normalizeTuneMode(config.autoTuneMode)
-  // Dukkan Enhanced 2 strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
-  const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector) && mode !== 'dukkan-enhanced-2'
+  // Dukkan Enhanced Performance & Dukkan Enhanced Visuals strictly use XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+  const supportsMfg =
+    Boolean(hardwareProfile?.supportsMfgSelector) &&
+    mode !== 'dukkan-enhanced-2' &&
+    mode !== 'dukkan-enhanced-visuals'
   const activeFg = settingValue('frame_generation')
   const currentGen = settingValue('frame_generator')
   const mfgActiveBoost =
@@ -2464,9 +2490,12 @@ function renderSmartTuneCard(): string {
           </div>
           <span>${esc(t('play.tuneEnhanced2Desc'))}</span>
         </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="series-s" aria-pressed="${mode === 'series-s'}">
-          <strong>${esc(t('play.tuneSeriesS'))}</strong>
-          <span>${esc(t('play.tuneSeriesSDesc'))}</span>
+        <button type="button" class="tune-preset-btn is-visuals" data-tune-preset="dukkan-enhanced-visuals" aria-pressed="${mode === 'dukkan-enhanced-visuals'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tuneEnhancedVisuals'))}</strong>
+            <span class="tune-preset-badge is-visuals">${esc(t('play.tuneEnhancedVisualsBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tuneEnhancedVisualsDesc'))}</span>
         </button>
         <button type="button" class="tune-preset-btn" data-tune-preset="series-x" aria-pressed="${mode === 'series-x'}">
           <strong>${esc(t('play.tuneSeriesX'))}</strong>
@@ -5172,52 +5201,71 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
     }
   }
 
-  if (normalizedMode === 'series-s') {
+  if (normalizedMode === 'dukkan-enhanced-visuals') {
     return {
       tier,
       cpuTier,
       isRtx,
-      supportsMfgSelector: is50 || is40,
+      // Dukkan Enhanced Visuals strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+      supportsMfgSelector: false,
       console: 'series-s',
       resolution: '1920x1080',
-      ultrawide: null,
+      ultrawide: false,
       texture: 'default',
-      upscaler: baseUpscaler,
+      upscaler: 'dlss',
       upscalerMode: 'balanced',
-      dlssPreset: isRtx ? 'K' : 'default',
+      dlssPreset: 'L',
       dlssInt8: 'off',
       frameGeneration: '2x',
-      frameGenerator: baseFgGen,
+      frameGenerator: 'xess',
       useMfgUnlocker: false,
-      reflex: isRtx ? 'on' : 'off',
-      drawScale: 'default',
-      crowdDensity: 'default',
-      trafficDensity: 'default',
-      smallCullThreshold: 'default',
-      frameRate: 'unlimited',
+      reflex: 'on',
+      drawScale: '60%',
+      crowdDensity: '50%',
+      trafficDensity: '50%',
+      smallCullThreshold: '4',
+      frameRate: '30',
       motionBlur: 'off',
       subrenderWorkers: 0,
-      asyncCompute: true,
+      asyncCompute: false,
       allowTearing: true,
       vsync: false,
       rainFix: true,
       upscalerSharpening: '0.2',
-      hdr: 'off',
-      keptMipsMb: null,
-      streamBudget: null,
+      hdr: 'default',
+      keptMipsMb: 1600,
+      streamBudget: 3000,
       gameSettings: {
-        sync_interval: 'default',
-        frame_rate: 'unlimited',
-        upscaler: baseUpscaler,
+        // [picture] (12)
+        frame_rate: '30',
+        motion_blur: 'off',
+        draw_scale: '60%',
+        upscaler: 'dlss',
         upscaler_mode: 'balanced',
         upscaler_sharpening: '0.2',
-        texture_bias: 'auto',
         frame_generation: '2x',
-        frame_generator: baseFgGen,
-        reflex: isRtx ? 'on' : 'off',
-        vram_limit: 'off',
-        texture_detail: 'default',
-        bvh_quality: 'default',
+        frame_generator: 'xess',
+        reflex: 'on',
+        heat_haze: 'off',
+        crowd_density: '50%',
+        traffic_density: '50%',
+        // [untested] (16)
+        particle_quality: 'medium',
+        bvh_quality: 'low',
+        decal_quality: 'low',
+        decoration_resolution_shift: '2',
+        hair_gpu_memory_budget: 'low',
+        small_cull_threshold: '4',
+        max_tex_upgrades_per_frame: '2',
+        ped_max_texture_quality: 'low',
+        ped_prop_max_texture_quality: 'low',
+        shadow_grass_shadows: 'low',
+        shadow_long_shadows: 'off',
+        shadow_particle_shadows: 'off',
+        ssro_sample_count: '1',
+        vehicle_max_texture_quality: 'medium',
+        volumetrics_lighting_quality: 'low',
+        vrs_enabled: 'on',
       },
     }
   }
@@ -5428,14 +5476,20 @@ async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise
       mode: normalizedMode,
     })
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'dukkan-enhanced' || (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2')) {
+    if (
+      normalizedMode === 'dukkan-enhanced' ||
+      (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2' && normalizedMode !== 'dukkan-enhanced-visuals')
+    ) {
       hardwareProfile = profile
     }
     return profile
   } catch {
     const profile = fallbackHardwareProfile(normalizedMode)
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'dukkan-enhanced' || (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2')) {
+    if (
+      normalizedMode === 'dukkan-enhanced' ||
+      (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2' && normalizedMode !== 'dukkan-enhanced-visuals')
+    ) {
       hardwareProfile = profile
     }
     return profile
@@ -5522,7 +5576,7 @@ async function applyHardwareTune(
     applyVal(resetKey, 'default')
   }
 
-  if (normalizedMode === 'dukkan-enhanced-2') {
+  if (normalizedMode === 'dukkan-enhanced-2' || normalizedMode === 'dukkan-enhanced-visuals') {
     config.launch.rt = 'hardware'
     config.launch.memoryMode = 'auto'
     config.launch.cpuCoresPolicy = 'fast'
@@ -5531,8 +5585,13 @@ async function applyHardwareTune(
     config.launch.streamBudget = 3000
     config.launch.asyncCompute = false
     config.launch.cardBudget = null
+    if (normalizedMode === 'dukkan-enhanced-visuals') {
+      config.launch.skipIntro = true
+      config.launch.dlssPreset = 'L'
+    }
   }
-  config.launch.frameGenerator = normalizedMode === 'dukkan-enhanced-2' ? 'xess' : 'auto'
+  config.launch.frameGenerator =
+    normalizedMode === 'dukkan-enhanced-2' || normalizedMode === 'dukkan-enhanced-visuals' ? 'xess' : 'auto'
   applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
@@ -5567,7 +5626,8 @@ async function applyHardwareTune(
 }
 
 async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
-  if (normalizeTuneMode(config.autoTuneMode) === 'dukkan-enhanced-2') return
+  const activeMode = normalizeTuneMode(config.autoTuneMode)
+  if (activeMode === 'dukkan-enhanced-2' || activeMode === 'dukkan-enhanced-visuals') return
   const profile = await resolveHardwareProfile()
   if (!profile.supportsMfgSelector) return
   config.launch.useMfgUnlocker = (boost === '3x' || boost === '4x') && profile.tier === 'rtx40'

@@ -1,5 +1,11 @@
 # DukkanGames Port changelog
 
+## 0.8.4-dukkangames.1 - Dukkan Enhanced Visuals (Best Visuals), Dukkan Classic & Dukkan Enhanced Performance
+
+- Renamed **Dukkan Enhanced** → **Dukkan Classic** (gold card, **`Reset to Dukkan Classic`** button, existing settings untouched) and **Dukkan Enhanced 2** → **Dukkan Enhanced Performance** (green card with **`Recommended`** badge, existing settings untouched).
+- Replaced **1080p Balanced** (`series-s`) with **Dukkan Enhanced Visuals** (`dukkan-enhanced-visuals`, pink card with **`Best Visuals`** / **`أفضل جرافيك`** badge): verified 8 GB visual-smoothness preset with **`DLSS Preset L`**, `upscaler_mode = balanced`, **Full textures** (automatically clears stale `texture_detail = 1 level down` overrides), `streamBudget: 3000`, `keptMipsMb: 1600`, `asyncCompute: false`, `skipIntro: true`, strict **XeSS 2× Frame Generation** on all GPUs (including RTX 40 / RTX 50), and all **28** verified `[picture]` + `[untested]` `settings.ini` options.
+- Preserved full backward compatibility for legacy preset IDs/names (`Dukkan Enhanced 1`, `Dukkan Enhanced 2`, `1080p Balanced`, `series-s`, `balanced`, `auto`, `optimized`, `dukkan-enhanced-3`) and auto-custom detection (`doesConfigMatchPreset`).
+
 ## 0.8.3-dukkangames.1 - Dukkan Enhanced 2 (Recommended), Complete Arabic Menus & Pack, Custom Auto-Tune & Save Recovery Fix
 
 - Added **Dukkan Enhanced 2** as the **Recommended** (emerald-highlighted badge & overlay) and **first-run default** preset: `streamBudget: 3000`, `keptMipsMb: 1600`, `asyncCompute: false`, hardcoded `upscaler: dlss`, strict **XeSS 2× Frame Generation** on all GPUs (including RTX 40 / RTX 50), and all **29** verified `[picture]` + `[untested]` `settings.ini` options (without unknown `hdr` or `ray_reconstruction` keys). Kept **`Reset to Dukkan Enhanced`** intact.

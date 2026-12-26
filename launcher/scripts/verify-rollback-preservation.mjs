@@ -369,7 +369,7 @@ test('prior verified fixes remain intact (no Custom Profiles, 7 Smart Tune cards
   const presetMatches = [...cardHtml.matchAll(/data-tune-preset="([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(
     presetMatches,
-    ['dukkan-enhanced', 'dukkan-enhanced-2', 'series-s', 'series-x', 'ps5-pro', 'cinematic', 'custom'],
+    ['dukkan-enhanced', 'dukkan-enhanced-2', 'dukkan-enhanced-visuals', 'series-x', 'ps5-pro', 'cinematic', 'custom'],
     'All 7 Smart PC Auto-Tune cards (6 presets + Custom) must remain present in renderSmartTuneCard()',
   );
 

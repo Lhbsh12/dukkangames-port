@@ -193,10 +193,50 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 /// Normalizes canonical and legacy `auto_tune_mode` preset identifiers.
 pub fn normalize_tune_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
-        "dukkan-enhanced" | "smooth" | "dukkan-special" | "dukkan_special" => "dukkan-enhanced",
-        "dukkan-enhanced-2" | "dukkan_enhanced_2" | "enhanced-2" | "enhanced2"
-        | "low-pc" | "low" | "low_pc" | "low-end" | "6gb" | "6gb-vram" | "6gb_vram" => "dukkan-enhanced-2",
-        "series-s" | "balanced" | "auto" | "optimized" | "xss" | "xbox-s" => "series-s",
+        "dukkan-enhanced"
+        | "dukkan-enhanced-1"
+        | "dukkan_enhanced_1"
+        | "enhanced-1"
+        | "enhanced1"
+        | "dukkan-classic"
+        | "dukkan_classic"
+        | "dukkan enhanced"
+        | "dukkan enhanced 1"
+        | "dukkan classic"
+        | "smooth"
+        | "dukkan-special"
+        | "dukkan_special" => "dukkan-enhanced",
+        "dukkan-enhanced-2"
+        | "dukkan_enhanced_2"
+        | "dukkan-enhanced-performance"
+        | "dukkan_enhanced_performance"
+        | "dukkan enhanced 2"
+        | "dukkan enhanced performance"
+        | "enhanced-2"
+        | "enhanced2"
+        | "low-pc"
+        | "low"
+        | "low_pc"
+        | "low-end"
+        | "6gb"
+        | "6gb-vram"
+        | "6gb_vram" => "dukkan-enhanced-2",
+        "dukkan-enhanced-visuals"
+        | "dukkan_enhanced_visuals"
+        | "dukkan-enhanced-3"
+        | "dukkan_enhanced_3"
+        | "enhanced-3"
+        | "enhanced3"
+        | "dukkan enhanced visuals"
+        | "dukkan enhanced 3"
+        | "1080p balanced"
+        | "1080p-balanced"
+        | "series-s"
+        | "balanced"
+        | "auto"
+        | "optimized"
+        | "xss"
+        | "xbox-s" => "dukkan-enhanced-visuals",
         "series-x" | "xsx" | "xbox-x" => "series-x",
         "ps5-pro" | "ps5pro" | "ps5_pro" => "ps5-pro",
         "cinematic" | "quality" | "high-end" | "high_end" => "cinematic",
@@ -205,7 +245,8 @@ pub fn normalize_tune_mode(mode: &str) -> &'static str {
 }
 
 /// Builds DukkanGames Port defaults across the 6 canonical presets:
-/// `dukkan-enhanced`, `dukkan-enhanced-2`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
+/// `dukkan-enhanced` (Dukkan Classic), `dukkan-enhanced-2` (Dukkan Enhanced Performance),
+/// `dukkan-enhanced-visuals` (Dukkan Enhanced Visuals), `series-x`, `ps5-pro`, and `cinematic`.
 pub fn recommend_hardware_profile(
     gpu: &str,
     vram_gb: f64,
@@ -320,52 +361,78 @@ pub fn recommend_hardware_profile(
                 game_settings,
             }
         }
-        "series-s" => {
-            game_settings.insert("sync_interval", "default");
-            game_settings.insert("frame_rate", "unlimited");
-            game_settings.insert("upscaler", std_upscaler);
-            game_settings.insert("upscaler_mode", "balanced");
-            game_settings.insert("upscaler_sharpening", "0.2");
-            game_settings.insert("texture_bias", "auto");
-            game_settings.insert("frame_generation", "2x");
-            game_settings.insert("frame_generator", fg_gen);
-            game_settings.insert("reflex", "on");
-            game_settings.insert("vram_limit", "off");
-            game_settings.insert("texture_detail", "default");
-            game_settings.insert("bvh_quality", "default");
+        "dukkan-enhanced-visuals" => {
+            // Verified 8 GB visual-smoothness configuration (Dukkan Enhanced 3: Full textures + DLSS Preset L + strict XeSS 2x FG).
+            // Do NOT write `texture_detail`, `hdr`, or `ray_reconstruction` into settings.ini.
+            // [picture] (12) + [untested] (16) = 28 options.
+            for (k, v) in [
+                // [picture]
+                ("frame_rate", "30"),
+                ("motion_blur", "off"),
+                ("draw_scale", "60%"),
+                ("upscaler", "dlss"),
+                ("upscaler_mode", "balanced"),
+                ("upscaler_sharpening", "0.2"),
+                ("frame_generation", "2x"),
+                ("frame_generator", "xess"),
+                ("reflex", "on"),
+                ("heat_haze", "off"),
+                ("crowd_density", "50%"),
+                ("traffic_density", "50%"),
+                // [untested]
+                ("particle_quality", "medium"),
+                ("bvh_quality", "low"),
+                ("decal_quality", "low"),
+                ("decoration_resolution_shift", "2"),
+                ("hair_gpu_memory_budget", "low"),
+                ("small_cull_threshold", "4"),
+                ("max_tex_upgrades_per_frame", "2"),
+                ("ped_max_texture_quality", "low"),
+                ("ped_prop_max_texture_quality", "low"),
+                ("shadow_grass_shadows", "low"),
+                ("shadow_long_shadows", "off"),
+                ("shadow_particle_shadows", "off"),
+                ("ssro_sample_count", "1"),
+                ("vehicle_max_texture_quality", "medium"),
+                ("volumetrics_lighting_quality", "low"),
+                ("vrs_enabled", "on"),
+            ] {
+                game_settings.insert(k, v);
+            }
 
             HardwareProfile {
                 tier,
                 cpu_tier,
                 is_rtx,
-                supports_mfg_selector,
+                // Dukkan Enhanced Visuals strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+                supports_mfg_selector: false,
                 console: "series-s",
                 resolution: "1920x1080",
-                ultrawide: None,
+                ultrawide: Some(false),
                 texture: "default",
-                upscaler: std_upscaler,
+                upscaler: "dlss",
                 upscaler_mode: "balanced",
-                dlss_preset: "K",
+                dlss_preset: "L",
                 dlss_int8: "off",
                 frame_generation: "2x",
-                frame_generator: fg_gen,
+                frame_generator: "xess",
                 use_mfg_unlocker: false,
                 reflex: "on",
-                draw_scale: "100%",
-                crowd_density: "default",
-                traffic_density: "default",
-                small_cull_threshold: "default",
-                frame_rate: "unlimited",
+                draw_scale: "60%",
+                crowd_density: "50%",
+                traffic_density: "50%",
+                small_cull_threshold: "4",
+                frame_rate: "30",
                 motion_blur: "off",
                 subrender_workers: 0,
-                async_compute: true,
+                async_compute: false,
                 allow_tearing: true,
                 vsync: false,
                 rain_fix: true,
                 upscaler_sharpening: "0.2",
-                hdr: "off",
-                kept_mips_mb: None,
-                stream_budget: None,
+                hdr: "default",
+                kept_mips_mb: Some(1600),
+                stream_budget: Some(3000),
                 game_settings,
             }
         }
@@ -1144,7 +1211,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         };
         let want_texture = if is_low_vram { "2 levels down" } else { "default" };
         (want_console, want_texture)
-    } else if normalized == "series-s" {
+    } else if normalized == "dukkan-enhanced-visuals" {
         ("series-s", "default")
     } else if normalized == "dukkan-enhanced-2" {
         ("series-s", "1 level down")
@@ -3473,11 +3540,24 @@ mod tests {
     fn normalize_tune_mode_maps_all_canonical_and_legacy_ids() {
         for (input, expected) in [
             ("dukkan-enhanced", "dukkan-enhanced"),
+            ("dukkan-enhanced-1", "dukkan-enhanced"),
+            ("dukkan_enhanced_1", "dukkan-enhanced"),
+            ("enhanced-1", "dukkan-enhanced"),
+            ("enhanced1", "dukkan-enhanced"),
+            ("dukkan-classic", "dukkan-enhanced"),
+            ("dukkan_classic", "dukkan-enhanced"),
+            ("dukkan enhanced", "dukkan-enhanced"),
+            ("dukkan enhanced 1", "dukkan-enhanced"),
+            ("dukkan classic", "dukkan-enhanced"),
             ("smooth", "dukkan-enhanced"),
             ("dukkan-special", "dukkan-enhanced"),
             ("dukkan_special", "dukkan-enhanced"),
             ("dukkan-enhanced-2", "dukkan-enhanced-2"),
             ("dukkan_enhanced_2", "dukkan-enhanced-2"),
+            ("dukkan-enhanced-performance", "dukkan-enhanced-2"),
+            ("dukkan_enhanced_performance", "dukkan-enhanced-2"),
+            ("dukkan enhanced 2", "dukkan-enhanced-2"),
+            ("dukkan enhanced performance", "dukkan-enhanced-2"),
             ("enhanced-2", "dukkan-enhanced-2"),
             ("enhanced2", "dukkan-enhanced-2"),
             ("low-pc", "dukkan-enhanced-2"),
@@ -3487,12 +3567,22 @@ mod tests {
             ("6gb", "dukkan-enhanced-2"),
             ("6gb-vram", "dukkan-enhanced-2"),
             ("6gb_vram", "dukkan-enhanced-2"),
-            ("series-s", "series-s"),
-            ("balanced", "series-s"),
-            ("auto", "series-s"),
-            ("optimized", "series-s"),
-            ("xss", "series-s"),
-            ("xbox-s", "series-s"),
+            ("dukkan-enhanced-visuals", "dukkan-enhanced-visuals"),
+            ("dukkan_enhanced_visuals", "dukkan-enhanced-visuals"),
+            ("dukkan-enhanced-3", "dukkan-enhanced-visuals"),
+            ("dukkan_enhanced_3", "dukkan-enhanced-visuals"),
+            ("enhanced-3", "dukkan-enhanced-visuals"),
+            ("enhanced3", "dukkan-enhanced-visuals"),
+            ("dukkan enhanced visuals", "dukkan-enhanced-visuals"),
+            ("dukkan enhanced 3", "dukkan-enhanced-visuals"),
+            ("1080p balanced", "dukkan-enhanced-visuals"),
+            ("1080p-balanced", "dukkan-enhanced-visuals"),
+            ("series-s", "dukkan-enhanced-visuals"),
+            ("balanced", "dukkan-enhanced-visuals"),
+            ("auto", "dukkan-enhanced-visuals"),
+            ("optimized", "dukkan-enhanced-visuals"),
+            ("xss", "dukkan-enhanced-visuals"),
+            ("xbox-s", "dukkan-enhanced-visuals"),
             ("series-x", "series-x"),
             ("xsx", "series-x"),
             ("xbox-x", "series-x"),
@@ -3640,24 +3730,94 @@ mod tests {
             de2
         );
 
-        // Series S (legacy aliases: balanced, auto, optimized)
-        let ss = recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "series-s");
-        assert_eq!(ss.console, "series-s");
-        assert_eq!(ss.resolution, "1920x1080");
-        assert_eq!(ss.dlss_preset, "K");
-        assert_eq!(ss.frame_rate, "unlimited");
-        assert_eq!(ss.upscaler_mode, "balanced");
-        assert_eq!(ss.frame_generation, "2x");
-        assert_eq!(ss.frame_generator, "dlss");
-        assert_eq!(ss.reflex, "on");
-        assert_eq!(
-            recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "balanced"),
-            ss
-        );
-        assert_eq!(
-            recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "auto"),
-            ss
-        );
+        // Dukkan Enhanced Visuals (Dukkan Enhanced 3: verified 8 GB Full textures + DLSS Preset L + strict XeSS 2x)
+        let dev = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 12, "AMD Ryzen 5 5600", "dukkan-enhanced-visuals");
+        assert_eq!(dev.console, "series-s");
+        assert_eq!(dev.resolution, "1920x1080");
+        assert_eq!(dev.ultrawide, Some(false));
+        assert_eq!(dev.texture, "default");
+        assert_eq!(dev.dlss_preset, "L");
+        assert_eq!(dev.dlss_int8, "off");
+        assert_eq!(dev.frame_rate, "30");
+        assert_eq!(dev.upscaler, "dlss");
+        assert_eq!(dev.upscaler_mode, "balanced");
+        assert_eq!(dev.upscaler_sharpening, "0.2");
+        assert_eq!(dev.frame_generation, "2x");
+        assert_eq!(dev.frame_generator, "xess");
+        assert!(!dev.use_mfg_unlocker);
+        assert!(!dev.supports_mfg_selector);
+        assert_eq!(dev.kept_mips_mb, Some(1600));
+        assert_eq!(dev.stream_budget, Some(3000));
+        assert_eq!(dev.reflex, "on");
+        assert_eq!(dev.draw_scale, "60%");
+        assert_eq!(dev.crowd_density, "50%");
+        assert_eq!(dev.traffic_density, "50%");
+        assert_eq!(dev.small_cull_threshold, "4");
+        assert_eq!(dev.motion_blur, "off");
+        assert_eq!(dev.hdr, "default");
+        assert_eq!(dev.subrender_workers, 0);
+        assert!(!dev.async_compute);
+        assert!(dev.allow_tearing);
+        assert!(!dev.vsync);
+        assert!(dev.rain_fix);
+        assert_eq!(dev.game_settings.len(), 28);
+        for (k, v) in [
+            ("frame_rate", "30"),
+            ("motion_blur", "off"),
+            ("draw_scale", "60%"),
+            ("upscaler", "dlss"),
+            ("upscaler_mode", "balanced"),
+            ("upscaler_sharpening", "0.2"),
+            ("frame_generation", "2x"),
+            ("frame_generator", "xess"),
+            ("reflex", "on"),
+            ("heat_haze", "off"),
+            ("crowd_density", "50%"),
+            ("traffic_density", "50%"),
+            ("particle_quality", "medium"),
+            ("bvh_quality", "low"),
+            ("decal_quality", "low"),
+            ("decoration_resolution_shift", "2"),
+            ("hair_gpu_memory_budget", "low"),
+            ("small_cull_threshold", "4"),
+            ("max_tex_upgrades_per_frame", "2"),
+            ("ped_max_texture_quality", "low"),
+            ("ped_prop_max_texture_quality", "low"),
+            ("shadow_grass_shadows", "low"),
+            ("shadow_long_shadows", "off"),
+            ("shadow_particle_shadows", "off"),
+            ("ssro_sample_count", "1"),
+            ("vehicle_max_texture_quality", "medium"),
+            ("volumetrics_lighting_quality", "low"),
+            ("vrs_enabled", "on"),
+        ] {
+            assert_eq!(dev.game_settings.get(k), Some(&v), "dev key {k}");
+        }
+        assert!(!dev.game_settings.contains_key("texture_detail"));
+        assert!(!dev.game_settings.contains_key("hdr"));
+        assert!(!dev.game_settings.contains_key("ray_reconstruction"));
+        // Strict XeSS-only even on RTX 40 / RTX 50 GPUs
+        for (gpu, vram) in [
+            ("NVIDIA GeForce RTX 4090", 24.0),
+            ("NVIDIA GeForce RTX 5090", 32.0),
+        ] {
+            let dev_hi = recommend_hardware_profile(gpu, vram, 24, "AMD Ryzen 9 9950X", "dukkan-enhanced-visuals");
+            assert_eq!(dev_hi.dlss_preset, "L", "{gpu}");
+            assert_eq!(dev_hi.frame_generator, "xess", "{gpu}");
+            assert_eq!(dev_hi.frame_generation, "2x", "{gpu}");
+            assert!(!dev_hi.supports_mfg_selector, "{gpu}");
+            assert!(!dev_hi.use_mfg_unlocker, "{gpu}");
+            assert_eq!(dev_hi.kept_mips_mb, Some(1600), "{gpu}");
+            assert_eq!(dev_hi.stream_budget, Some(3000), "{gpu}");
+            assert!(!dev_hi.async_compute, "{gpu}");
+        }
+        for alias in ["series-s", "balanced", "auto", "dukkan-enhanced-3", "1080p Balanced"] {
+            assert_eq!(
+                recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 12, "AMD Ryzen 5 5600", alias),
+                dev,
+                "alias={alias}"
+            );
+        }
 
         // Series X
         let sx = recommend_hardware_profile("AMD Radeon RX 7900 XT", 20.0, 24, "AMD Ryzen 9 7900X", "series-x");
@@ -3706,7 +3866,7 @@ mod tests {
         );
 
         // Verify no invalid keys exist across all 6 presets
-        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "dukkan-enhanced-visuals", "series-x", "ps5-pro", "cinematic"] {
             let p = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", mode);
             for bad in ["texture_quality", "graphics_quality_preset", "sharpen_intensity"] {
                 assert!(!p.game_settings.contains_key(bad), "mode={mode} emitted invalid key {bad}");
@@ -3758,6 +3918,10 @@ mod tests {
         assert_eq!(
             check_preset(&low_vram_6gb, "series-s", "default", "dukkan-enhanced-2").unwrap().status,
             Status::Warn
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "default", "dukkan-enhanced-visuals").unwrap().status,
+            Status::Ok
         );
         assert_eq!(
             check_preset(&low_vram_6gb, "series-s", "default", "series-s").unwrap().status,
@@ -4313,7 +4477,7 @@ mod tests {
     #[test]
     fn all_preset_game_settings_persist_cleanly_to_settings_ini() {
         let dir = tempfile::tempdir().unwrap();
-        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "dukkan-enhanced-visuals", "series-x", "ps5-pro", "cinematic"] {
             let profile = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 8.0, 12, "AMD Ryzen 5 5600", mode);
             let changes: crate::settings::Values = profile
                 .game_settings

@@ -1037,7 +1037,7 @@ mod tests {
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.auto_tune_mode, "series-s");
+        assert_eq!(loaded.auto_tune_mode, "dukkan-enhanced-visuals");
         assert_eq!(loaded.launch.prepare_mode, "full");
         assert_eq!(loaded.launch.console, "series-x");
         assert!(loaded.launch.lazy_pipelines);
@@ -1045,8 +1045,15 @@ mod tests {
         for (legacy, expected) in [
             ("smooth", "dukkan-enhanced"),
             ("dukkan-special", "dukkan-enhanced"),
-            ("balanced", "series-s"),
-            ("auto", "series-s"),
+            ("dukkan-classic", "dukkan-enhanced"),
+            ("Dukkan Enhanced 1", "dukkan-enhanced"),
+            ("Dukkan Enhanced 2", "dukkan-enhanced-2"),
+            ("dukkan-enhanced-performance", "dukkan-enhanced-2"),
+            ("balanced", "dukkan-enhanced-visuals"),
+            ("auto", "dukkan-enhanced-visuals"),
+            ("series-s", "dukkan-enhanced-visuals"),
+            ("1080p Balanced", "dukkan-enhanced-visuals"),
+            ("dukkan-enhanced-3", "dukkan-enhanced-visuals"),
             ("quality", "cinematic"),
             ("custom", "custom"),
         ] {

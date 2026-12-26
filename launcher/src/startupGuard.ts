@@ -108,12 +108,13 @@ export function doesConfigMatchPreset(
   if (Boolean(launch.weatherFix) !== false) return false
 
   const fgGen = normVal(launch.frameGenerator)
-  if (mode === 'dukkan-enhanced-2') {
+  if (mode === 'dukkan-enhanced-2' || mode === 'dukkan-enhanced-visuals') {
     if (fgGen !== 'xess') return false
     if (normVal(launch.rt) !== 'hardware') return false
     if (normVal(launch.memoryMode) !== 'auto') return false
     if (normVal(launch.cpuCoresPolicy) !== 'fast') return false
     if (normVal(launch.shaderReplaceMode) !== 'auto') return false
+    if (mode === 'dukkan-enhanced-visuals' && Boolean(launch.skipIntro) !== true) return false
   } else {
     if (fgGen !== 'auto' && fgGen !== normVal(profile.frameGenerator)) return false
   }

@@ -287,3 +287,160 @@ test('custom mode always returns false', () => {
     false,
   )
 })
+
+const enhancedVisualsProfile: PresetProfileLike = {
+  console: 'series-s',
+  resolution: '1920x1080',
+  ultrawide: false,
+  texture: 'default',
+  upscaler: 'dlss',
+  upscalerMode: 'balanced',
+  dlssPreset: 'L',
+  dlssInt8: 'off',
+  frameGeneration: '2x',
+  frameGenerator: 'xess',
+  useMfgUnlocker: false,
+  reflex: 'on',
+  drawScale: '60%',
+  crowdDensity: '50%',
+  trafficDensity: '50%',
+  smallCullThreshold: '4',
+  frameRate: '30',
+  motionBlur: 'off',
+  subrenderWorkers: 0,
+  asyncCompute: false,
+  allowTearing: true,
+  vsync: false,
+  rainFix: true,
+  upscalerSharpening: '0.2',
+  hdr: 'default',
+  keptMipsMb: 1600,
+  streamBudget: 3000,
+  gameSettings: {
+    frame_rate: '30',
+    motion_blur: 'off',
+    draw_scale: '60%',
+    upscaler: 'dlss',
+    upscaler_mode: 'balanced',
+    upscaler_sharpening: '0.2',
+    frame_generation: '2x',
+    frame_generator: 'xess',
+    reflex: 'on',
+    heat_haze: 'off',
+    crowd_density: '50%',
+    traffic_density: '50%',
+    particle_quality: 'medium',
+    bvh_quality: 'low',
+    decal_quality: 'low',
+    decoration_resolution_shift: '2',
+    hair_gpu_memory_budget: 'low',
+    small_cull_threshold: '4',
+    max_tex_upgrades_per_frame: '2',
+    ped_max_texture_quality: 'low',
+    ped_prop_max_texture_quality: 'low',
+    shadow_grass_shadows: 'low',
+    shadow_long_shadows: 'off',
+    shadow_particle_shadows: 'off',
+    ssro_sample_count: '1',
+    vehicle_max_texture_quality: 'medium',
+    volumetrics_lighting_quality: 'low',
+    vrs_enabled: 'on',
+  },
+}
+
+function matchingEnhancedVisualsLaunch(): Record<string, unknown> {
+  return {
+    console: 'series-s',
+    resolution: '1920x1080',
+    ultrawide: false,
+    dlssPreset: 'L',
+    dlssInt8: 'off',
+    useMfgUnlocker: false,
+    subrenderWorkers: 0,
+    asyncCompute: false,
+    allowTearing: true,
+    vsync: false,
+    rainFix: true,
+    skipIntro: true,
+    keptMipsMb: 1600,
+    streamBudget: 3000,
+    cardBudget: null,
+    mipBias: null,
+    lazyPipelines: false,
+    weatherFix: false,
+    frameGenerator: 'xess',
+    rt: 'hardware',
+    memoryMode: 'auto',
+    cpuCoresPolicy: 'fast',
+    shaderReplaceMode: 'auto',
+  }
+}
+
+test('exact match for dukkan-enhanced-visuals returns true', () => {
+  assert.equal(
+    doesConfigMatchPreset(
+      'dukkan-enhanced-visuals',
+      enhancedVisualsProfile,
+      { ...enhancedVisualsProfile.gameSettings },
+      matchingEnhancedVisualsLaunch(),
+      defaultLaunch,
+    ),
+    true,
+  )
+})
+
+test('dukkan-enhanced-visuals rejects stale texture_detail, wrong dlssPreset, or skipIntro false', () => {
+  assert.equal(
+    doesConfigMatchPreset(
+      'dukkan-enhanced-visuals',
+      enhancedVisualsProfile,
+      { ...enhancedVisualsProfile.gameSettings, texture_detail: '1 level down' },
+      matchingEnhancedVisualsLaunch(),
+      defaultLaunch,
+    ),
+    false,
+  )
+  assert.equal(
+    doesConfigMatchPreset(
+      'dukkan-enhanced-visuals',
+      enhancedVisualsProfile,
+      { ...enhancedVisualsProfile.gameSettings },
+      { ...matchingEnhancedVisualsLaunch(), dlssPreset: 'default' },
+      defaultLaunch,
+    ),
+    false,
+  )
+  assert.equal(
+    doesConfigMatchPreset(
+      'dukkan-enhanced-visuals',
+      enhancedVisualsProfile,
+      { ...enhancedVisualsProfile.gameSettings },
+      { ...matchingEnhancedVisualsLaunch(), skipIntro: false },
+      defaultLaunch,
+    ),
+    false,
+  )
+})
+
+test('old series-s config promotes to custom under dukkan-enhanced-visuals', () => {
+  const oldSeriesSVals = {
+    ...enhancedVisualsProfile.gameSettings,
+    frame_rate: 'unlimited',
+  }
+  const oldSeriesSLaunch = {
+    ...matchingEnhancedVisualsLaunch(),
+    dlssPreset: 'K',
+    streamBudget: null,
+    asyncCompute: true,
+  }
+  assert.equal(
+    doesConfigMatchPreset(
+      'dukkan-enhanced-visuals',
+      enhancedVisualsProfile,
+      oldSeriesSVals,
+      oldSeriesSLaunch,
+      defaultLaunch,
+    ),
+    false,
+  )
+})
