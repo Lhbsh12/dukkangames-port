@@ -1,5 +1,12 @@
 # DukkanGames Port changelog
 
+## 0.8.3-dukkangames.1 - Dukkan Enhanced 2 (Recommended), Complete Arabic Menus & Pack, Custom Auto-Tune & Save Recovery Fix
+
+- Added **Dukkan Enhanced 2** as the **Recommended** (emerald-highlighted badge & overlay) and **first-run default** preset: `streamBudget: 3000`, `keptMipsMb: 1600`, `asyncCompute: false`, hardcoded `upscaler: dlss`, strict **XeSS 2× Frame Generation** on all GPUs (including RTX 40 / RTX 50), and all **29** verified `[picture]` + `[untested]` `settings.ini` options (without unknown `hdr` or `ray_reconstruction` keys). Kept **`Reset to Dukkan Enhanced`** intact.
+- Overhauled **Smart PC Auto-Tune** cards (`Dukkan Enhanced`, `Dukkan Enhanced 2`, `1080p Balanced`, `1080p High Detail`, `Ray Tracing High`, `Ultra Cinematic`) in EN/AR, added a dedicated full-width **`Custom`** card, and added startup/edit auto-custom detection (`doesConfigMatchPreset`) so customized user settings stay preserved across updates.
+- Completed **Arabic mod menus** and upgraded **`GTA6-Arabic-v0.8.3.zip`** (Cloudflare R2 CDN + GitHub Release fallback): expanded **`MangoMenu.asi`** (`20,355` keys, `+1,201`) and **`vise-menu.asi`** (`10,956` keys, `+610`) via Capstone PE64 UI string extraction with legacy-hash auto-upgrade; rebuilt **`LAR1`** game packs (`575,038` full / `490,370` subtitle-only, `24` clean-room overrides fixing `COLOR_GREY`, `Tetn_5` tag, UI size labels, and RTL formatting) with automatic upgrade off `v0.8` and `v0.8.2` packs.
+- Fixed **save auto-import / vault recovery** (`SaveProgressionScore` ranking and container-level regression guard in `pcsetup.rs`) so older, larger-byte sibling saves (e.g., `v36`) never overwrite newer save revisions (e.g., `v142`).
+
 ## 0.8.2-dukkangames.1 - Full Arabic Overhaul, Challenger Audit Fixes & R2 Pack Auto-Upgrade
 
 - Upgraded **Arabic localization** pack hosting to **`GTA6-Arabic-v0.8.2.zip`** (Cloudflare R2 CDN + GitHub Release fallback) with verified rebuilt **`LAR1`** packs (`575,038` full entries / `490,370` subtitle-only entries, `6` clean-room spacing/punctuation overrides, `0` tag or `printf` mismatches) and automatic upgrade off legacy `Tetn5 v0.8` pack sizes.

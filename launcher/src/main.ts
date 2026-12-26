@@ -109,7 +109,7 @@ import './shell.css'
 import './dukkan.css'
 import { getLang, setLang, t, trExact } from './i18n'
 import { isEnvModsOff, mountModsView, type ModsViewController } from './mods'
-import { hasSettingsOverrides, shouldAutoTuneOnStartup } from './startupGuard'
+import { doesConfigMatchPreset, NON_TUNE_SETTING_KEYS, hasSettingsOverrides, shouldAutoTuneOnStartup } from './startupGuard'
 
 const TABS: { id: Tab; icon: string }[] = [
   { id: 'Play', icon: icons.home },
@@ -701,32 +701,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
   let configDirty = false
-  if (
-    ([
-      'hdr',
-      'hdr_tonemap',
-      'upscaler',
-      'upscaler_mode',
-      'ray_reconstruction',
-      'rr_mode',
-      'rr_preset',
-      'frame_generation',
-      'frame_generator',
-      'texture_detail',
-      'vram_limit',
-      'reflex',
-      'draw_scale',
-      'crowd_density',
-      'traffic_density',
-      'frame_rate',
-      'motion_blur',
-      'upscaler_sharpening',
-      'texture_bias',
-      'nvapi_cvv',
-    ].includes(key) ||
-      Boolean(definitions.get(key)?.advanced)) &&
-    config.autoTuneMode !== 'custom'
-  ) {
+  if (!NON_TUNE_SETTING_KEYS.has(key) && config.autoTuneMode !== 'custom') {
     config.autoTuneMode = 'custom'
     configDirty = true
   }
@@ -2415,6 +2390,10 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case 'dukkan_special':
     case 'dukkan-enhanced':
       return 'dukkan-enhanced'
+    case 'dukkan-enhanced-2':
+    case 'dukkan_enhanced_2':
+    case 'enhanced-2':
+    case 'enhanced2':
     case 'low-pc':
     case 'low_pc':
     case 'low-end':
@@ -2422,7 +2401,7 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case '6gb':
     case '6gb-vram':
     case '6gb_vram':
-      return '6gb-vram'
+      return 'dukkan-enhanced-2'
     case 'balanced':
     case 'auto':
     case 'optimized':
@@ -2452,7 +2431,8 @@ function normalizeTuneMode(raw?: string): TuneMode {
 
 function renderSmartTuneCard(): string {
   const mode = normalizeTuneMode(config.autoTuneMode)
-  const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector)
+  // Dukkan Enhanced 2 strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+  const supportsMfg = Boolean(hardwareProfile?.supportsMfgSelector) && mode !== 'dukkan-enhanced-2'
   const activeFg = settingValue('frame_generation')
   const currentGen = settingValue('frame_generator')
   const mfgActiveBoost =
@@ -2477,9 +2457,12 @@ function renderSmartTuneCard(): string {
           </div>
           <span>${esc(t('play.tuneEnhancedDesc'))}</span>
         </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="6gb-vram" aria-pressed="${mode === '6gb-vram'}">
-          <strong>${esc(t('play.tune6gbVram'))}</strong>
-          <span>${esc(t('play.tune6gbVramDesc'))}</span>
+        <button type="button" class="tune-preset-btn is-recommended" data-tune-preset="dukkan-enhanced-2" aria-pressed="${mode === 'dukkan-enhanced-2'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tuneEnhanced2'))}</strong>
+            <span class="tune-preset-badge is-recommended">${esc(t('play.tuneEnhanced2Badge'))}</span>
+          </div>
+          <span>${esc(t('play.tuneEnhanced2Desc'))}</span>
         </button>
         <button type="button" class="tune-preset-btn" data-tune-preset="series-s" aria-pressed="${mode === 'series-s'}">
           <strong>${esc(t('play.tuneSeriesS'))}</strong>
@@ -2497,13 +2480,14 @@ function renderSmartTuneCard(): string {
           <strong>${esc(t('play.tuneCinematic'))}</strong>
           <span>${esc(t('play.tuneCinematicDesc'))}</span>
         </button>
+        <button type="button" class="tune-preset-btn is-custom" data-tune-preset="custom" aria-pressed="${mode === 'custom'}">
+          <strong>${esc(t('play.tuneCustom'))}</strong>
+          <span>${esc(t('play.tuneCustomDesc'))}</span>
+        </button>
       </div>
       <div class="tune-subrow">
         <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
         <div class="tune-subrow-actions">
-          <button type="button" class="btn sm ghost tune-custom-btn" data-action="open-quick-modal" aria-pressed="${mode === 'custom' || quickModalOpen}" title="${esc(t('play.tuneCustomDesc'))}">
-            <span>${esc(t('play.tuneCustom'))}</span>
-          </button>
           <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
             ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
           </button>
@@ -4125,10 +4109,6 @@ function refreshSettingsViewPreservingFocus(): void {
     for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tune-preset]')) {
       btn.setAttribute('aria-pressed', String(btn.dataset.tunePreset === activeTune))
     }
-    const customBtn = document.querySelector<HTMLButtonElement>('[data-action="open-quick-modal"]')
-    if (customBtn) {
-      customBtn.setAttribute('aria-pressed', String(config.autoTuneMode === 'custom' || quickModalOpen))
-    }
     if (quickModalOpen) syncQuickModal(true)
     return
   }
@@ -5122,56 +5102,72 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
   const baseUpscaler = isRtx ? 'dlss' : isIntelArc ? 'xess' : 'fsr'
   const baseFgGen = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
 
-  if (normalizedMode === '6gb-vram') {
+  if (normalizedMode === 'dukkan-enhanced-2') {
     return {
       tier,
       cpuTier,
       isRtx,
-      supportsMfgSelector: is50 || is40,
+      // Dukkan Enhanced 2 strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+      supportsMfgSelector: false,
       console: 'series-s',
       resolution: '1920x1080',
-      ultrawide: null,
-      texture: '2 levels down',
-      upscaler: baseUpscaler,
+      ultrawide: false,
+      texture: '1 level down',
+      upscaler: 'dlss',
       upscalerMode: 'performance',
-      dlssPreset: isRtx ? 'K' : 'default',
+      dlssPreset: 'default',
       dlssInt8: 'off',
       frameGeneration: '2x',
-      frameGenerator: baseFgGen,
+      frameGenerator: 'xess',
       useMfgUnlocker: false,
-      reflex: isRtx ? 'on' : 'off',
-      drawScale: '70%',
-      crowdDensity: '65%',
-      trafficDensity: '65%',
-      smallCullThreshold: '2',
+      reflex: 'on',
+      drawScale: '60%',
+      crowdDensity: '50%',
+      trafficDensity: '50%',
+      smallCullThreshold: '4',
       frameRate: '30',
       motionBlur: 'off',
       subrenderWorkers: 0,
-      asyncCompute: true,
+      asyncCompute: false,
       allowTearing: true,
       vsync: false,
       rainFix: true,
       upscalerSharpening: '0.2',
-      hdr: 'off',
+      hdr: 'default',
+      keptMipsMb: 1600,
+      streamBudget: 3000,
       gameSettings: {
-        sync_interval: 'default',
+        // [picture] (13)
         frame_rate: '30',
-        upscaler: baseUpscaler,
+        motion_blur: 'off',
+        draw_scale: '60%',
+        upscaler: 'dlss',
         upscaler_mode: 'performance',
         upscaler_sharpening: '0.2',
-        texture_bias: 'auto',
         frame_generation: '2x',
-        frame_generator: baseFgGen,
-        reflex: isRtx ? 'on' : 'off',
-        vram_limit: 'off',
-        texture_detail: '2 levels down',
-        bvh_quality: 'default',
-        draw_scale: '70%',
-        crowd_density: '65%',
-        traffic_density: '65%',
-        small_cull_threshold: '2',
-        motion_blur: 'off',
-        hdr: 'off',
+        frame_generator: 'xess',
+        reflex: 'on',
+        crowd_density: '50%',
+        traffic_density: '50%',
+        texture_detail: '1 level down',
+        heat_haze: 'off',
+        // [untested] (16)
+        small_cull_threshold: '4',
+        bvh_quality: 'low',
+        ped_max_texture_quality: 'low',
+        ped_prop_max_texture_quality: 'low',
+        vehicle_max_texture_quality: 'medium',
+        hair_gpu_memory_budget: 'low',
+        decoration_resolution_shift: '2',
+        max_tex_upgrades_per_frame: '2',
+        vrs_enabled: 'on',
+        shadow_grass_shadows: 'low',
+        shadow_particle_shadows: 'off',
+        shadow_long_shadows: 'off',
+        volumetrics_lighting_quality: 'low',
+        ssro_sample_count: '1',
+        decal_quality: 'low',
+        particle_quality: 'medium',
       },
     }
   }
@@ -5207,6 +5203,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       rainFix: true,
       upscalerSharpening: '0.2',
       hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
       gameSettings: {
         sync_interval: 'default',
         frame_rate: 'unlimited',
@@ -5255,6 +5253,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       rainFix: true,
       upscalerSharpening: 'off',
       hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
       gameSettings: {
         sync_interval: 'default',
         frame_rate: 'unlimited',
@@ -5304,6 +5304,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       rainFix: true,
       upscalerSharpening: 'off',
       hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
       gameSettings: {
         ...PS5_PRO_GAME_SETTINGS,
         upscaler: up,
@@ -5345,6 +5347,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
       rainFix: true,
       upscalerSharpening: '0.2',
       hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
       gameSettings: {
         ...CINEMATIC_GAME_SETTINGS,
         upscaler: up,
@@ -5390,6 +5394,8 @@ function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile 
     rainFix: true,
     upscalerSharpening: '0.2',
     hdr: 'off',
+    keptMipsMb: null,
+    streamBudget: null,
     gameSettings: {
       upscaler: baseUpscaler,
       upscaler_mode: upscalerMode,
@@ -5422,12 +5428,16 @@ async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise
       mode: normalizedMode,
     })
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'dukkan-enhanced' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'dukkan-enhanced' || (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2')) {
+      hardwareProfile = profile
+    }
     return profile
   } catch {
     const profile = fallbackHardwareProfile(normalizedMode)
     hardwareProfileCache.set(normalizedMode, profile)
-    if (normalizedMode === 'dukkan-enhanced' || !hardwareProfile) hardwareProfile = profile
+    if (normalizedMode === 'dukkan-enhanced' || (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2')) {
+      hardwareProfile = profile
+    }
     return profile
   }
 }
@@ -5453,9 +5463,9 @@ async function applyHardwareTune(
   config.launch.vsync = profile.vsync
   config.launch.rainFix = profile.rainFix
   config.launch.mipBias = null
-  config.launch.streamBudget = null
+  config.launch.streamBudget = profile.streamBudget ?? null
   config.launch.cardBudget = null
-  config.launch.keptMipsMb = null
+  config.launch.keptMipsMb = profile.keptMipsMb ?? null
   config.launch.lazyPipelines = false
   config.launch.weatherFix = false
   if (normalizedMode === 'dukkan-enhanced') {
@@ -5512,7 +5522,17 @@ async function applyHardwareTune(
     applyVal(resetKey, 'default')
   }
 
-  config.launch.frameGenerator = 'auto'
+  if (normalizedMode === 'dukkan-enhanced-2') {
+    config.launch.rt = 'hardware'
+    config.launch.memoryMode = 'auto'
+    config.launch.cpuCoresPolicy = 'fast'
+    config.launch.shaderReplaceMode = 'auto'
+    config.launch.useMfgUnlocker = false
+    config.launch.streamBudget = 3000
+    config.launch.asyncCompute = false
+    config.launch.cardBudget = null
+  }
+  config.launch.frameGenerator = normalizedMode === 'dukkan-enhanced-2' ? 'xess' : 'auto'
   applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
@@ -5547,12 +5567,11 @@ async function applyHardwareTune(
 }
 
 async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
+  if (normalizeTuneMode(config.autoTuneMode) === 'dukkan-enhanced-2') return
   const profile = await resolveHardwareProfile()
   if (!profile.supportsMfgSelector) return
   config.launch.useMfgUnlocker = (boost === '3x' || boost === '4x') && profile.tier === 'rtx40'
-  if (config.autoTuneMode !== '6gb-vram') {
-    config.autoTuneMode = 'custom'
-  }
+  config.autoTuneMode = 'custom'
   values.frame_generator = 'dlss'
   values.frame_generation = boost
   pendingSettingWrites.frame_generator = 'dlss'
@@ -6044,6 +6063,17 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
       'memoryMode',
       'frameGenerator',
       'overlayLegacy',
+      'keptMipsMb',
+      'streamBudget',
+      'cardBudget',
+      'mipBias',
+      'rt',
+      'subrenderWorkers',
+      'asyncCompute',
+      'allowTearing',
+      'vsync',
+      'weatherFix',
+      'lazyPipelines',
     ].includes(key) &&
     config.autoTuneMode !== 'custom'
   ) {
@@ -6151,6 +6181,8 @@ async function resetActiveSettingsTab(): Promise<void> {
       ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
     ]
     launchChanged = resetKeys(allAdv)
+    config.autoTuneMode = 'custom'
+    launchChanged = true
   }
 
   drawSettingsTabContent()
@@ -7389,7 +7421,17 @@ function wireEvents(): void {
         void persistBindings(t('keybinds.autoCenter'))
         return
       } else if (button.dataset.tunePreset) {
-        await applyHardwareTune(button.dataset.tunePreset as TunePresetId)
+        if (button.dataset.tunePreset === 'custom') {
+          if (config.autoTuneMode !== 'custom') {
+            config.autoTuneMode = 'custom'
+            void saveConfig()
+          }
+          quickModalOpen = true
+          syncQuickModal()
+          if (tab === 'Play') renderPane()
+        } else {
+          await applyHardwareTune(button.dataset.tunePreset as TunePresetId)
+        }
       } else if (button.dataset.frameBoost) {
         await setFrameBoost(button.dataset.frameBoost as '2x' | '3x' | '4x')
       } else if (button.dataset.jumpSettings) {
@@ -8096,11 +8138,32 @@ async function main(): Promise<void> {
         })
         if (decision === 'apply') {
           const normalized = normalizeTuneMode(config.autoTuneMode)
-          const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
+          const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced-2' : normalized
           await applyHardwareTune(targetMode, { silent: true, signature: sig })
-        } else if (decision === 'refresh-sig') {
-          config.autoTunedSignature = sig
-          void saveConfig()
+        } else {
+          let configDirty = false
+          if (decision === 'refresh-sig') {
+            config.autoTunedSignature = sig
+            configDirty = true
+          }
+          const normalized = normalizeTuneMode(config.autoTuneMode)
+          if (normalized !== 'custom') {
+            const expectedProfile = await resolveHardwareProfile(normalized)
+            const matches = doesConfigMatchPreset(
+              normalized,
+              expectedProfile,
+              values,
+              config.launch as unknown as Record<string, unknown>,
+              boot.defaultLaunch as unknown as Record<string, unknown>,
+            )
+            if (!matches) {
+              config.autoTuneMode = 'custom'
+              configDirty = true
+            }
+          }
+          if (configDirty) {
+            void saveConfig()
+          }
         }
       }
       if (tab === 'Play') {

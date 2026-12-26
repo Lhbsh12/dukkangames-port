@@ -344,7 +344,7 @@ test('EN and AR i18n bundles define titlebar rollback keys with {version} placeh
   }
 });
 
-test('prior verified fixes remain intact (no Custom Profiles, 6 Smart Tune cards, Xbox/PS menu labels)', () => {
+test('prior verified fixes remain intact (no Custom Profiles, 7 Smart Tune cards (6 presets + Custom), Xbox/PS menu labels)', () => {
   assert.equal(
     existsSync(resolve(repoRoot, 'launcher/src-tauri/src/profiles.rs')),
     false,
@@ -369,8 +369,8 @@ test('prior verified fixes remain intact (no Custom Profiles, 6 Smart Tune cards
   const presetMatches = [...cardHtml.matchAll(/data-tune-preset="([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(
     presetMatches,
-    ['dukkan-enhanced', '6gb-vram', 'series-s', 'series-x', 'ps5-pro', 'cinematic'],
-    'All 6 Smart PC Auto-Tune cards must remain present in renderSmartTuneCard()',
+    ['dukkan-enhanced', 'dukkan-enhanced-2', 'series-s', 'series-x', 'ps5-pro', 'cinematic', 'custom'],
+    'All 7 Smart PC Auto-Tune cards (6 presets + Custom) must remain present in renderSmartTuneCard()',
   );
 
   const modsTs = readText('src/standardMods.ts');

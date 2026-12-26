@@ -1928,7 +1928,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else if lower.contains("+0x2279daa") {
-                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game ran out of VRAM budget while streaming assets. Lower Texture Detail or apply the 6 GB VRAM preset in Settings, and close background GPU apps.".into()
+                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game ran out of VRAM budget while streaming assets. Lower Texture Detail or apply Dukkan Enhanced 2 / Dukkan Enhanced in Settings, and close background GPU apps.".into()
             } else if let Some((_, offset)) = fault_site(&lower, hex) {
                 format!(
                     "Game Assertion / Breakpoint (0x80000003 at +0x{offset:x}): Check data\\7952987A\\crashes.log for details, or verify your game files."
@@ -2568,6 +2568,70 @@ mod tests {
             .collect();
         assert_eq!(off_envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
         assert!(!off_envs.contains_key("LARP_XESS_FG"));
+    }
+
+    #[test]
+    fn play_with_dukkan_enhanced_2_sets_xess_fg_and_kept_mips_mb_without_mfg() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let streamline = root.join("streamline");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&streamline).unwrap();
+        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
+        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
+        std::fs::write(streamline.join("sl.interposer.dll"), []).unwrap();
+
+        let mut config = Config {
+            paths: crate::config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.kept_mips_mb = Some(1600);
+        config.launch.stream_budget = Some(3000);
+        config.launch.card_budget = None;
+        config.launch.async_compute = false;
+        config.launch.frame_generator = "xess".into();
+        config.launch.use_mfg_unlocker = false;
+
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("frame_generator".into(), "xess".into()),
+                ("frame_generation".into(), "2x".into()),
+                ("frame_rate".into(), "30".into()),
+            ]),
+        )
+        .unwrap();
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let args: Vec<_> = child
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let sb_idx = args
+            .iter()
+            .position(|a| a == "--stream-budget")
+            .expect("expected --stream-budget CLI flag");
+        assert_eq!(args.get(sb_idx + 1).map(String::as_str), Some("3000"));
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_ASYNC_COMPUTE").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("LARP_KEPT_MIPS_MB").map(String::as_str), Some("1600"));
+        assert_eq!(envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
+        assert_eq!(envs.get("LARP_XESS_FG").map(String::as_str), Some("2"));
+        assert!(!envs.contains_key("LARP_MFG_UNLOCKER"));
+        assert!(!envs.contains_key("LARP_FG_BACKEND"));
+        assert!(!envs.contains_key("LARP_STREAM_BUDGET"));
+        assert!(!envs.contains_key("LARP_CARD_BUDGET"));
     }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());

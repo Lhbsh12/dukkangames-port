@@ -34,15 +34,86 @@ ARABIC_COLON_NOSPACE_RE = re.compile(
 )
 FLAT_HEX_KEY_RE = re.compile(r"^0x[0-9A-Fa-f]{1,8}$")
 ASCII_LETTERS_4_RE = re.compile(r"[A-Za-z]{4,}")
+COLOR_OPENER_RE = re.compile(r"~(?:[rgbyopqwcmfdetulhv]|HC_[A-Z0-9_]+|COLOR_[A-Z0-9_]+|case_lower)~")
+SLOT_TAG_RE = re.compile(r"~[1-9]~")
+UIGHUR_BAD_RE = re.compile(r"[\ufbe8\ufbe9]")
+DYNAMIC_INDICATOR_QA_RE = re.compile(
+    r"~[1-9]~[0-9A-Za-z]*~s~(?:~(?:COLOR|HC)_[A-Z0-9_]+~\s*/\s*~s~~[1-9]~[0-9A-Za-z]*~s~)+"
+)
 MOJIBAKE_RE = re.compile(
     r"\ufffd|[\u0080-\u009f]|(?:Ã[\u0080-\u00bf])|"
     r"(?:[ØÙ][\u0080-\u00bf\u2018-\u2022\u2026\u2030\u2039\u203a\u20ac\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u02c6\u02dc\u2122])"
 )
 
+
+def _matching_style_closer(opener: str, tok: str) -> bool:
+    if opener == "~case_lower~":
+        return tok == "~case_end~"
+    if tok == "~s~":
+        return True
+    if opener == tok and COLOR_OPENER_RE.fullmatch(opener):
+        return True
+    return False
+
+
+def _has_inverted_style_closer(text: str) -> bool:
+    """Return True if a ~s~/~case_end~ closer appears with no open color/style/slot tag."""
+    masked = DYNAMIC_INDICATOR_QA_RE.sub("", text)
+    stack: list[str] = []
+    # Also track unpaired ~1~..~9~ slots seen since last closer/opener at stack depth 0
+    seen_slot_at_root = False
+    for tok in TAG_RE.findall(masked):
+        if tok == "~n~":
+            continue
+        if stack and _matching_style_closer(stack[-1], tok):
+            stack.pop()
+            if not stack:
+                seen_slot_at_root = False
+        elif tok == "~s~":
+            if seen_slot_at_root:
+                seen_slot_at_root = False
+            else:
+                return True
+        elif tok == "~case_end~":
+            return True
+        elif COLOR_OPENER_RE.fullmatch(tok):
+            stack.append(tok)
+        elif SLOT_TAG_RE.fullmatch(tok) and not stack:
+            seen_slot_at_root = True
+    return False
+
+
+def _has_paired_color_span(text: str) -> bool:
+    masked = DYNAMIC_INDICATOR_QA_RE.sub("", text)
+    stack: list[str] = []
+    for tok in TAG_RE.findall(masked):
+        if stack and _matching_style_closer(stack[-1], tok):
+            return True
+        elif COLOR_OPENER_RE.fullmatch(tok):
+            stack.append(tok)
+    return False
+
+
+def _has_split_singleline_color_span(text: str) -> bool:
+    """Return True if a color/style opener stays open across a ~n~ line break."""
+    if "~n~" not in text:
+        return False
+    masked = DYNAMIC_INDICATOR_QA_RE.sub("", text)
+    stack: list[str] = []
+    for line in masked.split("~n~"):
+        for tok in TAG_RE.findall(line):
+            if stack and _matching_style_closer(stack[-1], tok):
+                stack.pop()
+            elif COLOR_OPENER_RE.fullmatch(tok):
+                stack.append(tok)
+        if stack:
+            return True
+    return False
+
 MAX_LAR1_BYTES = 96 * 1024 * 1024
-MANGO_EXPECTED_KEYS = 17413
+MANGO_EXPECTED_KEYS = 20355
 VISE_BASELINE_KEYS = 4382
-VISE_EXPECTED_KEYS = 10282
+VISE_EXPECTED_KEYS = 10956
 LAR1_FULL_EXPECTED = 575038
 LAR1_SUBS_EXPECTED = 490370
 
@@ -376,7 +447,7 @@ def validate_vise_json(
                     errors.append(f"ar.json missing {len(missing_extra)} baseline extra keys (sample: {missing_extra[:5]})")
                 if expected_total_keys is not None and len(data) != expected_total_keys:
                     errors.append(f"ar.json total keys {len(data)} != expected {expected_total_keys}")
-                elif len(data) != expected_target:
+                elif expected_total_keys is None and len(data) != expected_target:
                     errors.append(f"ar.json total keys {len(data)} != expected_target {expected_target}")
             else:
                 if missing_sv or missing_curated:
@@ -496,6 +567,11 @@ def validate_lar1_pack(
     non_n_tag_mismatches = 0
     printf_mismatches = 0
     unknown_hashes = 0
+    inverted_style_closer_count = 0
+    double_s_introduced_count = 0
+    split_singleline_color_span_count = 0
+    tetn_watermark_count = 0
+    uighur_glyph_count = 0
     pack_hashes: set[int] = set()
 
     tags_by_hash = tsv_info["non_n_tags_by_hash"] if tsv_info is not None else None
@@ -534,6 +610,10 @@ def validate_lar1_pack(
             unshaped_count += 1
         if ARABIC_COLON_NOSPACE_RE.search(s):
             colon_nospace_count += 1
+        if "tetn_5" in s.lower() or "tetn5" in s.lower():
+            tetn_watermark_count += 1
+        if UIGHUR_BAD_RE.search(s):
+            uighur_glyph_count += 1
         if not s.strip():
             empty_value_count += 1
         for line in s.split("~n~"):
@@ -553,8 +633,20 @@ def validate_lar1_pack(
                     p_ar = extract_printf_specifiers(s)
                     if not any(p_ar == p_en for p_en in printf_by_hash[h]):
                         printf_mismatches += 1
-                if en_texts_by_hash is not None and s in en_texts_by_hash[h] and ASCII_LETTERS_4_RE.search(s):
-                    identical_to_en_ascii += 1
+                if en_texts_by_hash is not None:
+                    en_set = en_texts_by_hash[h]
+                    if s in en_set and ASCII_LETTERS_4_RE.search(s):
+                        identical_to_en_ascii += 1
+                    if "~s~~s~" in s and not any("~s~~s~" in en_t for en_t in en_set):
+                        double_s_introduced_count += 1
+                    if _has_inverted_style_closer(s) and not any(_has_inverted_style_closer(en_t) for en_t in en_set):
+                        inverted_style_closer_count += 1
+                    if (
+                        not any("~n~" in en_t for en_t in en_set)
+                        and any(_has_paired_color_span(en_t) for en_t in en_set)
+                        and _has_split_singleline_color_span(s)
+                    ):
+                        split_singleline_color_span_count += 1
 
     if unsorted:
         errors.append(f"{bin_path.name}: {unsorted} unsorted/duplicate joaat32 hashes")
@@ -576,6 +668,12 @@ def validate_lar1_pack(
         errors.append(f"{bin_path.name}: {unshaped_count} strings contain unshaped Arabic letters")
     if colon_nospace_count:
         errors.append(f"{bin_path.name}: {colon_nospace_count} strings have missing space after ':' between Arabic chars")
+    if tetn_watermark_count:
+        msg = f"{bin_path.name}: {tetn_watermark_count} strings contain Tetn_5/Tetn5 watermark"
+        (warnings if allow_legacy_missing else errors).append(msg)
+    if uighur_glyph_count:
+        msg = f"{bin_path.name}: {uighur_glyph_count} strings contain Uighur glyphs (U+FBE8/U+FBE9)"
+        (warnings if allow_legacy_missing else errors).append(msg)
     if empty_value_count:
         errors.append(f"{bin_path.name}: {empty_value_count} empty/whitespace-only strings")
     if long_line_count:
@@ -597,6 +695,8 @@ def validate_lar1_pack(
         "odd_tilde": odd_tilde_count,
         "unshaped": unshaped_count,
         "colon_nospace": colon_nospace_count,
+        "tetn_watermark": tetn_watermark_count,
+        "uighur_glyphs": uighur_glyph_count,
         "long_lines_gt_100": long_line_count,
     }
 
@@ -605,6 +705,9 @@ def validate_lar1_pack(
         metrics["non_n_tag_mismatches"] = non_n_tag_mismatches
         metrics["printf_mismatches"] = printf_mismatches
         metrics["identical_to_en_ascii"] = identical_to_en_ascii
+        metrics["inverted_style_closer"] = inverted_style_closer_count
+        metrics["double_s_introduced"] = double_s_introduced_count
+        metrics["split_singleline_color_span"] = split_singleline_color_span_count
 
         if unknown_hashes:
             errors.append(f"{bin_path.name}: {unknown_hashes} hashes not found in en-US.tsv non-empty entries")
@@ -654,6 +757,15 @@ def validate_lar1_pack(
                 errors.append(f"{bin_path.name}: {printf_mismatches} printf mismatches vs en-US.tsv")
             else:
                 warnings.append(f"{bin_path.name}: legacy-missing allowed ({printf_mismatches} printf mismatches)")
+        if inverted_style_closer_count:
+            msg = f"{bin_path.name}: {inverted_style_closer_count} inverted_style_closer errors vs en-US.tsv"
+            (warnings if allow_legacy_missing else errors).append(msg)
+        if double_s_introduced_count:
+            msg = f"{bin_path.name}: {double_s_introduced_count} double_s_introduced errors vs en-US.tsv"
+            (warnings if allow_legacy_missing else errors).append(msg)
+        if split_singleline_color_span_count:
+            msg = f"{bin_path.name}: {split_singleline_color_span_count} split_singleline_color_span errors vs en-US.tsv"
+            (warnings if allow_legacy_missing else errors).append(msg)
 
     return {
         "ok": len(errors) == 0,

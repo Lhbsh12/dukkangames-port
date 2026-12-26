@@ -24,13 +24,13 @@ use zip::ZipArchive;
 use crate::settings;
 
 pub const ARCHIVE_CDN_URL: &str =
-    "https://cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.2.zip";
+    "https://cdn.dukkangames.com/mods/GTA6-Arabic-v0.8.3.zip";
 pub const ARCHIVE_GITHUB_URL: &str =
-    "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.8.2-dukkangames.1/GTA6-Arabic-v0.8.2.zip";
+    "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.8.3-dukkangames.1/GTA6-Arabic-v0.8.3.zip";
 #[allow(dead_code)]
 pub const ARCHIVE_URL: &str = ARCHIVE_CDN_URL;
 pub const ARCHIVE_SHA256: &str =
-    "e9084e9dc93c4426cb5a338a6f3b924ee715a427e82c6648db529c4377901337";
+    "de5b3bf096974ef144615eebaf5bc96a487e371d0fad7185beafaaf306ebfe0d";
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
 const MAX_MEMBER: u64 = 96 * 1024 * 1024;
 
@@ -47,7 +47,7 @@ struct ModFileSpec {
     bytes: u64,
     sha256: &'static str,
     allow_local_lar1: bool,
-    legacy_bytes: Option<u64>,
+    legacy_bytes: &'static [u64],
 }
 
 const MOD_FILES: &[ModFileSpec] = &[
@@ -57,23 +57,23 @@ const MOD_FILES: &[ModFileSpec] = &[
         bytes: 183_808,
         sha256: "8696bb8869827b5781dc2e3aa6abd26ddfecb843ac5fe8ac9389d42b07d7f338",
         allow_local_lar1: false,
-        legacy_bytes: None,
+        legacy_bytes: &[],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_strings_packed.bin",
         rel_dest: "arabic_data/ar_strings_packed.bin",
-        bytes: 49_729_793,
-        sha256: "36aab8160294bc8cb1dd13ff79c07829c7a716ca98b8ae0123972407ecb5cb63",
+        bytes: 49_701_567,
+        sha256: "75d39419896da0163bd0101f3d3d0a00e21f16bce574a3fece3b04f6c89cb9e6",
         allow_local_lar1: true,
-        legacy_bytes: Some(55_636_148),
+        legacy_bytes: &[55_636_148, 49_729_793],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_subtitles_only.bin",
         rel_dest: "arabic_data/ar_subtitles_only.bin",
-        bytes: 41_076_373,
-        sha256: "68d10ef3ac0e8ab43e8ee70404a2616655f6a6c4fca622256b22547c0e4b77b9",
+        bytes: 41_068_898,
+        sha256: "473899e3a4b74c743a5fa0e175b5cd5390af0e9ab010f79edfcf5226a85aec1c",
         allow_local_lar1: true,
-        legacy_bytes: Some(24_697_249),
+        legacy_bytes: &[24_697_249, 41_076_373],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_ibm_plex.bin",
@@ -81,7 +81,7 @@ const MOD_FILES: &[ModFileSpec] = &[
         bytes: 926_819,
         sha256: "379b07b93e0c4aaa1a8d47758c1beb9cfec40e049f46514f53f7710ebff1116a",
         allow_local_lar1: false,
-        legacy_bytes: None,
+        legacy_bytes: &[],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_tahoma.bin",
@@ -89,7 +89,7 @@ const MOD_FILES: &[ModFileSpec] = &[
         bytes: 926_819,
         sha256: "a6a39a6a3562b376766e7c7a856c55ae8d889a77a29bff923ded757b642ee433",
         allow_local_lar1: false,
-        legacy_bytes: None,
+        legacy_bytes: &[],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_sans.bin",
@@ -97,7 +97,7 @@ const MOD_FILES: &[ModFileSpec] = &[
         bytes: 926_819,
         sha256: "04092d4fd769c5978a8f44ddf5a322ef2cae3637d73f25d9b9963f53dfb3b6b1",
         allow_local_lar1: false,
-        legacy_bytes: None,
+        legacy_bytes: &[],
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_serif.bin",
@@ -105,7 +105,7 @@ const MOD_FILES: &[ModFileSpec] = &[
         bytes: 926_819,
         sha256: "55389a562a1333f0386e6a6fda9ad76dc637c7e96c901ab43214987a240dcf62",
         allow_local_lar1: false,
-        legacy_bytes: None,
+        legacy_bytes: &[],
     },
 ];
 
@@ -425,7 +425,7 @@ fn fast_pack_present(mods_dir: &Path) -> (bool, usize) {
                 }
                 let len = meta.len();
                 if spec.allow_local_lar1 {
-                    spec.legacy_bytes != Some(len)
+                    !spec.legacy_bytes.contains(&len)
                         && (16..=MAX_MEMBER).contains(&len)
                         && has_valid_lar1_header(&candidate, len)
                 } else {
@@ -509,7 +509,7 @@ fn extract_verified_archive(mut archive_file: impl Read + Seek, mods_dir: &Path)
     verify_hash(
         &hash_stream(&mut archive_file, MAX_DOWNLOAD)?,
         ARCHIVE_SHA256,
-        "GTA6-Arabic-v0.8.2.zip",
+        "GTA6-Arabic-v0.8.3.zip",
     )?;
     archive_file.seek(SeekFrom::Start(0))?;
     let mut archive =
@@ -1390,24 +1390,28 @@ mod tests {
         let full_path = mods.join("arabic_data/ar_strings_packed.bin");
         let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
 
-        // Current v0.8.2 packs pass.
+        // Current v0.8.3 packs pass.
         assert!(fast_pack_present(&mods).0);
 
-        // Old Tetn5 v0.8 full pack size triggers auto-upgrade even with a valid LAR1 header.
-        let mut legacy_full = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
-        legacy_full.resize(55_636_148, 0);
-        fs::write(&full_path, &legacy_full).unwrap();
-        assert!(!fast_pack_present(&mods).0);
-        assert_eq!(fast_pack_present(&mods).1, 1);
+        // Old Tetn5 v0.8 and v0.8.2 full pack sizes trigger auto-upgrade even with a valid LAR1 header.
+        for legacy_len in [55_636_148_usize, 49_729_793_usize] {
+            let mut legacy_full = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+            legacy_full.resize(legacy_len, 0);
+            fs::write(&full_path, &legacy_full).unwrap();
+            assert!(!fast_pack_present(&mods).0, "legacy full len={legacy_len}");
+            assert_eq!(fast_pack_present(&mods).1, 1, "legacy full len={legacy_len}");
+        }
 
-        // Restore full pack, replace subtitles with old Tetn5 v0.8 size -> also triggers auto-upgrade.
+        // Restore v0.8.3 full pack, replace subtitles with old Tetn5 v0.8 and v0.8.2 sizes -> also trigger auto-upgrade.
         let mut new_full = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
-        new_full.resize(49_729_793, 0);
+        new_full.resize(49_701_567, 0);
         fs::write(&full_path, &new_full).unwrap();
-        let mut legacy_subs = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
-        legacy_subs.resize(24_697_249, 0);
-        fs::write(&subs_path, &legacy_subs).unwrap();
-        assert!(!fast_pack_present(&mods).0);
-        assert_eq!(fast_pack_present(&mods).1, 1);
+        for legacy_len in [24_697_249_usize, 41_076_373_usize] {
+            let mut legacy_subs = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+            legacy_subs.resize(legacy_len, 0);
+            fs::write(&subs_path, &legacy_subs).unwrap();
+            assert!(!fast_pack_present(&mods).0, "legacy subs len={legacy_len}");
+            assert_eq!(fast_pack_present(&mods).1, 1, "legacy subs len={legacy_len}");
+        }
     }
 }

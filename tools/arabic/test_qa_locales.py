@@ -223,7 +223,7 @@ class TestLar1Validation(unittest.TestCase):
         shaped_hello = "\ufe9f\ufef4\ufeb4\ufeee\ufee5"
         full_entries = sorted(
             [
-                (self.h1, f"~sl:0:1.2~!~s~{shaped_hello}~g~"),
+                (self.h1, f"~sl:0:1.2~!~g~{shaped_hello}~s~"),
                 (self.h2, "\ufee4\ufe9f\ufee3\ufeee\ufecb\ufe94"),
                 (self.h3, shaped_hello),
             ],
@@ -231,7 +231,7 @@ class TestLar1Validation(unittest.TestCase):
         )
         subs_entries = sorted(
             [
-                (self.h1, f"~sl:0:1.2~!~s~{shaped_hello}~g~"),
+                (self.h1, f"~sl:0:1.2~!~g~{shaped_hello}~s~"),
                 (self.h3, shaped_hello),
             ],
             key=lambda x: x[0],
@@ -394,6 +394,69 @@ class TestLar1Validation(unittest.TestCase):
         trailing_lar1.write_bytes(build_synthetic_lar1([(0x100, "abc")]) + b"\x00\x00")
         with self.assertRaises(ValueError):
             build_lar1.read_lar1(str(trailing_lar1))
+
+    def test_lar1_catches_inverted_s_double_s_split_span_tetn_and_uighur(self) -> None:
+        h_cam = 0x25BFB294
+        h_sell = 0x10315B86
+        h_obj = 0x7FBA8EB5
+        h_lang = 0xB65A6CF1
+        h_uigh = 0x00000042
+        h_perk = 0xA753905C
+        tsv = self.dir / "en_tags.tsv"
+        tsv.write_text(
+            "\n".join([
+                "id\tgroup\ttable\thash\tlabel\tcategory\ttext\tvariants",
+                f"core/0/{h_cam:08x}\tcore\t0\t{h_cam:08x}\tcam\tui\tCamera  ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~~COLOR_GREY~ / ~s~~3~3~s~\t",
+                f"core/0/{h_sell:08x}\tcore\t0\t{h_sell:08x}\tsell\tui\tSell ~1~~s~ Card for $~2~?\t",
+                f"core/0/{h_obj:08x}\tcore\t0\t{h_obj:08x}\tobj\tui\tDrive to the ~o~gym~s~\t",
+                f"core/0/{h_lang:08x}\tcore\t0\t{h_lang:08x}\tlang\tui\tEnglish\t",
+                f"core/0/{h_uigh:08x}\tcore\t0\t{h_uigh:08x}\tuigh\tui\tUntil\t",
+                f"core/0/{h_perk:08x}\tcore\t0\t{h_perk:08x}\tperk\tui\tBoost ~b~XP~b~~n~~1~% > ~2~%\t",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        tsv_info = qa.load_en_tsv(tsv)
+
+        bad_entries = sorted(
+            [
+                (h_cam, "/ ~COLOR_GREY~~s~2~2~~COLOR_GREY~ / ~s~~s~1~1~ \ufe8d\ufeae\ufef4\ufee3\ufe8e\ufedb~n~~s~~3~3~s~"),
+                (h_sell, "\ufeb9\ufecc\ufef4\ufe90 ~s~~1~ \ufe91\ufec4\ufe8e\ufed7\ufe94"),
+                (h_obj, "\ufe94\ufedf\ufe8e\ufebb\ufe8d~o~ \ufe8d\ufee0\ufef0~n~\ufe8d\ufedf\ufeae\ufef4\ufe8e\ufebf\ufef4\ufe94~s~"),
+                (h_lang, "(Tetn_5 :\ufe90\ufef4\ufeae\ufecc\ufe96) \ufe94\ufef4\ufe92\ufeae\ufecc\ufedf\ufe8d"),
+                (h_uigh, "\ufea3\ufe98\ufbe8"),
+                (h_perk, "~b~\ufea7\ufe92\ufeae\ufe93~b~~n~~1~% > ~2~%"),
+            ],
+            key=lambda x: x[0],
+        )
+        p_bad = self.dir / "bad_v083.bin"
+        p_bad.write_bytes(build_synthetic_lar1(bad_entries))
+        res_bad = qa.validate_lar1_pack(p_bad, expected_role="full", tsv_info=tsv_info, expected_count=6)
+        self.assertFalse(res_bad["ok"])
+        joined = " | ".join(res_bad["errors"])
+        for needle in [
+            "double_s_introduced",
+            "inverted_style_closer",
+            "split_singleline_color_span",
+            "Tetn_5/Tetn5 watermark",
+            "Uighur glyphs",
+        ]:
+            self.assertIn(needle, joined, f"Missing {needle!r} in {joined!r}")
+
+        good_entries = sorted(
+            [
+                (h_cam, "~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~~COLOR_GREY~ / ~s~~3~3~s~ \ufe8d\ufeae\ufef4\ufee3\ufe8e\ufedb\ufedf\ufe8d"),
+                (h_sell, "?\ufe24~2~ \ufe91\ufec4\ufe8e\ufed7\ufe94 ~1~~s~ \ufe90\ufef4\ufeca"),
+                (h_obj, "~o~\ufe94\ufef4\ufebf\ufe8e\ufef4\ufeae\ufedf\ufe8d \ufe94\ufedf\ufe8e\ufebb\ufedf\ufe8d~s~ \ufe8d\ufee0\ufef0"),
+                (h_lang, "\ufe94\ufef4\ufe92\ufeae\ufecc\ufedf\ufe8d"),
+                (h_uigh, "\ufea3\ufe98\ufef0"),
+                (h_perk, "~b~\ufea7\ufe92\ufeae\ufe93~b~~n~~1~% > ~2~%"),
+            ],
+            key=lambda x: x[0],
+        )
+        p_good = self.dir / "good_v083.bin"
+        p_good.write_bytes(build_synthetic_lar1(good_entries))
+        res_good = qa.validate_lar1_pack(p_good, expected_role="full", tsv_info=tsv_info, expected_count=6)
+        self.assertTrue(res_good["ok"], res_good["errors"])
 
 
 

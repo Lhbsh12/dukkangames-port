@@ -807,4 +807,87 @@ mod tests {
         let raw = fs::read_to_string(path(temp.path())).unwrap();
         assert!(raw.contains("frame_generator = xess"), "{raw}");
     }
+
+    #[test]
+    fn dukkan_enhanced_2_writes_exact_settings_ini_without_hdr_or_rr() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed = "[picture]\r\nhdr = off\r\nray_reconstruction = on\r\nframe_rate = 30\r\n";
+        fs::create_dir_all(path(temp.path()).parent().unwrap()).unwrap();
+        fs::write(path(temp.path()), seed).unwrap();
+
+        let edits = Values::from([
+            ("hdr".into(), DEFAULT.into()),
+            ("ray_reconstruction".into(), DEFAULT.into()),
+            // [picture] (13)
+            ("frame_rate".into(), "30".into()),
+            ("motion_blur".into(), "off".into()),
+            ("draw_scale".into(), "60%".into()),
+            ("upscaler".into(), "dlss".into()),
+            ("upscaler_mode".into(), "performance".into()),
+            ("upscaler_sharpening".into(), "0.2".into()),
+            ("frame_generation".into(), "2x".into()),
+            ("frame_generator".into(), "xess".into()),
+            ("reflex".into(), "on".into()),
+            ("crowd_density".into(), "50%".into()),
+            ("traffic_density".into(), "50%".into()),
+            ("texture_detail".into(), "1 level down".into()),
+            ("heat_haze".into(), "off".into()),
+            // [untested] (16)
+            ("small_cull_threshold".into(), "4".into()),
+            ("bvh_quality".into(), "low".into()),
+            ("ped_max_texture_quality".into(), "low".into()),
+            ("ped_prop_max_texture_quality".into(), "low".into()),
+            ("vehicle_max_texture_quality".into(), "medium".into()),
+            ("hair_gpu_memory_budget".into(), "low".into()),
+            ("decoration_resolution_shift".into(), "2".into()),
+            ("max_tex_upgrades_per_frame".into(), "2".into()),
+            ("vrs_enabled".into(), "on".into()),
+            ("shadow_grass_shadows".into(), "low".into()),
+            ("shadow_particle_shadows".into(), "off".into()),
+            ("shadow_long_shadows".into(), "off".into()),
+            ("volumetrics_lighting_quality".into(), "low".into()),
+            ("ssro_sample_count".into(), "1".into()),
+            ("decal_quality".into(), "low".into()),
+            ("particle_quality".into(), "medium".into()),
+        ]);
+        save(temp.path(), &edits).unwrap();
+        let bytes = fs::read(path(temp.path())).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "settings.ini must be UTF-8 without BOM");
+        let raw = String::from_utf8(bytes).unwrap();
+        assert!(!raw.contains("hdr ="), "unexpected hdr key in:\n{raw}");
+        assert!(!raw.contains("ray_reconstruction"), "unexpected ray_reconstruction in:\n{raw}");
+        for expected in [
+            "frame_rate = 30",
+            "motion_blur = off",
+            "draw_scale = 60%",
+            "upscaler = dlss",
+            "upscaler_mode = performance",
+            "upscaler_sharpening = 0.2",
+            "frame_generation = 2x",
+            "frame_generator = xess",
+            "reflex = on",
+            "crowd_density = 50%",
+            "traffic_density = 50%",
+            "texture_detail = 1 level down",
+            "heat_haze = off",
+            "small_cull_threshold = 4",
+            "bvh_quality = low",
+            "ped_max_texture_quality = low",
+            "ped_prop_max_texture_quality = low",
+            "vehicle_max_texture_quality = medium",
+            "hair_gpu_memory_budget = low",
+            "decoration_resolution_shift = 2",
+            "max_tex_upgrades_per_frame = 2",
+            "vrs_enabled = on",
+            "shadow_grass_shadows = low",
+            "shadow_particle_shadows = off",
+            "shadow_long_shadows = off",
+            "volumetrics_lighting_quality = low",
+            "ssro_sample_count = 1",
+            "decal_quality = low",
+            "particle_quality = medium",
+        ] {
+            assert!(raw.contains(expected), "missing {expected:?} in:\n{raw}");
+        }
+    }
 }

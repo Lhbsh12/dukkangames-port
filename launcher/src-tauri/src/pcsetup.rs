@@ -145,6 +145,8 @@ pub struct HardwareProfile {
     pub rain_fix: bool,
     pub upscaler_sharpening: &'static str,
     pub hdr: &'static str,
+    pub kept_mips_mb: Option<u64>,
+    pub stream_budget: Option<u64>,
     pub game_settings: std::collections::BTreeMap<&'static str, &'static str>,
 }
 
@@ -192,7 +194,8 @@ pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
 pub fn normalize_tune_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
         "dukkan-enhanced" | "smooth" | "dukkan-special" | "dukkan_special" => "dukkan-enhanced",
-        "low-pc" | "low" | "low_pc" | "low-end" | "6gb" | "6gb-vram" | "6gb_vram" => "6gb-vram",
+        "dukkan-enhanced-2" | "dukkan_enhanced_2" | "enhanced-2" | "enhanced2"
+        | "low-pc" | "low" | "low_pc" | "low-end" | "6gb" | "6gb-vram" | "6gb_vram" => "dukkan-enhanced-2",
         "series-s" | "balanced" | "auto" | "optimized" | "xss" | "xbox-s" => "series-s",
         "series-x" | "xsx" | "xbox-x" => "series-x",
         "ps5-pro" | "ps5pro" | "ps5_pro" => "ps5-pro",
@@ -202,7 +205,7 @@ pub fn normalize_tune_mode(mode: &str) -> &'static str {
 }
 
 /// Builds DukkanGames Port defaults across the 6 canonical presets:
-/// `dukkan-enhanced`, `6gb-vram`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
+/// `dukkan-enhanced`, `dukkan-enhanced-2`, `series-s`, `series-x`, `ps5-pro`, and `cinematic`.
 pub fn recommend_hardware_profile(
     gpu: &str,
     vram_gb: f64,
@@ -241,57 +244,79 @@ pub fn recommend_hardware_profile(
     let mut game_settings: BTreeMap<&'static str, &'static str> = BTreeMap::new();
 
     match normalized_mode {
-        "6gb-vram" => {
-            let reflex = if is_rtx { "on" } else { "off" };
-            game_settings.insert("sync_interval", "default");
-            game_settings.insert("frame_rate", "30");
-            game_settings.insert("upscaler", std_upscaler);
-            game_settings.insert("upscaler_mode", "performance");
-            game_settings.insert("upscaler_sharpening", "0.2");
-            game_settings.insert("texture_bias", "auto");
-            game_settings.insert("frame_generation", "2x");
-            game_settings.insert("frame_generator", fg_gen);
-            game_settings.insert("reflex", reflex);
-            game_settings.insert("vram_limit", "off");
-            game_settings.insert("texture_detail", "2 levels down");
-            game_settings.insert("bvh_quality", "default");
-            game_settings.insert("draw_scale", "70%");
-            game_settings.insert("crowd_density", "65%");
-            game_settings.insert("traffic_density", "65%");
-            game_settings.insert("small_cull_threshold", "2");
-            game_settings.insert("motion_blur", "off");
-            game_settings.insert("hdr", "off");
+        "dukkan-enhanced-2" => {
+            // Final downtown-benchmarked 8 GB Butter-Smooth 60 FG configuration (strict XeSS 2x on ALL GPUs incl. RTX 40/50).
+            // Do NOT write `hdr` or `ray_reconstruction` into settings.ini (ignored as unknown keys by engine).
+            // [picture] (13) + [untested] (16) = 29 options.
+            for (k, v) in [
+                // [picture]
+                ("frame_rate", "30"),
+                ("motion_blur", "off"),
+                ("draw_scale", "60%"),
+                ("upscaler", "dlss"),
+                ("upscaler_mode", "performance"),
+                ("upscaler_sharpening", "0.2"),
+                ("frame_generation", "2x"),
+                ("frame_generator", "xess"),
+                ("reflex", "on"),
+                ("crowd_density", "50%"),
+                ("traffic_density", "50%"),
+                ("texture_detail", "1 level down"),
+                ("heat_haze", "off"),
+                // [untested]
+                ("small_cull_threshold", "4"),
+                ("bvh_quality", "low"),
+                ("ped_max_texture_quality", "low"),
+                ("ped_prop_max_texture_quality", "low"),
+                ("vehicle_max_texture_quality", "medium"),
+                ("hair_gpu_memory_budget", "low"),
+                ("decoration_resolution_shift", "2"),
+                ("max_tex_upgrades_per_frame", "2"),
+                ("vrs_enabled", "on"),
+                ("shadow_grass_shadows", "low"),
+                ("shadow_particle_shadows", "off"),
+                ("shadow_long_shadows", "off"),
+                ("volumetrics_lighting_quality", "low"),
+                ("ssro_sample_count", "1"),
+                ("decal_quality", "low"),
+                ("particle_quality", "medium"),
+            ] {
+                game_settings.insert(k, v);
+            }
 
             HardwareProfile {
                 tier,
                 cpu_tier,
                 is_rtx,
-                supports_mfg_selector,
+                // Dukkan Enhanced 2 strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
+                supports_mfg_selector: false,
                 console: "series-s",
                 resolution: "1920x1080",
-                ultrawide: None,
-                texture: "2 levels down",
-                upscaler: std_upscaler,
+                ultrawide: Some(false),
+                texture: "1 level down",
+                upscaler: "dlss",
                 upscaler_mode: "performance",
-                dlss_preset: "K",
+                dlss_preset: "default",
                 dlss_int8: "off",
                 frame_generation: "2x",
-                frame_generator: fg_gen,
+                frame_generator: "xess",
                 use_mfg_unlocker: false,
-                reflex,
-                draw_scale: "70%",
-                crowd_density: "65%",
-                traffic_density: "65%",
-                small_cull_threshold: "2",
+                reflex: "on",
+                draw_scale: "60%",
+                crowd_density: "50%",
+                traffic_density: "50%",
+                small_cull_threshold: "4",
                 frame_rate: "30",
                 motion_blur: "off",
                 subrender_workers: 0,
-                async_compute: true,
+                async_compute: false,
                 allow_tearing: true,
                 vsync: false,
                 rain_fix: true,
                 upscaler_sharpening: "0.2",
-                hdr: "off",
+                hdr: "default",
+                kept_mips_mb: Some(1600),
+                stream_budget: Some(3000),
                 game_settings,
             }
         }
@@ -339,6 +364,8 @@ pub fn recommend_hardware_profile(
                 rain_fix: true,
                 upscaler_sharpening: "0.2",
                 hdr: "off",
+                kept_mips_mb: None,
+                stream_budget: None,
                 game_settings,
             }
         }
@@ -386,6 +413,8 @@ pub fn recommend_hardware_profile(
                 rain_fix: true,
                 upscaler_sharpening: "off",
                 hdr: "off",
+                kept_mips_mb: None,
+                stream_budget: None,
                 game_settings,
             }
         }
@@ -524,6 +553,8 @@ pub fn recommend_hardware_profile(
                 rain_fix: true,
                 upscaler_sharpening: "off",
                 hdr: "off",
+                kept_mips_mb: None,
+                stream_budget: None,
                 game_settings,
             }
         }
@@ -662,6 +693,8 @@ pub fn recommend_hardware_profile(
                 rain_fix: true,
                 upscaler_sharpening: "0.2",
                 hdr: "off",
+                kept_mips_mb: None,
+                stream_budget: None,
                 game_settings,
             }
         }
@@ -740,6 +773,8 @@ pub fn recommend_hardware_profile(
                 rain_fix: true,
                 upscaler_sharpening: "0.2",
                 hdr: "off",
+                kept_mips_mb: None,
+                stream_budget: None,
                 game_settings,
             }
         }
@@ -1111,8 +1146,8 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
         (want_console, want_texture)
     } else if normalized == "series-s" {
         ("series-s", "default")
-    } else if normalized == "6gb-vram" {
-        ("series-s", "2 levels down")
+    } else if normalized == "dukkan-enhanced-2" {
+        ("series-s", "1 level down")
     } else if matches!(normalized, "series-x" | "ps5-pro" | "cinematic") && !is_low_vram {
         // Explicit user-chosen higher console presets stay Ok when VRAM is >= LOW_VRAM_GB.
         return Some(Check::new(
@@ -2062,6 +2097,7 @@ pub fn parse_version_dir_num(name: &str) -> Option<u64> {
 pub struct SaveProgressionScore {
     pub valid_story_slots: usize,
     pub max_story_revision: u64,
+    pub sum_story_revisions: u64,
     pub total_story_bytes: u64,
     pub max_any_revision: u64,
     pub total_files: usize,
@@ -2069,15 +2105,16 @@ pub struct SaveProgressionScore {
 }
 
 impl SaveProgressionScore {
-    fn rank_key(&self) -> (bool, usize, u64, u64, u64, u64, usize) {
+    fn rank_key(&self) -> (bool, usize, u64, u64, u64, u64, usize, u64) {
         (
             self.valid_story_slots > 0,
             self.valid_story_slots,
             self.max_story_revision,
-            self.total_story_bytes,
-            self.max_any_revision,
+            self.sum_story_revisions,
             self.newest_valid_unix,
+            self.max_any_revision,
             self.total_files,
+            self.total_story_bytes,
         )
     }
 }
@@ -2244,6 +2281,7 @@ fn score_saves_dir(saves: &Path) -> SaveProgressionScore {
                 if let Some(info) = valid {
                     score.valid_story_slots += 1;
                     score.max_story_revision = score.max_story_revision.max(info.rev);
+                    score.sum_story_revisions = score.sum_story_revisions.saturating_add(info.rev);
                     score.max_any_revision = score.max_any_revision.max(info.rev);
                     score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
                     score.newest_valid_unix = score.newest_valid_unix.max(info.newest_unix);
@@ -2280,6 +2318,7 @@ fn score_saves_dir(saves: &Path) -> SaveProgressionScore {
                     if is_story {
                         score.valid_story_slots += 1;
                         score.max_story_revision = score.max_story_revision.max(info.rev);
+                        score.sum_story_revisions = score.sum_story_revisions.saturating_add(info.rev);
                         score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
                     }
                 } else if files > 0 && is_story {
@@ -2655,8 +2694,102 @@ fn should_skip_vault_container_overwrite(src_container: &Path, dst_container: &P
     if dst_info.rev > src_info.rev {
         return true;
     }
+    if dst_info.rev == src_info.rev && dst_info.newest_unix > src_info.newest_unix {
+        return true;
+    }
     if is_story && dst_info.rev == src_info.rev && dst_info.blob0_bytes > src_info.blob0_bytes {
         return true;
+    }
+    false
+}
+
+fn collect_valid_containers(
+    saves_dir: &Path,
+) -> std::collections::BTreeMap<(String, String, String), ValidContainerInfo> {
+    let mut out = std::collections::BTreeMap::new();
+    if !saves_dir.is_dir() {
+        return out;
+    }
+    let Ok(profiles) = fs::read_dir(saves_dir) else {
+        return out;
+    };
+    for profile in profiles.flatten() {
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_path = profile.path();
+        if !unlinked_metadata(&p_path).is_some_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(titles) = fs::read_dir(&p_path) else {
+            continue;
+        };
+        let p_key = p_str.to_ascii_lowercase();
+        for title in titles.flatten() {
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_path = title.path();
+            if !unlinked_metadata(&t_path).is_some_and(|m| m.is_dir()) {
+                continue;
+            }
+            if t_str.starts_with("SARC") {
+                let (valid, _, _) = inspect_container_dir(&t_path, true);
+                if let Some(info) = valid {
+                    out.insert((p_key.clone(), String::new(), t_str.to_ascii_lowercase()), info);
+                }
+                continue;
+            }
+            let Ok(containers) = fs::read_dir(&t_path) else {
+                continue;
+            };
+            let t_key = t_str.to_ascii_lowercase();
+            for container in containers.flatten() {
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_path = container.path();
+                if !unlinked_metadata(&c_path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let is_story = c_str.starts_with("SARC");
+                let (valid, _, _) = inspect_container_dir(&c_path, is_story);
+                if let Some(info) = valid {
+                    out.insert((p_key.clone(), t_key.clone(), c_str.to_ascii_lowercase()), info);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn candidate_regresses_active_container(cand_saves: &Path, active_saves: &Path) -> bool {
+    let active_containers = collect_valid_containers(active_saves);
+    if active_containers.is_empty() {
+        return false;
+    }
+    let cand_containers = collect_valid_containers(cand_saves);
+    for (key, active_info) in &active_containers {
+        match cand_containers.get(key) {
+            None => {
+                if key.2.starts_with("sarc") {
+                    return true;
+                }
+            }
+            Some(cand_info) => {
+                if cand_info.rev < active_info.rev
+                    || (cand_info.rev == active_info.rev && cand_info.newest_unix < active_info.newest_unix)
+                {
+                    return true;
+                }
+            }
+        }
     }
     false
 }
@@ -2838,9 +2971,15 @@ fn auto_recover_saves_from_vault_in(
         local,
     );
 
+    let active_saves = active_data_dir.join(TITLE).join("saves");
     let mut best: Option<(SaveProgressionScore, PathBuf)> = None;
     for cand in candidates {
         if !has_saved_game_data(&cand) {
+            continue;
+        }
+        if active_score.valid_story_slots > 0
+            && candidate_regresses_active_container(&cand.join(TITLE).join("saves"), &active_saves)
+        {
             continue;
         }
         let cand_score = score_save_data_dir(&cand);
@@ -3337,13 +3476,17 @@ mod tests {
             ("smooth", "dukkan-enhanced"),
             ("dukkan-special", "dukkan-enhanced"),
             ("dukkan_special", "dukkan-enhanced"),
-            ("low-pc", "6gb-vram"),
-            ("low", "6gb-vram"),
-            ("low_pc", "6gb-vram"),
-            ("low-end", "6gb-vram"),
-            ("6gb", "6gb-vram"),
-            ("6gb-vram", "6gb-vram"),
-            ("6gb_vram", "6gb-vram"),
+            ("dukkan-enhanced-2", "dukkan-enhanced-2"),
+            ("dukkan_enhanced_2", "dukkan-enhanced-2"),
+            ("enhanced-2", "dukkan-enhanced-2"),
+            ("enhanced2", "dukkan-enhanced-2"),
+            ("low-pc", "dukkan-enhanced-2"),
+            ("low", "dukkan-enhanced-2"),
+            ("low_pc", "dukkan-enhanced-2"),
+            ("low-end", "dukkan-enhanced-2"),
+            ("6gb", "dukkan-enhanced-2"),
+            ("6gb-vram", "dukkan-enhanced-2"),
+            ("6gb_vram", "dukkan-enhanced-2"),
             ("series-s", "series-s"),
             ("balanced", "series-s"),
             ("auto", "series-s"),
@@ -3408,39 +3551,94 @@ mod tests {
         assert_eq!(de_low_cpu.console, "series-s");
         assert_eq!(de_low_cpu.upscaler_mode, "balanced");
 
-        // 6 GB VRAM (dedicated preset; legacy alias: low-pc)
-        let vram_6gb = recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "6gb-vram");
-        assert_eq!(vram_6gb.console, "series-s");
-        assert_eq!(vram_6gb.resolution, "1920x1080");
-        assert_eq!(vram_6gb.texture, "2 levels down");
-        assert_eq!(vram_6gb.dlss_preset, "K");
-        assert_eq!(vram_6gb.frame_rate, "30");
-        assert_eq!(vram_6gb.upscaler_mode, "performance");
-        assert_eq!(vram_6gb.frame_generation, "2x");
-        assert_eq!(vram_6gb.frame_generator, "xess");
-        assert_eq!(vram_6gb.reflex, "on");
-        assert_eq!(vram_6gb.draw_scale, "70%");
-        assert_eq!(vram_6gb.crowd_density, "65%");
-        assert_eq!(vram_6gb.traffic_density, "65%");
-        assert_eq!(vram_6gb.small_cull_threshold, "2");
-        assert_eq!(vram_6gb.game_settings.get("texture_detail"), Some(&"2 levels down"));
-        assert_eq!(vram_6gb.game_settings.get("frame_generation"), Some(&"2x"));
-        assert_eq!(vram_6gb.game_settings.get("draw_scale"), Some(&"70%"));
-        assert_eq!(vram_6gb.game_settings.get("crowd_density"), Some(&"65%"));
-        assert_eq!(vram_6gb.game_settings.get("traffic_density"), Some(&"65%"));
-        assert_eq!(vram_6gb.game_settings.get("small_cull_threshold"), Some(&"2"));
-        assert_eq!(vram_6gb.game_settings.get("bvh_quality"), Some(&"default"));
-        assert_eq!(vram_6gb.game_settings.get("texture_bias"), Some(&"auto"));
+        // Dukkan Enhanced 2 (final downtown-benchmarked 8 GB Butter-Smooth 60 FG; strict XeSS 2x on ALL GPUs)
+        let de2 = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 12, "AMD Ryzen 5 5600", "dukkan-enhanced-2");
+        assert_eq!(de2.console, "series-s");
+        assert_eq!(de2.resolution, "1920x1080");
+        assert_eq!(de2.ultrawide, Some(false));
+        assert_eq!(de2.texture, "1 level down");
+        assert_eq!(de2.dlss_preset, "default");
+        assert_eq!(de2.dlss_int8, "off");
+        assert_eq!(de2.frame_rate, "30");
+        assert_eq!(de2.upscaler, "dlss");
+        assert_eq!(de2.upscaler_mode, "performance");
+        assert_eq!(de2.upscaler_sharpening, "0.2");
+        assert_eq!(de2.frame_generation, "2x");
+        assert_eq!(de2.frame_generator, "xess");
+        assert!(!de2.use_mfg_unlocker);
+        assert!(!de2.supports_mfg_selector);
+        assert_eq!(de2.kept_mips_mb, Some(1600));
+        assert_eq!(de2.stream_budget, Some(3000));
+        assert_eq!(de2.reflex, "on");
+        assert_eq!(de2.draw_scale, "60%");
+        assert_eq!(de2.crowd_density, "50%");
+        assert_eq!(de2.traffic_density, "50%");
+        assert_eq!(de2.small_cull_threshold, "4");
+        assert_eq!(de2.motion_blur, "off");
+        assert_eq!(de2.hdr, "default");
+        assert_eq!(de2.subrender_workers, 0);
+        assert!(!de2.async_compute);
+        assert!(de2.allow_tearing);
+        assert!(!de2.vsync);
+        assert!(de2.rain_fix);
+        assert_eq!(de2.game_settings.len(), 29);
+        for (k, v) in [
+            ("frame_rate", "30"),
+            ("motion_blur", "off"),
+            ("draw_scale", "60%"),
+            ("upscaler", "dlss"),
+            ("upscaler_mode", "performance"),
+            ("upscaler_sharpening", "0.2"),
+            ("frame_generation", "2x"),
+            ("frame_generator", "xess"),
+            ("reflex", "on"),
+            ("crowd_density", "50%"),
+            ("traffic_density", "50%"),
+            ("texture_detail", "1 level down"),
+            ("heat_haze", "off"),
+            ("small_cull_threshold", "4"),
+            ("bvh_quality", "low"),
+            ("ped_max_texture_quality", "low"),
+            ("ped_prop_max_texture_quality", "low"),
+            ("vehicle_max_texture_quality", "medium"),
+            ("hair_gpu_memory_budget", "low"),
+            ("decoration_resolution_shift", "2"),
+            ("max_tex_upgrades_per_frame", "2"),
+            ("vrs_enabled", "on"),
+            ("shadow_grass_shadows", "low"),
+            ("shadow_particle_shadows", "off"),
+            ("shadow_long_shadows", "off"),
+            ("volumetrics_lighting_quality", "low"),
+            ("ssro_sample_count", "1"),
+            ("decal_quality", "low"),
+            ("particle_quality", "medium"),
+        ] {
+            assert_eq!(de2.game_settings.get(k), Some(&v), "de2 key {k}");
+        }
+        assert!(!de2.game_settings.contains_key("hdr"));
+        assert!(!de2.game_settings.contains_key("ray_reconstruction"));
+        // Strict XeSS-only even on RTX 40 / RTX 50 GPUs
+        for (gpu, vram) in [
+            ("NVIDIA GeForce RTX 4090", 24.0),
+            ("NVIDIA GeForce RTX 5090", 32.0),
+        ] {
+            let de2_hi = recommend_hardware_profile(gpu, vram, 24, "AMD Ryzen 9 9950X", "dukkan-enhanced-2");
+            assert_eq!(de2_hi.frame_generator, "xess", "{gpu}");
+            assert_eq!(de2_hi.frame_generation, "2x", "{gpu}");
+            assert!(!de2_hi.supports_mfg_selector, "{gpu}");
+            assert!(!de2_hi.use_mfg_unlocker, "{gpu}");
+            assert_eq!(de2_hi.kept_mips_mb, Some(1600), "{gpu}");
+            assert_eq!(de2_hi.stream_budget, Some(3000), "{gpu}");
+            assert!(!de2_hi.async_compute, "{gpu}");
+        }
         assert_eq!(
-            recommend_hardware_profile("NVIDIA GeForce RTX 3060", 12.0, 12, "AMD Ryzen 5 5600", "low-pc"),
-            vram_6gb
+            recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 12, "AMD Ryzen 5 5600", "6gb-vram"),
+            de2
         );
-        // GPU-tier frame_generator mapping on 6gb-vram preset
-        assert_eq!(recommend_hardware_profile("NVIDIA GeForce RTX 2060", 6.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator, "xess");
-        assert_eq!(recommend_hardware_profile("Intel(R) Arc(TM) A750 Graphics", 8.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator, "xess");
-        assert_eq!(recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator, "dlss");
-        assert_eq!(recommend_hardware_profile("NVIDIA GeForce RTX 5060", 8.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator, "dlss");
-        assert_eq!(recommend_hardware_profile("AMD Radeon RX 6600", 8.0, 12, "AMD Ryzen 5 5600", "6gb-vram").frame_generator, "fsr");
+        assert_eq!(
+            recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 12, "AMD Ryzen 5 5600", "low-pc"),
+            de2
+        );
 
         // Series S (legacy aliases: balanced, auto, optimized)
         let ss = recommend_hardware_profile("NVIDIA GeForce RTX 4060", 8.0, 16, "Intel Core i5-13400F", "series-s");
@@ -3508,7 +3706,7 @@ mod tests {
         );
 
         // Verify no invalid keys exist across all 6 presets
-        for mode in ["dukkan-enhanced", "6gb-vram", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "series-s", "series-x", "ps5-pro", "cinematic"] {
             let p = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 7600", mode);
             for bad in ["texture_quality", "graphics_quality_preset", "sharpen_intensity"] {
                 assert!(!p.game_settings.contains_key(bad), "mode={mode} emitted invalid key {bad}");
@@ -3550,8 +3748,16 @@ mod tests {
             Status::Ok
         );
         assert_eq!(
-            check_preset(&low_vram_6gb, "series-s", "2 levels down", "6gb-vram").unwrap().status,
+            check_preset(&low_vram_6gb, "series-s", "1 level down", "dukkan-enhanced-2").unwrap().status,
             Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "2 levels down", "dukkan-enhanced-2").unwrap().status,
+            Status::Ok
+        );
+        assert_eq!(
+            check_preset(&low_vram_6gb, "series-s", "default", "dukkan-enhanced-2").unwrap().status,
+            Status::Warn
         );
         assert_eq!(
             check_preset(&low_vram_6gb, "series-s", "default", "series-s").unwrap().status,
@@ -4028,9 +4234,86 @@ mod tests {
     }
 
     #[test]
+    fn auto_recover_saves_never_overwrites_newer_revision_with_larger_older_byte_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("Active");
+        let older_sibling = temp.path().join("OlderSibling");
+
+        // Active save: SARC0004\v200 (10,000 B) + SARC0015\v142 (543,552 B)
+        write_xbox_save_container(
+            &active,
+            "0009000000000001",
+            "scid",
+            "SARC0004",
+            200,
+            &[("0", &vec![b'A'; 10_000])],
+        );
+        write_xbox_save_container(
+            &active,
+            "0009000000000001",
+            "scid",
+            "SARC0015",
+            142,
+            &[("0", &vec![b'B'; 543_552])],
+        );
+
+        // Older sibling save: SARC0004\v200 (10,000 B) + SARC0015\v36 (546,000 B - larger raw size!)
+        write_xbox_save_container(
+            &older_sibling,
+            "0009000000000001",
+            "scid",
+            "SARC0004",
+            200,
+            &[("0", &vec![b'A'; 10_000])],
+        );
+        write_xbox_save_container(
+            &older_sibling,
+            "0009000000000001",
+            "scid",
+            "SARC0015",
+            36,
+            &[("0", &vec![b'C'; 546_000])],
+        );
+
+        let active_score = score_save_data_dir(&active);
+        let sibling_score = score_save_data_dir(&older_sibling);
+        assert_eq!(active_score.max_story_revision, 200);
+        assert_eq!(sibling_score.max_story_revision, 200);
+        assert_eq!(active_score.sum_story_revisions, 342);
+        assert_eq!(sibling_score.sum_story_revisions, 236);
+        assert!(active_score > sibling_score, "v142 must outrank larger v36");
+
+        let recovered = auto_recover_saves_from_vault_in(
+            &active,
+            &[older_sibling],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(recovered, 0, "older v36 sibling must not overwrite active v142");
+        assert!(
+            active
+                .join(TITLE)
+                .join("saves")
+                .join("0009000000000001")
+                .join("scid")
+                .join("SARC0015")
+                .join("v142")
+                .is_dir(),
+            "SARC0015\\v142 must stay intact"
+        );
+        let has_backup = fs::read_dir(active.join(TITLE))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"));
+        assert!(!has_backup, "no spurious saves-backup-* should be created");
+    }
+
+    #[test]
     fn all_preset_game_settings_persist_cleanly_to_settings_ini() {
         let dir = tempfile::tempdir().unwrap();
-        for mode in ["dukkan-enhanced", "6gb-vram", "series-s", "series-x", "ps5-pro", "cinematic"] {
+        for mode in ["dukkan-enhanced", "dukkan-enhanced-2", "series-s", "series-x", "ps5-pro", "cinematic"] {
             let profile = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 8.0, 12, "AMD Ryzen 5 5600", mode);
             let changes: crate::settings::Values = profile
                 .game_settings

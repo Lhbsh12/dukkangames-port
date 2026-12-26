@@ -40,16 +40,26 @@ CATEGORY_PRIORITY: dict[str, int] = {
 WRAP_WIDTH_BY_CATEGORY: dict[str, int] = {
     "dialogue": 62,
     "speaker_name": 62,
-    "ui": 30,
-    "social": 30,
+    "ui": 44,
+    "social": 40,
 }
 
 TAG_RE = re.compile(r"~BLIP_~[^~]+~~|~[^~]+~")
 PRINTF_RE = re.compile(
-    r"%(?:[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|L)?[diuoxXfFeEgGcspn%])"
+    r"%(?:[1-9]\d*\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|L|I64|I32|I)?[diuoxXfFeEgGcspn%]"
 )
 FLAT_HEX_KEY_RE = re.compile(r"^0x[0-9A-Fa-f]{1,8}$")
 PRESENTATION_FORMS_RE = re.compile(r"[\uFB50-\uFEFC]")
+DYNAMIC_INDICATOR_RE = re.compile(
+    r"~[1-9]~[0-9A-Za-z]*~s~(?:~(?:COLOR|HC)_[A-Z0-9_]+~\s*/\s*~s~~[1-9]~[0-9A-Za-z]*~s~)+"
+)
+_TRANSPARENT_MARK_RE = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ec]")
+
+
+def _visible_len(text: str) -> int:
+    stripped = TAG_RE.sub("", text)
+    stripped = _TRANSPARENT_MARK_RE.sub("", stripped)
+    return len(stripped)
 
 
 @dataclass(frozen=True)
@@ -366,15 +376,36 @@ def build_packs(
 
     for h, entry in en_entries.items():
         max_w = WRAP_WIDTH_BY_CATEGORY.get(entry.category, 62)
+        en_has_breaks = "~n~" in entry.text
+        has_dynamic_indicator = bool(DYNAMIC_INDICATOR_RE.search(entry.text))
+        is_settings_short = (
+            entry.category == "ui"
+            and entry.group == "core"
+            and entry.table == "1090"
+            and len(entry.text) <= 45
+        )
         if h in overrides:
             logical = overrides[h]
-            wrapped = wrap_logical_arabic(logical, max_width=max_w, rewrap=False)
+            is_short_ui = (
+                entry.category == "ui"
+                and not en_has_breaks
+                and "~n~" not in logical
+                and (has_dynamic_indicator or is_settings_short or _visible_len(logical) <= 48)
+            )
+            wrapped = logical if is_short_ui else wrap_logical_arabic(logical, max_width=max_w, rewrap=False)
             formatted = format_lar1_entry(wrapped)
             stats["override_applied"] += 1
         elif h in base_entries:
             raw_base = base_entries[h]
             logical = unshape_visual_to_logical(raw_base) if base_flags == 1 else raw_base
-            wrapped = wrap_logical_arabic(logical, max_width=max_w, rewrap=True)
+            if entry.category == "ui" and not en_has_breaks:
+                single_line = re.sub(r"\s+", " ", logical.replace("~n~", " ")).strip()
+                if has_dynamic_indicator or is_settings_short or _visible_len(single_line) <= 48:
+                    wrapped = single_line
+                else:
+                    wrapped = wrap_logical_arabic(logical, max_width=max_w, rewrap=True)
+            else:
+                wrapped = wrap_logical_arabic(logical, max_width=max_w, rewrap=not en_has_breaks)
             formatted = format_lar1_entry(wrapped)
             stats["baseline_reformatted"] += 1
         elif stub_missing:

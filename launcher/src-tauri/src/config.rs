@@ -196,7 +196,7 @@ fn default_true() -> bool {
 }
 
 fn default_tune_mode() -> String {
-    "dukkan-enhanced".into()
+    "dukkan-enhanced-2".into()
 }
 
 fn default_arabic_mode() -> String {
@@ -1016,6 +1016,7 @@ mod tests {
         assert!(config.launch.auto_minimize);
         assert!(config.launch.rain_fix);
         assert_eq!(config.launch.subrender_workers, 0);
+        assert_eq!(config.auto_tune_mode, "dukkan-enhanced-2");
         let mut config = Config::default();
         for (mode, value) in [(Native, "native"), (Sdl, "sdl"), (Auto, "auto")] {
             config.launch.ds_input = mode;

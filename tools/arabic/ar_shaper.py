@@ -143,16 +143,23 @@ def _is_rtl_strong(ch: str) -> bool:
 # ---------------------------------------------------------------------------
 
 # Matches:
+# - contiguous dynamic color/slot indicator sequences (e.g. ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~)
 # - nested ~BLIP_~1~~ tags
 # - ~sl:...~ timing prefixes
 # - ~...~ tags (excluding ~n~ when lines are already split)
-# - printf specifiers (no space flag and no 't' modifier, matching qa_locales)
+# - printf specifiers (no space flag and no 't' modifier; supports positional & MSVC I64/I32/I)
 # - {placeholder} tokens
+_DYNAMIC_INDICATOR_SEQ_RE = (
+    r"~[1-9]~[0-9A-Za-z]*~s~(?:~(?:COLOR|HC)_[A-Z0-9_]+~\s*/\s*~s~~[1-9]~[0-9A-Za-z]*~s~)+"
+)
+_SLOT_TAG_RE = re.compile(r"^~[1-9]~$")
+
 _ATOMIC_TOKEN_RE = re.compile(
-    r"~BLIP_~[^~]+~~"
-    r"|~[^~]+~"
-    r"|%(?:[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|L)?[diuoxXfFeEgGcspn%])"
-    r"|\{[^}]+\}"
+    _DYNAMIC_INDICATOR_SEQ_RE
+    + r"|~BLIP_~[^~]+~~"
+    + r"|~[^~]+~"
+    + r"|%(?:[1-9]\d*\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|L|I64|I32|I)?[diuoxXfFeEgGcspn%]"
+    + r"|\{[^}]+\}"
 )
 
 _SL_SPLIT_RE = re.compile(r"(~sl:[^~]*~)")
@@ -437,6 +444,24 @@ def _parse_inline_ast(line: str) -> list[_Node]:
             stack[-1][1].append(
                 _Node("span", opener=opener, closer=val, children=children)
             )
+        elif val == "~s~" and stack[-1][1]:
+            # Unpaired ~s~ closing a dynamic slot ~1~..~9~ (e.g. ~1~~s~ in "Sell ~1~~s~ Card")
+            cur_nodes = stack[-1][1]
+            slot_idx = -1
+            for k in range(len(cur_nodes) - 1, -1, -1):
+                nd = cur_nodes[k]
+                if nd.kind == "tag" and _SLOT_TAG_RE.match(nd.text):
+                    slot_idx = k
+                    break
+                if nd.kind == "tag" and (_is_style_closer(nd.text) or _is_color_opener(nd.text)):
+                    break
+            if slot_idx != -1:
+                slot_tok = cur_nodes[slot_idx].text
+                inner = cur_nodes[slot_idx + 1 :]
+                del cur_nodes[slot_idx:]
+                cur_nodes.append(_Node("span", opener=slot_tok, closer=val, children=inner))
+            else:
+                cur_nodes.append(_Node("tag", text=val))
         elif _is_color_opener(val) or val == "~case_lower~":
             stack.append((val, []))
         else:
@@ -496,7 +521,7 @@ def _render_nodes_visual_rtl(nodes: list[_Node], base_rtl: bool) -> str:
     prefix = ""
     suffix = ""
     work = list(nodes)
-    if work and work[0].kind == "tag" and (_is_color_opener(work[0].text) or work[0].text == "~case_lower~"):
+    if work and work[0].kind == "tag" and (_is_color_opener(work[0].text) or _is_style_closer(work[0].text) or work[0].text == "~case_lower~"):
         prefix = work.pop(0).text
     if work and work[-1].kind == "tag" and _is_style_closer(work[-1].text):
         suffix = work.pop().text
@@ -544,7 +569,7 @@ def _render_nodes_visual_to_logical(nodes: list[_Node], base_rtl: bool) -> str:
     prefix = ""
     suffix = ""
     work = list(nodes)
-    if work and work[0].kind == "tag" and (_is_color_opener(work[0].text) or work[0].text == "~case_lower~"):
+    if work and work[0].kind == "tag" and (_is_color_opener(work[0].text) or _is_style_closer(work[0].text) or work[0].text == "~case_lower~"):
         prefix = work.pop(0).text
     if work and work[-1].kind == "tag" and _is_style_closer(work[-1].text):
         suffix = work.pop().text
@@ -613,8 +638,22 @@ def _visible_token_len(token: str) -> int:
     return sum(1 for ch in stripped if not _is_transparent(ch))
 
 
-def _split_wrap_tokens(line: str) -> list[str]:
-    """Split a logical line into space-delimited wrap units without breaking inside tags or short color spans."""
+def _has_unclosed_opener(line: str) -> bool:
+    """Return True if a single logical line opens a color/style span without closing it."""
+    stack: list[str] = []
+    for m in _ATOMIC_TOKEN_RE.finditer(line):
+        tok = m.group(0)
+        if tok.startswith("~") and re.match(_DYNAMIC_INDICATOR_SEQ_RE + r"$", tok):
+            continue
+        if stack and _matching_closer(stack[-1], tok):
+            stack.pop()
+        elif _is_color_opener(tok) or tok == "~case_lower~":
+            stack.append(tok)
+    return bool(stack)
+
+
+def _split_wrap_tokens(line: str, max_width: int = 62) -> list[str]:
+    """Split a logical line into space-delimited wrap units without breaking inside tags or paired color spans."""
     units: list[str] = []
     i = 0
     n = len(line)
@@ -622,7 +661,7 @@ def _split_wrap_tokens(line: str) -> list[str]:
 
     while i < n:
         ch = line[i]
-        # Atomic GTA/printf/brace token
+        # Atomic GTA/printf/brace/dynamic-indicator token (may contain internal spaces)
         m = _ATOMIC_TOKEN_RE.match(line, i)
         if m:
             tok = m.group(0)
@@ -640,29 +679,38 @@ def _split_wrap_tokens(line: str) -> list[str]:
     if buf:
         units.append("".join(buf))
 
-    # Merge short paired color/style spans (~r~...~s~) if keeping them together stays compact (<= 24 visible chars)
+    # Merge paired color/style spans (~r~...~s~, ~o~...~s~, ~b~...~b~) up to max_width
+    # so short/medium objectives and labels never split an active color span across ~n~.
     merged: list[str] = []
     idx = 0
     while idx < len(units):
         u = units[idx]
-        # Check if this unit contains an unclosed color opener in this unit
-        open_tag = None
+        stack: list[str] = []
         for tm in _ATOMIC_TOKEN_RE.finditer(u):
             t = tm.group(0)
-            if _is_color_opener(t) or t == "~case_lower~":
-                open_tag = t
-            elif open_tag and _matching_closer(open_tag, t):
-                open_tag = None
-        if open_tag is not None:
-            # Look ahead up to 5 words for matching closer
+            if t.startswith("~") and re.match(_DYNAMIC_INDICATOR_SEQ_RE + r"$", t):
+                continue
+            if stack and _matching_closer(stack[-1], t):
+                stack.pop()
+            elif _is_color_opener(t) or t == "~case_lower~":
+                stack.append(t)
+        if stack:
             span_parts = [u]
             found_close = False
             vis = _visible_token_len(u)
-            for j in range(idx + 1, min(len(units), idx + 6)):
+            for j in range(idx + 1, min(len(units), idx + 16)):
                 span_parts.append(units[j])
                 vis += 1 + _visible_token_len(units[j])
-                if any(_matching_closer(open_tag, tm.group(0)) for tm in _ATOMIC_TOKEN_RE.finditer(units[j])):
-                    found_close = vis <= 28
+                for tm in _ATOMIC_TOKEN_RE.finditer(units[j]):
+                    t = tm.group(0)
+                    if t.startswith("~") and re.match(_DYNAMIC_INDICATOR_SEQ_RE + r"$", t):
+                        continue
+                    if stack and _matching_closer(stack[-1], t):
+                        stack.pop()
+                    elif _is_color_opener(t) or t == "~case_lower~":
+                        stack.append(t)
+                if not stack:
+                    found_close = vis <= max_width
                     if found_close:
                         merged.append(" ".join(span_parts))
                         idx = j + 1
@@ -683,6 +731,9 @@ def _is_semantic_line_break(prev_line: str, next_line: str) -> bool:
         return True
     if nx.startswith(("•", "-", "*", "♪", "~m~", "~b~", "Image Text:", "نص الصورة:")):
         return True
+    # If prev_line opened a color/style span and did not close it, merge so rewrap doesn't leave a split span.
+    if _has_unclosed_opener(p):
+        return False
     if p.endswith((":", "♪")):
         return True
     # Short lines ending a sentence/clause are usually intentional (lists/headers/poetry)
@@ -740,7 +791,7 @@ def wrap_logical_arabic(text: str, max_width: int = 62, *, rewrap: bool = True) 
                 if not ln:
                     final_lines.append("")
                     continue
-                units = _split_wrap_tokens(ln)
+                units = _split_wrap_tokens(ln, max_width=max_width)
                 if not units:
                     final_lines.append("")
                     continue

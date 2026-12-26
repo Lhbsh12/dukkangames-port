@@ -66,6 +66,10 @@ const LEGACY_VISE_AR_SHA256: &[&str] = &[
     "c1fdda501437d69f2a892874edf262a1c72b1c52d7ce55cea63f14cdaed9f481", // v0.8.1 CRLF
     "e0a4d1314d64cda4de031ea536140a789a79c380841a118908767907fd7ce9c3", // v0.8.2-pre-audit LF
     "76db4c15908dbe8404f48c50cecb77c975bf447906a1895b36ec16f0a6e538b8", // v0.8.2-pre-audit CRLF
+    "194b524e7f59f40c0e731ca66daa2cfa2643dca296d974fec5379d988119b04e", // v0.8.2 LF
+    "6b013c627ab5914a22cf65b65e30b6b9cbd4aa79b50bfd7ab49c8a212ef8544e", // v0.8.2 CRLF
+    "3dd103b9a1f0dcb35a99bbf7380727216a4a7c5de4f9f1b44d6e50aefbcf5c95", // v0.8.3-pre LF
+    "a6bab1d0f9de1cb2559c9e1f5508c97372822334d5eb949d429b8a8f4c4d763a", // v0.8.3-pre CRLF
 ];
 
 const LEGACY_MANGO_AR_SHA256: &[&str] = &[
@@ -75,6 +79,10 @@ const LEGACY_MANGO_AR_SHA256: &[&str] = &[
     "6f5ed853f8dbf0253c2b5b79d4144ab95902ae3d577b40d36be6c63ce2078aaa", // v0.8.1 CRLF
     "602aa4a3f5cbdbbae5881b410ccf885d2b88cfbd7db8966fc4af4f90538031eb", // v0.8.2-pre-audit LF
     "c476884042ba2cf83442c34bd969a963c3d5a038e3e30cdcb9fc4899157114a2", // v0.8.2-pre-audit CRLF
+    "f4d0b3e9509024f9aab3429a72d56d9c16b647fa63077e53c92c6c927465c415", // v0.8.2 LF
+    "5d85389ecdfa8534128b02e7b406901a4a4ff0f952af34a3d4169eeb0a14fa92", // v0.8.2 CRLF
+    "0e99baf5e42f25fbd010696a99bc430b73877653f65f02021879a6715764697a", // v0.8.3-pre LF
+    "f4cc74cb9a76cbdc517a18880fa34417c67be0340fd85a7656903c401d3b3b19", // v0.8.3-pre CRLF
 ];
 
 struct StandardCompanionSpec {
@@ -2463,6 +2471,10 @@ mod tests {
             "c1fdda501437d69f2a892874edf262a1c72b1c52d7ce55cea63f14cdaed9f481",
             "e0a4d1314d64cda4de031ea536140a789a79c380841a118908767907fd7ce9c3",
             "76db4c15908dbe8404f48c50cecb77c975bf447906a1895b36ec16f0a6e538b8",
+            "194b524e7f59f40c0e731ca66daa2cfa2643dca296d974fec5379d988119b04e",
+            "6b013c627ab5914a22cf65b65e30b6b9cbd4aa79b50bfd7ab49c8a212ef8544e",
+            "3dd103b9a1f0dcb35a99bbf7380727216a4a7c5de4f9f1b44d6e50aefbcf5c95",
+            "a6bab1d0f9de1cb2559c9e1f5508c97372822334d5eb949d429b8a8f4c4d763a",
         ];
         assert_eq!(LEGACY_VISE_AR_SHA256.len(), expected_vise.len());
         for h in expected_vise {
@@ -2479,6 +2491,10 @@ mod tests {
             "6f5ed853f8dbf0253c2b5b79d4144ab95902ae3d577b40d36be6c63ce2078aaa",
             "602aa4a3f5cbdbbae5881b410ccf885d2b88cfbd7db8966fc4af4f90538031eb",
             "c476884042ba2cf83442c34bd969a963c3d5a038e3e30cdcb9fc4899157114a2",
+            "f4d0b3e9509024f9aab3429a72d56d9c16b647fa63077e53c92c6c927465c415",
+            "5d85389ecdfa8534128b02e7b406901a4a4ff0f952af34a3d4169eeb0a14fa92",
+            "0e99baf5e42f25fbd010696a99bc430b73877653f65f02021879a6715764697a",
+            "f4cc74cb9a76cbdc517a18880fa34417c67be0340fd85a7656903c401d3b3b19",
         ];
         assert_eq!(LEGACY_MANGO_AR_SHA256.len(), expected_mango.len());
         for h in expected_mango {

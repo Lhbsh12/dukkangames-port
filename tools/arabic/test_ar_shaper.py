@@ -153,6 +153,62 @@ class TestArabicShaper(unittest.TestCase):
         self.assertNotIn("\ufbe8", vis)
         self.assertNotIn("\ufbe9", vis)
 
+    def test_dynamic_color_indicators_and_slot_spans(self) -> None:
+        cases = [
+            "الكاميرا ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~~COLOR_GREY~ / ~s~~3~3~s~",
+            "الكاميرا ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~",
+            "الكاميرا ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~~COLOR_GREY~ / ~s~~3~3~s~~COLOR_GREY~ / ~s~~4~4~s~",
+            "السرعة ~1~1~s~~COLOR_GREY~ / ~s~~2~2~s~~COLOR_GREY~ / ~s~~3~3~s~",
+        ]
+        for s in cases:
+            vis = format_lar1_entry(s, max_width=44)
+            self.assertNotIn("~n~", vis)
+            self.assertNotIn("~s~~s~", vis)
+            seq = s.split(" ", 1)[1]
+            self.assertIn(seq, vis)
+            self.assertEqual(unshape_visual_to_logical(vis), s)
+
+        # Standalone ~1~~s~ slot span must stay ~1~~s~ and not reverse to ~s~~1~
+        sell = "بيع بطاقة ~1~~s~ مقابل ~2~$؟"
+        vis_sell = format_lar1_entry(sell)
+        self.assertIn("~1~~s~", vis_sell)
+        self.assertNotIn("~s~~1~", vis_sell)
+        self.assertEqual(unshape_visual_to_logical(vis_sell), sell)
+
+        # Split single-line objective ~o~...~s~ must merge and stay unsplit
+        obj_split = "القيادة إلى ~o~الصالة~n~الرياضية~s~"
+        wrapped_obj = wrap_logical_arabic(obj_split, max_width=44, rewrap=True)
+        self.assertNotIn("~n~", wrapped_obj)
+        self.assertIn("~o~الصالة الرياضية~s~", wrapped_obj)
+        vis_obj = format_lar1_entry(wrapped_obj)
+        self.assertLess(vis_obj.index("~o~"), vis_obj.index("~s~"))
+
+        # Longer objective with ~o~...~s~ should keep ~o~...~s~ together on one line
+        ckpt = "مر عبر ~o~نقطة تفتيش~s~ لمحاولة أخرى"
+        vis_ckpt = format_lar1_entry(ckpt, max_width=44)
+        self.assertLess(vis_ckpt.index("~o~"), vis_ckpt.index("~s~"))
+        self.assertEqual(unshape_visual_to_logical(vis_ckpt), ckpt)
+
+        # Multi-line perk card should keep explicit ~n~ when rewrap=False
+        perk = "زيادة دائمة في ~b~نقاط الخبرة~b~ من القتل~n~~1~% > ~2~%"
+        wrapped_perk = wrap_logical_arabic(perk, max_width=44, rewrap=False)
+        self.assertEqual(wrapped_perk.count("~n~"), 1)
+        self.assertIn("~n~~1~% > ~2~%", wrapped_perk)
+
+        # Positional and MSVC printf specifiers preserved
+        pf = "عنصر %1$s بحجم %I64d"
+        vis_pf = format_lar1_entry(pf)
+        self.assertIn("%1$s", vis_pf)
+        self.assertIn("%I64d", vis_pf)
+        self.assertEqual(unshape_visual_to_logical(vis_pf), pf)
+
+        # Unpaired leading ~s~ before paired color span must stay at visual start (no ~s~~s~)
+        lead_s = "~s~~o~رفاقك~s~"
+        vis_lead_s = format_lar1_entry(lead_s)
+        self.assertTrue(vis_lead_s.startswith("~s~~o~"), f"Unexpected prefix in {vis_lead_s!r}")
+        self.assertNotIn("~s~~s~", vis_lead_s)
+        self.assertEqual(unshape_visual_to_logical(vis_lead_s), lead_s)
+
 
     @unittest.skipUnless(os.path.isfile(DEFAULT_LAR1_PATH), "Local LAR1 pack not present")
     def test_roundtrip_real_lar1_samples(self) -> None:
