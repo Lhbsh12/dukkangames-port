@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import { icons } from './controls'
 import { t } from './i18n'
@@ -30,6 +31,13 @@ export interface ModList {
   envOff: boolean
   gameFolder: string | null
   mods: ModRow[]
+}
+
+interface StandardModsProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
 }
 
 export interface MountModsOptions {
@@ -100,7 +108,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   const { container, getConfig, onNotice, onOpenArabicSelector, onCountChange } = options
 
   let modList: ModList | undefined
-  let standardAvailable: string[] = []
+  let standardBusy = false
+  let standardProgress: StandardModsProgress | undefined
   let modsError: string | undefined
   let modsBusy = false
   let pendingRefresh = false
@@ -109,6 +118,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   let pendingReplaceLabel: string | undefined
   let modsRequest = 0
   let unmounted = false
+  const unlisteners: UnlistenFn[] = []
 
   function notify(message: string, isError = false): void {
     onNotice?.(message, isError)
@@ -181,7 +191,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   function renderStandardCard(
     spec: StandardModSpec,
     mod: ModRow | undefined,
-    locked: boolean,
+    toggleLocked: boolean,
+    restoreLocked: boolean,
     envOff: boolean,
     allOff: boolean,
   ): string {
@@ -198,7 +209,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           .join('')
       : ''
     const dotClass = !isActive ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
-    const lockAttr = locked ? 'disabled' : ''
+    const toggleLockAttr = toggleLocked ? 'disabled' : ''
+    const restoreLockAttr = restoreLocked ? 'disabled' : ''
     const peerSpec = spec.exclusiveGroup
       ? STANDARD_MODS.find(item => item.exclusiveGroup === spec.exclusiveGroup && item.id !== spec.id)
       : undefined
@@ -211,10 +223,10 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       : ''
     const controls = mod
       ? `<label class="switch">
-           <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${isActive ? 'checked' : ''} ${lockAttr}>
+           <input type="checkbox" data-mod-toggle="${safeName}" aria-label="${esc(t('mods.enableAria', { name: mod.name }))}" ${isActive ? 'checked' : ''} ${toggleLockAttr}>
            <span class="switch-track"></span>
          </label>`
-      : `<button type="button" class="btn sm mods-restore-btn" data-mod-restore="${safeName}" ${lockAttr}>${esc(t('mods.restoreDefault'))}</button>`
+      : `<button type="button" class="btn sm mods-restore-btn" data-mod-restore="${safeName}" ${restoreLockAttr}>${esc(t('mods.restoreDefault'))}</button>`
 
     return `
       <article class="mods-builtin-card${isActive ? ' is-active' : ''}${mod ? '' : ' is-restorable'}">
@@ -298,19 +310,56 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     }
 
     let body = `<section class="mods-list-card" aria-label="${esc(t('mods.listAriaLabel'))}"><div class="mods-empty-state">${esc(modsError ?? t('mods.summaryReading'))}</div></section>`
+    let recoveryBanner = ''
     if (list) {
       const installedByName = new Map(userMods.map(mod => [mod.name.toLowerCase(), mod]))
-      const restorableSet = new Set(standardAvailable.map(name => name.toLowerCase()))
       const builtinEntries: { mod: ModRow | undefined; spec: StandardModSpec }[] = STANDARD_MODS
         .filter(spec => !spec.isHost)
         .map(spec => ({
           spec,
           mod: installedByName.get(spec.fileName.toLowerCase()),
         }))
-        .filter(({ spec, mod }) => !!mod || restorableSet.has(spec.fileName.toLowerCase()))
+      const missingBuiltins = builtinEntries.filter(({ mod }) => !mod)
+      const restoringNow = standardBusy
+        || (!!standardProgress && (standardProgress.stage === 'downloading' || standardProgress.stage === 'verifying' || standardProgress.stage === 'installing'))
+
+      if (restoringNow) {
+        const pct = standardProgress?.total && standardProgress.total > 0
+          ? Math.min(100, Math.round((standardProgress.bytes / standardProgress.total) * 100))
+          : null
+        const detailText = standardProgress?.stage === 'verifying' || standardProgress?.stage === 'installing'
+          ? t('mods.restoringVerifying')
+          : standardProgress && standardProgress.bytes > 0
+            ? t('mods.restoringDownloading', {
+                progress: standardProgress.total
+                  ? `${formatBytes(standardProgress.bytes)} / ${formatBytes(standardProgress.total)}`
+                  : formatBytes(standardProgress.bytes),
+              })
+            : t('mods.restoringVerifying')
+        const progressBar = pct !== null
+          ? `<div class="mods-progress-track" aria-hidden="true"><div class="mods-progress-fill" style="width:${pct}%"></div></div>`
+          : ''
+        recoveryBanner = `
+          <div class="callout mods-callout is-info" role="status">
+            <div class="callout-body mods-progress-body">
+              <span class="callout-icon">${icons.info}</span>
+              <div class="mods-progress-copy">
+                <p class="callout-text"><strong>${esc(t('mods.restoringTitle'))}</strong> ${esc(detailText)}</p>
+                ${progressBar}
+              </div>
+            </div>
+          </div>`
+      } else if (!list.gameFolder && missingBuiltins.length > 0) {
+        recoveryBanner = renderCallout(
+          'warn',
+          esc(t('mods.missingBuiltinTitle')),
+          esc(t('mods.missingBuiltinBody')),
+          `<button type="button" class="btn sm primary" data-mods-action="restore-standard" ${locked ? 'disabled' : ''}>${icons.refresh}<span>${esc(t('mods.restoreAllBtn'))}</span></button>`,
+        )
+      }
 
       const featureCards = builtinEntries
-        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked || off, list.envOff, list.allOff))
+        .map(({ mod, spec }) => renderStandardCard(spec, mod, locked || off, locked || restoringNow, list.envOff, list.allOff))
       const customMods = userMods.filter(mod => !findStandardMod(mod.name))
       const enabledVisibleOrdered = userMods
         .filter(mod => mod.enabled)
@@ -386,6 +435,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         ${list?.envOff ? renderCallout('warn', esc(t('mods.envOffTitle')), esc(t('mods.envOffBody'))) : ''}
         ${list && list.allOff && !list.envOff ? renderCallout('info', esc(t('mods.allOffTitle')), esc(t('mods.allOffBody'))) : ''}
         ${list?.gameFolder ? renderCallout('warn', esc(t('mods.readOnlyTitle')), esc(t('mods.readOnlyBody'))) : ''}
+        ${recoveryBanner}
         ${pendingReplace ? renderCallout(
           'replace',
           esc(t('mods.replaceTitle', { name: replaceName })),
@@ -417,20 +467,23 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const request = ++modsRequest
     try {
       const config = getConfig()
-      const [next, available] = await Promise.all([
+      const [next, busy] = await Promise.all([
         fetchModList(config),
-        invoke<string[]>('mods_standard_available', { config }).catch(() => [] as string[]),
+        invoke<boolean>('mods_standard_busy').catch(() => false),
       ])
       if (unmounted || request !== modsRequest) return
       modList = next
-      standardAvailable = available
+      standardBusy = busy
+      if (!busy && standardProgress && (standardProgress.stage === 'ready' || standardProgress.stage === 'error')) {
+        standardProgress = undefined
+      }
       modsError = undefined
       clearStalePendingReplace()
       emitCounts()
     } catch (error) {
       if (unmounted || request !== modsRequest) return
       modList = undefined
-      standardAvailable = []
+      standardBusy = false
       clearPendingReplace()
       modsError = String(error)
       onCountChange?.(0, 0, true)
@@ -577,6 +630,11 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           case 'all-on':
             await change('mods_set_all_off', { off: false })
             break
+          case 'restore-standard':
+            if (await change('mods_ensure_standard_mods', {})) {
+              notify(t('mods.restoredAllNotice'))
+            }
+            break
           case 'replace-confirm':
             if (pendingReplace) await addMod(pendingReplace, true)
             break
@@ -646,6 +704,43 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
 
   container.addEventListener('click', clickListener)
   container.addEventListener('change', changeListener)
+
+  function registerListener<T>(eventName: string, handler: (payload: T) => void): void {
+    void listen<T>(eventName, ({ payload }) => {
+      if (!unmounted) handler(payload)
+    }).then(unlisten => {
+      if (unmounted) {
+        unlisten()
+      } else {
+        unlisteners.push(unlisten)
+      }
+    }).catch(() => {})
+  }
+
+  registerListener<StandardModsProgress>('standard-mods-progress', payload => {
+    standardProgress = payload
+    standardBusy = payload.stage === 'downloading' || payload.stage === 'verifying' || payload.stage === 'installing'
+    if (payload.stage === 'ready') {
+      standardProgress = undefined
+      void refresh()
+      return
+    }
+    if (payload.stage === 'error') {
+      standardProgress = undefined
+    }
+    render()
+  })
+  registerListener<void>('standard-mods-updated', () => {
+    standardBusy = false
+    standardProgress = undefined
+    void refresh()
+  })
+  registerListener<{ stage?: string }>('arabic-progress', payload => {
+    if (payload?.stage === 'ready') {
+      void refresh()
+    }
+  })
+
   render()
   void refresh()
 
@@ -655,6 +750,9 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       unmounted = true
       container.removeEventListener('click', clickListener)
       container.removeEventListener('change', changeListener)
+      while (unlisteners.length > 0) {
+        unlisteners.pop()?.()
+      }
     },
   }
 }

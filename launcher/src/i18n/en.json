@@ -672,7 +672,14 @@
     "exclPaused": "Paused",
     "exclPeer": "Exclusive",
     "exclTooltip": "Switches off {peer}",
-    "switchedMenuNotice": "Switched menu: turned off {names} because only one mod menu can be active."
+    "switchedMenuNotice": "Switched menu: turned off {names} because only one mod menu can be active.",
+    "missingBuiltinTitle": "Built-in mod menus are missing.",
+    "missingBuiltinBody": "Restore them safely to recover Trainer & Cheats Menu, Mango Menu, and their required engine files without affecting your saves or custom mods.",
+    "restoreAllBtn": "Restore built-in mods",
+    "restoringTitle": "Restoring built-in mod menus…",
+    "restoringDownloading": "Downloading verified built-in mods pack ({progress})…",
+    "restoringVerifying": "Verifying integrity and restoring files…",
+    "restoredAllNotice": "Built-in mod menus restored (disabled by default). Toggle the one you want to enable."
   },
   "exact": {},
   "process": {

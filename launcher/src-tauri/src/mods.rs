@@ -7,18 +7,172 @@
 //! them with `PermissionDenied`.
 
 use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static STANDARD_MODS_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use reqwest::blocking::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+use tempfile::NamedTempFile;
+use zip::ZipArchive;
 
 use crate::{config::Config, process};
+
+pub const STANDARD_MODS_ARCHIVE_CDN_URL: &str =
+    "https://cdn.dukkangames.com/mods/DukkanGames-StandardMods-v0.8.4.zip";
+pub const STANDARD_MODS_ARCHIVE_GITHUB_URL: &str =
+    "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.8.4-dukkangames.2/DukkanGames-StandardMods-v0.8.4.zip";
+pub const STANDARD_MODS_ARCHIVE_SHA256: &str =
+    "b54883b988f8f84a0866fb208d909577d46ec7290d0320d9a68c12a2add35b49";
+const STANDARD_MODS_ARCHIVE_URLS: &[&str] = &[
+    STANDARD_MODS_ARCHIVE_CDN_URL,
+    STANDARD_MODS_ARCHIVE_GITHUB_URL,
+];
+const MAX_STANDARD_MODS_DOWNLOAD: u64 = 64 * 1024 * 1024;
+const MAX_STANDARD_MODS_MEMBER: u64 = 32 * 1024 * 1024;
+const MAX_STANDARD_MODS_UNPACKED: u64 = 128 * 1024 * 1024;
+const MAX_STANDARD_MODS_ENTRIES: usize = 1024;
+
+pub const REQUIRED_STANDARD_PRESET_FILES: &[&str] = &[
+    "xinput1_4.dll",
+    "vise-menu.asi",
+    "MangoMenu.asi",
+    "companions/vise-host/ViceHook.dll",
+    "companions/vise-host/vise_core.dll",
+    "companions/vise-host/vise-bundle.json",
+    "companions/vise-host/vise.ini",
+    "companions/vise-host/profiles/1.0.2.1.json",
+    "companions/vise-host/profiles/natives.1.0.2.1.json",
+    "companions/vise-menu/locales/ar.json",
+    "companions/vise-menu/vise-menu-settings.json",
+    "companions/mango-menu/MangoMenu/locales/en-US.ini",
+    "companions/mango-menu/MangoMenu/locales/ar-SA.ini",
+    "companions/mango-menu/MangoMenu/settings.ini",
+    "companions/mango-menu/MangoMenu/banner.png",
+    "companions/mango-menu/MangoMenu/mangologo.png",
+    "companions/mango-menu/MangoMenu/vehicles.txt",
+    "companions/mango-menu/MangoMenu/weapons.txt",
+    "companions/mango-menu/MangoMenu/locations.txt",
+    "companions/mango-menu/MangoMenu/objects.txt",
+    "companions/mango-menu/MangoMenu/peds.txt",
+    "companions/mango-menu/MangoMenu/themes/mango.ini",
+];
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StandardModsProgress<'a> {
+    stage: &'a str,
+    message: &'a str,
+    bytes: u64,
+    total: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StandardModsRepairReport {
+    pub seeded_mods: usize,
+    pub repaired_files: usize,
+    pub upgraded_locales: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StandardModsEnsureResult {
+    pub downloaded_presets: bool,
+    pub repair: StandardModsRepairReport,
+}
+
+/// Returns `true` while a built-in mods recovery or repair operation holds the lock.
+pub fn is_standard_mods_busy() -> bool {
+    STANDARD_MODS_MUTEX.try_lock().is_err()
+}
+
+fn emit_standard_progress(
+    app: Option<&AppHandle>,
+    stage: &str,
+    message: &str,
+    bytes: u64,
+    total: Option<u64>,
+) {
+    if let Some(app) = app {
+        let _ = app.emit(
+            "standard-mods-progress",
+            StandardModsProgress {
+                stage,
+                message,
+                bytes,
+                total,
+            },
+        );
+    }
+}
+
+fn emit_standard_updated(app: Option<&AppHandle>) {
+    if let Some(app) = app {
+        let _ = app.emit("standard-mods-updated", ());
+    }
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_not_symlink_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is a symlink or junction; refusing to write through linked paths",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns `true` when `presets_dir` is a regular (non-symlink) directory containing
+/// every required built-in mod binary, host companion, locale, and asset file non-empty.
+pub fn standard_presets_complete(presets_dir: &Path) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(presets_dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() || is_reparse_or_symlink(&dir_meta) {
+        return false;
+    }
+    for rel in REQUIRED_STANDARD_PRESET_FILES {
+        let path = presets_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || is_reparse_or_symlink(&meta) || meta.len() == 0 {
+            return false;
+        }
+    }
+    true
+}
 
 type Reply<T> = std::result::Result<T, String>;
 
@@ -283,17 +437,24 @@ fn copy_dir_missing_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
         let src_path = entry.path();
-        if std::fs::symlink_metadata(&src_path)?
-            .file_type()
-            .is_symlink()
-        {
+        let src_meta = std::fs::symlink_metadata(&src_path)?;
+        if is_reparse_or_symlink(&src_meta) {
             continue;
         }
         let dst_path = dst_dir.join(entry.file_name());
-        if src_path.is_dir() {
+        if src_meta.is_dir() {
             copy_dir_missing_files(&src_path, &dst_path)?;
-        } else if src_path.is_file() && !dst_path.exists() {
-            copy_file_atomic(&src_path, &dst_path)?;
+        } else if src_meta.is_file() {
+            let needs_copy = match std::fs::symlink_metadata(&dst_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                Ok(dst_meta) if dst_meta.is_file() && !is_reparse_or_symlink(&dst_meta) => {
+                    dst_meta.len() == 0 && src_meta.len() > 0
+                }
+                _ => false,
+            };
+            if needs_copy {
+                copy_file_atomic(&src_path, &dst_path)?;
+            }
         }
     }
     Ok(())
@@ -306,6 +467,7 @@ fn companion_spec(name: &str) -> Option<&'static StandardCompanionSpec> {
 }
 
 fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    check_not_symlink_path(dst)?;
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -669,6 +831,546 @@ fn standard_mods_dir(config: &Config) -> Result<PathBuf> {
         .join("standard-mods"))
 }
 
+fn sweep_standard_presets_temp_dirs(presets_parent: &Path) {
+    let Ok(rd) = fs::read_dir(presets_parent) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with(".standard-mods-stage-") || text.starts_with(".standard-mods-old-") {
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_dir()
+                && !is_reparse_or_symlink(&meta)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+fn validate_standard_preset_rel(raw: &str) -> Result<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    ensure!(
+        !trimmed.is_empty() && !trimmed.ends_with('/') && !trimmed.contains('\0') && !trimmed.contains(':'),
+        "Unsafe standard-mods archive path: {raw}"
+    );
+    let mut clean = PathBuf::new();
+    for part in trimmed.split('/') {
+        ensure!(
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.ends_with([' ', '.'])
+                && !part
+                    .chars()
+                    .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')),
+            "Invalid path component in standard-mods archive: {raw}"
+        );
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let is_reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+        ensure!(
+            !is_reserved,
+            "Reserved Windows device name in standard-mods archive: {raw}"
+        );
+        clean.push(part);
+    }
+    ensure!(
+        clean.components().all(|c| matches!(c, Component::Normal(_))),
+        "Non-normal path in standard-mods archive: {raw}"
+    );
+    Ok(clean)
+}
+
+fn hash_stream_bounded(source: impl Read, limit: u64) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut limited = source.take(limit + 1);
+    let copied = io::copy(&mut limited, &mut hasher)?;
+    ensure!(copied <= limit, "Standard mods archive exceeds size limit");
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn copy_dir_tree_atomic(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = fs::symlink_metadata(&src_path)?;
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        let dst_path = dst_dir.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_tree_atomic(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            copy_file_atomic(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_verified_standard_presets_archive(
+    mut archive_file: impl Read + Seek,
+    presets_parent: &Path,
+    expected_sha256: &str,
+) -> Result<()> {
+    let actual_sha = hash_stream_bounded(&mut archive_file, MAX_STANDARD_MODS_DOWNLOAD)?;
+    ensure!(
+        actual_sha.eq_ignore_ascii_case(expected_sha256),
+        "SHA-256 verification failed for DukkanGames-StandardMods archive: expected {expected_sha256}, got {actual_sha}"
+    );
+    archive_file.seek(SeekFrom::Start(0))?;
+    let mut archive =
+        ZipArchive::new(archive_file).context("Opening DukkanGames-StandardMods archive")?;
+    ensure!(
+        archive.len() <= MAX_STANDARD_MODS_ENTRIES,
+        "Standard mods archive contains too many entries"
+    );
+
+    let stage = tempfile::Builder::new()
+        .prefix(".standard-mods-stage-")
+        .tempdir_in(presets_parent)
+        .context("Creating staging directory for standard-mods")?;
+
+    let mut total_unpacked = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).context("Reading standard-mods ZIP entry")?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            anyhow::bail!("Symlinks inside standard-mods archive are not allowed");
+        }
+        let norm = entry.name().replace('\\', "/");
+        if entry.is_dir() || norm.ends_with('/') {
+            continue;
+        }
+        let clean_rel = validate_standard_preset_rel(&norm)?;
+        let out_path = stage.path().join(&clean_rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = fs::File::create(&out_path)?;
+        let written = io::copy(
+            &mut entry.by_ref().take(MAX_STANDARD_MODS_MEMBER + 1),
+            &mut out_file,
+        )?;
+        ensure!(
+            written <= MAX_STANDARD_MODS_MEMBER,
+            "Standard mods archive entry {} exceeds member size limit",
+            clean_rel.display()
+        );
+        total_unpacked = total_unpacked.saturating_add(written);
+        ensure!(
+            total_unpacked <= MAX_STANDARD_MODS_UNPACKED,
+            "Standard mods archive exceeds total unpacked size limit"
+        );
+    }
+
+    ensure!(
+        standard_presets_complete(stage.path()),
+        "Downloaded standard-mods archive is missing required built-in mod files"
+    );
+
+    let target = presets_parent.join("standard-mods");
+    check_not_symlink_path(&target)?;
+
+    if target.exists() {
+        let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let old_backup = presets_parent.join(format!(
+            ".standard-mods-old-{}-{seq}",
+            std::process::id()
+        ));
+        match fs::rename(&target, &old_backup) {
+            Ok(()) => {
+                let stage_path = stage.keep();
+                if let Err(err) = fs::rename(&stage_path, &target) {
+                    let _ = fs::rename(&old_backup, &target);
+                    let _ = fs::remove_dir_all(&stage_path);
+                    return Err(err).context("Installing verified presets/standard-mods");
+                }
+                let _ = fs::remove_dir_all(&old_backup);
+            }
+            Err(_) => {
+                // Fallback when antivirus or another process holds a read handle inside old presets:
+                // atomically replace individual files in place without removing existing directory.
+                copy_dir_tree_atomic(stage.path(), &target)
+                    .context("Updating presets/standard-mods files in place")?;
+            }
+        }
+    } else {
+        let stage_path = stage.keep();
+        if let Err(err) = fs::rename(&stage_path, &target) {
+            let _ = fs::remove_dir_all(&stage_path);
+            return Err(err).context("Installing verified presets/standard-mods");
+        }
+    }
+
+    ensure!(
+        standard_presets_complete(&target),
+        "Verification failed after installing presets/standard-mods"
+    );
+    Ok(())
+}
+
+fn download_and_extract_standard_presets_with(
+    app: Option<&AppHandle>,
+    root: &Path,
+    urls: &[&str],
+    expected_sha256: &str,
+    fast_preflight: bool,
+    allow_local_http: bool,
+) -> Result<()> {
+    ensure!(
+        larp_modman::game_folder_of(root).is_none(),
+        "Refusing to install standard-mods presets inside the game folder"
+    );
+    check_not_symlink_path(root)?;
+    let presets_parent = root.join("presets");
+    check_not_symlink_path(&presets_parent)?;
+    fs::create_dir_all(&presets_parent).context("Creating presets directory")?;
+    sweep_standard_presets_temp_dirs(&presets_parent);
+    check_not_symlink_path(&presets_parent.join("standard-mods"))?;
+
+    let timeout_secs = if fast_preflight { 25 } else { 120 };
+    let client = Client::builder()
+        .https_only(!allow_local_http)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let url = attempt.url();
+            let host = url.host_str();
+            let allowed_https = url.scheme() == "https"
+                && matches!(
+                    host,
+                    Some(
+                        "cdn.dukkangames.com"
+                            | "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                    )
+                );
+            let local_test = allow_local_http
+                && url.scheme() == "http"
+                && matches!(host, Some("127.0.0.1" | "localhost"));
+            if attempt.previous().len() < 5 && (allowed_https || local_test) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!(
+            "DukkanGames-Port-Launcher/{}",
+            crate::updater::CURRENT_VERSION
+        ))
+        .build()
+        .context("Creating HTTP client for built-in mods recovery")?;
+
+    emit_standard_progress(
+        app,
+        "downloading",
+        "Downloading built-in mod menus pack…",
+        0,
+        None,
+    );
+
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut response_opt = None;
+    for url in urls {
+        match client.get(*url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => {
+                response_opt = Some(resp);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(anyhow::Error::from(err).context(format!(
+                    "Downloading built-in mod menus pack from {url}"
+                )));
+            }
+        }
+    }
+    let mut response = match response_opt {
+        Some(resp) => resp,
+        None => {
+            let err = last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("Downloading built-in mod menus pack failed")
+            });
+            emit_standard_progress(app, "error", "Could not download built-in mod menus pack", 0, None);
+            return Err(err);
+        }
+    };
+
+    let total = response.content_length();
+    ensure!(
+        total.is_none_or(|b| b <= MAX_STANDARD_MODS_DOWNLOAD),
+        "Built-in mod menus archive exceeds download size limit"
+    );
+
+    let mut tmp_zip = NamedTempFile::new_in(&presets_parent)
+        .context("Creating temporary file for standard-mods pack")?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(n as u64);
+        ensure!(
+            downloaded <= MAX_STANDARD_MODS_DOWNLOAD,
+            "Built-in mod menus archive exceeded download size limit"
+        );
+        tmp_zip.write_all(&buf[..n])?;
+        if last_emit.elapsed() >= Duration::from_millis(90) {
+            emit_standard_progress(
+                app,
+                "downloading",
+                "Downloading built-in mod menus pack…",
+                downloaded,
+                total,
+            );
+            last_emit = Instant::now();
+        }
+    }
+    tmp_zip.flush()?;
+    tmp_zip.seek(SeekFrom::Start(0))?;
+
+    emit_standard_progress(
+        app,
+        "verifying",
+        "Verifying & installing built-in mod menus…",
+        downloaded,
+        total,
+    );
+    if let Err(err) =
+        extract_verified_standard_presets_archive(tmp_zip, &presets_parent, expected_sha256)
+    {
+        emit_standard_progress(app, "error", "Built-in mod menus verification failed", downloaded, total);
+        return Err(err);
+    }
+    emit_standard_progress(app, "ready", "Built-in mod menus restored", downloaded, total);
+    Ok(())
+}
+
+fn find_mod_file_ci(folder: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !is_reparse_or_symlink(&m))
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Safely ensures all built-in standard mods (`xinput1_4.dll`, `vise-menu.asi`, `MangoMenu.asi`)
+/// and their companions exist inside `mods_dir` from verified `presets_dir`:
+/// - Missing built-in mods are seeded atomically into `mods\disabled\` (never force-enabled).
+/// - Surviving enabled/disabled states, user-edited configs, custom mods, and `all-off.txt` are preserved.
+/// - Missing or 0-byte companions and legacy shipped Arabic locales are repaired cleanly.
+/// - Refuses to write inside the game folder or through symlinks/junctions.
+pub fn ensure_standard_mods_in_dir(
+    mods_dir: &Path,
+    presets_dir: &Path,
+) -> io::Result<StandardModsRepairReport> {
+    larp_modman::ensure_writable_dir(mods_dir)?;
+    check_not_symlink_path(mods_dir)?;
+    let disabled_dir = mods_dir.join(larp_modman::DISABLED_DIR);
+    check_not_symlink_path(&disabled_dir)?;
+    let all_off = larp_modman::is_all_off(mods_dir);
+    let mut report = StandardModsRepairReport::default();
+
+    for name in STANDARD_MOD_FILES {
+        let Some(payload) = find_standard_payload(presets_dir, name)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Standard mod payload not found for {name}"),
+            ));
+        };
+        let file_name = payload
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| (*name).to_owned());
+        if let Some(spec) = companion_spec(&file_name) {
+            verify_companion_preset(presets_dir, spec)?;
+        }
+
+        let enabled_path = find_mod_file_ci(mods_dir, &file_name)?;
+        let disabled_path = find_mod_file_ci(&disabled_dir, &file_name)?;
+
+        match (enabled_path, disabled_path) {
+            (None, None) => {
+                fs::create_dir_all(&disabled_dir)?;
+                let dest = disabled_dir.join(&file_name);
+                copy_file_atomic(&payload, &dest)?;
+                if let Err(err) = seed_companions_on_restore(mods_dir, presets_dir, &file_name) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(err);
+                }
+                report.seeded_mods += 1;
+            }
+            (Some(active), _) => {
+                if fs::metadata(&active)?.len() == 0 {
+                    copy_file_atomic(&payload, &active)?;
+                    report.repaired_files += 1;
+                }
+                if all_off {
+                    seed_companions_on_restore(mods_dir, presets_dir, &file_name)?;
+                } else {
+                    sync_companions_on_enable(mods_dir, presets_dir, &file_name)?;
+                }
+            }
+            (None, Some(inactive)) => {
+                if fs::metadata(&inactive)?.len() == 0 {
+                    copy_file_atomic(&payload, &inactive)?;
+                    report.repaired_files += 1;
+                }
+                seed_companions_on_restore(mods_dir, presets_dir, &file_name)?;
+            }
+        }
+    }
+
+    if !all_off {
+        auto_manage_vise_host(mods_dir, presets_dir, true)?;
+    }
+    report.upgraded_locales = upgrade_installed_companion_locales(mods_dir, presets_dir)?;
+    crate::arabic_mod::sync_mod_locales_for_mode(
+        mods_dir,
+        crate::arabic_mod::is_full_arabic_active(mods_dir),
+    );
+    Ok(report)
+}
+
+fn ensure_standard_presets_ready_locked(
+    app: Option<&AppHandle>,
+    root: &Path,
+    fast_preflight: bool,
+) -> Result<bool> {
+    let presets_dir = root.join("presets").join("standard-mods");
+    if standard_presets_complete(&presets_dir) {
+        return Ok(false);
+    }
+    download_and_extract_standard_presets_with(
+        app,
+        root,
+        STANDARD_MODS_ARCHIVE_URLS,
+        STANDARD_MODS_ARCHIVE_SHA256,
+        fast_preflight,
+        false,
+    )?;
+    Ok(true)
+}
+
+/// Ensures `presets/standard-mods` is complete (downloading the SHA-256-verified recovery pack
+/// from CDN with GitHub fallback if missing or incomplete) and safely seeds/repairs missing
+/// built-in mods and companions inside `mods_dir`.
+pub fn ensure_standard_mods(
+    app: Option<&AppHandle>,
+    root: &Path,
+    mods_dir: &Path,
+    fast_preflight: bool,
+) -> Result<StandardModsEnsureResult> {
+    if larp_modman::game_folder_of(root).is_some() || larp_modman::game_folder_of(mods_dir).is_some()
+    {
+        return Ok(StandardModsEnsureResult::default());
+    }
+    let _guard = STANDARD_MODS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let downloaded_presets = ensure_standard_presets_ready_locked(app, root, fast_preflight)?;
+    let presets_dir = root.join("presets").join("standard-mods");
+    let repair = ensure_standard_mods_in_dir(mods_dir, &presets_dir)?;
+    if downloaded_presets || repair.seeded_mods > 0 || repair.repaired_files > 0 || repair.upgraded_locales > 0 {
+        emit_standard_updated(app);
+    }
+    Ok(StandardModsEnsureResult {
+        downloaded_presets,
+        repair,
+    })
+}
+
+/// Async-friendly recovery wrapper used by the launcher's Restore Default button:
+/// ensures `presets/standard-mods` exists (recovering online if missing), restores `name`
+/// (and `xinput1_4.dll` if needed for an `.asi` menu), and returns the updated `ModList`.
+pub fn restore_standard_mod_with_recovery(
+    app: Option<&AppHandle>,
+    config: &Config,
+    name: &str,
+) -> Result<ModList> {
+    let _guard = STANDARD_MODS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let root = process::runtime_dir(&config.paths.larp_exe)?;
+    let dir = mods_dir(config)?;
+    let presets = root.join("presets").join("standard-mods");
+    if !standard_presets_complete(&presets) && larp_modman::game_folder_of(&root).is_none() {
+        ensure_standard_presets_ready_locked(app, &root, false)?;
+    }
+    let list = restore_standard_mod_local(config, name)?;
+    if is_asi_name(name) && !find_mod_file_ci(&dir, VISE_HOST_DLL)?.is_some()
+        && !find_mod_file_ci(&dir.join(larp_modman::DISABLED_DIR), VISE_HOST_DLL)?.is_some()
+    {
+        let _ = restore_standard_mod_local(config, VISE_HOST_DLL);
+    }
+    emit_standard_updated(app);
+    snapshot(dir).or(Ok(list))
+}
+
+/// Async-friendly enable wrapper: if toggling on a built-in mod or `.asi` plugin while
+/// `presets/standard-mods` is missing/incomplete, recovers the verified preset pack first
+/// so companions and the auto-managed VISE host never fail silently.
+pub fn enable_mod_with_recovery(
+    app: Option<&AppHandle>,
+    config: &Config,
+    name: &str,
+) -> Result<ModList> {
+    let needs_presets = is_standard_mod(name) || is_asi_name(name);
+    if needs_presets
+        && let Ok(root) = process::runtime_dir(&config.paths.larp_exe)
+        && larp_modman::game_folder_of(&root).is_none()
+    {
+        let presets = root.join("presets").join("standard-mods");
+        if !standard_presets_complete(&presets) {
+            let _guard = STANDARD_MODS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = ensure_standard_presets_ready_locked(app, &root, true) {
+                eprintln!("Built-in mod preset recovery warning before enable: {err:#}");
+            }
+        }
+    }
+    let list = mods_enable_local(config, name)?;
+    emit_standard_updated(app);
+    Ok(list)
+}
+
+pub fn ensure_all_standard_mods_for_config(
+    app: Option<&AppHandle>,
+    config: &Config,
+) -> Result<ModList> {
+    let root = process::runtime_dir(&config.paths.larp_exe)?;
+    let dir = mods_dir(config)?;
+    ensure_standard_mods(app, &root, &dir, false)?;
+    snapshot(dir)
+}
+
 fn find_standard_payload(presets_dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     if !presets_dir.is_dir() {
         return Ok(None);
@@ -802,56 +1504,58 @@ pub fn mods_set_all_off(config: Config, off: bool) -> Reply<ModList> {
     })())
 }
 
-#[tauri::command]
-pub fn mods_enable(config: Config, name: String) -> Reply<ModList> {
-    reply((|| {
-        let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
-        let existing = larp_modman::list(&dir)?;
-        let was_enabled = existing
-            .iter()
-            .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(&name) && m.enabled);
-        let mut enabled_ok = if !was_enabled {
-            larp_modman::enable(&dir, &name)?;
-            vec![name.clone()]
-        } else {
-            Vec::new()
-        };
-        let mut newly_synced: Vec<String> = Vec::new();
-        if let Err(err) = sync_companions_on_enable(&dir, &presets, &name) {
+fn mods_enable_local(config: &Config, name: &str) -> Result<ModList> {
+    let dir = mods_dir(config)?;
+    let presets = standard_mods_dir(config)?;
+    let existing = larp_modman::list(&dir)?;
+    let was_enabled = existing
+        .iter()
+        .any(|m| m.managed_by.is_none() && m.name.eq_ignore_ascii_case(name) && m.enabled);
+    let mut enabled_ok = if !was_enabled {
+        larp_modman::enable(&dir, name)?;
+        vec![name.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let mut newly_synced: Vec<String> = Vec::new();
+    if let Err(err) = sync_companions_on_enable(&dir, &presets, name) {
+        rollback_enabled(&dir, &enabled_ok, &newly_synced, &[]);
+        return Err(anyhow::Error::new(err).context(format!("Syncing companions for {name}")));
+    }
+    if !was_enabled {
+        newly_synced.push(name.to_owned());
+    }
+    let disabled_peers = match disable_exclusive_peers(&dir, name) {
+        Ok(peers) => peers,
+        Err(err) => {
             rollback_enabled(&dir, &enabled_ok, &newly_synced, &[]);
-            return Err(anyhow::Error::new(err).context(format!("Syncing companions for {name}")));
+            return Err(anyhow::Error::new(err)
+                .context(format!("Disabling conflicting mod menu for {name}")));
         }
-        if !was_enabled {
-            newly_synced.push(name.clone());
-        }
-        let disabled_peers = match disable_exclusive_peers(&dir, &name) {
-            Ok(peers) => peers,
+    };
+    if is_asi_name(name) {
+        match auto_manage_vise_host(&dir, &presets, true) {
+            Ok(true) => {
+                enabled_ok.push(VISE_HOST_DLL.to_owned());
+                newly_synced.push(VISE_HOST_DLL.to_owned());
+            }
+            Ok(false) => {}
             Err(err) => {
-                rollback_enabled(&dir, &enabled_ok, &newly_synced, &[]);
-                return Err(anyhow::Error::new(err)
-                    .context(format!("Disabling conflicting mod menu for {name}")));
-            }
-        };
-        if is_asi_name(&name) {
-            match auto_manage_vise_host(&dir, &presets, true) {
-                Ok(true) => {
-                    enabled_ok.push(VISE_HOST_DLL.to_owned());
-                    newly_synced.push(VISE_HOST_DLL.to_owned());
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    rollback_enabled(&dir, &enabled_ok, &newly_synced, &disabled_peers);
-                    return Err(anyhow::Error::new(err).context("Enabling VISE host"));
-                }
+                rollback_enabled(&dir, &enabled_ok, &newly_synced, &disabled_peers);
+                return Err(anyhow::Error::new(err).context("Enabling VISE host"));
             }
         }
-        crate::arabic_mod::sync_mod_locales_for_mode(
-            &dir,
-            crate::arabic_mod::is_full_arabic_active(&dir),
-        );
-        snapshot(dir)
-    })())
+    }
+    crate::arabic_mod::sync_mod_locales_for_mode(
+        &dir,
+        crate::arabic_mod::is_full_arabic_active(&dir),
+    );
+    snapshot(dir)
+}
+
+#[cfg(test)]
+pub fn mods_enable(config: Config, name: String) -> Reply<ModList> {
+    reply(mods_enable_local(&config, &name))
 }
 
 #[tauri::command]
@@ -942,70 +1646,72 @@ pub fn mods_standard_available(config: Config) -> Reply<Vec<String>> {
     })())
 }
 
-#[tauri::command]
+fn restore_standard_mod_local(config: &Config, name: &str) -> Result<ModList> {
+    let dir = mods_dir(config)?;
+    let presets = standard_mods_dir(config)?;
+    let Some(payload) = find_standard_payload(&presets, name)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Standard mod payload not found for {name}"),
+        )
+        .into());
+    };
+    let file_name = payload
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned());
+    if larp_modman::is_arabic_managed(&file_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{file_name} is managed by Arabic Localization"),
+        )
+        .into());
+    }
+    let existing = larp_modman::list(&dir)?;
+    if existing
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(&file_name))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{file_name} is already installed"),
+        )
+        .into());
+    }
+    larp_modman::ensure_writable_dir(&dir)?;
+    let disabled_dir = dir.join(larp_modman::DISABLED_DIR);
+    std::fs::create_dir_all(&disabled_dir)?;
+    let dest = disabled_dir.join(&file_name);
+    if dest.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{file_name} is already installed"),
+        )
+        .into());
+    }
+    if let Some(spec) = companion_spec(&file_name) {
+        verify_companion_preset(&presets, spec)?;
+    }
+    let part = disabled_dir.join(format!("{file_name}.part"));
+    std::fs::copy(&payload, &part)?;
+    if let Err(err) = std::fs::rename(&part, &dest) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err.into());
+    }
+    if let Err(err) = seed_companions_on_restore(&dir, &presets, &file_name) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(err.into());
+    }
+    crate::arabic_mod::sync_mod_locales_for_mode(
+        &dir,
+        crate::arabic_mod::is_full_arabic_active(&dir),
+    );
+    snapshot(dir)
+}
+
+#[cfg(test)]
 pub fn mods_restore_standard_mod(config: Config, name: String) -> Reply<ModList> {
-    reply((|| {
-        let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
-        let Some(payload) = find_standard_payload(&presets, &name)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Standard mod payload not found for {name}"),
-            )
-            .into());
-        };
-        let file_name = payload
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.clone());
-        if larp_modman::is_arabic_managed(&file_name) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{file_name} is managed by Arabic Localization"),
-            )
-            .into());
-        }
-        let existing = larp_modman::list(&dir)?;
-        if existing
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&file_name))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{file_name} is already installed"),
-            )
-            .into());
-        }
-        larp_modman::ensure_writable_dir(&dir)?;
-        let disabled_dir = dir.join(larp_modman::DISABLED_DIR);
-        std::fs::create_dir_all(&disabled_dir)?;
-        let dest = disabled_dir.join(&file_name);
-        if dest.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{file_name} is already installed"),
-            )
-            .into());
-        }
-        if let Some(spec) = companion_spec(&file_name) {
-            verify_companion_preset(&presets, spec)?;
-        }
-        let part = disabled_dir.join(format!("{file_name}.part"));
-        std::fs::copy(&payload, &part)?;
-        if let Err(err) = std::fs::rename(&part, &dest) {
-            let _ = std::fs::remove_file(&part);
-            return Err(err.into());
-        }
-        if let Err(err) = seed_companions_on_restore(&dir, &presets, &file_name) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(err.into());
-        }
-        crate::arabic_mod::sync_mod_locales_for_mode(
-            &dir,
-            crate::arabic_mod::is_full_arabic_active(&dir),
-        );
-        snapshot(dir)
-    })())
+    reply(restore_standard_mod_local(&config, &name))
 }
 
 #[tauri::command]
@@ -2734,5 +3440,303 @@ mod tests {
         assert_eq!(upgraded, 2);
         assert_eq!(fs::read(&vise_dst).unwrap(), b"new-vise");
         assert_eq!(fs::read(&mango_dst).unwrap(), b"new-mango");
+    }
+
+    fn seed_full_standard_presets(presets: &Path) {
+        for rel in REQUIRED_STANDARD_PRESET_FILES {
+            let p = presets.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let content = match *rel {
+                "companions/vise-host/vise.ini" => "[vise]\nplugins_dir = .\n".as_bytes(),
+                "companions/vise-menu/vise-menu-settings.json" => {
+                    r#"{"version":1,"ui":{"language":"en","toggle_vk":45,"gamepad_combo":0,"gamepad_enabled":true}}"#
+                        .as_bytes()
+                }
+                "companions/mango-menu/MangoMenu/settings.ini" => {
+                    "menu_key=F4\nmenu_pad=LB+RB+Down\nlanguage=en-US\n".as_bytes()
+                }
+                other => other.as_bytes(),
+            };
+            fs::write(&p, content).unwrap();
+        }
+    }
+
+    fn build_standard_presets_zip_bytes(extra_entries: &[(&str, &[u8])], omit: Option<&str>) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            for rel in REQUIRED_STANDARD_PRESET_FILES {
+                if omit.is_some_and(|skip| skip == *rel) {
+                    continue;
+                }
+                writer.start_file(*rel, opts).unwrap();
+                writer.write_all(rel.as_bytes()).unwrap();
+            }
+            for (name, bytes) in extra_entries {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn spawn_mock_http_server(
+        routes: Vec<(String, u16, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_hits = routes.len();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_hits {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_line = String::new();
+                {
+                    let mut reader = BufReader::new(&stream);
+                    let _ = reader.read_line(&mut req_line);
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                        header.clear();
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| p == path)
+                    .map(|(_, s, b)| (*s, b.as_slice()))
+                    .unwrap_or((404, b"not found"));
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn standard_presets_complete_detects_missing_empty_and_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let presets = root.path().join("presets").join("standard-mods");
+        assert!(!standard_presets_complete(&presets));
+
+        seed_full_standard_presets(&presets);
+        assert!(standard_presets_complete(&presets));
+
+        // Missing single required file -> false
+        let target = presets.join("companions/vise-host/ViceHook.dll");
+        fs::remove_file(&target).unwrap();
+        assert!(!standard_presets_complete(&presets));
+
+        // 0-byte truncated file -> false
+        fs::write(&target, b"").unwrap();
+        assert!(!standard_presets_complete(&presets));
+
+        fs::write(&target, b"restored").unwrap();
+        assert!(standard_presets_complete(&presets));
+    }
+
+    #[test]
+    fn ensure_standard_mods_in_dir_seeds_repairs_deleted_and_preserves_user_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let presets = root.path().join("presets").join("standard-mods");
+        seed_full_standard_presets(&presets);
+        let mods_dir = root.path().join("mods");
+
+        // Fresh/deleted mods folder -> auto-seeds all 3 standard mods into mods/disabled/ (never force-enabled).
+        let first = ensure_standard_mods_in_dir(&mods_dir, &presets).unwrap();
+        assert_eq!(first.seeded_mods, 3);
+        let disabled = mods_dir.join(larp_modman::DISABLED_DIR);
+        assert!(disabled.join("xinput1_4.dll").is_file());
+        assert!(disabled.join("vise-menu.asi").is_file());
+        assert!(disabled.join("MangoMenu.asi").is_file());
+        assert!(!mods_dir.join("xinput1_4.dll").exists());
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+        assert!(
+            disabled
+                .join(COMPANIONS_STASH_DIR)
+                .join("vise-host")
+                .join("ViceHook.dll")
+                .is_file()
+        );
+        assert!(mods_dir.join("MangoMenu").join("banner.png").is_file());
+        assert!(mods_dir.join("locales").join("ar.json").is_file());
+
+        // Customize user settings, custom locale, and a custom third-party mod.
+        fs::write(mods_dir.join("vise.ini"), b"[vise]\nplugins_dir = .\nuser_custom = 1\n").unwrap();
+        fs::write(mods_dir.join("vise-menu-settings.json"), b"{\"custom\":42}").unwrap();
+        fs::write(
+            mods_dir.join("MangoMenu").join("settings.ini"),
+            b"menu_key=F9\nmenu_pad=LB+RB+Down\nlanguage=en-US\n",
+        )
+        .unwrap();
+        fs::write(mods_dir.join("locales").join("ar.json"), b"{\"user_locale\":true}").unwrap();
+        fs::write(mods_dir.join("my_custom.dll"), b"custom-mod").unwrap();
+
+        // Simulate user manually deleting built-in mod binaries + companion asset + truncating one to 0 bytes.
+        fs::remove_file(disabled.join("MangoMenu.asi")).unwrap();
+        fs::write(disabled.join("vise-menu.asi"), b"").unwrap();
+        fs::remove_file(mods_dir.join("MangoMenu").join("banner.png")).unwrap();
+
+        let repaired = ensure_standard_mods_in_dir(&mods_dir, &presets).unwrap();
+        assert_eq!(repaired.seeded_mods, 1);
+        assert_eq!(repaired.repaired_files, 1);
+        assert!(disabled.join("MangoMenu.asi").is_file());
+        assert!(fs::metadata(disabled.join("vise-menu.asi")).unwrap().len() > 0);
+        assert!(mods_dir.join("MangoMenu").join("banner.png").is_file());
+
+        // User edits and custom mods remain 100% untouched (while locale key stays synced).
+        assert!(fs::read_to_string(mods_dir.join("vise.ini")).unwrap().contains("user_custom = 1"));
+        let vise_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(mods_dir.join("vise-menu-settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vise_json["custom"], 42);
+        assert_eq!(vise_json["ui"]["language"], "en");
+        assert!(
+            fs::read_to_string(mods_dir.join("MangoMenu").join("settings.ini"))
+                .unwrap()
+                .contains("menu_key=F9")
+        );
+        assert_eq!(fs::read(mods_dir.join("locales").join("ar.json")).unwrap(), b"{\"user_locale\":true}");
+        assert_eq!(fs::read(mods_dir.join("my_custom.dll")).unwrap(), b"custom-mod");
+
+        // Respects all-off.txt: never deploys active runtime DLLs into root mods/ while all-off is active.
+        larp_modman::set_all_off(&mods_dir, true).unwrap();
+        fs::rename(disabled.join("MangoMenu.asi"), mods_dir.join("MangoMenu.asi")).unwrap();
+        fs::remove_file(disabled.join("xinput1_4.dll")).unwrap();
+        ensure_standard_mods_in_dir(&mods_dir, &presets).unwrap();
+        assert!(disabled.join("xinput1_4.dll").is_file());
+        assert!(!mods_dir.join("xinput1_4.dll").exists());
+        assert!(!mods_dir.join("ViceHook.dll").exists());
+
+        // Refuses writing inside the game folder.
+        let game_root = tempfile::tempdir().unwrap();
+        fs::write(game_root.path().join(larp_modman::GAME_EXE), b"game").unwrap();
+        let game_mods = game_root.path().join("mods");
+        assert!(ensure_standard_mods_in_dir(&game_mods, &presets).is_err());
+        assert!(!game_mods.exists());
+    }
+
+    #[test]
+    fn ensure_standard_mods_in_dir_auto_recovers_deleted_host_when_menu_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let presets = root.path().join("presets").join("standard-mods");
+        seed_full_standard_presets(&presets);
+        let mods_dir = root.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), b"mango").unwrap();
+
+        ensure_standard_mods_in_dir(&mods_dir, &presets).unwrap();
+        assert!(mods_dir.join("MangoMenu.asi").is_file());
+        assert!(mods_dir.join("xinput1_4.dll").is_file());
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise_core.dll").is_file());
+        assert!(mods_dir.join(larp_modman::DISABLED_DIR).join("vise-menu.asi").is_file());
+    }
+
+    #[test]
+    fn download_and_extract_standard_presets_verifies_sha256_fallback_and_rejects_tampering() {
+        let valid_zip = build_standard_presets_zip_bytes(&[], None);
+        let valid_sha = sha256_hex(&valid_zip);
+
+        // 1. Primary URL 404 -> fallback URL 200 -> verifies SHA-256 -> extracts atomically.
+        let (base_url, server) = spawn_mock_http_server(vec![
+            ("/primary.zip".to_owned(), 404, b"missing".to_vec()),
+            ("/fallback.zip".to_owned(), 200, valid_zip.clone()),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let primary = format!("{base_url}/primary.zip");
+        let fallback = format!("{base_url}/fallback.zip");
+        download_and_extract_standard_presets_with(
+            None,
+            root.path(),
+            &[primary.as_str(), fallback.as_str()],
+            &valid_sha,
+            false,
+            true,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let presets = root.path().join("presets").join("standard-mods");
+        assert!(standard_presets_complete(&presets));
+
+        // 2. Tampered SHA-256 -> rejected atomically without touching existing presets.
+        let (bad_sha_url, server2) =
+            spawn_mock_http_server(vec![("/pack.zip".to_owned(), 200, valid_zip)]);
+        let url2 = format!("{bad_sha_url}/pack.zip");
+        let err = download_and_extract_standard_presets_with(
+            None,
+            root.path(),
+            &[url2.as_str()],
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            false,
+            true,
+        )
+        .unwrap_err();
+        server2.join().unwrap();
+        assert!(err.to_string().contains("SHA-256"), "{err:#}");
+        assert!(standard_presets_complete(&presets));
+
+        // 3. Zip-Slip traversal -> rejected atomically even if hash matches.
+        let evil_zip = build_standard_presets_zip_bytes(&[("../escaped.dll", b"evil")], None);
+        let evil_sha = sha256_hex(&evil_zip);
+        let root_evil = tempfile::tempdir().unwrap();
+        let (evil_url, server3) =
+            spawn_mock_http_server(vec![("/evil.zip".to_owned(), 200, evil_zip)]);
+        let url3 = format!("{evil_url}/evil.zip");
+        let err3 = download_and_extract_standard_presets_with(
+            None,
+            root_evil.path(),
+            &[url3.as_str()],
+            &evil_sha,
+            false,
+            true,
+        )
+        .unwrap_err();
+        server3.join().unwrap();
+        assert!(err3.to_string().contains("Invalid path component"), "{err3:#}");
+        assert!(!root_evil.path().join("presets").join("escaped.dll").exists());
+
+        // 4. Incomplete archive (missing ViceHook.dll) -> rejected atomically without wiping existing presets.
+        let partial_zip =
+            build_standard_presets_zip_bytes(&[], Some("companions/vise-host/ViceHook.dll"));
+        let partial_sha = sha256_hex(&partial_zip);
+        let (partial_url, server4) =
+            spawn_mock_http_server(vec![("/partial.zip".to_owned(), 200, partial_zip)]);
+        let url4 = format!("{partial_url}/partial.zip");
+        let err4 = download_and_extract_standard_presets_with(
+            None,
+            root.path(),
+            &[url4.as_str()],
+            &partial_sha,
+            false,
+            true,
+        )
+        .unwrap_err();
+        server4.join().unwrap();
+        assert!(err4.to_string().contains("missing required"), "{err4:#}");
+        assert!(standard_presets_complete(&presets));
+
+        // 5. Game folder protection -> refused immediately.
+        let game_dir = tempfile::tempdir().unwrap();
+        fs::write(game_dir.path().join(larp_modman::GAME_EXE), b"game").unwrap();
+        let err5 = download_and_extract_standard_presets_with(
+            None,
+            game_dir.path(),
+            &[],
+            &valid_sha,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err5.to_string().contains("game folder"), "{err5:#}");
     }
 }

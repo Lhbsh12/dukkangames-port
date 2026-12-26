@@ -1,5 +1,14 @@
 # DukkanGames Port changelog
 
+## 0.8.4-dukkangames.2 - Safe Built-In Mods Auto-Recovery & Empty Mods Tab Hotfix
+
+- Fixed customers seeing an empty **Mods** tab after updating from pre-`v0.8.1` releases (whose older updaters skipped `presets/standard-mods/` during extraction) or after manually deleting files in `mods\` or `presets\`.
+- Added automatic **multi-layer safe built-in mod recovery** (`ensure_standard_mods` in `mods.rs` & startup background self-heal in `main.rs`):
+  - Automatically verifies `presets/standard-mods/` on boot and, if missing or incomplete, downloads the SHA-256-verified **`DukkanGames-StandardMods-v0.8.4.zip`** pack from Cloudflare R2 CDN (`cdn.dukkangames.com`) with GitHub Release fallback (`Zip-Slip`, symlink/junction, size-limit, and game-folder write guards enforced).
+  - Safely seeds missing built-in mods (**Mod Engine `xinput1_4.dll`**, **Trainer & Cheats Menu `vise-menu.asi`**, and **Mango Menu `MangoMenu.asi`**) into `mods\disabled\` (disabled by default — never force-enabling unrequested mods) and repairs missing or 0-byte companions while preserving all user-edited configs (`vise.ini`, `vise-menu-settings.json`, `MangoMenu/settings.ini`), custom mods, custom locales, and `all-off.txt`.
+  - Automatically re-enables/repairs `xinput1_4.dll` + VISE companions if an `.asi` menu is active and its host DLL was deleted, and syncs Arabic locales seamlessly when Arabic Localization is active.
+- Updated the **Mods** tab UI (`mods.ts`, `mods.css`, EN/AR i18n): always displays built-in Mod Menu cards (even when files were deleted or presets are missing), adds live recovery progress feedback (`standard-mods-progress` / `standard-mods-updated`), allows restoring built-in mods even while `all-off.txt` is active, and adds a 1-click **Restore built-in mods** recovery banner (`mods_ensure_standard_mods`) whenever any built-in mod is missing.
+
 ## 0.8.4-dukkangames.1 - Dukkan Enhanced Visuals (Best Visuals), Dukkan Classic & Dukkan Enhanced Performance
 
 - Renamed **Dukkan Enhanced** → **Dukkan Classic** (gold card, **`Reset to Dukkan Classic`** button, existing settings untouched) and **Dukkan Enhanced 2** → **Dukkan Enhanced Performance** (green card with **`Recommended`** badge, existing settings untouched).

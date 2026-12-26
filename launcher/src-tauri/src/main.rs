@@ -27,7 +27,7 @@ use anyhow::{Context, Result, ensure};
 use config::{Config, LaunchOptions, validate_path};
 use serde::Serialize;
 use settings::Values;
-use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
 #[derive(Clone)]
 struct Launcher {
@@ -722,6 +722,73 @@ fn arabic_mod_busy() -> bool {
 }
 
 #[tauri::command]
+fn mods_standard_busy() -> bool {
+    mods::is_standard_mods_busy()
+}
+
+#[tauri::command]
+async fn mods_enable(app: AppHandle, config: Config, name: String) -> Reply<mods::ModList> {
+    async_runtime::spawn_blocking(move || {
+        reply(mods::enable_mod_with_recovery(Some(&app), &config, &name))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn mods_restore_standard_mod(
+    app: AppHandle,
+    config: Config,
+    name: String,
+) -> Reply<mods::ModList> {
+    async_runtime::spawn_blocking(move || {
+        reply(mods::restore_standard_mod_with_recovery(
+            Some(&app),
+            &config,
+            &name,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn mods_ensure_standard_mods(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<mods::ModList> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure!(
+                !state.runner.busy(),
+                "Stop GTA VI before restoring built-in mods"
+            );
+            let list = mods::ensure_all_standard_mods_for_config(Some(&app), &config)?;
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            if cfg.arabic_mode != arabic_mod::MODE_OFF {
+                let status = arabic_mod::inspect_in_dir(Some(&list.dir), &cfg.arabic_font);
+                let expected = arabic_mod::normalize_mode(&cfg.arabic_mode);
+                if !status.installed || status.active_mode != expected {
+                    let _ = arabic_mod::ensure_installed_for_mode(
+                        &app,
+                        &list.dir,
+                        &cfg.arabic_mode,
+                        &cfg.arabic_font,
+                        false,
+                    );
+                }
+            }
+            let _ = app.emit("standard-mods-updated", ());
+            mods::mods_list(config).map_err(anyhow::Error::msg)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn check_game_update(game_dir: PathBuf) -> Reply<updater::GameUpdateStatus> {
     async_runtime::spawn_blocking(move || reply(updater::check_game_update(&game_dir)))
         .await
@@ -1029,20 +1096,27 @@ fn main() {
                         .then_some(cfg.paths.mods_dir.as_path());
                     let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
                         .unwrap_or_else(|| root.join("mods"));
-                    if let Err(err) = mods::upgrade_installed_companion_locales(
-                        &mods_dir,
-                        &root.join("presets").join("standard-mods"),
-                    ) {
-                        eprintln!("Companion locale upgrade warning: {err}");
+                    if let Err(err) =
+                        mods::ensure_standard_mods(Some(&bg_app), &root, &mods_dir, false)
+                    {
+                        eprintln!("Built-in mods self-healing warning: {err:#}");
+                        if let Err(loc_err) = mods::upgrade_installed_companion_locales(
+                            &mods_dir,
+                            &root.join("presets").join("standard-mods"),
+                        ) {
+                            eprintln!("Companion locale upgrade warning: {loc_err}");
+                        }
                     }
                     if cfg.arabic_mode != arabic_mod::MODE_OFF {
-                        let _ = arabic_mod::ensure_installed_for_mode(
+                        if let Ok(_) = arabic_mod::ensure_installed_for_mode(
                             &bg_app,
                             &mods_dir,
                             &cfg.arabic_mode,
                             &cfg.arabic_font,
                             false,
-                        );
+                        ) {
+                            let _ = bg_app.emit("standard-mods-updated", ());
+                        }
                     }
                 });
             }
@@ -1140,7 +1214,7 @@ fn main() {
             restore_saves,
             mods::mods_list,
             mods::mods_set_all_off,
-            mods::mods_enable,
+            mods_enable,
             mods::mods_enable_many,
             mods::mods_disable,
             mods::mods_disable_many,
@@ -1150,7 +1224,9 @@ fn main() {
             mods::mods_set_order,
             mods::mods_open_folder,
             mods::mods_standard_available,
-            mods::mods_restore_standard_mod,
+            mods_restore_standard_mod,
+            mods_ensure_standard_mods,
+            mods_standard_busy,
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");

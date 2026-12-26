@@ -454,6 +454,34 @@
   unicode-bidi: isolate;
 }
 
+.mods-progress-body {
+  width: 100%;
+  align-items: center;
+}
+
+.mods-progress-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.mods-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.mods-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #60a5fa);
+  transition: width 120ms ease;
+}
+
 :root[dir="rtl"] .mods-hotkey {
   direction: ltr;
   unicode-bidi: isolate;
