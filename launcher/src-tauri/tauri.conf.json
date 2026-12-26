@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DukkanGames Port",
+  "version": "0.9.0-exp.4",
+  "identifier": "com.dukkangames.port",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "create": false,
+      "title": "DukkanGames Port",
+      "decorations": false,
+      "resizable": false,
+      "maximizable": false,
+      "width": 1600,
+      "height": 900,
+      "minWidth": 1120,
+      "minHeight": 700,
+      "backgroundColor": "#080b14"
+    }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

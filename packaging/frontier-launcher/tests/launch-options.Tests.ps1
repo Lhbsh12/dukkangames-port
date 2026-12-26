@@ -2364,24 +2364,24 @@ try {
         Assert-Equal $true ($rrChoice.ToString().Contains("'Off (keep game denoiser)', 'off'"))
     }
 
-    Test-Case 'Shader cache: the shared cache-v06 folder under LOCALAPPDATA, else this install''s cache-v06; a preset LARP_CACHE_DIR is kept' {
+    Test-Case 'Shader cache: the shared cache-v08 folder under LOCALAPPDATA, else this install''s cache-v08; a preset LARP_CACHE_DIR is kept' {
         $tracks = Read-ScriptAst 'tracks.ps1'
         $cacheStmt = Get-TestStatement $launch '^\$env:LARP_CACHE_DIR = Join-Path \$here'
-        Assert-Equal $true ($cacheStmt.ToString().Contains("'cache-v06'"))
+        Assert-Equal $true ($cacheStmt.ToString().Contains("'cache-v08'"))
         Assert-Equal $false ($launch.Extent.Text.Contains('cache-w5-experimental'))
         Assert-Equal $false ($tracks.Extent.Text.Contains('cache-w5-experimental'))
         . (Get-TestFunction $tracks 'Get-SharedCache')
         $local = Join-Path $temp 'localappdata'
-        $shared = Join-Path (Join-Path $local 'larp-epoch3-frontier') 'cache-v06'
+        $shared = Join-Path (Join-Path $local 'larp-epoch3-frontier') 'cache-v08'
         $dir, $why = Get-SharedCache $temp '' $local
         Assert-Equal $shared $dir
         Assert-Equal $true ($why.Contains($shared))
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $shared -Force).Count
-        $fallback = Join-Path $temp 'cache-v06'
+        $fallback = Join-Path $temp 'cache-v08'
         $dir, $why = Get-SharedCache $temp '' ''
         Assert-Equal $fallback $dir
-        Assert-Equal "this install's own (cache-v06)" $why
-        Assert-Equal $true ([IO.File]::ReadAllText((Join-Path $LauncherRoot 'README.txt')).Contains('cache-v06\'))
+        Assert-Equal "this install's own (cache-v08)" $why
+        Assert-Equal $true ([IO.File]::ReadAllText((Join-Path $LauncherRoot 'README.txt')).Contains('cache-v08\'))
         $notAFolder = Join-Path $temp 'localappdata-is-a-file'
         Set-Content -LiteralPath $notAFolder -Value ''
         $dir, $why = Get-SharedCache $temp '' $notAFolder
@@ -2410,7 +2410,7 @@ try {
         . (Get-TestStatement $launch '^if \(\$presetCacheDir\) \{ \$env:LARP_CACHE_DIR = \$presetCacheDir \}$')
         Assert-Equal $fallback $env:LARP_CACHE_DIR
         Remove-Item env:LARP_CACHE_DIR
-        Assert-Equal $true ($launch.Extent.Text.Contains("if (-not `$presetCacheDir) { `$cacheDir, `$cacheWhy = Select-RunCache (Join-Path `$here 'cache-v06') `$cacheDir `$cacheWhy }"))
+        Assert-Equal $true ($launch.Extent.Text.Contains("if (-not `$presetCacheDir) { `$cacheDir, `$cacheWhy = Select-RunCache (Join-Path `$here 'cache-v08') `$cacheDir `$cacheWhy }"))
     }
 
     Test-Case 'NVIDIA shader heap: left alone for a preset LARP_CACHE_DIR, else set without the run''s cache folder in its environment' {
@@ -2430,11 +2430,11 @@ try {
         Assert-Equal 0 $script:heapEnv.Count
         Assert-Equal $presetCacheDir $env:LARP_CACHE_DIR
         $presetCacheDir = ''
-        $env:LARP_CACHE_DIR = 'C:\fixture\AppData\Local\larp-epoch3-frontier\cache-v06'
+        $env:LARP_CACHE_DIR = 'C:\fixture\AppData\Local\larp-epoch3-frontier\cache-v08'
         . $heapStmt
         Assert-Equal 1 $script:heapEnv.Count
         Assert-Equal '' $script:heapEnv[0]
-        Assert-Equal 'C:\fixture\AppData\Local\larp-epoch3-frontier\cache-v06' $env:LARP_CACHE_DIR
+        Assert-Equal 'C:\fixture\AppData\Local\larp-epoch3-frontier\cache-v08' $env:LARP_CACHE_DIR
         Remove-Item env:LARP_CACHE_DIR
     }
 
@@ -5393,7 +5393,7 @@ try {
             $tool = $false
             $onLinux = $false
             $presetCacheDir = ''
-            $env:LARP_CACHE_DIR = 'C:\fixture\cache-v06'
+            $env:LARP_CACHE_DIR = 'C:\fixture\cache-v08'
 
             # 5a. Declined initial UAC -> user chooses ContinueAnyway -> sets LARP_ALLOW_LOW_NV_HEAP=1
             function Set-ShaderHeap([switch]$Yes, [string]$ExePath) { $false }
@@ -5401,7 +5401,7 @@ try {
             . $heapStmt
             Assert-Equal '1' $env:LARP_ALLOW_LOW_NV_HEAP
             Assert-Equal $false $heapCancelled
-            Assert-Equal 'C:\fixture\cache-v06' $env:LARP_CACHE_DIR
+            Assert-Equal 'C:\fixture\cache-v08' $env:LARP_CACHE_DIR
             Remove-Item env:LARP_ALLOW_LOW_NV_HEAP
 
             # 5b. Declined initial UAC -> user clicks Retry -> succeeds with LARP_CACHE_DIR cleared during apply
@@ -5417,7 +5417,7 @@ try {
             . $heapStmt
             Assert-Equal 2 $script:attempt
             Assert-Equal '' $script:seenCacheOnRetry
-            Assert-Equal 'C:\fixture\cache-v06' $env:LARP_CACHE_DIR
+            Assert-Equal 'C:\fixture\cache-v08' $env:LARP_CACHE_DIR
             Assert-Equal $false $heapCancelled
             Assert-Equal $true ([string]::IsNullOrEmpty($env:LARP_ALLOW_LOW_NV_HEAP))
 

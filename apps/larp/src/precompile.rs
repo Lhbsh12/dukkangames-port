@@ -86,6 +86,29 @@ pub(crate) struct Args {
     shard_tag: Option<String>,
 }
 
+impl Args {
+    pub(crate) fn for_prepare(cache_dir: PathBuf, tier: Tier) -> Self {
+        Self {
+            cache_dir,
+            settings: None,
+            title_dir: None,
+            skip_missing_catalog: false,
+            procs: None,
+            threads: None,
+            tier,
+            disable_dxcache: 1,
+            limit: None,
+            check_sources: None,
+            worker_manifest: None,
+            shard_tag: None,
+        }
+    }
+}
+
+pub(crate) fn is_low_ram_host() -> bool {
+    total_ram_gib().is_some_and(|ram| ram <= 16)
+}
+
 pub(crate) fn resolve_pipelines_dir_from(
     cache_dir: &Path,
     env: Option<&std::ffi::OsStr>,
@@ -139,11 +162,16 @@ pub(crate) fn resolve_pipelines_dir(cache_dir: &Path, settings: Option<&Path>) -
 }
 
 pub(crate) fn run(args: &Args) -> Result<()> {
+    run_counting(args).map(|_| ())
+}
+
+pub(crate) fn run_counting(args: &Args) -> Result<usize> {
     let effective_settings = resolve_settings_path(args.settings.as_deref(), args.title_dir.as_deref(), None);
     let pipelines = resolve_pipelines_dir(&args.cache_dir, effective_settings.as_deref());
     let shaders = args.cache_dir.join(SHADERS_DIR);
     if let Some(manifest) = &args.worker_manifest {
-        return worker(args, manifest, &pipelines);
+        worker(args, manifest, &pipelines)?;
+        return Ok(0);
     }
     if !pipelines.join(CATALOG_FILE).is_file() {
         if args.skip_missing_catalog {
@@ -151,15 +179,16 @@ pub(crate) fn run(args: &Args) -> Result<()> {
                 "precompile: skipped (no {CATALOG_FILE} in {} yet; first boot builds on demand)",
                 pipelines.display()
             );
-            return Ok(());
+            return Ok(0);
         }
         bail!("no {CATALOG_FILE} in {}", pipelines.display());
     }
     larp_gpu::pipeline::use_pipeline_cache(pipelines.clone());
     if let Some(game) = &args.check_sources {
-        return check_sources(game);
+        check_sources(game)?;
+        return Ok(0);
     }
-    parent(args, effective_settings.as_deref(), &pipelines, &shaders)
+    parent_counting(args, effective_settings.as_deref(), &pipelines, &shaders)
 }
 
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
@@ -537,7 +566,7 @@ struct ShardOutcome {
     gave_up: Option<String>,
 }
 
-fn parent(args: &Args, effective_settings: Option<&Path>, pipelines: &Path, shaders: &Path) -> Result<()> {
+fn parent_counting(args: &Args, effective_settings: Option<&Path>, pipelines: &Path, shaders: &Path) -> Result<usize> {
     let began = Instant::now();
     let _lock = lock_pipelines(pipelines)?;
     let scope = precompile::probe_scope(pipelines).context("no hardware adapter to compile for")?;
@@ -562,7 +591,7 @@ fn parent(args: &Args, effective_settings: Option<&Path>, pipelines: &Path, shad
     );
     if pending.is_empty() {
         print_summary(0, 0, skipped_warm, 0, began);
-        return Ok(());
+        return Ok(skipped_warm);
     }
     if !larp_pipeline::packfile_cache_enabled() {
         bail!("precompile hands workers the shader packfile, so LARP_PACKFILE_CACHE must stay on");
@@ -746,14 +775,16 @@ fn parent(args: &Args, effective_settings: Option<&Path>, pipelines: &Path, shad
             pipelines.display()
         );
     }
+    let made = counters.made.load(Ordering::Relaxed);
     print_summary(
         counters.done.load(Ordering::Relaxed),
-        counters.made.load(Ordering::Relaxed),
+        made,
         skipped_warm,
         faulty_keys.len(),
         began,
     );
     verdict(&failures, &abandoned, unmerged_shards)
+        .map(|()| skipped_warm.saturating_add(made))
 }
 
 fn print_summary(compiled: usize, made: usize, skipped_warm: usize, faulty: usize, began: Instant) {

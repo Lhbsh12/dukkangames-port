@@ -17,7 +17,7 @@ function Copy-PlayerFiles([string]$from, [string]$to) { }
 function Get-SharedCache([string]$root, [string]$preset = '', [string]$localAppData = $env:LOCALAPPDATA) {
     if ($preset) { return @($preset, "LARP_CACHE_DIR set before the launch, kept as it is ($preset)") }
     if ($localAppData) {
-        $shared = Join-Path (Join-Path $localAppData 'larp-epoch3-frontier') 'cache-v06'
+        $shared = Join-Path (Join-Path $localAppData 'larp-epoch3-frontier') 'cache-v08'
         try {
             [void][IO.Directory]::CreateDirectory($shared)
             $probe = Join-Path $shared ('.write-test-' + [guid]::NewGuid())
@@ -26,7 +26,7 @@ function Get-SharedCache([string]$root, [string]$preset = '', [string]$localAppD
             return @($shared, "the shared cache folder, kept across installs and updates ($shared)")
         } catch { }
     }
-    @((Join-Path $root 'cache-v06'), 'this install''s own (cache-v06)')
+    @((Join-Path $root 'cache-v08'), 'this install''s own (cache-v08)')
 }
 function Resolve-RealPath([string]$path) {
     $full = [IO.Path]::GetFullPath($path).TrimEnd('\', '/')

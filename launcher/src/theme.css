@@ -1,0 +1,54 @@
+/* ============================================================================
+ * Dukkan Vice City Design Token System
+ * ----------------------------------------------------------------------------
+ * Deep matte slate surfaces blended with electric cobalt blue & Vice coral-pink.
+ * ============================================================================ */
+
+:root,
+:root[data-theme="dukkan"] {
+  color-scheme: dark;
+  --bg: #080b14;
+  --bg-elevated: #0e1322;
+  --surface: #131a2e;
+  --surface-glass: rgba(16, 22, 40, 0.84);
+  --surface-hover: #1b2440;
+  --border: rgba(165, 180, 218, 0.14);
+  --border-strong: rgba(212, 165, 225, 0.28);
+  --fg: #f5f7ff;
+  --fg-muted: #c0cae0;
+  --fg-subtle: #96a4c4;
+  --accent: #2563eb;
+  --accent-pink: #ec4899;
+  --accent-pink-soft: rgba(236, 72, 153, 0.14);
+  --accent-pink-border: rgba(244, 114, 182, 0.34);
+  --accent-blend: linear-gradient(135deg, #2563eb 0%, #6366f1 52%, #ec4899 100%);
+  --accent-blend-hover: linear-gradient(135deg, #3b82f6 0%, #818cf8 52%, #f472b6 100%);
+  --accent-blend-soft: linear-gradient(135deg, rgba(37, 99, 235, 0.18) 0%, rgba(236, 72, 153, 0.16) 100%);
+  --accent-hover: #1d4ed8;
+  --accent-text: #a5b4fc;
+  --accent-fg: #ffffff;
+  --vice-rose: #f472b6;
+  --vice-cyan: #38bdf8;
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --ok: #6ee7b7;
+  --warn: #fbbf77;
+  --danger: #fb7185;
+  --ok-soft: rgba(110, 231, 183, 0.12);
+  --ok-border: rgba(110, 231, 183, 0.28);
+  --warn-soft: rgba(251, 191, 119, 0.12);
+  --warn-border: rgba(251, 191, 119, 0.28);
+  --info-soft: rgba(56, 189, 248, 0.12);
+  --info-border: rgba(56, 189, 248, 0.28);
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(96, 165, 250, 0.34);
+  --danger-soft: rgba(251, 113, 133, 0.14);
+  --danger-border: rgba(251, 113, 133, 0.32);
+  --bg-gradient: radial-gradient(ellipse 68% 52% at 14% 0%, rgba(37, 99, 235, 0.16), transparent 60%), radial-gradient(ellipse 62% 48% at 88% 0%, rgba(236, 72, 153, 0.13), transparent 58%);
+  --in-oklab: ;
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
+}

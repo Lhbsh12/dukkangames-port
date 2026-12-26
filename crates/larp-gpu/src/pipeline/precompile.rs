@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_read_only_scope_says_whether_a_shard_could_not_be_removed_or_merged_or_another_process_holds_it() {
-        let scope = Path::new("cache-v06").join("blobs");
+        let scope = Path::new("cache-v08").join("blobs");
         let stats = |unlink_failed, kept_shards, busy_shards| larp_pipeline::OpenStats {
             unlink_failed,
             kept_shards,

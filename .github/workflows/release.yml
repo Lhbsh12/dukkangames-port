@@ -1,0 +1,305 @@
+name: Release DukkanGames Port
+
+on:
+  push:
+    tags:
+      - 'v*-dukkangames.*'
+      - 'v*-dukkan.*'
+      - 'v*-exp.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to build (optional; defaults to ref name)'
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CI: 'true'
+  NO_UPDATE_NOTIFIER: '1'
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  ENGINE_ONLY: 'true'
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    env:
+      ENABLE_AUTHENTICODE: ${{ vars.ENABLE_AUTHENTICODE || 'false' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        if: env.ENGINE_ONLY != 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        if: env.ENGINE_ONLY != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: launcher/pnpm-lock.yaml
+
+      - name: Setup Node 24 (release signing)
+        if: env.ENGINE_ONLY == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - name: Cache Rust workspaces & targets
+        if: env.ENGINE_ONLY != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+          prefix-key: "v1-port-msvc"
+
+      - name: Cache Rust workspace & target (engine-only)
+        if: env.ENGINE_ONLY == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          prefix-key: "v1-engine-msvc"
+
+      - name: Ensure LLVM clang-cl (opus-1.5.2 native AVX/SSE)
+        shell: pwsh
+        run: |
+          $clangCl = Get-Command clang-cl -ErrorAction SilentlyContinue
+          if (-not $clangCl) {
+            $defaultPath = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+            if (-not (Test-Path -LiteralPath $defaultPath -PathType Leaf)) {
+              choco install llvm -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (-not (Test-Path -LiteralPath $defaultPath -PathType Leaf)) {
+              throw "clang-cl.exe not found at $defaultPath after LLVM setup"
+            }
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            Split-Path -Parent $clangCl.Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          'CC=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify i18n dictionaries
+        if: env.ENGINE_ONLY != 'true'
+        run: node launcher/scripts/verify-i18n.mjs
+
+      - name: Build launcher UI (required for Tauri generate_context)
+        if: env.ENGINE_ONLY != 'true'
+        working-directory: launcher
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace, larp, launcher, and PowerShell tests
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          $opusLog = Join-Path $env:RUNNER_TEMP 'release-opus-test.log'
+          if (Test-Path -LiteralPath $opusLog) { Remove-Item -Force $opusLog }
+          $opusFallbackPattern = 'libopus: .* is not clang-cl; the pure-Rust Opus decoder is used'
+
+          function Invoke-Logged {
+            param([scriptblock]$Command)
+            & $Command 2>&1 | Tee-Object -FilePath $opusLog -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Invoke-Logged { cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc }
+          Invoke-Logged { cargo test -p larp --locked --target x86_64-pc-windows-msvc }
+          if (Test-Path -LiteralPath 'crates/larp-gpu/tests/dlss_contract_audit.rs' -PathType Leaf) {
+            Invoke-Logged { cargo test -p larp-gpu --test dlss_contract_audit --locked --target x86_64-pc-windows-msvc }
+          }
+          if (Test-Path -LiteralPath 'crates/larp-shader/tests/sources.rs' -PathType Leaf) {
+            Invoke-Logged { cargo test -p larp-shader --test sources --locked --target x86_64-pc-windows-msvc }
+          }
+          if ($env:ENGINE_ONLY -ne 'true') {
+            $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
+            Invoke-Logged { cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc }
+            Remove-Item Env:CARGO_TARGET_DIR
+          }
+
+          if (Select-String -LiteralPath $opusLog -Pattern $opusFallbackPattern -Quiet) {
+            throw "Native libopus build fell back to pure-Rust decoder; check CC=clang-cl configuration"
+          }
+
+          if (Test-Path -LiteralPath 'packaging/frontier-launcher/tests/launch-options.Tests.ps1' -PathType Leaf) {
+            pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build x64 release executables & release zip
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $engineOnly = $env:ENGINE_ONLY -eq 'true'
+          $engineVersion = $env:RELEASE_TAG -replace '^v', ''
+          $packageName = if ($engineOnly) { 'dukkangames-engine-win64' } else { 'dukkangames-port-win64' }
+          $prebuiltArgs = @()
+          if (-not $engineOnly) {
+            $prevTag = $null
+            if ($env:RELEASE_TAG -match '^v(\d+\.\d+)\.') {
+              $majorMinor = $Matches[1]
+              if ($env:RELEASE_TAG -like '*-exp.*') {
+                $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-exp.*" "HEAD^" 2>$null | Out-String).Trim()
+              } else {
+                $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-dukkangames.*" --match "v$majorMinor.0-dukkan.*" "HEAD^" 2>$null | Out-String).Trim()
+              }
+            }
+            if ($LASTEXITCODE -eq 0 -and $prevTag) {
+              $changed = @(& git diff --name-only "$prevTag..HEAD")
+              $engineChanged = @($changed | Where-Object { $_ -match '^(apps/larp/|crates/|shaders/|Cargo\.toml$|Cargo\.lock$|\.cargo/)' })
+              if ($engineChanged.Count -eq 0) {
+                Write-Host "No engine changes since $prevTag ($($changed.Count) file(s) changed); verifying and reusing $prevTag DukkanGamesEngine.exe"
+                $prevDir = Join-Path $env:RUNNER_TEMP 'prev-release-engine'
+                if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+                New-Item -ItemType Directory -Force $prevDir | Out-Null
+                & gh release download $prevTag -R "${{ github.repository }}" -p dukkangames-port-win64.zip -p SHA256SUMS.txt -p SHA256SUMS.txt.sig -D $prevDir
+                if ($LASTEXITCODE -eq 0) {
+                  node scripts/verify-ed25519.mjs --sums (Join-Path $prevDir 'SHA256SUMS.txt') --sig (Join-Path $prevDir 'SHA256SUMS.txt.sig') --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset (Join-Path $prevDir 'dukkangames-port-win64.zip') --name dukkangames-port-win64.zip
+                  if ($LASTEXITCODE -ne 0) { throw "Failed Ed25519 verification of $prevTag release" }
+                  Add-Type -AssemblyName System.IO.Compression.FileSystem
+                  $zipArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $prevDir 'dukkangames-port-win64.zip'))
+                  try {
+                    $entry = $zipArchive.GetEntry('DukkanGamesEngine.exe')
+                    if (-not $entry) { throw 'DukkanGamesEngine.exe missing in previous release zip' }
+                    $engineOut = Join-Path $prevDir 'DukkanGamesEngine.exe'
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $engineOut, $true)
+                    $prebuiltArgs = @('-PrebuiltEngineExe', $engineOut)
+                  } finally {
+                    $zipArchive.Dispose()
+                  }
+                } else {
+                  Write-Host "Could not download prior release assets for $prevTag (e.g. draft-only); falling back to full engine build."
+                }
+              }
+            }
+          }
+          $opusLog = Join-Path $env:RUNNER_TEMP 'release-opus-build.log'
+          if (Test-Path -LiteralPath $opusLog) { Remove-Item -Force $opusLog }
+          $opusFallbackPattern = 'libopus: .* is not clang-cl; the pure-Rust Opus decoder is used'
+
+          $buildArgs = @('-PackageName', $packageName, '-NativeShadersOnly') + $prebuiltArgs
+          if ($engineOnly) {
+            $buildArgs += @('-EngineOnly', '-EngineVersion', $engineVersion)
+          }
+          ./scripts/build-release.ps1 @buildArgs 2>&1 | Tee-Object -FilePath $opusLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (Select-String -LiteralPath $opusLog -Pattern $opusFallbackPattern -Quiet) {
+            throw "Native libopus build fell back to pure-Rust decoder; check CC=clang-cl configuration"
+          }
+
+      - name: Optional Authenticode signing (when ENABLE_AUTHENTICODE=true)
+        if: env.ENABLE_AUTHENTICODE == 'true'
+        shell: pwsh
+        env:
+          AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
+          AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'dukkan-codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AUTHENTICODE_PFX_BASE64))
+          try {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+              Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner' }
+            $engineOnly = $env:ENGINE_ONLY -eq 'true'
+            $packageName = if ($engineOnly) { 'dukkangames-engine-win64' } else { 'dukkangames-port-win64' }
+            $bins = @("dist/$packageName/DukkanGamesEngine.exe", "dist/$packageName/DukkanGamesEngine-znver5.exe")
+            if (-not $engineOnly) {
+              $bins += "dist/$packageName/DukkanGamesPort.exe"
+            }
+            foreach ($bin in $bins) {
+              if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { continue }
+              & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
+              & $signtool verify /pa $bin
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
+            }
+            Compress-Archive -Path "dist/$packageName/*" -DestinationPath "dist/$packageName.zip" -Force
+            $minIds = if ($engineOnly) { 1 } else { 2 }
+            $exes = @(Get-ChildItem "dist/$packageName/*.exe")
+            $ids = @($exes | ForEach-Object { $t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($_.FullName)); [regex]::Match($t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value } | Where-Object { $_ })
+            if ($ids.Count -lt $minIds) { throw "Signed binaries lost DUKKAN-PORT-BUILD-ID (found $($ids.Count), expected at least $minIds)" }
+            $engineBytes = [IO.File]::ReadAllBytes("dist/$packageName/DukkanGamesEngine.exe")
+            $engineText = [Text.Encoding]::GetEncoding(28591).GetString($engineBytes)
+            if ($engineText -notmatch 'DUKKAN-SHADER-ABI:[0-9a-f]{64};') {
+              throw 'Signed DukkanGamesEngine.exe lost DUKKAN-SHADER-ABI'
+            }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Create GPL-3.0 source archive & signed SHA256SUMS.txt
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          $engineOnly = $env:ENGINE_ONLY -eq 'true'
+          $engineVersion = $env:RELEASE_TAG -replace '^v', ''
+          $winZip = if ($engineOnly) { 'dukkangames-engine-win64.zip' } else { 'dukkangames-port-win64.zip' }
+          $srcZip = if ($engineOnly) { "dukkangames-engine-v$engineVersion-source.zip" } else { 'dukkangames-port-source.zip' }
+          $prefix = if ($engineOnly) { "dukkangames-engine-v$engineVersion/" } else { "dukkangames-port-${{ env.RELEASE_TAG }}/" }
+          if (-not (Test-Path -LiteralPath "dist/$srcZip" -PathType Leaf)) {
+            git archive --format=zip --prefix="$prefix" -o "dist/$srcZip" HEAD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $winHash = (Get-FileHash -Algorithm SHA256 "dist/$winZip").Hash.ToLowerInvariant()
+          $srcHash = (Get-FileHash -Algorithm SHA256 "dist/$srcZip").Hash.ToLowerInvariant()
+          $manifest = @(
+            "# DukkanGames Port ${{ github.repository }} ${{ env.RELEASE_TAG }}"
+            "$winHash  $winZip"
+            "$srcHash  $srcZip"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest + "`n", [Text.UTF8Encoding]::new($false))
+          node scripts/sign-ed25519.mjs --input dist/SHA256SUMS.txt --output dist/SHA256SUMS.txt.sig
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-ed25519.mjs --sums dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset "dist/$winZip" --name $winZip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-ed25519.mjs --sums dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset "dist/$srcZip" --name $srcZip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-exp.') }}
+          make_latest: false
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+          generate_release_notes: true

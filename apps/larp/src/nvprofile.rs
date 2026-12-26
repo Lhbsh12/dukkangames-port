@@ -24,13 +24,24 @@ pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// The disk cache size set with the folder unless another is asked for, MiB.
 pub const DEFAULT_DXCACHE_MB: u32 = 16384;
 /// Our profile's name.
-pub const PROFILE: &str = "Larp (shader heap)";
+pub const PROFILE: &str = "DukkanGames (shader heap)";
+/// Legacy profile name kept for lookup/compatibility.
+pub const LEGACY_PROFILE: &str = "Larp (shader heap)";
+/// Primary shipping engine executable name.
+pub const ENGINE_EXE: &str = "DukkanGamesEngine.exe";
+/// Legacy engine executable name.
+pub const LEGACY_ENGINE_EXE: &str = "larp.exe";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 /// The minimum NVIDIA shader heap required for stable runtime operation, MiB.
 pub const REQUIRED_HEAP_MB: u32 = 2048;
 /// Known shipping engine executable file names that share a release `bin\` folder.
-const KNOWN_ENGINE_EXES: [&str; 3] = ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"];
+const KNOWN_ENGINE_EXES: [&str; 4] = [
+    "DukkanGamesEngine.exe",
+    "larp.exe",
+    "larp-znver5.exe",
+    "larp-alderlake.exe",
+];
 
 const MAX_DXCACHE_DIR_UTF16: usize = 230;
 const NVDRS_DWORD_TYPE: u32 = 0;
@@ -75,11 +86,11 @@ pub fn is_admin_required_error(err: &anyhow::Error) -> bool {
 
 /// Formats an exact, copy-pasteable Administrator PowerShell command targeting
 /// `exe_path`'s actual folder and executable filename (never a hardcoded version folder).
-pub fn manual_powershell_command(exe_path: Option<&Path>, mb: u32) -> String {
-    manual_powershell_command_from_str(exe_path.and_then(Path::to_str), mb)
+fn manual_powershell_command(exe_path: Option<&Path>, mb: u32, heap_only: bool) -> String {
+    manual_powershell_command_from_str(exe_path.and_then(Path::to_str), mb, heap_only)
 }
 
-pub fn manual_powershell_command_from_str(exe_path: Option<&str>, mb: u32) -> String {
+fn manual_powershell_command_from_str(exe_path: Option<&str>, mb: u32, heap_only: bool) -> String {
     let stripped = exe_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -104,7 +115,8 @@ pub fn manual_powershell_command_from_str(exe_path: Option<&str>, mb: u32) -> St
     } else {
         format!("& '.\\{}'", exe_leaf.replace('\'', "''"))
     };
-    format!("Set-Location -LiteralPath {quoted_dir}; {exe_call} nv-profile --mb {mb}")
+    let heap_flag = if heap_only { " --heap-only" } else { "" };
+    format!("Set-Location -LiteralPath {quoted_dir}; {exe_call} nv-profile --mb {mb}{heap_flag}")
 }
 
 /// What a refused write of the driver's settings says to the user: NvAPI
@@ -117,7 +129,7 @@ fn write_failed(call: &str, status: i32) -> anyhow::Error {
         anyhow::Error::new(AdminPrivilegeRequired {
             call: call.to_owned(),
             status,
-            manual_command: manual_powershell_command(running.as_deref(), REQUIRED_HEAP_MB),
+            manual_command: manual_powershell_command(running.as_deref(), REQUIRED_HEAP_MB, true),
         })
     } else {
         anyhow::anyhow!("{call} failed ({status})")
@@ -267,7 +279,14 @@ fn dxcache_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
         return None;
     }
     let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
-    Some(local.join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+    Some(local.join("DukkanGames").join("Port").join("cache-v08").join("dxcache"))
+}
+
+fn should_update_dxcache_cap(existing: Option<u32>, desired: u32) -> bool {
+    match existing {
+        None => true,
+        Some(v) => v < desired,
+    }
 }
 
 fn prepare_dxcache_dir(path: &Path) -> Result<String> {
@@ -490,11 +509,13 @@ impl Drs {
     }
 
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.dword(profile, SHADER_HEAP_SETTING)
+    }
+
+    fn dword(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        match unsafe {
-            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
-        } {
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
             OK => Ok(Some(u32::from_le_bytes(
                 setting.current[..4].try_into().expect("4 bytes"),
             ))),
@@ -732,18 +753,18 @@ pub fn parse_driver_setting(arg: &str) -> std::result::Result<(u32, u32), String
     }
 }
 
-pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> {
-    if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
+fn prepare_extra_settings(
+    heap_only: bool,
+    settings: &[(u32, u32)],
+    var: impl Fn(&str) -> Option<OsString>,
+    prepare_dir: impl FnOnce(&Path) -> Result<String>,
+) -> (Option<String>, Vec<(u32, u32)>) {
+    if heap_only {
+        return (None, Vec::new());
     }
-    let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
-    let ours = match drs.find_profile(PROFILE)? {
-        Some(handle) => handle,
-        None => drs.create_profile(PROFILE)?,
-    };
-    let dxcache = match dxcache_dir(|name| std::env::var_os(name)) {
-        Some(dir) => match prepare_dxcache_dir(&dir) {
+
+    let dxcache = match dxcache_dir(&var) {
+        Some(dir) => match prepare_dir(&dir) {
             Ok(path) => Some(path),
             Err(e) => {
                 println!("NVIDIA DXCache: left as it is ({e:#})");
@@ -755,15 +776,43 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
             None
         }
     };
-    let cap = default_dxcache_cap(dxcache.is_some(), settings);
-    let run_cache_set = std::env::var_os("LARP_CACHE_DIR").is_some();
+    let run_cache_set = var("LARP_CACHE_DIR").is_some();
     let dwords = driver_dwords(run_cache_set, dxcache.is_some(), settings);
     if run_cache_set && settings.iter().any(|&(id, _)| id == SHADER_DISK_CACHE_MAX_SIZE_SETTING) {
         println!("NVIDIA DXCache size: left as it is (LARP_CACHE_DIR is set)");
     }
+    (dxcache, dwords)
+}
+
+fn install(mb: u32, exes: &[String], settings: &[(u32, u32)], heap_only: bool) -> Result<()> {
+    if !SIZES_MB.contains(&mb) {
+        bail!("--mb {mb}: use 1024 or 2048");
+    }
+    let bytes = bytes_of(mb);
+    let drs = Drs::open()?;
+    let ours = match drs.find_profile(PROFILE)? {
+        Some(handle) => handle,
+        None => drs.create_profile(PROFILE)?,
+    };
+    let (dxcache, dwords) = prepare_extra_settings(
+        heap_only,
+        settings,
+        |name| std::env::var_os(name),
+        prepare_dxcache_dir,
+    );
+    let cap = default_dxcache_cap(dxcache.is_some(), settings);
     let write = |profile| {
         drs.set_dword(profile, SHADER_HEAP_SETTING, bytes)?;
         for &(id, value) in &dwords {
+            if id == SHADER_DISK_CACHE_MAX_SIZE_SETTING {
+                if let Some((_, default_mb)) = cap {
+                    if value == default_mb
+                        && !should_update_dxcache_cap(drs.dword(profile, id)?, value)
+                    {
+                        continue;
+                    }
+                }
+            }
             drs.set_dword(profile, id, value)?;
         }
         if let Some(path) = &dxcache {
@@ -1154,8 +1203,16 @@ fn show_low_heap_dialog(
     }
 }
 
-fn format_elevated_parameters(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> String {
+fn format_elevated_parameters(
+    mb: u32,
+    exes: &[String],
+    settings: &[(u32, u32)],
+    heap_only: bool,
+) -> String {
     let mut params = format!("nv-profile --mb {mb} --elevated");
+    if heap_only {
+        params.push_str(" --heap-only");
+    }
     for exe in exes {
         let clean = exe.replace(['"', '\0'], "");
         if !clean.is_empty() {
@@ -1170,11 +1227,12 @@ fn format_elevated_parameters(mb: u32, exes: &[String], settings: &[(u32, u32)])
 
 /// Launches `running` elevated (`runas`) to run `nv-profile --mb <mb> --elevated ...`
 /// and waits for the elevated helper to exit.
-pub fn run_elevated_install(
+fn run_elevated_install(
     running: Option<&Path>,
     mb: u32,
     exes: &[String],
     settings: &[(u32, u32)],
+    heap_only: bool,
 ) -> Result<u32> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1195,7 +1253,7 @@ pub fn run_elevated_install(
     };
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb = wide_nul("runas");
-    let params = wide_nul(&format_elevated_parameters(mb, exes, settings));
+    let params = wide_nul(&format_elevated_parameters(mb, exes, settings, heap_only));
     let mut shell = ShellExecuteInfo {
         size: size_of::<ShellExecuteInfo>() as u32,
         mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -1252,17 +1310,18 @@ pub fn install_cli(
     mb: u32,
     exes: &[String],
     settings: &[(u32, u32)],
+    heap_only: bool,
     already_elevated: bool,
 ) -> Result<()> {
-    match install(mb, exes, settings) {
+    match install(mb, exes, settings, heap_only) {
         Ok(()) => Ok(()),
         Err(err) if is_admin_required_error(&err) => {
-            let manual_cmd = manual_powershell_command(running, mb);
+            let manual_cmd = manual_powershell_command(running, mb, heap_only);
             if !already_elevated && should_offer_cli_self_elevation() {
                 eprintln!(
                     "Administrator rights are required to set the NVIDIA {mb} MiB shader heap profile. Opening Windows UAC prompt..."
                 );
-                if let Ok(0) = run_elevated_install(running, mb, exes, settings) {
+                if let Ok(0) = run_elevated_install(running, mb, exes, settings, heap_only) {
                     let verified = !exes.is_empty()
                         && exes
                             .iter()
@@ -1312,7 +1371,7 @@ pub fn guard_startup_shader_heap(
         .and_then(|n| n.to_str())
         .unwrap_or("larp.exe")
         .to_owned();
-    let manual_cmd = manual_powershell_command(running, REQUIRED_HEAP_MB);
+    let manual_cmd = manual_powershell_command(running, REQUIRED_HEAP_MB, true);
     let banner = format_low_heap_banner(&exe_name, current_mb, &manual_cmd);
     tracing::warn!("{banner}");
     eprintln!("{banner}");
@@ -1343,7 +1402,10 @@ pub fn guard_startup_shader_heap(
     let outcome = run_startup_guard_loop(
         current_mb,
         |cur, retry_note| show_low_heap_dialog(&exe_name, cur, &manual_cmd, retry_note),
-        || run_elevated_install(running, REQUIRED_HEAP_MB, &targets, &[]).is_ok_and(|rc| rc == 0),
+        || {
+            run_elevated_install(running, REQUIRED_HEAP_MB, &targets, &[], true)
+                .is_ok_and(|rc| rc == 0)
+        },
         || query_heap_mb(&exe_name),
     );
 
@@ -1452,13 +1514,40 @@ mod tests {
         let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
         assert_eq!(
             dxcache_dir(env(&local)),
-            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("larp-epoch3-frontier").join("cache-v06").join("dxcache"))
+            Some(PathBuf::from(r"C:\fixture\AppData\Local").join("DukkanGames").join("Port").join("cache-v08").join("dxcache"))
         );
         let bench = [("LOCALAPPDATA", r"C:\fixture\AppData\Local"), ("LARP_CACHE_DIR", r"D:\bench\cache")];
         assert_eq!(dxcache_dir(env(&bench)), None);
         assert_eq!(dxcache_dir(env(&[("LARP_CACHE_DIR", "")])), None);
         assert_eq!(dxcache_dir(env(&[])), None);
         assert_eq!(dxcache_dir(env(&[("LOCALAPPDATA", "")])), None);
+    }
+
+    #[test]
+    fn heap_only_never_prepares_or_writes_disk_cache_settings() {
+        let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
+        let settings = [
+            (SHADER_DISK_CACHE_MAX_SIZE_SETTING, DEFAULT_DXCACHE_MB),
+            (0x0005_F543, 2),
+        ];
+        let (path, dwords) = prepare_extra_settings(true, &settings, env(&local), |_| {
+            panic!("heap-only must not prepare the DXCache directory");
+        });
+        assert_eq!(path, None);
+        assert!(dwords.is_empty());
+    }
+
+    #[test]
+    fn elevation_keeps_the_requested_profile_mode() {
+        let exes = ["larp.exe".to_owned()];
+        assert_eq!(
+            format_elevated_parameters(2048, &exes, &[], true),
+            "nv-profile --mb 2048 --elevated --heap-only --exe \"larp.exe\"",
+        );
+        assert_eq!(
+            format_elevated_parameters(2048, &exes, &[(0x0005_F543, 2)], false),
+            "nv-profile --mb 2048 --elevated --exe \"larp.exe\" --set 0x0005f543=0x00000002",
+        );
     }
 
     #[test]
@@ -1599,19 +1688,21 @@ mod tests {
         assert_eq!(
             manual_powershell_command_from_str(
                 Some(r"\\?\D:\Games\Larp v0.7.2\bin\larp-znver5.exe"),
-                2048
+                2048,
+                true,
             ),
-            r#"Set-Location -LiteralPath "D:\Games\Larp v0.7.2\bin"; .\larp-znver5.exe nv-profile --mb 2048"#
+            r#"Set-Location -LiteralPath "D:\Games\Larp v0.7.2\bin"; .\larp-znver5.exe nv-profile --mb 2048 --heap-only"#
         );
         assert_eq!(
             manual_powershell_command_from_str(
                 Some(r"C:\My $Dir\bin\my larp.exe"),
-                2048
+                2048,
+                false,
             ),
             r#"Set-Location -LiteralPath 'C:\My $Dir\bin'; & '.\my larp.exe' nv-profile --mb 2048"#
         );
         assert_eq!(
-            manual_powershell_command_from_str(None, 2048),
+            manual_powershell_command_from_str(None, 2048, false),
             r#"Set-Location -LiteralPath "<your-extracted-folder>\bin"; .\larp.exe nv-profile --mb 2048"#
         );
     }
@@ -1696,6 +1787,7 @@ mod tests {
         let cmd = manual_powershell_command_from_str(
             Some(r"C:\Larp\bin\larp-znver5.exe"),
             REQUIRED_HEAP_MB,
+            true,
         );
         let banner = format_low_heap_banner("larp-znver5.exe", None, &cmd);
         assert!(banner.contains("REQUIRED NVIDIA SETUP MISSING"), "{banner}");
@@ -1801,5 +1893,15 @@ mod tests {
         assert!(msg.contains("nv-profile --mb 2048"), "{msg}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND);
         assert!(!is_admin_required_error(&other));
+    }
+
+    #[test]
+    fn should_update_dxcache_cap_never_downgrades_larger_or_unlimited() {
+        assert!(should_update_dxcache_cap(None, DEFAULT_DXCACHE_MB));
+        assert!(should_update_dxcache_cap(Some(4096), DEFAULT_DXCACHE_MB));
+        assert!(should_update_dxcache_cap(Some(DEFAULT_DXCACHE_MB - 1), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(DEFAULT_DXCACHE_MB), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(32768), DEFAULT_DXCACHE_MB));
+        assert!(!should_update_dxcache_cap(Some(SHADER_DISK_CACHE_UNLIMITED), DEFAULT_DXCACHE_MB));
     }
 }

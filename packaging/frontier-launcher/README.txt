@@ -31,7 +31,7 @@ Upgrading from v0.5.x
 ---------------------
 Extract v0.6.0 into a fresh folder. Copy data\, game-dir.txt, options.ini,
 bindings.ini and env.ini from the old install. Leave cache-w5-experimental\
-behind. The first launch fills cache-v06\ using four packfiles: shaders.data,
+behind. The first launch fills cache-v08\ using four packfiles: shaders.data,
 shaders.index, blobs.data and blobs.index. Later starts reuse them.
 
 Up-to-Date NVIDIA Drivers Required
@@ -107,8 +107,8 @@ Notes
 - Optional plugins (`.dll` / `.asi`) can be placed in `mods\` or `bin\mods\`.
 - Optional external MFG Unlocker DLLs are searched in `bin\mfg\`, `mfg\`, and
   `%LOCALAPPDATA%\larp\{mfg,mfg-unlocker}\`.
-- Shader cache is stored in `%LOCALAPPDATA%\larp-epoch3-frontier\cache-v06\`,
-  shared across installs, or in this install's own `cache-v06\` when that
+- Shader cache is stored in `%LOCALAPPDATA%\larp-epoch3-frontier\cache-v08\`,
+  shared across installs, or in this install's own `cache-v08\` when that
   folder cannot be written or a pack is still moving out of it.
 - Native HDR is opt-in via the Display tab (`hdr = on`); auto-updates are
   disabled; custom switches can be added as `LARP_KEY=VALUE` in `env.ini`.

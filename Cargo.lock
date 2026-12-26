@@ -375,6 +375,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-modman",
  "larp-pe",
  "larp-pipeline",
  "larp-recomp",
@@ -383,6 +384,7 @@ dependencies = [
  "larp-weather",
  "memchr",
  "mimalloc",
+ "png",
  "tracing",
  "walkdir",
  "windows-sys",
@@ -491,6 +493,10 @@ dependencies = [
  "tracing",
  "windows-sys",
 ]
+
+[[package]]
+name = "larp-modman"
+version = "0.1.0"
 
 [[package]]
 name = "larp-pe"
