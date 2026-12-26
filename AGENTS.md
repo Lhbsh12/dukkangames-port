@@ -29,7 +29,7 @@
 | `startupGuard.ts` | Preset-match detection (`doesConfigMatchPreset`) and custom-mode fallback. |
 | `types.ts` | `TunePresetId` and shared TS/IPC types. |
 | `dukkan.css` | Card themes (`.is-enhanced`, `.is-recommended`, `.is-visuals` + badges). |
-| `i18n/en.json` & `i18n/ar.json` | Full bilingual EN/AR strings (must pass `node scripts/verify-i18n.mjs`). |
+| `i18n/en.json` & `i18n/ar.json` | Full bilingual EN/AR strings (must pass `node launcher/scripts/verify-i18n.mjs`). |
 
 ---
 
@@ -52,9 +52,7 @@ Version files to bump together: `launcher/package.json`, `launcher/src-tauri/Car
 
 ```powershell
 # 1. Verify (run from repo root)
-cd launcher; npm.cmd run build; npx.cmd tsx --test tests/startupGuard.test.ts; cd ..
-node scripts\verify-i18n.mjs
-node scripts\verify-rollback-preservation.mjs
+cd launcher; npm.cmd run build; npx.cmd tsx --test tests/startupGuard.test.ts; node scripts\verify-i18n.mjs; node scripts\verify-rollback-preservation.mjs; cd ..
 cargo test --manifest-path launcher\src-tauri\Cargo.toml --locked
 
 # 2. Build release package (reusing verified DukkanGamesEngine.exe)
