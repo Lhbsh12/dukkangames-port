@@ -2,7 +2,7 @@
 
 **Canonical Path:** `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port`  
 **GitHub:** `Lhbsh12/dukkangames-port`  
-**Mainline Stable (`main`):** `v0.8.4-dukkangames.1` (LMB v0.6.3 engine, native shaders, Arabic pack `v0.8.3`, MangoMenu + VISE Menu)  
+**Mainline Stable (`main`):** `v0.8.4-dukkangames.2` (LMB v0.6.3 engine, native shaders, Arabic pack `v0.8.3`, self-healing MangoMenu + VISE Menu)  
 **6 GB VRAM Experimental Channel (`feat/lmb-v0.7.0-hotfix2`):** `v0.9.0-exp.4` (**ACTIVE** via `experimental.flag` — never delete or mark retired)
 
 ---
@@ -17,7 +17,7 @@
 | `settings.rs` | `settings.ini` atomic read/write (UTF-8 without BOM), stale key clearing (e.g. removing `texture_detail = 1 level down` on Visuals preset). |
 | `process.rs` | Engine launch environment (`LARP_KEPT_MIPS_MB`, DLSS preset, stream budget, async compute, XeSS FG). |
 | `arabic_mod.rs` | Arabic pack install/upgrade (`GTA6-Arabic-v0.8.3.zip`, CDN + GitHub fallback, legacy byte-size auto-upgrade from `v0.8` & `v0.8.2`, SHA-256 verification). |
-| `mods.rs` | Built-in MangoMenu + VISE Menu management & mutual-exclusion toggle. |
+| `mods.rs` | Built-in MangoMenu + VISE Menu management, mutual-exclusion toggle, startup/on-demand self-healing (`ensure_standard_mods`), and SHA-256-verified CDN/GitHub `DukkanGames-StandardMods-v0.8.4.zip` recovery. |
 | `updater.rs` | Signed GitHub Releases updater (Ed25519 `dukkan-update-ed25519.pub`), `experimental.flag` (`v0.9.0-exp.*`), and 1-click rollback (`previous-update-backup`). |
 | `shader_prep.rs` | Stage 1 & 2 shader preparation progress and receipt validation. |
 | `main.rs` | Tauri IPC commands wired to frontend. |
@@ -61,15 +61,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 
   -NativeShadersOnly `
   -PrebuiltEngineExe "C:\DUKKAN\Backups\Prebuilt-Engine\DukkanGamesEngine.exe"
 
-# 3. Archive source + Ed25519 sign & verify (NEVER print/read whiskey-release.key)
+# 3. Archive source + write header-bound SHA256SUMS.txt + Ed25519 sign & verify (NEVER print/read whiskey-release.key)
 git archive --format=zip --output="dist\dukkangames-port-source.zip" HEAD
+# Note: SHA256SUMS.txt MUST begin with `# DukkanGames Port Lhbsh12/dukkangames-port <tag>` (UTF-8 without BOM)
 node scripts\sign-ed25519.mjs `
   --key "C:\DUKKAN\Private-Data\launcher-keys\whiskey-release.key" `
-  --out dist\SHA256SUMS.txt `
-  dist\dukkangames-port-win64.zip dist\dukkangames-port-source.zip
+  --input dist\SHA256SUMS.txt --output dist\SHA256SUMS.txt.sig
 node scripts\verify-ed25519.mjs `
   --pub launcher\src-tauri\dukkan-update-ed25519.pub `
-  --sums dist\SHA256SUMS.txt --sig dist\SHA256SUMS.txt.sig
+  --sums dist\SHA256SUMS.txt --sig dist\SHA256SUMS.txt.sig `
+  --asset dist\dukkangames-port-win64.zip --name dukkangames-port-win64.zip
 ```
 
 ---
