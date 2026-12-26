@@ -326,17 +326,14 @@ pub fn run(
     #[cfg(windows)]
     let _display_awake = KeepDisplayAwake::begin();
     {
-        use crate::prompt_switch::{self, Selection};
-        use larp_game::prompts::{Style, hook::Looks};
-        let mode = match prompt_switch::selection(std::env::var("LARP_PROMPTS").ok().as_deref()) {
-            Selection::Live => 0,
-            Selection::Stock => 1,
-            Selection::Pinned(Style::PlayStation) => 2,
-            Selection::Pinned(Style::KeyCaps) => 3,
-            Selection::Pinned(Style::Steam) => 4,
-        };
+        use crate::prompt_switch;
+        use larp_game::prompts::hook::Looks;
+        let mode = prompt_switch::mode_of(prompt_switch::selection(
+            std::env::var("LARP_PROMPTS").ok().as_deref(),
+        ));
         larp_game::prompts::hook::set_mode(mode);
-        let looks = Looks::Live(Box::new(prompt_switch::follow_inputs(auto_prompt_style())));
+        let initial_style = startup_prompt_fallback(mode, auto_prompt_style);
+        let looks = Looks::Live(Box::new(prompt_switch::follow_inputs(initial_style)));
         if larp_hle::modules::gameinput::mouse::mnk_enabled() {
             larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
         }
@@ -1001,6 +998,13 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+fn startup_prompt_fallback(
+    mode: u8,
+    auto: impl FnOnce() -> Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    if mode == 0 { auto() } else { None }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -1023,7 +1027,7 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::pick_prompt_style;
+    use super::{pick_prompt_style, startup_prompt_fallback};
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
 
@@ -1057,6 +1061,21 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn startup_prompt_fallback_skips_auto_when_pinned() {
+        assert_eq!(
+            startup_prompt_fallback(0, || Some(Style::PlayStation)),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(startup_prompt_fallback(0, || None), None);
+        for mode in [1, 2, 3, 4] {
+            assert_eq!(
+                startup_prompt_fallback(mode, || panic!("auto_prompt_style called for mode {mode}")),
+                None
+            );
+        }
     }
 }
 

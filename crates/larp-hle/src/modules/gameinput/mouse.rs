@@ -1955,6 +1955,12 @@ fn is_toml_controls_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
 }
 
+fn is_bindings_ini_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bindings.ini"))
+}
+
 fn parse_aim_sensitivity(custom: &HashMap<String, String>) -> Option<f32> {
     custom
         .get("aim_sensitivity")
@@ -2703,45 +2709,51 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     next
 }
 
+fn apply_aim_sensitivity_step(
+    guard: &mut LiveStore,
+    factor: f32,
+) -> (f32, Option<(PathBuf, String)>) {
+    let current = guard.aim_sens.unwrap_or(DEFAULT_AIM_SENSITIVITY);
+    let next = (current.clamp(MIN_AIM_SENS, MAX_AIM_SENS) * factor)
+        .clamp(MIN_AIM_SENS, MAX_AIM_SENS);
+    let val = format!("{next:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned();
+    guard.aim_sens = Some(next);
+    guard
+        .entries
+        .insert("aim_sensitivity".to_owned(), val.clone());
+    guard.rebuild_bindings();
+    // Never write `AimSensitivity` or `VODKA_DEFAULT_BINDINGS_INI` into `bindings.ini`:
+    // persist strictly to `controls.ini`, or keep in memory when `guard.path` is TOML,
+    // empty, or itself points at `bindings.ini`.
+    let can_persist = !guard.path.as_os_str().is_empty()
+        && !is_toml_controls_path(&guard.path)
+        && !is_bindings_ini_path(&guard.path)
+        && guard.bindings_path.as_ref() != Some(&guard.path);
+    let target = if can_persist {
+        guard.raw_text =
+            upsert_ini_key(&guard.raw_text, "aim_sensitivity", &["AimSensitivity"], &val);
+        Some((guard.path.clone(), guard.raw_text.clone()))
+    } else {
+        None
+    };
+    (next, target)
+}
+
 pub(crate) fn step_aim_sensitivity(factor: f32) -> Option<f32> {
     if !HAS_AIM_SENS.load(Ordering::Relaxed) && !HAS_BINDINGS_FILE.load(Ordering::Relaxed) {
         return None;
     }
     let (next, save_target) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        let current = guard.aim_sens.unwrap_or(DEFAULT_AIM_SENSITIVITY);
-        let next = (current.clamp(MIN_AIM_SENS, MAX_AIM_SENS) * factor)
-            .clamp(MIN_AIM_SENS, MAX_AIM_SENS);
-        let val = format!("{next:.6}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned();
-        guard.aim_sens = Some(next);
-        guard
-            .entries
-            .insert("aim_sensitivity".to_owned(), val.clone());
-        guard.rebuild_bindings();
+        let res = apply_aim_sensitivity_step(&mut guard, factor);
         sync_atomics(&guard);
-        let target = if let Some(b_path) = guard.bindings_path.clone() {
-            if guard.bindings_raw_text.is_empty() {
-                guard.bindings_raw_text = VODKA_DEFAULT_BINDINGS_INI.to_owned();
-            }
-            guard.bindings_raw_text = upsert_ini_key(
-                &guard.bindings_raw_text,
-                "AimSensitivity",
-                &["MouseSensitivity"],
-                &val,
-            );
-            (b_path, guard.bindings_raw_text.clone())
-        } else {
-            guard.raw_text =
-                upsert_ini_key(&guard.raw_text, "aim_sensitivity", &["AimSensitivity"], &val);
-            (guard.path.clone(), guard.raw_text.clone())
-        };
-        (next, target)
+        res
     };
-    if !is_toml_controls_path(&save_target.0) {
-        let _ = save_atomic(&save_target.0, &save_target.1);
+    if let Some((path, text)) = save_target {
+        let _ = save_atomic(&path, &text);
     }
     Some(next)
 }
@@ -7216,5 +7228,81 @@ reload = "T"
             assert!(b.buttons.contains(&(0x0D, A)), "Enter must stay bound to A");
             assert_eq!(b.buttons.len(), 24);
         }
+    }
+
+    #[test]
+    fn step_aim_sensitivity_never_writes_bindings_ini() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-aim-sens-no-bindings-leak-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bindings_path = dir.join("bindings.ini");
+        let controls_path = dir.join("controls.ini");
+        let original_bindings = b"; user custom bindings\nHorn = G\n".to_vec();
+        std::fs::write(&bindings_path, &original_bindings).unwrap();
+
+        // Case 1: controls.ini target persists aim_sensitivity there and leaves bindings.ini intact.
+        let mut live = LiveStore {
+            path: controls_path.clone(),
+            bindings_path: Some(bindings_path.clone()),
+            raw_text: "sensitivity = 1.00\n".to_owned(),
+            bindings_raw_text: String::new(),
+            inherited_entries: HashMap::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(build_bindings(&HashMap::new())),
+            sens: 1.0,
+            aim_sens: Some(0.002),
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Vodka,
+            ephemeral_enabled: None,
+            ephemeral_keyboard_driving: None,
+            ephemeral_profile: None,
+        };
+        let (next, save_target) = apply_aim_sensitivity_step(&mut live, 1.15);
+        assert!(next > 0.002);
+        assert_eq!(live.aim_sens, Some(next));
+        assert!(live.bindings_raw_text.is_empty(), "must never populate bindings_raw_text with defaults");
+        let (target_path, target_text) = save_target.expect("controls.ini should be persisted");
+        assert_eq!(target_path, controls_path);
+        assert!(target_text.contains("aim_sensitivity"));
+        save_atomic(&target_path, &target_text).unwrap();
+        assert_eq!(
+            std::fs::read(&bindings_path).unwrap(),
+            original_bindings,
+            "bindings.ini must remain byte-for-byte unchanged"
+        );
+
+        // Case 2: TOML controls path + absent bindings.ini keeps change in memory and absent stays absent.
+        let absent_bindings = dir.join("absent").join("bindings.ini");
+        live.path = dir.join("lmb.toml");
+        live.bindings_path = Some(absent_bindings.clone());
+        let (next_toml, save_target_toml) = apply_aim_sensitivity_step(&mut live, 1.0 / 1.15);
+        assert!(save_target_toml.is_none(), "TOML path must keep aim_sensitivity in memory");
+        assert_eq!(live.aim_sens, Some(next_toml));
+        assert!(!absent_bindings.exists(), "absent bindings.ini must stay absent");
+
+        // Case 3: guard.path pointing at bindings.ini (case-insensitive) never persists.
+        let upper_bindings = dir.join("Bindings.INI");
+        std::fs::write(&upper_bindings, &original_bindings).unwrap();
+        live.path = upper_bindings.clone();
+        live.bindings_path = None;
+        let (next_b, save_target_b) = apply_aim_sensitivity_step(&mut live, 1.15);
+        assert!(save_target_b.is_none(), "bindings.ini path must never be written");
+        assert_eq!(live.aim_sens, Some(next_b));
+        assert_eq!(std::fs::read(&upper_bindings).unwrap(), original_bindings);
+
+        // Sanity: VODKA_DEFAULT_BINDINGS_INI remains intact and parseable.
+        assert!(!VODKA_DEFAULT_BINDINGS_INI.is_empty());
+        assert!(is_bindings_ini_path(Path::new("C:\\game\\BINDINGS.INI")));
+        assert!(!is_bindings_ini_path(Path::new("C:\\game\\controls.ini")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

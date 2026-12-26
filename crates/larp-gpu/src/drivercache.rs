@@ -307,8 +307,49 @@ fn startup_deferred() -> bool {
     )
 }
 
+/// Minimum installed physical RAM (GiB) at which mid-drive working-set trims
+/// are skipped once the 3D world is entered and the working set fits comfortably
+/// within physical RAM (prevents late `.nvph` page re-faults).
+const HIGH_RAM_SKIP_TRIM_GIB: u64 = 20;
+const HIGH_RAM_WS_HEADROOM_NUM: u64 = 7;
+const HIGH_RAM_WS_HEADROOM_DEN: u64 = 8;
+
+fn skip_trim_mid_drive(
+    ram_gib: Option<u64>,
+    world_entered: bool,
+    ws_bytes: u64,
+    total_ram_bytes: u64,
+) -> bool {
+    let Some(ram) = ram_gib else {
+        return false;
+    };
+    if ram < HIGH_RAM_SKIP_TRIM_GIB || !world_entered || total_ram_bytes == 0 {
+        return false;
+    }
+    ws_bytes.saturating_mul(HIGH_RAM_WS_HEADROOM_DEN)
+        < total_ram_bytes.saturating_mul(HIGH_RAM_WS_HEADROOM_NUM)
+}
+
+fn mid_drive_trim_blocked() -> bool {
+    let ram_gib = crate::pipeline::make::total_ram_gib();
+    if ram_gib.is_none_or(|ram| ram < HIGH_RAM_SKIP_TRIM_GIB) {
+        return false;
+    }
+    if !crate::host::world_entered() {
+        return false;
+    }
+    let total_bytes = ram_gib.unwrap_or(0).saturating_mul(1 << 30);
+    skip_trim_mid_drive(ram_gib, true, working_set(), total_bytes)
+}
+
 pub(crate) fn trim_for_compile_headroom(abandon: &dyn Fn() -> bool) -> Option<u64> {
-    compile_trim(config(), &COMPILE_TRIM, &GAMEPLAY, &|| abandon() || startup_deferred(), take_out_all)
+    compile_trim(
+        config(),
+        &COMPILE_TRIM,
+        &GAMEPLAY,
+        &|| abandon() || startup_deferred() || mid_drive_trim_blocked(),
+        take_out_all,
+    )
 }
 
 fn compile_trim(
@@ -500,6 +541,15 @@ fn run(cfg: TrimConfig) {
             GAMEPLAY.nap(cfg.mode == TrimMode::Once, Duration::from_secs(cfg.every_secs));
         }
 
+        // On >= 20 GiB RAM systems, never trim mid-drive while working set fits
+        // comfortably within RAM so `.nvph` pages do not re-fault in gameplay.
+        if mid_drive_trim_blocked() {
+            if cfg.mode == TrimMode::Once {
+                log_exit("high_ram_world_entered", look, total_bytes_unlocked);
+                return;
+            }
+            continue;
+        }
         // On low-RAM machines keep hot views mapped into early gameplay.
         // Deferred polls do not spend a periodic look.
         if startup_deferred() {
@@ -547,7 +597,25 @@ fn run(cfg: TrimConfig) {
         let start_qpc = qpc_now();
         let start_age_s = process_age_secs();
         let t0 = Instant::now();
-        let Some(found) = find(&|| is_past_cutoff() || startup_deferred()) else {
+        let blocked_mid_drive = std::cell::Cell::new(false);
+        let Some(found) = find(&|| {
+            if is_past_cutoff() {
+                return true;
+            }
+            if mid_drive_trim_blocked() {
+                blocked_mid_drive.set(true);
+                return true;
+            }
+            startup_deferred()
+        }) else {
+            if blocked_mid_drive.get() {
+                if cfg.mode == TrimMode::Once {
+                    log_exit("high_ram_world_entered", look, total_bytes_unlocked);
+                    return;
+                }
+                look -= 1;
+                continue;
+            }
             if startup_deferred() {
                 look -= 1;
                 continue;
@@ -573,7 +641,10 @@ fn run(cfg: TrimConfig) {
         let mut interrupted = false;
         for &(base, len) in &views {
             let outcome = take_out_checked(base, len, Duration::from_millis(2), || {
-                crate::pipeline::make::busy() || is_past_cutoff() || startup_deferred()
+                crate::pipeline::make::busy()
+                    || is_past_cutoff()
+                    || startup_deferred()
+                    || mid_drive_trim_blocked()
             });
             bytes_unlocked += outcome.bytes_unlocked;
             if outcome.completed {
@@ -587,6 +658,10 @@ fn run(cfg: TrimConfig) {
         total_bytes_unlocked += bytes_unlocked;
 
         if trimmed_views.is_empty() && bytes_unlocked == 0 {
+            if cfg.mode == TrimMode::Once && mid_drive_trim_blocked() {
+                log_exit("high_ram_world_entered", look, total_bytes_unlocked);
+                return;
+            }
             continue;
         }
         TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -609,8 +684,19 @@ fn run(cfg: TrimConfig) {
             "driver shader cache: trimmed mapped views from working set via VirtualUnlock"
         );
 
-        if cfg.mode == TrimMode::Once && ((!interrupted && !trimmed_views.is_empty()) || is_past_cutoff()) {
-            let reason = if is_past_cutoff() { "max_age_cutoff_after_trim" } else { "one_shot_complete" };
+        let stopped_mid_drive = interrupted && mid_drive_trim_blocked();
+        if cfg.mode == TrimMode::Once
+            && ((!interrupted && !trimmed_views.is_empty())
+                || is_past_cutoff()
+                || stopped_mid_drive)
+        {
+            let reason = if is_past_cutoff() {
+                "max_age_cutoff_after_trim"
+            } else if stopped_mid_drive {
+                "high_ram_world_entered"
+            } else {
+                "one_shot_complete"
+            };
             log_exit(reason, look, total_bytes_unlocked);
             return;
         }
@@ -831,6 +917,24 @@ fn working_set() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_ram_trim_guard_skips_mid_drive_when_world_entered_and_ws_fits() {
+        const GIB: u64 = 1 << 30;
+        // 20+ GiB RAM with world entered and WS comfortably under 7/8 of total RAM skips trim.
+        assert!(skip_trim_mid_drive(Some(32), true, 18 * GIB, 32 * GIB));
+        assert!(skip_trim_mid_drive(Some(20), true, 16 * GIB, 20 * GIB));
+        // Before world entry, warmup trimming is still allowed.
+        assert!(!skip_trim_mid_drive(Some(32), false, 18 * GIB, 32 * GIB));
+        // Working set at/above 7/8 of RAM still allows trimming under memory pressure.
+        assert!(!skip_trim_mid_drive(Some(32), true, 28 * GIB, 32 * GIB));
+        assert!(!skip_trim_mid_drive(Some(32), true, 30 * GIB, 32 * GIB));
+        // Below 20 GiB RAM or unknown RAM preserves existing behavior.
+        assert!(!skip_trim_mid_drive(Some(16), true, 8 * GIB, 16 * GIB));
+        assert!(!skip_trim_mid_drive(Some(19), true, 8 * GIB, 19 * GIB));
+        assert!(!skip_trim_mid_drive(None, true, 8 * GIB, 32 * GIB));
+        assert!(!skip_trim_mid_drive(Some(32), true, 8 * GIB, 0));
+    }
 
     #[test]
     fn low_ram_trim_waits_for_unheld_settled_gameplay() {

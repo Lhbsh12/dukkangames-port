@@ -1100,4 +1100,57 @@ mod live_mode_tests {
             assert_eq!(live_style(mode as u8, &|| Some(Style::Steam)), expected);
         }
     }
+
+    #[test]
+    fn pinned_modes_ignore_alternating_inputs_without_calling_auto() {
+        for (mode, expected) in [
+            (1, None),
+            (2, Some(Style::PlayStation)),
+            (3, Some(Style::KeyCaps)),
+            (4, Some(Style::Steam)),
+        ] {
+            for _ in 0..8 {
+                assert_eq!(
+                    live_style(mode, &|| panic!("auto pick consulted for locked mode {mode}")),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn looks_live_locks_pinned_modes_and_supports_runtime_set_mode() {
+        let inputs = [
+            Some(Style::KeyCaps),
+            Some(Style::PlayStation),
+            None,
+            Some(Style::Steam),
+        ];
+        let step = std::sync::Arc::new(AtomicUsize::new(0));
+        let next = std::sync::Arc::clone(&step);
+        let choice = Choice::from(Looks::Live(Box::new(move || {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            inputs[idx % inputs.len()]
+        })));
+
+        for (mode, expected) in [
+            (2, Some(Style::PlayStation)),
+            (1, None),
+            (3, Some(Style::KeyCaps)),
+            (4, Some(Style::Steam)),
+        ] {
+            set_mode(mode);
+            let before = step.load(Ordering::Relaxed);
+            for _ in 0..inputs.len() * 2 {
+                assert_eq!((choice.pick)(), expected, "mode {mode} must stay locked");
+            }
+            assert_eq!(step.load(Ordering::Relaxed), before, "mode {mode} must not poll auto");
+        }
+
+        // Switching back to Auto (mode 0) resumes following live input picks.
+        set_mode(0);
+        for expected in inputs {
+            assert_eq!((choice.pick)(), expected);
+        }
+    }
 }

@@ -1093,6 +1093,14 @@ impl Hub {
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        // Suppress in-game gamepad forwarding only when an already-loaded `xinput1_4.dll`
+        // proxy reports a non-zero `vise_xinput_get_suppress_mask()` (e.g. while an external
+        // mod menu is open). Applied after `overlay_input` so F10/overlay chords and raw
+        // menu combos remain unaffected, and never touches `keys` (F4/KBM fallback).
+        let suppress_mask = xinput_suppress::poll_mask();
+        if suppress_mask != 0 {
+            xinput_suppress::apply_to_pads(&mut pads, suppress_mask);
+        }
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -2331,6 +2339,110 @@ mod host {
 
 }
 
+/// Optional fail-safe read of `vise_xinput_get_suppress_mask` from an already-loaded
+/// `xinput1_4.dll` proxy.
+///
+/// Verified ABI from `presets/standard-mods/xinput1_4.dll` (rva `0x4850`):
+/// ```asm
+/// movzx eax, word ptr [rip + 0x1f3cd]  ; u16 suppress_mask (XInput wButtons bits)
+/// nop
+/// ret
+/// ```
+/// Semantics verified at rva `0x38fd..0x3958`:
+/// - `0x0000`: no suppression.
+/// - `0xFFFF`: zeroes all buttons, triggers, and thumbsticks.
+/// - Otherwise: clears only the matching XInput `wButtons` bits.
+mod xinput_suppress {
+    use super::{
+        A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER,
+        RIGHT_STICK, UP, VIEW, X, Y,
+    };
+
+    const XINPUT_TO_PAD_BITS: [(u16, u32); 14] = [
+        (0x0001, UP),
+        (0x0002, DOWN),
+        (0x0004, LEFT),
+        (0x0008, RIGHT),
+        (0x0010, MENU),
+        (0x0020, VIEW),
+        (0x0040, LEFT_STICK),
+        (0x0080, RIGHT_STICK),
+        (0x0100, LEFT_SHOULDER),
+        (0x0200, RIGHT_SHOULDER),
+        (0x1000, A),
+        (0x2000, B),
+        (0x4000, X),
+        (0x8000, Y),
+    ];
+
+    pub(super) fn xinput_mask_to_pad_bits(mask: u16) -> u32 {
+        let mut out = 0u32;
+        for (xinput_bit, pad_bit) in XINPUT_TO_PAD_BITS {
+            if mask & xinput_bit != 0 {
+                out |= pad_bit;
+            }
+        }
+        out
+    }
+
+    pub(super) fn apply_mask(pad: PadState, mask: u16) -> PadState {
+        if mask == 0 {
+            return pad;
+        }
+        if mask == u16::MAX {
+            return PadState::default();
+        }
+        let clear = xinput_mask_to_pad_bits(mask);
+        PadState {
+            buttons: pad.buttons & !clear,
+            ..pad
+        }
+    }
+
+    pub(super) fn apply_to_pads(pads: &mut [Option<PadState>; PADS], mask: u16) {
+        if mask == 0 {
+            return;
+        }
+        for pad in pads.iter_mut().flatten() {
+            *pad = apply_mask(*pad, mask);
+        }
+    }
+
+    #[cfg(windows)]
+    type GetSuppressMaskFn = unsafe extern "system" fn() -> u16;
+
+    #[cfg(windows)]
+    static SUPPRESS_MASK_FN: std::sync::LazyLock<Option<GetSuppressMaskFn>> =
+        std::sync::LazyLock::new(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            // Never LoadLibrary: only inspect an already-loaded `xinput1_4.dll`.
+            let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
+            // SAFETY: null-terminated UTF-16 module name; returns null if not loaded.
+            let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: null-terminated ASCII export name on a live module handle.
+            let proc =
+                unsafe { GetProcAddress(module, b"vise_xinput_get_suppress_mask\0".as_ptr()) }?;
+            // SAFETY: verified export ABI in `xinput1_4.dll` rva 0x4850: `fn() -> u16`.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetSuppressMaskFn>(proc)
+            })
+        });
+
+    #[cfg(windows)]
+    pub(super) fn poll_mask() -> u16 {
+        // SAFETY: zero-arg read of a `u16` global inside an already-loaded module.
+        SUPPRESS_MASK_FN.map_or(0, |f| unsafe { f() })
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn poll_mask() -> u16 {
+        0
+    }
+}
+
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
 /// (external trainer menu). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
@@ -2776,6 +2888,56 @@ mod bench_lock_tests {
             other => panic!("expected Pad on slot 0, got {other:?}"),
         };
         assert_eq!(p0, pad_right, "physical pad stays clean with zero W bleed");
+    }
+
+    #[test]
+    fn xinput_suppress_mask_maps_bits_and_full_suppress_cleanly() {
+        let full = PadState {
+            buttons: A | B | X | Y | UP | DOWN | LEFT | RIGHT | MENU | VIEW
+                | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK,
+            left_trigger: 0.75,
+            right_trigger: 0.5,
+            left_x: -0.6,
+            left_y: 0.8,
+            right_x: 0.4,
+            right_y: -0.3,
+        };
+
+        // Zero mask is a complete no-op.
+        assert_eq!(xinput_suppress::apply_mask(full, 0), full);
+
+        // Full mask zeroes buttons, triggers, and thumbsticks (matches xinput1_4.dll rva 0x3915).
+        assert_eq!(xinput_suppress::apply_mask(full, u16::MAX), PadState::default());
+
+        // Partial mask clears only the corresponding GameInput button bits, preserving analogs.
+        let xinput_combos = 0x0001 | 0x0002 | 0x0004 | 0x0008 // DPAD U/D/L/R
+            | 0x0010 | 0x0020 // START/BACK
+            | 0x0040 | 0x0080 // LS/RS
+            | 0x0100 | 0x0200 // LB/RB
+            | 0x1000 | 0x2000 | 0x4000 | 0x8000; // A/B/X/Y
+        assert_eq!(xinput_suppress::xinput_mask_to_pad_bits(xinput_combos), full.buttons);
+
+        let dpad_and_lb_rb = 0x0002 | 0x0100 | 0x0200; // DPAD_DOWN | LB | RB
+        let partial = xinput_suppress::apply_mask(full, dpad_and_lb_rb);
+        assert_eq!(partial.buttons & (DOWN | LEFT_SHOULDER | RIGHT_SHOULDER), 0);
+        assert_eq!(partial.buttons & (A | B | X | Y | UP | LEFT | RIGHT | MENU | VIEW), A | B | X | Y | UP | LEFT | RIGHT | MENU | VIEW);
+        assert_eq!(partial.left_trigger, full.left_trigger);
+        assert_eq!(partial.right_trigger, full.right_trigger);
+        assert_eq!(partial.left_x, full.left_x);
+        assert_eq!(partial.right_y, full.right_y);
+
+        // All-pad helper leaves empty slots None and suppresses populated slots.
+        let mut pads = [Some(full), None, Some(PadState { buttons: LEFT_SHOULDER | RIGHT, ..Default::default() }), None];
+        xinput_suppress::apply_to_pads(&mut pads, 0x0100 | 0x0008); // LB | RIGHT
+        assert_eq!(pads[0].unwrap().buttons & (LEFT_SHOULDER | RIGHT), 0);
+        assert!(pads[1].is_none());
+        assert_eq!(pads[2].unwrap().buttons, 0);
+        assert!(pads[3].is_none());
+
+        // Under Auto + LARP_MIXED_INPUT=1, full pad suppress still leaves mixed KBM enabled
+        // and does not block keyboard keys (WASD / F4 fallback).
+        assert!(parse_mixed_input_env(Some("1"), mouse::ControlsMode::Auto));
+        assert!(mixed_maps_keys(mouse::ControlsMode::Auto, true, true, true));
     }
 
     #[test]

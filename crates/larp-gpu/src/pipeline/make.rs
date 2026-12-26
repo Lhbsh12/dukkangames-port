@@ -431,6 +431,10 @@ fn keep_lasting_pipelines(value: Option<&str>, ram_mib: impl FnOnce() -> Option<
     keep_lasting_pipelines_with_low_memory(value, None, ram_mib)
 }
 
+/// Minimum installed physical RAM (MiB) to retain lasting pipelines by default
+/// when `LARP_LOW_MEMORY` is not forced on (32 GiB Windows PCs report ~31,744–32,524 MiB).
+const KEEP_LASTING_MIN_RAM_MIB: u64 = 20_480;
+
 fn keep_lasting_pipelines_with_low_memory(
     value: Option<&str>,
     low_memory: Option<&str>,
@@ -441,7 +445,7 @@ fn keep_lasting_pipelines_with_low_memory(
         None => match low_memory.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("1" | "on" | "yes" | "true") => false,
             Some("0" | "off" | "no" | "false") => true,
-            _ => ram_mib().is_some_and(|ram| ram > 32_768),
+            _ => ram_mib().is_some_and(|ram| ram >= KEEP_LASTING_MIN_RAM_MIB),
         },
     }
 }
@@ -2532,6 +2536,70 @@ pub(crate) fn is_startup_held() -> bool {
 /// Whether any pipeline compiler worker is currently compiling (`ramtrim` gate).
 pub(crate) fn busy() -> bool {
     BUSY.load(Ordering::Relaxed) > 0
+}
+
+/// Maximum concurrent driver `Create*PipelineState` calls permitted once
+/// startup prewarm has finished (`!holding_input()`).
+pub(crate) const IN_PLAY_DRIVER_CREATE_CAP: usize = 2;
+
+/// Bounded RAII semaphore capping concurrent driver PSO creation calls during
+/// active gameplay while leaving startup prewarm (`holding_input()`) uncapped.
+pub(crate) struct DriverCreateGate {
+    limit: usize,
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl DriverCreateGate {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    /// Acquires a permit when `!holding` (in-play). Returns `None` without
+    /// blocking during startup hold (`holding == true`).
+    pub(crate) fn acquire_if_in_play(&self, holding: bool) -> Option<DriverCreateGuard<'_>> {
+        if holding {
+            return None;
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.limit {
+            active = self.available.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Some(DriverCreateGuard { gate: self })
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(crate) struct DriverCreateGuard<'a> {
+    gate: &'a DriverCreateGate,
+}
+
+impl Drop for DriverCreateGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.gate.available.notify_one();
+    }
+}
+
+static IN_PLAY_DRIVER_CREATE_GATE: DriverCreateGate =
+    DriverCreateGate::new(IN_PLAY_DRIVER_CREATE_CAP);
+
+/// Acquires an in-play driver PSO-creation permit (`<= 2` concurrent calls)
+/// when `!holding_input()`. Startup prewarm keeps full worker concurrency.
+/// Callers must hold this only around the driver creation call, never across
+/// file I/O.
+pub(crate) fn in_play_driver_create_guard() -> Option<DriverCreateGuard<'static>> {
+    IN_PLAY_DRIVER_CREATE_GATE.acquire_if_in_play(holding_input())
 }
 
 /// `LARP_IN_PLAY_WORKERS`: caps active background pipeline compiler workers once
@@ -5038,15 +5106,63 @@ mod tests {
 
     #[test]
     fn lasting_retention_uses_the_launcher_ram_boundary_and_explicit_overrides() {
-        for ram in [None, Some(0), Some(32_607), Some(32_768)] {
+        for ram in [None, Some(0), Some(16_384), Some(20_479)] {
             assert!(!keep_lasting_pipelines(None, || ram));
         }
-        assert!(keep_lasting_pipelines(None, || Some(32_769)));
+        for ram in [20_480, 31_744, 32_524, 32_769] {
+            assert!(keep_lasting_pipelines(None, || Some(ram)), "ram={ram}");
+            assert!(
+                keep_lasting_pipelines_with_low_memory(None, None, || Some(ram)),
+                "ram={ram} with unset LARP_LOW_MEMORY"
+            );
+            assert!(
+                !keep_lasting_pipelines_with_low_memory(None, Some("1"), || Some(ram)),
+                "ram={ram} with LARP_LOW_MEMORY=1 must stay false"
+            );
+        }
         assert!(keep_lasting_pipelines(Some("1"), || panic!("explicit on skips RAM detection")));
         assert!(!keep_lasting_pipelines(Some("0"), || panic!("explicit off skips RAM detection")));
         assert!(keep_lasting_pipelines_with_low_memory(None, Some("0"), || Some(16_384)));
         assert!(!keep_lasting_pipelines_with_low_memory(None, Some("1"), || Some(65_536)));
         assert!(!keep_lasting_pipelines_with_low_memory(None, None, || Some(16_384)));
+    }
+
+    #[test]
+    fn in_play_driver_create_gate_caps_concurrency_and_releases_on_panic() {
+        let gate = Arc::new(DriverCreateGate::new(IN_PLAY_DRIVER_CREATE_CAP));
+        // Startup prewarm bypasses the gate without consuming slots.
+        assert!(gate.acquire_if_in_play(true).is_none());
+        assert_eq!(gate.active(), 0);
+
+        let cur = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let gate = gate.clone();
+                let cur = cur.clone();
+                let peak = peak.clone();
+                scope.spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _permit = gate.acquire_if_in_play(false).expect("in-play permit");
+                        let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(15));
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                        if i == 0 || i == 3 {
+                            panic!("simulated driver create panic");
+                        }
+                    }));
+                });
+            }
+        });
+        assert!(
+            peak.load(Ordering::SeqCst) <= IN_PLAY_DRIVER_CREATE_CAP,
+            "peak concurrency {} exceeded cap {}",
+            peak.load(Ordering::SeqCst),
+            IN_PLAY_DRIVER_CREATE_CAP
+        );
+        assert_eq!(cur.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.active(), 0, "all permits must be released after returns and panics");
     }
 
     #[test]

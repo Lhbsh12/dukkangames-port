@@ -166,6 +166,8 @@ pub struct FlightFrame {
     pub present_end: u64,
     pub pso_wait_us: u64,
     pub bink_us: u64,
+    pub bink_wait_us: u64,
+    pub bink_upload_us: u64,
     pub tex_drain_us: u64,
     pub rt_compact_count: u32,
     pub draws: u32,
@@ -223,6 +225,8 @@ struct AtomicFlightSlot {
     present_end: AtomicU64,
     pso_wait_us: AtomicU64,
     bink_us: AtomicU64,
+    bink_wait_us: AtomicU64,
+    bink_upload_us: AtomicU64,
     tex_drain_us: AtomicU64,
     rt_compact_count: AtomicU32,
     draws: AtomicU32,
@@ -245,6 +249,8 @@ impl AtomicFlightSlot {
             present_end: AtomicU64::new(0),
             pso_wait_us: AtomicU64::new(0),
             bink_us: AtomicU64::new(0),
+            bink_wait_us: AtomicU64::new(0),
+            bink_upload_us: AtomicU64::new(0),
             tex_drain_us: AtomicU64::new(0),
             rt_compact_count: AtomicU32::new(0),
             draws: AtomicU32::new(0),
@@ -269,6 +275,8 @@ impl AtomicFlightSlot {
         self.present_end.store(f.present_end, Ordering::Relaxed);
         self.pso_wait_us.store(f.pso_wait_us, Ordering::Relaxed);
         self.bink_us.store(f.bink_us, Ordering::Relaxed);
+        self.bink_wait_us.store(f.bink_wait_us, Ordering::Relaxed);
+        self.bink_upload_us.store(f.bink_upload_us, Ordering::Relaxed);
         self.tex_drain_us.store(f.tex_drain_us, Ordering::Relaxed);
         self.rt_compact_count.store(f.rt_compact_count, Ordering::Relaxed);
         self.draws.store(f.draws, Ordering::Relaxed);
@@ -295,6 +303,8 @@ impl AtomicFlightSlot {
                 present_end: self.present_end.load(Ordering::Relaxed),
                 pso_wait_us: self.pso_wait_us.load(Ordering::Relaxed),
                 bink_us: self.bink_us.load(Ordering::Relaxed),
+                bink_wait_us: self.bink_wait_us.load(Ordering::Relaxed),
+                bink_upload_us: self.bink_upload_us.load(Ordering::Relaxed),
                 tex_drain_us: self.tex_drain_us.load(Ordering::Relaxed),
                 rt_compact_count: self.rt_compact_count.load(Ordering::Relaxed),
                 draws: self.draws.load(Ordering::Relaxed),
@@ -413,6 +423,8 @@ impl DumpSlot {
                     present_end: 0,
                     pso_wait_us: 0,
                     bink_us: 0,
+                    bink_wait_us: 0,
+                    bink_upload_us: 0,
                     tex_drain_us: 0,
                     rt_compact_count: 0,
                     draws: 0,
@@ -521,7 +533,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         &mut out,
         format_args!(
             "flight recorder dump: present_id={} reason={} frames={} suppressed={}\n\
-             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg\n",
+             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg,bink_wait_ms,bink_upload_ms\n",
             batch.trigger_present_id,
             batch.reason.label(),
             batch.len,
@@ -550,7 +562,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{}\n",
+                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2}\n",
                 f.present_id,
                 gap_ms,
                 pre_ms,
@@ -565,6 +577,8 @@ pub fn format_dump(batch: &DumpBatch) -> String {
                 f.rt_compact_count,
                 f.draws,
                 format_fg_state(f.fg_state),
+                f.bink_wait_us as f64 / 1000.0,
+                f.bink_upload_us as f64 / 1000.0,
             ),
         );
     }
@@ -662,6 +676,8 @@ struct ActiveFrame {
     last_submit_end: AtomicU64,
     present_call: AtomicU64,
     bink_us: AtomicU64,
+    bink_wait_us: AtomicU64,
+    bink_upload_us: AtomicU64,
     tex_drain_us: AtomicU64,
     submits: AtomicU32,
     max_submit_us: AtomicU32,
@@ -678,6 +694,8 @@ impl ActiveFrame {
             last_submit_end: AtomicU64::new(0),
             present_call: AtomicU64::new(0),
             bink_us: AtomicU64::new(0),
+            bink_wait_us: AtomicU64::new(0),
+            bink_upload_us: AtomicU64::new(0),
             tex_drain_us: AtomicU64::new(0),
             submits: AtomicU32::new(0),
             max_submit_us: AtomicU32::new(0),
@@ -796,6 +814,12 @@ pub fn add_bink_us(us: u64) {
     }
 }
 
+/// Returns microseconds already spent in Bink work during the current in-flight frame.
+#[inline]
+pub fn current_frame_bink_us() -> u64 {
+    ACTIVE.bink_us.load(Ordering::Relaxed)
+}
+
 /// Finalizes the frame at `present_end`, updates lightweight hitch counters,
 /// pushes into the lock-free 64-frame ring buffer, and triggers an async dump
 /// when `LARP_FLIGHT_RECORDER` is enabled and either threshold trips.
@@ -820,6 +844,8 @@ pub fn on_present_end(now: u64, draws: u64, pso_wait_us: u64, rt_compact_count: 
     let present_call = take_before_now(&ACTIVE.present_call);
     LAST_CPU_US.store(cpu_us(prev_present_end, present_call, freq), Ordering::Relaxed);
     let bink_us = ACTIVE.bink_us.swap(0, Ordering::Relaxed);
+    let bink_wait_us = ACTIVE.bink_wait_us.swap(0, Ordering::Relaxed);
+    let bink_upload_us = ACTIVE.bink_upload_us.swap(0, Ordering::Relaxed);
     let tex_drain_us = ACTIVE.tex_drain_us.swap(0, Ordering::Relaxed);
     let submits = ACTIVE.submits.swap(0, Ordering::Relaxed);
     let max_submit_us = ACTIVE.max_submit_us.swap(0, Ordering::Relaxed);
@@ -835,6 +861,8 @@ pub fn on_present_end(now: u64, draws: u64, pso_wait_us: u64, rt_compact_count: 
         present_end: now,
         pso_wait_us,
         bink_us,
+        bink_wait_us,
+        bink_upload_us,
         tex_drain_us,
         rt_compact_count,
         draws: draws.min(u64::from(u32::MAX)) as u32,
@@ -883,6 +911,7 @@ static BINK_DECODE_US: AtomicU64 = AtomicU64::new(0);
 static BINK_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static BINK_UPLOAD_US: AtomicU64 = AtomicU64::new(0);
 static BINK_MAX_US: AtomicU64 = AtomicU64::new(0);
+static BINK_OVER_16MS: AtomicU64 = AtomicU64::new(0);
 static BINK_POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static BINK_POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -895,6 +924,7 @@ pub struct BinkSnapshot {
     pub wait_us: u64,
     pub upload_us: u64,
     pub max_us: u64,
+    pub over_16ms: u64,
     pub pool_hits: u64,
     pub pool_misses: u64,
 }
@@ -904,6 +934,9 @@ pub fn record_bink_init(us: u64) {
     BINK_SIGHTINGS.fetch_add(1, Ordering::Relaxed);
     BINK_INIT_US.fetch_add(us, Ordering::Relaxed);
     BINK_MAX_US.fetch_max(us, Ordering::Relaxed);
+    if us > 16_000 {
+        BINK_OVER_16MS.fetch_add(1, Ordering::Relaxed);
+    }
     add_bink_us(us);
 }
 
@@ -912,6 +945,9 @@ pub fn record_bink_decode(us: u64) {
     BINK_CALLS.fetch_add(1, Ordering::Relaxed);
     BINK_DECODE_US.fetch_add(us, Ordering::Relaxed);
     BINK_MAX_US.fetch_max(us, Ordering::Relaxed);
+    if us > 16_000 {
+        BINK_OVER_16MS.fetch_add(1, Ordering::Relaxed);
+    }
     add_bink_us(us);
 }
 
@@ -920,6 +956,12 @@ pub fn record_bink_wait(us: u64) {
     BINK_CALLS.fetch_add(1, Ordering::Relaxed);
     BINK_WAIT_US.fetch_add(us, Ordering::Relaxed);
     BINK_MAX_US.fetch_max(us, Ordering::Relaxed);
+    if us > 16_000 {
+        BINK_OVER_16MS.fetch_add(1, Ordering::Relaxed);
+    }
+    if us != 0 {
+        ACTIVE.bink_wait_us.fetch_add(us, Ordering::Relaxed);
+    }
     add_bink_us(us);
 }
 
@@ -927,7 +969,18 @@ pub fn record_bink_wait(us: u64) {
 pub fn record_bink_upload(us: u64) {
     BINK_UPLOAD_US.fetch_add(us, Ordering::Relaxed);
     BINK_MAX_US.fetch_max(us, Ordering::Relaxed);
+    if us > 16_000 {
+        BINK_OVER_16MS.fetch_add(1, Ordering::Relaxed);
+    }
+    if us != 0 {
+        ACTIVE.bink_upload_us.fetch_add(us, Ordering::Relaxed);
+    }
     add_bink_us(us);
+}
+
+#[inline]
+pub fn bink_over_16ms() -> u64 {
+    BINK_OVER_16MS.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -948,6 +1001,7 @@ pub fn bink_snapshot() -> BinkSnapshot {
         wait_us: BINK_WAIT_US.load(Ordering::Relaxed),
         upload_us: BINK_UPLOAD_US.load(Ordering::Relaxed),
         max_us: BINK_MAX_US.load(Ordering::Relaxed),
+        over_16ms: BINK_OVER_16MS.load(Ordering::Relaxed),
         pool_hits: BINK_POOL_HITS.load(Ordering::Relaxed),
         pool_misses: BINK_POOL_MISSES.load(Ordering::Relaxed),
     }
@@ -1102,21 +1156,59 @@ mod tests {
     #[test]
     fn bink_telemetry_tracks_all_categories_and_max() {
         let before = bink_snapshot();
+        let before_over = bink_over_16ms();
         record_bink_init(120);
         record_bink_decode(450);
         record_bink_wait(30);
         record_bink_upload(980);
+        record_bink_wait(16_000); // exact 16 ms boundary does not increment over_16ms
+        record_bink_wait(16_001);
+        record_bink_upload(18_500);
         record_bink_pool(true);
         record_bink_pool(false);
         let after = bink_snapshot();
         assert!(after.sightings >= before.sightings + 1);
-        assert!(after.calls >= before.calls + 2);
+        assert!(after.calls >= before.calls + 4);
         assert!(after.init_us >= before.init_us + 120);
         assert!(after.decode_us >= before.decode_us + 450);
-        assert!(after.wait_us >= before.wait_us + 30);
-        assert!(after.upload_us >= before.upload_us + 980);
-        assert!(after.max_us >= 980);
+        assert!(after.wait_us >= before.wait_us + 32_031);
+        assert!(after.upload_us >= before.upload_us + 19_480);
+        assert!(after.max_us >= 18_500);
+        assert!(after.over_16ms >= before.over_16ms + 2);
+        assert_eq!(bink_over_16ms(), after.over_16ms);
+        assert!(after.over_16ms >= before_over + 2);
         assert!(after.pool_hits >= before.pool_hits + 1);
         assert!(after.pool_misses >= before.pool_misses + 1);
+    }
+
+    #[test]
+    fn flight_frame_splits_bink_wait_and_upload_in_ring_and_dump() {
+        let ring = LockFreeFlightRing::new();
+        let base = ticks(200.0);
+        let frame = FlightFrame {
+            present_id: 99,
+            prev_present_end: base,
+            first_submit_begin: base + ticks(4.0),
+            present_end: base + ticks(25.0),
+            bink_us: 1_850,
+            bink_wait_us: 1_200,
+            bink_upload_us: 650,
+            ..FlightFrame::default()
+        };
+        ring.push(&frame);
+        let mut out = [FlightFrame::default(); RING_LEN];
+        assert_eq!(ring.snapshot(&mut out), 1);
+        assert_eq!(out[0].bink_wait_us, 1_200);
+        assert_eq!(out[0].bink_upload_us, 650);
+        let text = format_dump(&DumpBatch {
+            trigger_present_id: 99,
+            reason: TriggerReason::None,
+            freq: FREQ_10MHZ,
+            suppressed: 0,
+            len: 1,
+            frames: out,
+        });
+        assert!(text.contains("bink_ms,tex_drain_ms,rt_compact,draws,fg,bink_wait_ms,bink_upload_ms"));
+        assert!(text.contains("1.85,0.00,0,0,off,1.20,0.65"));
     }
 }

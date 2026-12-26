@@ -31,6 +31,16 @@ pub(crate) fn selection(raw: Option<&str>) -> Selection {
     }
 }
 
+pub(crate) const fn mode_of(selection: Selection) -> u8 {
+    match selection {
+        Selection::Live => 0,
+        Selection::Stock => 1,
+        Selection::Pinned(Style::PlayStation) => 2,
+        Selection::Pinned(Style::KeyCaps) => 3,
+        Selection::Pinned(Style::Steam) => 4,
+    }
+}
+
 fn look_of(input: LastInput) -> Option<Style> {
     match input {
         LastInput::KeyboardMouse => Some(Style::KeyCaps),
@@ -116,7 +126,7 @@ mod tests {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::LastInput;
 
-    use super::{Debounce, HOLD_MS, Selection, look_of, selection};
+    use super::{Debounce, HOLD_MS, Selection, look_of, mode_of, selection};
 
     const FRAME_MS: u64 = 16;
 
@@ -207,5 +217,15 @@ mod tests {
         debounce.note(Some(Style::KeyCaps), 1_000 + HOLD_MS - 1);
 
         assert_eq!(debounce.pick(60_000), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn mode_of_maps_live_stock_and_pinned_selections() {
+        assert_eq!(mode_of(selection(None)), 0);
+        assert_eq!(mode_of(selection(Some("auto"))), 0);
+        assert_eq!(mode_of(selection(Some("xbox"))), 1);
+        assert_eq!(mode_of(selection(Some("playstation"))), 2);
+        assert_eq!(mode_of(selection(Some("keys"))), 3);
+        assert_eq!(mode_of(selection(Some("steam"))), 4);
     }
 }

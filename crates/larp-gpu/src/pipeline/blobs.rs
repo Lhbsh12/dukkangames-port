@@ -1311,10 +1311,11 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
         }
         pass.remaining -= payload.len();
         CACHE_ONLY.set(Some(pass));
-        let started = Instant::now();
-        let made = {
+        let (made, started) = {
+            let _driver_slot = super::make::in_play_driver_create_guard();
+            let started = Instant::now();
             let _call = call("hydrate", name);
-            create(Some(payload))
+            (create(Some(payload)), started)
         };
         if made.is_ok() {
             COUNTS.with_blob[kind].add(started.elapsed());
@@ -1326,15 +1327,16 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
     }
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
-            let probe = DriverProbe::now();
-            let created = Instant::now();
-            let made = {
+            let (made, probe, driver) = {
+                let _driver_slot = super::make::in_play_driver_create_guard();
+                let probe = DriverProbe::now();
+                let created = Instant::now();
                 let _call = call("load", name);
-                create(Some(blob.bytes()))
+                let made = create(Some(blob.bytes()));
+                (made, probe, created.elapsed())
             };
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
                     if slow_from_blob(driver) {
                         let (page_faults_delta, user_cpu_ms) = DriverProbe::now().since(probe);
                         tracing::warn!(
@@ -1406,12 +1408,13 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
             ("its blob damaged".to_owned(), true)
         }
     };
-    let created = Instant::now();
-    let pso = {
+    let (pso, driver) = {
+        let _driver_slot = super::make::in_play_driver_create_guard();
+        let created = Instant::now();
         let _call = call("make", name);
-        create(None)?
+        (create(None), created.elapsed())
     };
-    let driver = created.elapsed();
+    let pso = pso?;
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

@@ -5172,9 +5172,45 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). No event is skipped as a repeat.
 const VIDEO_POOL_MIN_BUCKET: u64 = 64 << 10;
-const VIDEO_POOL_MAX_BUCKET: u64 = 4 << 20;
-const VIDEO_POOL_MAX_ENTRIES: usize = 32;
-const VIDEO_POOL_MAX_BYTES: u64 = 24 << 20;
+const VIDEO_POOL_MAX_BUCKET: u64 = 8 << 20;
+const VIDEO_POOL_MAX_ENTRIES: usize = 64;
+const VIDEO_POOL_MAX_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoPoolConfig {
+    max_entries: usize,
+    max_bytes: u64,
+    max_bucket: u64,
+}
+
+fn parse_video_pool_config(
+    entries_raw: Option<&str>,
+    max_mb_raw: Option<&str>,
+    max_bucket_mb_raw: Option<&str>,
+) -> VideoPoolConfig {
+    let max_entries = entries_raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(8, 256))
+        .unwrap_or(VIDEO_POOL_MAX_ENTRIES);
+    let max_bytes = max_mb_raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.clamp(8, 256) << 20)
+        .unwrap_or(VIDEO_POOL_MAX_BYTES);
+    let max_bucket = max_bucket_mb_raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| (mb.clamp(1, 32) << 20).next_power_of_two())
+        .unwrap_or(VIDEO_POOL_MAX_BUCKET)
+        .min(max_bytes);
+    VideoPoolConfig { max_entries, max_bytes, max_bucket }
+}
+
+static VIDEO_POOL_CONFIG: std::sync::LazyLock<VideoPoolConfig> = std::sync::LazyLock::new(|| {
+    parse_video_pool_config(
+        std::env::var("LARP_BINK_POOL_MAX_ENTRIES").ok().as_deref(),
+        std::env::var("LARP_BINK_POOL_MAX_MB").ok().as_deref(),
+        std::env::var("LARP_BINK_POOL_MAX_BUCKET_MB").ok().as_deref(),
+    )
+});
 
 fn parse_bink_pool(raw: Option<&str>) -> bool {
     !matches!(
@@ -5195,11 +5231,17 @@ fn bink_pool_on() -> bool {
 }
 
 #[inline]
-fn video_pool_bucket(size: u64) -> Option<u64> {
-    if size == 0 || size > VIDEO_POOL_MAX_BUCKET {
+fn video_pool_bucket_with_max(size: u64, max_bucket: u64) -> Option<u64> {
+    if size == 0 || size > max_bucket {
         return None;
     }
     Some(size.max(VIDEO_POOL_MIN_BUCKET).next_power_of_two())
+}
+
+#[cfg(test)]
+#[inline]
+fn video_pool_bucket(size: u64) -> Option<u64> {
+    video_pool_bucket_with_max(size, VIDEO_POOL_MAX_BUCKET)
 }
 
 struct StagingEntry<T> {
@@ -5255,11 +5297,15 @@ impl<T> StagingPool<T> {
     }
 }
 
-static VIDEO_STAGING: Mutex<StagingPool<crate::host::PooledUpload>> =
-    Mutex::new(StagingPool::new(VIDEO_POOL_MAX_ENTRIES, VIDEO_POOL_MAX_BYTES));
+static VIDEO_STAGING: std::sync::LazyLock<Mutex<StagingPool<crate::host::PooledUpload>>> =
+    std::sync::LazyLock::new(|| {
+        let cfg = *VIDEO_POOL_CONFIG;
+        Mutex::new(StagingPool::new(cfg.max_entries, cfg.max_bytes))
+    });
 
 fn take_video_staging(size: u64) -> Option<Cut> {
-    let bucket = video_pool_bucket(size)?;
+    let cfg = *VIDEO_POOL_CONFIG;
+    let bucket = video_pool_bucket_with_max(size, cfg.max_bucket)?;
     if let Some(buf) = VIDEO_STAGING.lock().unwrap_or_else(|e| e.into_inner()).try_acquire(bucket) {
         let data = buf.data();
         if !data.is_null() {
@@ -6912,7 +6958,9 @@ mod popin_and_thick3d_tests {
     use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
 
     use super::{
-        LackingWatch, StagingPool, adaptive_batch_size, parse_bink_pool, parse_upload_bound_mb, runs, video_pool_bucket,
+        LackingWatch, StagingPool, VideoPoolConfig, adaptive_batch_size, parse_bink_pool,
+        parse_upload_bound_mb, parse_video_pool_config, runs, video_pool_bucket,
+        video_pool_bucket_with_max,
     };
 
     #[test]
@@ -7046,11 +7094,16 @@ mod popin_and_thick3d_tests {
 
     #[test]
     fn video_staging_pool_recycles_only_retired_buffers_and_caps_bytes() {
+        assert_eq!(super::VIDEO_POOL_MAX_ENTRIES, 64);
+        assert_eq!(super::VIDEO_POOL_MAX_BYTES, 64 << 20);
+        assert_eq!(super::VIDEO_POOL_MAX_BUCKET, 8 << 20);
         assert_eq!(video_pool_bucket(0), None);
         assert_eq!(video_pool_bucket(1024), Some(64 << 10));
         assert_eq!(video_pool_bucket(256 << 10), Some(256 << 10));
         assert_eq!(video_pool_bucket(3 << 20), Some(4 << 20));
-        assert_eq!(video_pool_bucket((4 << 20) + 1), None);
+        assert_eq!(video_pool_bucket((4 << 20) + 1), Some(8 << 20));
+        assert_eq!(video_pool_bucket(8 << 20), Some(8 << 20));
+        assert_eq!(video_pool_bucket((8 << 20) + 1), None);
         assert!(parse_bink_pool(None));
         assert!(!parse_bink_pool(Some("0")));
         assert!(!parse_bink_pool(Some("off")));
@@ -7058,6 +7111,52 @@ mod popin_and_thick3d_tests {
         assert_eq!(parse_upload_bound_mb(Some("512"), 256), 512);
         assert_eq!(parse_upload_bound_mb(Some("16"), 256), 64);
         assert_eq!(parse_upload_bound_mb(Some("9999"), 256), 1024);
+        assert_eq!(
+            parse_video_pool_config(None, None, None),
+            VideoPoolConfig {
+                max_entries: 64,
+                max_bytes: 64 << 20,
+                max_bucket: 8 << 20,
+            }
+        );
+        assert_eq!(
+            parse_video_pool_config(Some("128"), Some("96"), Some("16")),
+            VideoPoolConfig {
+                max_entries: 128,
+                max_bytes: 96 << 20,
+                max_bucket: 16 << 20,
+            }
+        );
+        assert_eq!(
+            parse_video_pool_config(Some("2"), Some("4"), Some("16")),
+            VideoPoolConfig {
+                max_entries: 8,
+                max_bytes: 8 << 20,
+                max_bucket: 8 << 20,
+            }
+        );
+        assert_eq!(video_pool_bucket_with_max(12 << 20, 16 << 20), Some(16 << 20));
+        assert_eq!(video_pool_bucket_with_max((16 << 20) + 1, 16 << 20), None);
+
+        // Verify expanded defaults hold simultaneous 1080p + 512x512 in-flight buffers up to 64 entries / 64 MiB.
+        let mut live_pool: StagingPool<u32> = StagingPool::new(super::VIDEO_POOL_MAX_ENTRIES, super::VIDEO_POOL_MAX_BYTES);
+        let mut live_refs = Vec::new();
+        // 16 x 4 MiB buffers (64 MiB) fill byte cap without evicting in-flight entries.
+        for id in 0..16u32 {
+            let buf = Arc::new(id);
+            live_pool.insert(4 << 20, buf.clone());
+            live_refs.push(buf);
+        }
+        assert_eq!(live_pool.entries.len(), 16);
+        assert_eq!(live_pool.total_bytes, 64 << 20);
+        // Drop all 16, then confirm 64 x 1 MiB entries fit within both 64 entries and 64 MiB.
+        live_refs.clear();
+        let mut small_pool: StagingPool<u32> = StagingPool::new(super::VIDEO_POOL_MAX_ENTRIES, super::VIDEO_POOL_MAX_BYTES);
+        for id in 0..64u32 {
+            small_pool.insert(1 << 20, Arc::new(id));
+        }
+        assert_eq!(small_pool.entries.len(), 64);
+        assert_eq!(small_pool.total_bytes, 64 << 20);
 
         let mut pool: StagingPool<u32> = StagingPool::new(2, 512 << 10);
         let b1 = Arc::new(1u32);

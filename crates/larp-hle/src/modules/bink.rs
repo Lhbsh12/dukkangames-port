@@ -187,8 +187,77 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 #[derive(Default)]
 struct MovieState {
     skipped: Option<bool>,
+    looping: bool,
     planes: Vec<PlaneFill>,
     filled: bool,
+}
+
+/// Per-frame Bink time budget (us) before looping in-world billboard/TV movies
+/// defer `BinkWait` to the next frame and bound `BinkDoFrameAsyncWait` during
+/// active gameplay. Non-looping cutscenes and UI movies are never throttled.
+const WORLD_LOOP_FRAME_BUDGET_US: u64 = 4_000;
+const WORLD_LOOP_ASYNC_WAIT_CAP_US: u64 = 1_000;
+
+fn parse_world_wait_budget_us(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return WORLD_LOOP_FRAME_BUDGET_US;
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return WORLD_LOOP_FRAME_BUDGET_US;
+    }
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    v.parse::<u64>()
+        .ok()
+        .map(|us| us.clamp(500, 16_000))
+        .unwrap_or(WORLD_LOOP_FRAME_BUDGET_US)
+}
+
+static WORLD_WAIT_BUDGET_US: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    parse_world_wait_budget_us(std::env::var("LARP_BINK_WORLD_WAIT_US").ok().as_deref())
+});
+
+/// Returns `true` when `BinkWait` should return `1` (not ready / defer to next
+/// frame) for a looping in-world movie because this frame's Bink budget is
+/// already spent. Cutscenes, UI movies (`!looping`), and pre-world playback
+/// (`!world_entered`) are never deferred.
+fn should_defer_looping_wait(
+    looping: bool,
+    world_entered: bool,
+    frame_bink_us: u64,
+    budget_us: u64,
+) -> bool {
+    budget_us > 0 && looping && world_entered && frame_bink_us >= budget_us
+}
+
+/// Bounds the microsecond timeout argument (`S32` in Bink ABI) passed to
+/// `BinkDoFrameAsyncWait` for looping in-world movies during active gameplay.
+/// Non-looping cutscenes/UI movies and pre-world movies pass `arg_us` verbatim.
+fn bound_looping_async_wait_arg(
+    arg_us: usize,
+    looping: bool,
+    world_entered: bool,
+    frame_bink_us: u64,
+    budget_us: u64,
+) -> usize {
+    if budget_us == 0 || !looping || !world_entered {
+        return arg_us;
+    }
+    let remaining = budget_us
+        .saturating_sub(frame_bink_us)
+        .min(WORLD_LOOP_ASYNC_WAIT_CAP_US);
+    let req = arg_us as i32;
+    if req < 0 || (req as u64) > remaining {
+        remaining as usize
+    } else {
+        req as usize
+    }
 }
 
 /// Open movies seen so far (`RwLock` avoids exclusive contention across
@@ -408,11 +477,19 @@ enum CallKind {
     Decode,
 }
 
-/// Whether `movie` is skipped, deciding it the first time; returns `(skip, first_sighting)`.
-/// A skipped movie is (kept) on its last frame. Never holds the map lock across logging.
-fn classify(movie: *mut Movie) -> (bool, bool) {
+#[derive(Clone, Copy)]
+struct Classified {
+    skip: bool,
+    first_sighting: bool,
+    looping: bool,
+}
+
+/// Whether `movie` is skipped, deciding it the first time; returns its skip,
+/// first-sighting, and looping flags. A skipped movie is (kept) on its last
+/// frame. Never holds the map lock across logging.
+fn classify(movie: *mut Movie) -> Classified {
     if movie.is_null() {
-        return (false, false);
+        return Classified { skip: false, first_sighting: false, looping: false };
     }
     let key = movie as usize;
     // Fast read-shared path for already-classified movie handles.
@@ -420,13 +497,13 @@ fn classify(movie: *mut Movie) -> (bool, bool) {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
-        .and_then(|st| st.skipped);
-    let (skip, first_sighting, log_info) = match cached {
-        Some(skip) => (skip, false, None),
+        .and_then(|st| st.skipped.map(|skip| (skip, st.looping)));
+    let (skip, first_sighting, looping, log_info) = match cached {
+        Some((skip, looping)) => (skip, false, looping, None),
         None => {
             let mut map = movies().write().unwrap_or_else(|e| e.into_inner());
-            if let Some(skip) = map.get(&key).and_then(|st| st.skipped) {
-                (skip, false, None)
+            if let Some((skip, looping)) = map.get(&key).and_then(|st| st.skipped.map(|skip| (skip, st.looping))) {
+                (skip, false, looping, None)
             } else {
                 // SAFETY: the title passes the handle the DLL opened; it points at
                 // the movie structure, which starts with `Movie`.
@@ -450,12 +527,13 @@ fn classify(movie: *mut Movie) -> (bool, bool) {
                 }
                 let entry = map.entry(key).or_default();
                 entry.skipped = Some(skip);
+                entry.looping = looping;
                 if skip && !entry.filled && !entry.planes.is_empty() {
                     fill_planes(&entry.planes);
                     entry.filled = true;
                 }
                 drop(map);
-                (skip, true, Some((width, height, frames, looping)))
+                (skip, true, looping, Some((width, height, frames, looping)))
             }
         }
     };
@@ -473,7 +551,7 @@ fn classify(movie: *mut Movie) -> (bool, bool) {
             (*movie).last_frame_num = frames;
         }
     }
-    (skip, first_sighting)
+    Classified { skip, first_sighting, looping }
 }
 
 extern "system" fn register_frame_buffers(movie: *mut Movie, set: usize, b: usize, c: usize) -> usize {
@@ -510,9 +588,9 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 macro_rules! wrapper {
     ($name:ident, $i:literal, $skipped:expr, $kind:expr) => {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-            let (skip, first_sighting) = classify(movie);
-            if skip {
-                if first_sighting {
+            let info = classify(movie);
+            if info.skip {
+                if info.first_sighting {
                     larp_core::flight::record_bink_init(0);
                 }
                 return $skipped;
@@ -520,7 +598,7 @@ macro_rules! wrapper {
             let began = Instant::now();
             let result = forward($i, movie, a, b, c);
             let us = began.elapsed().as_micros() as u64;
-            if first_sighting {
+            if info.first_sighting {
                 larp_core::flight::record_bink_init(us);
             } else {
                 match $kind {
@@ -533,15 +611,72 @@ macro_rules! wrapper {
     };
 }
 
+extern "system" fn wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    let info = classify(movie);
+    if info.skip {
+        if info.first_sighting {
+            larp_core::flight::record_bink_init(0);
+        }
+        return 0;
+    }
+    if !info.first_sighting
+        && should_defer_looping_wait(
+            info.looping,
+            larp_gpu::world_entered(),
+            larp_core::flight::current_frame_bink_us(),
+            *WORLD_WAIT_BUDGET_US,
+        )
+    {
+        return 1;
+    }
+    let began = Instant::now();
+    let result = forward(1, movie, a, b, c);
+    let us = began.elapsed().as_micros() as u64;
+    if info.first_sighting {
+        larp_core::flight::record_bink_init(us);
+    } else {
+        larp_core::flight::record_bink_wait(us);
+    }
+    result
+}
+
+extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    let info = classify(movie);
+    if info.skip {
+        if info.first_sighting {
+            larp_core::flight::record_bink_init(0);
+        }
+        return 1;
+    }
+    let wait_arg = if info.first_sighting {
+        a
+    } else {
+        bound_looping_async_wait_arg(
+            a,
+            info.looping,
+            larp_gpu::world_entered(),
+            larp_core::flight::current_frame_bink_us(),
+            *WORLD_WAIT_BUDGET_US,
+        )
+    };
+    let began = Instant::now();
+    let result = forward(6, movie, wait_arg, b, c);
+    let us = began.elapsed().as_micros() as u64;
+    if info.first_sighting {
+        larp_core::flight::record_bink_init(us);
+    } else {
+        larp_core::flight::record_bink_wait(us);
+    }
+    result
+}
+
 // No waiting for the frame's time; nothing to skip; decoding done at once
 // (a started asynchronous decode is reported started and finished); no
 // advancing or seeking off the last frame.
-wrapper!(wait, 1, 0, CallKind::Wait);
 wrapper!(should_skip, 2, 0, CallKind::Wait);
 wrapper!(do_frame, 3, 0, CallKind::Decode);
 wrapper!(do_frame_async, 4, 1, CallKind::Decode);
 wrapper!(do_frame_async_multi, 5, 1, CallKind::Decode);
-wrapper!(do_frame_async_wait, 6, 1, CallKind::Wait);
 wrapper!(next_frame, 7, 0, CallKind::Decode);
 wrapper!(goto, 8, 0, CallKind::Decode);
 
@@ -910,5 +1045,44 @@ mod tests {
         assert!(zeroed.1 > 0.35 && zeroed.0 == 0.0 && zeroed.2 == 0.0, "zeroed YUV decodes bright green: {zeroed:?}");
         let black = yuv_to_rgb(YUV_BLACK_Y, YUV_BLACK_CHROMA, YUV_BLACK_CHROMA);
         assert_eq!(black, (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn looping_world_movies_bound_waits_while_cutscenes_stay_unthrottled() {
+        assert_eq!(parse_world_wait_budget_us(None), WORLD_LOOP_FRAME_BUDGET_US);
+        assert_eq!(parse_world_wait_budget_us(Some("0")), 0);
+        assert_eq!(parse_world_wait_budget_us(Some("off")), 0);
+        assert_eq!(parse_world_wait_budget_us(Some("2500")), 2_500);
+        assert_eq!(parse_world_wait_budget_us(Some("100")), 500);
+        assert_eq!(parse_world_wait_budget_us(Some("99999")), 16_000);
+
+        let budget = WORLD_LOOP_FRAME_BUDGET_US;
+        let infinite = (-1i32) as u32 as usize;
+
+        // Looping in-world movie: BinkWait defers once frame budget is spent.
+        assert!(!should_defer_looping_wait(true, true, 3_999, budget));
+        assert!(should_defer_looping_wait(true, true, 4_000, budget));
+        assert!(should_defer_looping_wait(true, true, 12_500, budget));
+
+        // Non-looping cutscenes / UI movies and pre-world movies are never deferred.
+        assert!(!should_defer_looping_wait(false, true, 50_000, budget));
+        assert!(!should_defer_looping_wait(true, false, 50_000, budget));
+        assert!(!should_defer_looping_wait(true, true, 50_000, 0));
+
+        // Looping in-world movie: BinkDoFrameAsyncWait bounds infinite and long waits,
+        // preserves shorter caller timeouts, and drops to 0 (poll) once budget is spent.
+        assert_eq!(bound_looping_async_wait_arg(infinite, true, true, 0, budget), 1_000);
+        assert_eq!(bound_looping_async_wait_arg(20_000, true, true, 0, budget), 1_000);
+        assert_eq!(bound_looping_async_wait_arg(400, true, true, 0, budget), 400);
+        assert_eq!(bound_looping_async_wait_arg(0, true, true, 0, budget), 0);
+        assert_eq!(bound_looping_async_wait_arg(infinite, true, true, 3_600, budget), 400);
+        assert_eq!(bound_looping_async_wait_arg(infinite, true, true, 4_000, budget), 0);
+        assert_eq!(bound_looping_async_wait_arg(5_000, true, true, 6_000, budget), 0);
+
+        // Non-looping cutscenes / UI movies and pre-world movies keep exact timeout verbatim.
+        assert_eq!(bound_looping_async_wait_arg(infinite, false, true, 50_000, budget), infinite);
+        assert_eq!(bound_looping_async_wait_arg(25_000, false, true, 50_000, budget), 25_000);
+        assert_eq!(bound_looping_async_wait_arg(infinite, true, false, 50_000, budget), infinite);
+        assert_eq!(bound_looping_async_wait_arg(infinite, true, true, 50_000, 0), infinite);
     }
 }

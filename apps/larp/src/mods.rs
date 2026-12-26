@@ -148,17 +148,106 @@ fn host_proxy_skip_reason(env_off: bool, dirs: &[PathBuf]) -> Option<&'static st
     }
 }
 
-/// Select XInput while it is still delay-loaded. Skips any local `xinput1_4.dll`
-/// proxy under `LARP_NO_MODS=1` or `all-off.txt`, and if a forwarding proxy would
-/// bootstrap a configured plugin host early, loads system XInput instead and lets
-/// the native plugin loader run after the title image is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XinputChoice {
+    /// No local `xinput1_4.dll` proxy exists; leave delay-loading alone.
+    Default,
+    /// Load this local `xinput1_4.dll` proxy by full path.
+    LoadProxy(PathBuf),
+    /// Load Windows' system `xinput1_4.dll` instead of local proxy(ies).
+    UseSystem {
+        reason: Option<&'static str>,
+        skipped_proxy: Option<PathBuf>,
+    },
+}
+
+fn xinput_candidates(bin_dir: Option<&Path>, mod_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(bin) = bin_dir {
+        push_unique(bin.join("xinput1_4.dll"));
+    }
+    for dir in mod_dirs {
+        push_unique(dir.join("xinput1_4.dll"));
+    }
+    candidates
+}
+
+fn choose_xinput(
+    bin_dir: Option<&Path>,
+    mod_dirs: &[PathBuf],
+    env_off: bool,
+    plugin_host: Option<&str>,
+    mut forwards_host: impl FnMut(&Path, &str) -> bool,
+) -> XinputChoice {
+    if let Some(reason) = host_proxy_skip_reason(env_off, mod_dirs) {
+        if env_off {
+            return XinputChoice::UseSystem {
+                reason: Some(reason),
+                skipped_proxy: None,
+            };
+        }
+        let skipped_proxy = xinput_candidates(bin_dir, mod_dirs)
+            .into_iter()
+            .find(|p| p.is_file());
+        return if skipped_proxy.is_some() {
+            XinputChoice::UseSystem {
+                reason: Some(reason),
+                skipped_proxy,
+            }
+        } else {
+            XinputChoice::Default
+        };
+    }
+
+    let mut first_forwarder = None;
+    for candidate in xinput_candidates(bin_dir, mod_dirs) {
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Some(host) = plugin_host
+            && forwards_host(&candidate, host)
+        {
+            if first_forwarder.is_none() {
+                first_forwarder = Some(candidate);
+            }
+            continue;
+        }
+        return XinputChoice::LoadProxy(candidate);
+    }
+
+    if let Some(proxy) = first_forwarder {
+        XinputChoice::UseSystem {
+            reason: None,
+            skipped_proxy: Some(proxy),
+        }
+    } else {
+        XinputChoice::Default
+    }
+}
+
+/// Select XInput while it is still delay-loaded. Probes both the exe folder and
+/// `installed_mod_dirs()`, skips local `xinput1_4.dll` proxies under
+/// `LARP_NO_MODS=1` or `all-off.txt`, and if a forwarding proxy would bootstrap
+/// a configured plugin host early, loads system XInput instead and lets the
+/// native plugin loader run after the title image is ready.
 #[cfg(windows)]
 pub(crate) fn load_xinput() -> anyhow::Result<()> {
     use anyhow::Context;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
-    if larp_modman::env_off() {
+    let exe = std::env::current_exe().ok();
+    let bin_dir = exe.as_deref().and_then(Path::parent);
+    let mod_dirs = installed_mod_dirs();
+    let env_off = larp_modman::env_off();
+    let plugin_host = configured_plugin_host();
+
+    let load_system_xinput = || -> anyhow::Result<()> {
         let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
         without_load_dialogs(|| {
             // SAFETY: NUL-terminated name; System32 is the only directory searched.
@@ -170,50 +259,51 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
             }
         })
         .map_err(|code| std::io::Error::from_raw_os_error(code as i32))
-        .context("loading system XInput")?;
-        tracing::info!(reason = "LARP_NO_MODS=1", "skipping xinput1_4.dll proxy; using system XInput");
-        return Ok(());
-    }
+        .context("loading system XInput")
+    };
 
-    let exe = std::env::current_exe()?;
-    let Some(bin) = exe.parent() else { return Ok(()) };
-    let proxy = bin.join("xinput1_4.dll");
-    if !proxy.is_file() {
-        return Ok(());
-    }
-    let skip_reason = host_proxy_skip_reason(false, &installed_mod_dirs());
-    let skip_proxy = skip_reason.is_some()
-        || configured_plugin_host().is_some_and(|host| match std::fs::read(&proxy) {
+    let choice = choose_xinput(
+        bin_dir,
+        &mod_dirs,
+        env_off,
+        plugin_host.as_deref(),
+        |proxy, host| match std::fs::read(proxy) {
             Ok(bytes) => {
-                let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
+                let stem = Path::new(host).file_stem().and_then(|s| s.to_str()).unwrap_or(host);
                 let log = format!("{stem}Loader.log");
-                is_plugin_host_xinput_proxy(&bytes, &host, &log)
+                is_plugin_host_xinput_proxy(&bytes, host, &log)
             }
             Err(err) => {
                 tracing::warn!(path = %proxy.display(), error = %err, "could not inspect xinput1_4.dll for plugin host markers");
                 false
             }
-        });
-    if skip_proxy {
-        let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
-        without_load_dialogs(|| {
-            // SAFETY: NUL-terminated name; System32 is the only directory searched.
-            let handle = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-            if handle.is_null() {
-                Err(unsafe { GetLastError() })
-            } else {
-                Ok(())
+        },
+    );
+
+    match choice {
+        XinputChoice::Default => {}
+        XinputChoice::LoadProxy(proxy) => {
+            if let Err(code) = load_library(&proxy) {
+                tracing::warn!(path = %proxy.display(), error = code, "XInput proxy failed to load");
             }
-        })
-        .map_err(|code| std::io::Error::from_raw_os_error(code as i32))
-        .context("loading system XInput")?;
-        if let Some(reason) = skip_reason {
-            tracing::info!(path = %proxy.display(), reason, "skipping xinput1_4.dll proxy; using system XInput");
-        } else {
-            tracing::info!(path = %proxy.display(), "using system XInput and deferring plugin host to the native mod loader");
         }
-    } else if let Err(code) = load_library(&proxy) {
-        tracing::warn!(path = %proxy.display(), error = code, "XInput proxy failed to load");
+        XinputChoice::UseSystem { reason, skipped_proxy } => {
+            load_system_xinput()?;
+            match (reason, skipped_proxy) {
+                (Some(reason), Some(proxy)) => {
+                    tracing::info!(path = %proxy.display(), reason, "skipping xinput1_4.dll proxy; using system XInput");
+                }
+                (Some(reason), None) => {
+                    tracing::info!(reason, "skipping xinput1_4.dll proxy; using system XInput");
+                }
+                (None, Some(proxy)) => {
+                    tracing::info!(path = %proxy.display(), "using system XInput and deferring plugin host to the native mod loader");
+                }
+                (None, None) => {
+                    tracing::info!("using system XInput");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2186,5 +2276,123 @@ mod fg_choice_tests {
         let mut events = Vec::new();
         with_arabic.late.load_with_events(|_| Ok(()), |e| events.push(e));
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn choose_xinput_probes_mods_dir_and_honors_disable_and_plugin_host_guards() {
+        let tree = TempModTree::new("xinput-candidates");
+        let bin = tree.0.join("bin");
+        let mods = tree.0.join("mods");
+        let fallback_mods = tree.0.join("fallback-mods");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mods_proxy = tree.write("mods/xinput1_4.dll", "standalone proxy");
+        let _host_dll = tree.write("mods/ViceHook.dll", "host");
+        let _vise_dll = tree.write("mods/vise.dll", "alt host");
+
+        let mod_dirs = mod_dirs_from(Some(mods.clone()), Some(&bin), None, true);
+        assert_eq!(mod_dirs, vec![mods.clone()]);
+        assert_eq!(
+            xinput_candidates(Some(&bin), &mod_dirs),
+            vec![bin.join("xinput1_4.dll"), mods_proxy.clone()]
+        );
+
+        // Discovers mods\xinput1_4.dll when no exe-adjacent proxy exists.
+        assert_eq!(
+            choose_xinput(Some(&bin), &mod_dirs, false, None, |p, h| {
+                is_plugin_host_forwarder(p, Some(h))
+            }),
+            XinputChoice::LoadProxy(mods_proxy.clone())
+        );
+
+        // Honors LARP_NO_MODS=1 without probing proxy files.
+        assert_eq!(
+            choose_xinput(Some(&bin), &mod_dirs, true, None, |_, _| {
+                panic!("must not inspect proxy under LARP_NO_MODS=1")
+            }),
+            XinputChoice::UseSystem {
+                reason: Some("LARP_NO_MODS=1"),
+                skipped_proxy: None,
+            }
+        );
+
+        // Honors all-off.txt in LARP_MODS_DIR even when proxy is in mods\.
+        let marker = tree.write("mods/all-off.txt", "");
+        assert_eq!(
+            choose_xinput(Some(&bin), &mod_dirs, false, None, |_, _| {
+                panic!("must not inspect proxy under all-off.txt")
+            }),
+            XinputChoice::UseSystem {
+                reason: Some(larp_modman::OFF_MARKER),
+                skipped_proxy: Some(mods_proxy.clone()),
+            }
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        // Honors LARP_PLUGIN_HOST when mods\xinput1_4.dll forwards to that host.
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        let mut forwarder_bytes = wide("ViceHook.dll");
+        forwarder_bytes.extend(wide("ViceHookLoader.log"));
+        std::fs::write(&mods_proxy, &forwarder_bytes).unwrap();
+        assert_eq!(
+            choose_xinput(
+                Some(&bin),
+                &mod_dirs,
+                false,
+                Some("ViceHook.dll"),
+                |p, h| is_plugin_host_forwarder(p, Some(h))
+            ),
+            XinputChoice::UseSystem {
+                reason: None,
+                skipped_proxy: Some(mods_proxy.clone()),
+            }
+        );
+
+        // A skipped forwarder leaves later mod dirs free to supply a non-forwarding proxy.
+        let fallback_proxy = tree.write("fallback-mods/xinput1_4.dll", "real proxy");
+        let two_dirs = vec![mods.clone(), fallback_mods];
+        assert_eq!(
+            choose_xinput(
+                Some(&bin),
+                &two_dirs,
+                false,
+                Some("ViceHook.dll"),
+                |p, h| is_plugin_host_forwarder(p, Some(h))
+            ),
+            XinputChoice::LoadProxy(fallback_proxy)
+        );
+
+        // Exe-adjacent proxy takes priority when present and not a skipped forwarder.
+        let bin_proxy = tree.write("bin/xinput1_4.dll", "exe proxy");
+        assert_eq!(
+            choose_xinput(
+                Some(&bin),
+                &mod_dirs,
+                false,
+                Some("ViceHook.dll"),
+                |p, h| is_plugin_host_forwarder(p, Some(h))
+            ),
+            XinputChoice::LoadProxy(bin_proxy)
+        );
+
+        // ASI hosts stay deferred to plan.late rather than plan.early.
+        let plan = plan_from_dirs(&mod_dirs, Some(&bin), false, Some("vicehook.dll"), |p| {
+            is_plugin_host_forwarder(p, Some("ViceHook.dll"))
+        });
+        assert!(plan.early.is_empty());
+        assert_eq!(plan.skipped, vec![mods_proxy, mods.join("vise.dll")]);
+        assert_eq!(plan.late.user.len(), 1);
+        match &plan.late.user[0] {
+            DeferredMod::PluginHost { dll, plugins } => {
+                assert_eq!(dll, &mods.join("ViceHook.dll"));
+                assert!(plugins.is_empty());
+            }
+            DeferredMod::Library(other) => {
+                panic!("expected deferred PluginHost, got Library({})", other.display());
+            }
+        }
     }
 }
