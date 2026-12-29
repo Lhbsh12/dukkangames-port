@@ -38,8 +38,10 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: launcher/pnpm-lock.yaml
 
-      - name: Verify i18n dictionaries
-        run: node launcher/scripts/verify-i18n.mjs
+      - name: Verify i18n dictionaries & frontend contracts
+        run: |
+          node launcher/scripts/verify-i18n.mjs
+          node launcher/scripts/verify-rollback-preservation.mjs
 
       - name: Install launcher dependencies
         run: pnpm --dir launcher install --frozen-lockfile
@@ -47,8 +49,10 @@ jobs:
       - name: Type-check launcher UI
         run: pnpm --dir launcher exec tsc --noEmit
 
-      - name: Build launcher UI
-        run: pnpm --dir launcher build
+      - name: Build & test launcher UI
+        run: |
+          pnpm --dir launcher build
+          npx --yes tsx --test launcher/tests/startupGuard.test.ts
 
   rust-and-package-windows:
     runs-on: windows-latest

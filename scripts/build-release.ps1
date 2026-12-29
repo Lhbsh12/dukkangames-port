@@ -853,7 +853,11 @@ try {
 
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
     $sums = Join-Path $stage 'SHA256SUMS.txt'
-    Set-Content -LiteralPath $sums -Value "$hash  $zipName" -Encoding ascii
+    $sumLines = @(
+        "# DukkanGames Port $updateRepo v$version"
+        "$hash  $zipName"
+    )
+    [IO.File]::WriteAllText($sums, ($sumLines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {

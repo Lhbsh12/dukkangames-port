@@ -66,8 +66,10 @@ jobs:
             launcher/src-tauri -> target/launcher
           prefix-key: "v1-port-msvc"
 
-      - name: Verify i18n dictionaries
-        run: node launcher/scripts/verify-i18n.mjs
+      - name: Verify i18n dictionaries & frontend contracts
+        run: |
+          node launcher/scripts/verify-i18n.mjs
+          node launcher/scripts/verify-rollback-preservation.mjs
 
       - name: Build launcher UI (required for Tauri generate_context)
         working-directory: launcher
@@ -113,12 +115,12 @@ jobs:
         run: |
           $prebuiltArgs = @()
           $prevTag = ''
-          if ($env:RELEASE_TAG -match '^v(\d+\.\d+)\.') {
-            $majorMinor = $Matches[1]
+          if ($env:RELEASE_TAG -match '^v(\d+\.\d+\.\d+)') {
+            $majorMinorPatch = $Matches[1]
             if ($env:RELEASE_TAG -like '*-exp.*') {
-              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-exp.*" "HEAD^" 2>$null | Out-String).Trim()
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinorPatch-exp.*" "HEAD^" 2>$null | Out-String).Trim()
             } else {
-              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinor.0-dukkangames.*" --match "v$majorMinor.0-dukkan.*" "HEAD^" 2>$null | Out-String).Trim()
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinorPatch-dukkangames.*" --match "v$majorMinorPatch-dukkan.*" "HEAD^" 2>$null | Out-String).Trim()
             }
           }
           if ($LASTEXITCODE -eq 0 -and $prevTag) {
@@ -198,7 +200,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Post-sign Ed25519 verification failed' }
           }
 
+      - name: Check if release tag is already published
+        id: check_release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $raw = & gh release view "${{ env.RELEASE_TAG }}" -R "${{ github.repository }}" --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $obj = $raw | ConvertFrom-Json
+            if (-not $obj.isDraft) {
+              Write-Host "Release ${{ env.RELEASE_TAG }} is already published; skipping CI artifact overwrite."
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          "skip=false" >> $env:GITHUB_OUTPUT
+
       - name: Publish GitHub Release
+        if: steps.check_release.outputs.skip != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}

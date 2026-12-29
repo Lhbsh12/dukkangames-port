@@ -183,6 +183,34 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Enables Windows Developer Mode (`AllowDevelopmentWithoutDevLicense = 1`) via a single UAC prompt
+/// so Windows 10 / Windows 11 < 24H2 can expose D3D12 GPU_UPLOAD heaps when BIOS ReBAR is enabled.
+#[cfg(windows)]
+pub(crate) fn run_enable_dev_mode_elevated() -> bool {
+    let inner = "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord";
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',{}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        ps_single_quote(&format!("\"{inner}\"")),
+    );
+    let encoded = encode_ps_utf16le_base64(&script);
+    command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn run_enable_dev_mode_elevated() -> bool {
+    false
+}
+
 pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
     let exe_name = exe
         .file_name()
@@ -226,7 +254,7 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
 /// `DukkanGamesEngine.exe` before launching Play; prompts UAC once only when
-/// `nv-profile` reports the shader heap is missing or below 2048 MiB.
+/// `nv-profile` reports the shader heap is missing or not equal to 2048 MiB.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let hw = crate::hardware::detect_gpu_driver();
     let is_nvidia = hw.vendor == 0x10de || hw.gpu.to_ascii_lowercase().contains("nvidia");
@@ -234,7 +262,7 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
         return;
     }
     let needs_apply = match crate::pcsetup::query_nvprofile_heap_mb(exe, root) {
-        Some(Some(mb)) => mb < 2048,
+        Some(Some(mb)) => mb != 2048,
         Some(None) => true,
         None => return,
     };

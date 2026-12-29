@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 0.8.4-dukkangames.3 - Dual-Engine v1.0 Upgrade Bridge, 7-Case Hardware Routing & Safe Shader Preservation
+
+- Added the **Dual-Engine v1.0 Upgrade Bridge** so existing `v0.8.4` customers can safely evaluate and upgrade to **DukkanGames Port v1.0** (Single-Package Dual-Engine: **Direct Native Engine** + **Classic Compatibility Engine**) without losing saves, settings, or rollback capability:
+  - Displays a prominent bilingual (EN/AR RTL) upgrade notice explaining automatic engine selection, one-time shader preparation, new v1.0 features (16 engine-tuned VRAM profiles, Save Profiles, HDR tab, Quick Play, JF PC Native Controls on `F5`), an explicit **Stay on Current Version (v0.8.4)** option, and a **5-second mandatory countdown** before accepting.
+  - Embeds the standalone Agility SDK `620` **GPU probe** (`dukkan-gpu-probe`) evaluating all 7 ReBAR & Windows routing cases (with automatic laptop tip suppression and 1-click Windows Developer Mode + NVIDIA DRS profile setup when applicable, zero firmware nag copy).
+  - Runs a **v1.0 disk-space preflight** before allowing upgrade (preserving `cache-v06/` when space is sufficient, offering user-consent `[Delete Old Cache & Update]` vs `[Stay on v0.8.4]` when space is tight, and hard-blocking with exact drive shortage when insufficient), backs up all saves automatically, snapshots `previous-update-backup/` (including `pre-v1-launcher-config.json`), preserves `cache-v06/` shaders and `shader-prep-receipt.json` intact for instant rollback, and safely extracts v1.0's `native/` and `presets/classic-engine/` files.
+- Reuses the verified LMB `v0.6.3` `DukkanGamesEngine.exe` binary so upgrading from `v0.8.4-dukkangames.2` to `v0.8.4-dukkangames.3` requires zero shader rebuild.
+
 ## 0.8.4-dukkangames.2 - Safe Built-In Mods Auto-Recovery & Empty Mods Tab Hotfix
 
 - Fixed customers seeing an empty **Mods** tab after updating from pre-`v0.8.1` releases (whose older updaters skipped `presets/standard-mods/` during extraction) or after manually deleting files in `mods\` or `presets\`.

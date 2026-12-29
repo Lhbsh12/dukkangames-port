@@ -1304,17 +1304,24 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     }
     let title = "NVIDIA shader cache profile";
     Some(match query_nvprofile_heap_mb(exe, root) {
-        Some(Some(mb)) if mb >= 2048 => Check::new(
+        Some(Some(mb)) if mb == 2048 => Check::new(
             "nvprofile",
             title,
             Status::Ok,
             format!("The driver's shader heap is raised ({mb} MB) for DukkanGamesEngine.exe (fewer 0x887A0005 device resets)."),
         ),
-        Some(Some(_)) | Some(None) => Check::new(
+        Some(Some(mb)) => Check::new(
             "nvprofile",
             title,
             Status::Warn,
-            "The driver's shader heap is below 2048 MB (default 512 MB): 8 GB cards can hit 0x887A0005 device resets.",
+            format!("The driver's shader heap is {mb} MB instead of 2048 MB (default 512 MB): 8 GB cards can hit 0x887A0005 device resets."),
+        )
+        .fix("Apply NVIDIA profile", true, false),
+        Some(None) => Check::new(
+            "nvprofile",
+            title,
+            Status::Warn,
+            "The driver's shader heap is not set to 2048 MB (default 512 MB): 8 GB cards can hit 0x887A0005 device resets.",
         )
         .fix("Apply NVIDIA profile", true, false),
         None => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -1885,7 +1892,7 @@ fn nvprofile_ps_snippet(exe: &Path, root: &Path) -> String {
 
 fn verify_nvprofile_applied(exe: &Path, root: &Path) -> Result<()> {
     match query_nvprofile_heap_mb(exe, root) {
-        Some(Some(mb)) if mb >= 2048 => Ok(()),
+        Some(Some(mb)) if mb == 2048 => Ok(()),
         Some(Some(mb)) => bail!("NVIDIA shader cache profile reported {mb} MB instead of 2048 MB. Approve the Administrator (UAC) prompt and retry."),
         Some(None) => bail!("NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
         None => bail!("NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),

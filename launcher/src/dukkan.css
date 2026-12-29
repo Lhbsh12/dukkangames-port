@@ -2000,6 +2000,240 @@
   color: var(--muted);
 }
 
+/* Engine v1.0 Bridge Upgrade Modal & ReBAR Gate */
+.v1-bridge-dialog {
+  width: min(740px, 100%);
+  max-height: calc(100vh - 28px);
+  gap: 10px;
+  padding: 18px 22px;
+  overflow: hidden;
+}
+
+.v1-bridge-dialog .quick-modal-head,
+.v1-bridge-dialog .port-modal-actions {
+  flex-shrink: 0;
+}
+
+.v1-bridge-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-inline-end: 4px;
+}
+
+.v1-bridge-kicker {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #f472b6;
+  margin-bottom: 2px;
+}
+
+.v1-bridge-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.v1-bridge-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.v1-bridge-panel.is-safe {
+  border-color: rgba(52, 211, 153, 0.36);
+  background: rgba(6, 78, 59, 0.22);
+}
+
+.v1-bridge-panel h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--fg);
+}
+
+.v1-bridge-panel p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d1fae5;
+}
+
+.v1-bridge-rebar-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-inline-start: 3px solid #fbbf24;
+  background: rgba(120, 53, 15, 0.22);
+}
+
+.v1-bridge-rebar-box.is-danger {
+  border-color: rgba(248, 113, 113, 0.56);
+  border-inline-start-color: #f87171;
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.16), rgba(69, 10, 10, 0.26));
+}
+
+.v1-bridge-rebar-box.is-ready {
+  border-color: rgba(52, 211, 153, 0.40);
+  border-inline-start-color: var(--ok);
+  background: rgba(6, 78, 59, 0.20);
+}
+
+.v1-bridge-rebar-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  color: #fde68a;
+}
+
+.v1-bridge-rebar-box.is-danger .v1-bridge-rebar-title {
+  color: #fecaca;
+}
+
+.v1-bridge-rebar-box.is-ready .v1-bridge-rebar-title {
+  color: #6ee7b7;
+}
+
+.v1-bridge-rebar-why,
+.v1-bridge-rebar-steps-label {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--fg);
+}
+
+.v1-bridge-rebar-steps-label {
+  font-weight: 700;
+}
+
+.v1-bridge-rebar-steps {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg);
+}
+
+.v1-bridge-rebar-tech {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.v1-bridge-rebar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+@media (max-width: 700px) {
+  .v1-bridge-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Update Disk Preflight Modals (cleanup consent & hard-block insufficient space) */
+#update-disk-cleanup-modal,
+#update-disk-insufficient-modal {
+  width: min(520px, 100%);
+  gap: 14px;
+  padding: 20px 22px;
+  border-color: rgba(251, 191, 36, 0.38);
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.96), rgba(9, 13, 24, 0.98));
+}
+
+#update-disk-insufficient-modal {
+  border-color: rgba(248, 113, 113, 0.48);
+}
+
+#update-disk-cleanup-modal .quick-modal-title {
+  color: #fde68a;
+}
+
+#update-disk-insufficient-modal .quick-modal-title {
+  color: #fecaca;
+}
+
+.update-disk-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.update-disk-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg);
+}
+
+.update-disk-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.update-disk-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.68);
+}
+
+.update-disk-stat.is-cache {
+  border-color: rgba(251, 191, 36, 0.34);
+  background: rgba(120, 53, 15, 0.18);
+}
+
+.update-disk-stat-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.update-disk-stat strong {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--fg);
+}
+
+:root[dir="rtl"] #update-disk-cleanup-modal,
+:root[dir="rtl"] #update-disk-insufficient-modal {
+  text-align: right;
+}
+
+:root[dir="rtl"] #update-disk-cleanup-modal .port-modal-actions,
+:root[dir="rtl"] #update-disk-insufficient-modal .port-modal-actions {
+  justify-content: flex-start;
+}
+
+@media (max-width: 520px) {
+  .update-disk-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* Zero-overhead idle mode while GTA VI is running: halt infinite CSS animations
    and glass backdrop-filter passes so WebView2's GPU process drops to 0% CPU/GPU. */
 body.game-playing *,

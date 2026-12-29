@@ -55,6 +55,7 @@ struct Bootstrap {
     language: Option<String>,
     audio_muted: bool,
     has_saved_config: bool,
+    from_v1_rollback: bool,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -148,12 +149,23 @@ fn bootstrap_with_options(
     } else {
         0
     };
+    let from_v1_rollback = std::env::args().any(|a| a == "--from-v1-rollback")
+        || {
+            let marker = base.join(".from-v1-rollback");
+            if marker.is_file() {
+                let _ = fs::remove_file(&marker);
+                true
+            } else {
+                false
+            }
+        };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         updates_enabled: !updater::REPO.is_empty(),
         language: saved_language,
         audio_muted: dukkan_cfg.audio_muted,
         has_saved_config,
+        from_v1_rollback,
         config,
         config_path: base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
@@ -504,8 +516,64 @@ async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> 
 }
 
 #[tauri::command]
-fn check_update_space(state: State<'_, Launcher>, asset_size: Option<u64>) -> pcsetup::SpacePreflight {
-    updater::check_space_for_update(&state.base, asset_size, true)
+fn check_update_space(
+    state: State<'_, Launcher>,
+    asset_size: Option<u64>,
+    v1_bridge: Option<bool>,
+) -> pcsetup::SpacePreflight {
+    if v1_bridge.unwrap_or(false) {
+        updater::check_v1_bridge_space(&state.base)
+    } else {
+        updater::check_space_for_update(&state.base, asset_size, true)
+    }
+}
+
+#[tauri::command]
+fn check_update_disk_preflight(state: State<'_, Launcher>) -> updater::UpdateDiskPreflight {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| state.base.clone());
+    let probe = hardware::native_rebar_status();
+    updater::check_update_disk_preflight(&install_dir, &probe)
+}
+
+#[tauri::command]
+fn native_rebar_status() -> hardware::NativeRebarStatus {
+    hardware::native_rebar_status()
+}
+
+#[tauri::command]
+async fn auto_enable_rebar(_larp_exe: Option<PathBuf>) -> Reply<hardware::NativeRebarStatus> {
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let before = hardware::native_rebar_status();
+            if before.needs_dev_mode && !before.dev_mode_enabled {
+                let _ = process::run_enable_dev_mode_elevated();
+            }
+            Ok(hardware::native_rebar_status())
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_windows_developer_settings() -> Reply<()> {
+    #[cfg(windows)]
+    {
+        reply(
+            process::command("explorer.exe")
+                .arg("ms-settings:developers")
+                .spawn()
+                .map(|_| ())
+                .context("Opening Windows Developer Settings"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -513,6 +581,7 @@ async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    allow_delete_old_cache: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -534,7 +603,12 @@ async fn install_update(
                     extra_data_dirs.push(saved.paths.game_dir.join("data"));
                 }
             }
-            updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
+            updater::install_and_restart_with_data_dirs_and_options(
+                &app,
+                &larp_exe,
+                &extra_data_dirs,
+                allow_delete_old_cache.unwrap_or(false),
+            )
         })())
     })
     .await
@@ -1190,7 +1264,11 @@ fn main() {
             switch_release_channel,
             check_update,
             check_update_space,
+            check_update_disk_preflight,
             install_update,
+            native_rebar_status,
+            auto_enable_rebar,
+            open_windows_developer_settings,
             previous_update_status,
             rollback_to_previous_update,
             classic_rollback_status,

@@ -153,6 +153,7 @@ export interface Bootstrap {
   language?: 'en' | 'ar'
   audioMuted?: boolean
   hasSavedConfig?: boolean
+  fromV1Rollback?: boolean
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
@@ -179,6 +180,36 @@ export interface DriveSpaceRequirement {
 export interface SpacePreflight {
   ok: boolean
   drives: DriveSpaceRequirement[]
+}
+
+export interface NativeRebarStatus {
+  status: 'ready' | 'rebar_off' | 'dev_mode_off' | 'unsupported_gpu' | 'non_nvidia' | string
+  windowsBuild: number
+  needsDevMode: boolean
+  devModeEnabled: boolean
+  gpuName: string | null
+  gpuTier: string
+  reason: string
+  uefiBoot?: boolean
+  firmwareYear?: number | null
+  isLaptop?: boolean
+  rebarCapableGpu?: boolean
+  rebarPlatformModern?: boolean
+  routingCase?: number
+  showOptionalRebarTip?: boolean
+  showWin11Note?: boolean
+}
+
+export interface UpdateDiskPreflight {
+  status: 'ok' | 'needs_v06_cleanup' | 'insufficient'
+  targetEngine: 'native' | 'classic'
+  routingCase: number
+  drive: string
+  freeBytes: number
+  requiredBytes: number
+  v06CacheBytes: number
+  shortageBytes: number
+  canVerifyBeforeDelete: boolean
 }
 
 export interface UpdateInfo {

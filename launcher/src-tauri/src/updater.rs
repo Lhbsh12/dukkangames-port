@@ -42,6 +42,7 @@ const LEGACY_RETIRED_VODKA_SHADERS: &[&str] = &[
 const UPDATE_JOURNAL_NAME: &str = ".update-journal.json";
 
 pub const REPO: &str = env!("DUKKAN_PORT_UPDATE_REPO");
+pub const V1_FALLBACK_TAG: &str = "v1.0.0-dukkangames.1";
 pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
 const LEGACY_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
@@ -623,6 +624,335 @@ pub const MIN_UPDATE_STAGING_BYTES: u64 = 1024 * 1024 * 1024;
 pub const NEW_SHADER_CACHE_TARGET_BYTES: u64 = 4_831_838_208;
 pub const MIN_UPDATE_CACHE_GROWTH_BYTES: u64 = 1_610_612_736;
 pub const SAVE_BACKUP_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+pub const V1_BRIDGE_SAME_DRIVE_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+pub const V1_BRIDGE_PORT_DRIVE_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+pub const V1_BRIDGE_CACHE_DRIVE_BYTES: u64 = 9 * 1024 * 1024 * 1024;
+pub const V1_BRIDGE_CLASSIC_SAME_DRIVE_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+pub const V1_BRIDGE_CLASSIC_CACHE_DRIVE_BYTES: u64 = 3_758_096_384; // 3.5 GiB for cache-classic/
+pub const UPDATE_DISK_NATIVE_REQUIRED_BYTES: u64 = 7_000_000_000;
+pub const UPDATE_DISK_CLASSIC_REQUIRED_BYTES: u64 = 4_000_000_000;
+pub const UPDATE_VERIFY_BEFORE_DELETE_MIN_BYTES: u64 = 500_000_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDiskPreflight {
+    pub status: String,
+    pub target_engine: String,
+    pub routing_case: u8,
+    pub drive: String,
+    pub free_bytes: u64,
+    pub required_bytes: u64,
+    pub v06_cache_bytes: u64,
+    pub shortage_bytes: u64,
+    pub can_verify_before_delete: bool,
+}
+
+pub fn evaluate_update_disk_preflight(
+    target_engine: &str,
+    routing_case: u8,
+    drive: String,
+    free_bytes: u64,
+    v06_cache_bytes: u64,
+) -> UpdateDiskPreflight {
+    let normalized_engine = if target_engine.eq_ignore_ascii_case("native") {
+        "native"
+    } else {
+        "classic"
+    };
+    let required_bytes = if normalized_engine == "native" {
+        UPDATE_DISK_NATIVE_REQUIRED_BYTES
+    } else {
+        UPDATE_DISK_CLASSIC_REQUIRED_BYTES
+    };
+    let (status, shortage_bytes) = if free_bytes >= required_bytes {
+        ("ok", 0)
+    } else if free_bytes.saturating_add(v06_cache_bytes) >= required_bytes {
+        ("needs_v06_cleanup", required_bytes.saturating_sub(free_bytes))
+    } else {
+        (
+            "insufficient",
+            required_bytes.saturating_sub(free_bytes.saturating_add(v06_cache_bytes)),
+        )
+    };
+    UpdateDiskPreflight {
+        status: status.to_owned(),
+        target_engine: normalized_engine.to_owned(),
+        routing_case,
+        drive,
+        free_bytes,
+        required_bytes,
+        v06_cache_bytes,
+        shortage_bytes,
+        can_verify_before_delete: free_bytes >= UPDATE_VERIFY_BEFORE_DELETE_MIN_BYTES,
+    }
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if linked_path(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if linked_path(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn check_update_disk_preflight(
+    install_dir: &Path,
+    probe: &crate::hardware::NativeRebarEligibility,
+) -> UpdateDiskPreflight {
+    let drive = crate::pcsetup::drive_label(install_dir);
+    let free_bytes = crate::pcsetup::free_bytes(install_dir).unwrap_or(0);
+    let v06_cache_bytes = dir_size_bytes(&install_dir.join("cache-v06"));
+    evaluate_update_disk_preflight(
+        probe.resolved_target_engine(),
+        probe.routing_case,
+        drive,
+        free_bytes,
+        v06_cache_bytes,
+    )
+}
+
+pub fn delete_v06_cache_for_upgrade(install_dir: &Path) -> Result<u64, String> {
+    let target = install_dir.join("cache-v06");
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("Failed to inspect cache-v06: {err}")),
+    };
+    if linked_path(&meta) {
+        return Err("Refusing to remove symlinked or junctioned cache-v06 directory.".to_owned());
+    }
+    if !meta.is_dir() {
+        return Err("Refusing to remove cache-v06 because it is not a directory.".to_owned());
+    }
+    let canon_install = fs::canonicalize(install_dir)
+        .map_err(|err| format!("Failed to resolve install directory: {err}"))?;
+    let canon_target = fs::canonicalize(&target)
+        .map_err(|err| format!("Failed to resolve cache-v06 directory: {err}"))?;
+    if canon_target.parent() != Some(canon_install.as_path())
+        || canon_target
+            .file_name()
+            .is_none_or(|name| !name.eq_ignore_ascii_case("cache-v06"))
+    {
+        return Err("Refusing to remove path outside install_dir/cache-v06.".to_owned());
+    }
+    let reclaimed = dir_size_bytes(&canon_target);
+    fs::remove_dir_all(&canon_target)
+        .map_err(|err| format!("Failed to remove cache-v06: {err}"))?;
+    Ok(reclaimed)
+}
+
+fn v1_bridge_space_requirements(same_drive: bool, native_ready: bool) -> (u64, u64) {
+    if native_ready {
+        if same_drive {
+            (V1_BRIDGE_SAME_DRIVE_BYTES, 0)
+        } else {
+            (V1_BRIDGE_PORT_DRIVE_BYTES, V1_BRIDGE_CACHE_DRIVE_BYTES)
+        }
+    } else if same_drive {
+        (V1_BRIDGE_CLASSIC_SAME_DRIVE_BYTES, 0)
+    } else {
+        (V1_BRIDGE_PORT_DRIVE_BYTES, V1_BRIDGE_CLASSIC_CACHE_DRIVE_BYTES)
+    }
+}
+
+pub fn is_v1_target(version: &str) -> bool {
+    parse_semver(version).is_some_and(|v| v.major >= 1)
+}
+
+fn select_latest_v1_stable_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
+    releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && !is_experimental_tag(&r.tag_name))
+        .filter_map(|r| {
+            let ver = parse_semver(&r.tag_name)?;
+            (ver.major >= 1 && ver.pre.is_empty()).then_some((ver, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+}
+
+pub fn check_v1_bridge_space(base: &Path) -> crate::pcsetup::SpacePreflight {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| base.to_path_buf());
+    let cfg = crate::config::Config::read_saved(base)
+        .ok()
+        .flatten()
+        .or_else(|| crate::config::Config::read_saved(&install_dir).ok().flatten())
+        .unwrap_or_else(|| crate::config::Config::initial(base));
+    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let extra = [base.join("data")];
+    let save_candidates = collect_save_backup_candidates(&install_dir, &extra);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+
+    let install_drive = crate::pcsetup::drive_label(&install_dir);
+    let cache_drive = if cache_dir.as_os_str().is_empty() {
+        install_drive.clone()
+    } else {
+        crate::pcsetup::drive_label(&cache_dir)
+    };
+    let same_drive = install_drive.eq_ignore_ascii_case(&cache_drive);
+
+    let rebar = crate::hardware::native_rebar_status();
+    let (primary_req, cache_req) =
+        v1_bridge_space_requirements(same_drive, rebar.status == "ready");
+    let mut entries: Vec<(&Path, u64)> = Vec::new();
+    if same_drive {
+        entries.push((&install_dir, primary_req));
+    } else {
+        entries.push((&install_dir, primary_req));
+        entries.push((&cache_dir, cache_req));
+    }
+    if has_saves
+        && let Some(mirror_dir) = mirror.as_deref()
+        && !mirror_dir.as_os_str().is_empty()
+    {
+        let mirror_drive = crate::pcsetup::drive_label(mirror_dir);
+        if !mirror_drive.eq_ignore_ascii_case(&install_drive)
+            && !mirror_drive.eq_ignore_ascii_case(&cache_drive)
+        {
+            entries.push((mirror_dir, SAVE_BACKUP_HEADROOM_BYTES));
+        }
+    }
+    crate::pcsetup::assess_space_requirements(&entries)
+}
+
+fn fetch_latest_v1_release(
+    repo: &str,
+    api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(
+        !repo.is_empty(),
+        "This build has no DukkanGames Port update repository configured."
+    );
+    let list_url = format!("{}/repos/{repo}/releases?per_page=30", api_url.trim_end_matches('/'));
+    let client = http_client(Duration::from_secs(20), allow_local_http)?;
+    let api_result: Result<UpdateInfo> = (|| {
+        let response = client
+            .get(&list_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .context("Checking GitHub for Engine v1.0 DukkanGames Port releases")?;
+        let status = response.status();
+        ensure!(status.is_success(), "GitHub returned HTTP {status}");
+        let mut body = String::new();
+        response.take(2_097_153).read_to_string(&mut body)?;
+        ensure!(body.len() <= 2_097_152, "Release metadata too large");
+        let releases: Vec<GitHubRelease> =
+            serde_json::from_str(&body).with_context(|| "Parsing GitHub releases list")?;
+        let release = select_latest_v1_stable_release(&releases)
+            .context("No published v1.0 stable release found")?;
+        let latest_version = release
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        let asset = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+        let checksums = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+        let checksums_sig = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+        if !allow_local_http {
+            for (file, entry) in [
+                (ASSET_NAME, asset),
+                (CHECKSUMS_NAME, checksums),
+                (CHECKSUMS_SIG_NAME, checksums_sig),
+            ] {
+                ensure!(
+                    entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
+                    "Missing or invalid v1.0 DukkanGames Port release file {file}"
+                );
+            }
+        }
+
+        let sums = checksums.context("Missing SHA256SUMS.txt on v1.0 release")?;
+        let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig on v1.0 release")?;
+        let signed_digest = Some(signed_checksum(
+            &client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            repo,
+            &release.tag_name,
+            public_key,
+        )?);
+
+        Ok(UpdateInfo {
+            signed_digest,
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: latest_version.clone(),
+            update_available: is_newer(CURRENT_VERSION, &latest_version),
+            release_name: release
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| release.tag_name.clone()),
+            release_url: if !release
+                .html_url
+                .starts_with(&format!("https://github.com/{repo}/releases/"))
+            {
+                format!("https://github.com/{repo}/releases/tag/{}", release.tag_name)
+            } else {
+                release.html_url.clone()
+            },
+            notes: release.body.clone().unwrap_or_default(),
+            asset_url: asset.map(|a| a.browser_download_url.clone()),
+            asset_size: asset.map(|a| a.size),
+            checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+            checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
+            source: "GitHub".to_owned(),
+            space_check: None,
+        })
+    })();
+
+    match api_result {
+        Ok(info) => Ok(info),
+        Err(api_err) if !allow_local_http => {
+            let mut fallback = fetch_tagged_release_via_web(repo, V1_FALLBACK_TAG, public_key)
+                .map_err(|_| api_err)?;
+            fallback.update_available = is_newer(CURRENT_VERSION, &fallback.latest_version);
+            Ok(fallback)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 fn assess_update_space_for_paths_with_extras(
     install_dir: &Path,
@@ -866,9 +1196,23 @@ pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
     let mut info = if is_exp {
         fetch_latest_experimental_release(REPO, "https://api.github.com", false, UPDATE_PUBLIC_KEY)?
     } else {
-        check_stable_for_base()?
+        let stable = check_stable_for_base()?;
+        if stable.update_available {
+            stable
+        } else if let Ok(v1) =
+            fetch_latest_v1_release(REPO, "https://api.github.com", false, UPDATE_PUBLIC_KEY)
+            && v1.update_available
+        {
+            v1
+        } else {
+            stable
+        }
     };
-    info.space_check = Some(check_space_for_update(base, info.asset_size, true));
+    info.space_check = Some(if is_v1_target(&info.latest_version) {
+        check_v1_bridge_space(base)
+    } else {
+        check_space_for_update(base, info.asset_size, true)
+    });
     Ok(info)
 }
 
@@ -1242,22 +1586,46 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         return true;
     };
     let top = first.to_string_lossy().to_ascii_lowercase();
-    let is_single = parts.next().is_none();
+    let mut rest = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(p) => rest.push(p.to_string_lossy().to_ascii_lowercase()),
+            _ => return true,
+        }
+    }
+    if top == "native" {
+        if rest.is_empty() {
+            return true;
+        }
+        let norm = format!("native/{}", rest.join("/"));
+        return !matches!(
+            norm.as_str(),
+            "native/tequila_native.dll"
+                | "native/tequila-native.exe"
+                | "native/d3d12/d3d12core.dll"
+        );
+    }
+    let is_single = rest.is_empty();
     if matches!(
         top.as_str(),
         "data"
             | "saves"
+            | "save-profiles"
             | "save-backups"
             | "savesvault"
+            | "storage"
             | "profiles"
             | "classic-backup"
             | "previous-update-backup"
             | "pre-v3-backup"
             | "7952987a"
             | "cache"
+            | "cache-native"
+            | "cache-classic"
             | "cache-v06"
             | "cache-v07"
             | "cache-v08"
+            | "native-controls"
             | "pipelines"
             | "shaders"
             | "logs"
@@ -1282,12 +1650,16 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             top.as_str(),
             "launcher-config.json"
                 | "shader-prep-receipt.json"
+                | "shader-prep-receipt-classic.json"
+                | "shader-prep-receipt-classic.json.part"
                 | "shader-prep-receipt-v07.json"
                 | "shader-prep-receipt-v08.json"
                 | "lmb.toml"
                 | "experimental.flag"
                 | "config.json"
                 | "activation-receipt.json"
+                | "game-icon.ico"
+                | "achievements.json"
                 | "settings.ini"
                 | "bindings.ini"
                 | "options.ini"
@@ -1356,15 +1728,27 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             "DukkanGamesEngine.exe"
                 | "DukkanGamesEngine-znver5.exe"
                 | "DukkanGamesEngine-alderlake.exe"
+                | "DukkanGamesClassic.exe"
                 | "DukkanGamesPort.exe"
                 | "DukkanGamesMods.exe"
                 | "LICENSE"
+                | "ATTRIBUTION.md"
                 | "README.md"
                 | "CHANGELOG.md"
                 | "THIRD-PARTY.txt",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "presets", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "presets" | "docs", Some(_)) => Some(clean),
+        ("native", Some(_)) => {
+            let norm = clean.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "native/tequila_native.dll"
+                    | "native/tequila-native.exe"
+                    | "native/d3d12/d3d12core.dll"
+            )
+            .then_some(clean)
+        }
         ("shader-replace", Some(part)) => {
             let name = part.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -2079,6 +2463,7 @@ fn stage_and_restart_update(
     extra_data_dirs: &[PathBuf],
     base_hint: &Path,
     info: UpdateInfo,
+    allow_delete_old_cache: bool,
     pre_restart: impl FnOnce() -> Result<()>,
 ) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
@@ -2099,6 +2484,8 @@ fn stage_and_restart_update(
     remove_file_with_retry(&append_suffix(&current_exe, ".old"));
     remove_file_with_retry(&append_suffix(&current_exe, ".new"));
 
+    let upgrading_to_v1 = is_v1_target(&info.latest_version);
+
     let cfg = crate::config::Config::read_saved(base_hint)
         .ok()
         .flatten()
@@ -2110,25 +2497,55 @@ fn stage_and_restart_update(
         .iter()
         .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
     let mirror = crate::pcsetup::default_pre_update_backup_mirror();
-    let snapshot_headroom = measure_install_release_bytes(install_dir).max(PREVIOUS_UPDATE_HEADROOM_BYTES);
-    let mut extras: Vec<(&Path, u64)> = vec![(base_hint, snapshot_headroom)];
-    if needs_classic_snapshot_capture(base_hint) {
-        extras.push((base_hint, CLASSIC_BACKUP_HEADROOM_BYTES));
+    let probe = crate::hardware::native_rebar_status();
+    let disk_preflight = check_update_disk_preflight(install_dir, &probe);
+    if disk_preflight.status == "insufficient" {
+        let shortage_gb = disk_preflight.shortage_bytes as f64 / 1_000_000_000.0;
+        bail!(
+            "Not enough free disk space on {} to upgrade ({shortage_gb:.1} GB more required even after removing cache-v06/).",
+            disk_preflight.drive
+        );
     }
-    let space = assess_update_space_for_paths_with_extras(
-        install_dir,
-        &cache_dir,
-        mirror.as_deref(),
-        has_saves,
-        info.asset_size,
-        true,
-        &extras,
-    );
-    ensure!(
-        space.ok,
-        "{}",
-        format_space_error(&space, "update DukkanGames Port and prepare its shader cache")
-    );
+    if disk_preflight.status == "needs_v06_cleanup" && !allow_delete_old_cache {
+        bail!(
+            "Freeing space on {} requires your consent to remove the old cache-v06/ folder before completing the upgrade.",
+            disk_preflight.drive
+        );
+    }
+    let delete_v06_after_verify = disk_preflight.status == "needs_v06_cleanup"
+        && allow_delete_old_cache
+        && disk_preflight.can_verify_before_delete;
+    if disk_preflight.status == "needs_v06_cleanup"
+        && allow_delete_old_cache
+        && !disk_preflight.can_verify_before_delete
+    {
+        delete_v06_cache_for_upgrade(install_dir)
+            .map_err(|err| anyhow!(err))
+            .context("Removing old cache-v06/ before downloading update")?;
+    }
+
+    if !upgrading_to_v1 && disk_preflight.status == "ok" {
+        let snapshot_headroom =
+            measure_install_release_bytes(install_dir).max(PREVIOUS_UPDATE_HEADROOM_BYTES);
+        let mut extras: Vec<(&Path, u64)> = vec![(base_hint, snapshot_headroom)];
+        if needs_classic_snapshot_capture(base_hint) {
+            extras.push((base_hint, CLASSIC_BACKUP_HEADROOM_BYTES));
+        }
+        let space = assess_update_space_for_paths_with_extras(
+            install_dir,
+            &cache_dir,
+            mirror.as_deref(),
+            has_saves,
+            info.asset_size,
+            true,
+            &extras,
+        );
+        ensure!(
+            space.ok,
+            "{}",
+            format_space_error(&space, "update DukkanGames Port and prepare its shader cache")
+        );
+    }
 
     let client = http_client(Duration::from_secs(1800), false)?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
@@ -2155,6 +2572,12 @@ fn stage_and_restart_update(
         .context("Reopening downloaded update archive")?;
     let extracted = read_release_archive(archive_file)?;
     drop(temp);
+
+    if delete_v06_after_verify {
+        delete_v06_cache_for_upgrade(install_dir)
+            .map_err(|err| anyhow!(err))
+            .context("Removing old cache-v06/ after verifying update")?;
+    }
 
     emit_progress(
         app,
@@ -2192,6 +2615,16 @@ pub fn install_and_restart_with_data_dirs(
     core_exe: &Path,
     extra_data_dirs: &[PathBuf],
 ) -> Result<UpdateInfo> {
+    install_and_restart_with_data_dirs_and_options(app, core_exe, extra_data_dirs, false)
+}
+
+/// Same as `install_and_restart_with_data_dirs` with explicit consent to remove `cache-v06/`.
+pub fn install_and_restart_with_data_dirs_and_options(
+    app: &AppHandle,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    allow_delete_old_cache: bool,
+) -> Result<UpdateInfo> {
     let base_hint = extra_data_dirs
         .first()
         .and_then(|d| d.parent())
@@ -2207,7 +2640,15 @@ pub fn install_and_restart_with_data_dirs(
     if !info.update_available {
         bail!("DukkanGames Port v{} is already up to date", info.current_version);
     }
-    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, || Ok(()))
+    stage_and_restart_update(
+        app,
+        core_exe,
+        extra_data_dirs,
+        &base_hint,
+        info,
+        allow_delete_old_cache,
+        || Ok(()),
+    )
 }
 
 /// Switch between the `stable` and `experimental` release channels, intentionally bypassing the
@@ -2251,7 +2692,7 @@ pub fn switch_release_channel_with_data_dirs(
 
     let info = fetch_tagged_release(REPO, expected_tag, None, false, UPDATE_PUBLIC_KEY)?;
     let save_base = base_hint.clone();
-    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, move || {
+    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, false, move || {
         cfg.update_channel = norm;
         cfg.save(&save_base)
     })
@@ -3108,6 +3549,27 @@ pub fn capture_previous_update_snapshot(
             });
         }
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        if is_v1_target(target_version) {
+            let cfg_src = base.join("launcher-config.json");
+            let fallback_cfg = install_dir.join("launcher-config.json");
+            let chosen_cfg = if checked_metadata(&cfg_src)?.is_some_and(|m| m.is_file()) {
+                Some(cfg_src)
+            } else if checked_metadata(&fallback_cfg)?.is_some_and(|m| m.is_file()) {
+                Some(fallback_cfg)
+            } else {
+                None
+            };
+            if let Some(src_cfg) = chosen_cfg {
+                let cfg_bytes = fs::read(&src_cfg)
+                    .with_context(|| format!("Reading {}", src_cfg.display()))?;
+                let cfg_dest = staging_dir.join("pre-v1-launcher-config.json");
+                let mut cf = File::create(&cfg_dest)
+                    .with_context(|| format!("Creating {}", cfg_dest.display()))?;
+                cf.write_all(&cfg_bytes)?;
+                cf.flush()?;
+                cf.sync_all()?;
+            }
+        }
         let captured_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -3218,6 +3680,7 @@ pub fn previous_update_status(base: &Path) -> PreviousUpdateStatus {
     if manifest.schema_version != PREVIOUS_MANIFEST_SCHEMA_VERSION
         || manifest.previous_version.trim().is_empty()
         || manifest.files.is_empty()
+        || is_v1_target(&manifest.previous_version)
     {
         return unavailable();
     }
@@ -3284,6 +3747,11 @@ fn verified_previous_update_files(
     ensure!(
         !manifest.previous_version.trim().is_empty(),
         "Previous update snapshot is missing previousVersion"
+    );
+    ensure!(
+        !is_v1_target(&manifest.previous_version),
+        "Refusing to roll back from v0.8.4 into Engine v1.0 ({}); use the Engine v1.0 Upgrade Bridge instead.",
+        manifest.previous_version
     );
 
     let mut seen = HashSet::with_capacity(manifest.files.len());
@@ -3913,6 +4381,22 @@ mod tests {
             Some(PathBuf::from("THIRD-PARTY.txt"))
         );
         assert_eq!(
+            allowed_release_entry("DukkanGamesClassic.exe"),
+            Some(PathBuf::from("DukkanGamesClassic.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("presets/classic-engine/DukkanGamesClassic.exe"),
+            Some(PathBuf::from("presets/classic-engine/DukkanGamesClassic.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("DukkanGamesClassic.exe"),
+            Some(PathBuf::from("DukkanGamesClassic.exe"))
+        );
+        assert_eq!(
+            allowed_release_entry("presets/classic-engine/DukkanGamesClassic.exe"),
+            Some(PathBuf::from("presets/classic-engine/DukkanGamesClassic.exe"))
+        );
+        assert_eq!(
             allowed_release_entry("presets/standard-mods/vise-menu.asi"),
             Some(PathBuf::from("presets/standard-mods/vise-menu.asi"))
         );
@@ -4257,8 +4741,29 @@ mod tests {
         assert!(is_protected_user_path(Path::new("classic-backup")));
         assert!(is_protected_user_path(Path::new("classic-backup/manifest.json")));
         assert!(is_protected_user_path(Path::new("classic-backup/shader-prep-receipt.json")));
+        assert!(is_protected_user_path(Path::new("cache-classic/foo")));
+        assert!(is_protected_user_path(Path::new("shader-prep-receipt-classic.json")));
         assert!(allowed_release_entry("classic-backup/manifest.json").is_none());
         assert!(allowed_release_entry("classic-backup/shader-prep-receipt.json").is_none());
+        assert!(allowed_release_entry("cache-classic/foo").is_none());
+        assert!(allowed_release_entry("shader-prep-receipt-classic.json").is_none());
+        // Dual-Engine v1.0 space scaling: Native ready uses full headroom, compat_only uses Classic headroom.
+        assert_eq!(
+            v1_bridge_space_requirements(true, true),
+            (V1_BRIDGE_SAME_DRIVE_BYTES, 0)
+        );
+        assert_eq!(
+            v1_bridge_space_requirements(false, true),
+            (V1_BRIDGE_PORT_DRIVE_BYTES, V1_BRIDGE_CACHE_DRIVE_BYTES)
+        );
+        assert_eq!(
+            v1_bridge_space_requirements(true, false),
+            (V1_BRIDGE_CLASSIC_SAME_DRIVE_BYTES, 0)
+        );
+        assert_eq!(
+            v1_bridge_space_requirements(false, false),
+            (V1_BRIDGE_PORT_DRIVE_BYTES, V1_BRIDGE_CLASSIC_CACHE_DRIVE_BYTES)
+        );
     }
 
     #[test]
@@ -4673,6 +5178,14 @@ mod tests {
         assert!(is_protected_user_path(Path::new("lmb.toml")));
         assert!(is_protected_user_path(Path::new("shader-prep-receipt-v07.json")));
         assert!(is_protected_user_path(Path::new("experimental.flag")));
+    }
+
+    #[test]
+    fn protected_user_paths_include_cache_native_and_native_controls() {
+        assert!(is_protected_user_path(Path::new("cache-native/dstorage/index.bin")));
+        assert!(is_protected_user_path(Path::new("native-controls/native-input/native-input.ini")));
+        assert!(allowed_release_entry("cache-native/dstorage/index.bin").is_none());
+        assert!(allowed_release_entry("native-controls/native-input/native-input.ini").is_none());
     }
 
     #[test]
@@ -5095,5 +5608,210 @@ mod tests {
         fs::write(&snap_presets, b"not-a-dir").unwrap();
         assert!(!previous_update_status(&base).available);
         assert!(verified_previous_update_files(&base).is_err());
+    }
+
+    #[test]
+    fn v1_bridge_selects_latest_stable_v1_and_extracts_native_while_preserving_v084_shaders() {
+        let releases = vec![
+            GitHubRelease {
+                tag_name: "v0.8.4-dukkangames.3".to_owned(),
+                name: None,
+                body: None,
+                html_url: String::new(),
+                prerelease: false,
+                draft: false,
+                assets: Vec::new(),
+            },
+            GitHubRelease {
+                tag_name: "v1.0.0-exp.1".to_owned(),
+                name: None,
+                body: None,
+                html_url: String::new(),
+                prerelease: true,
+                draft: false,
+                assets: Vec::new(),
+            },
+            GitHubRelease {
+                tag_name: "v1.0.0-dukkangames.1".to_owned(),
+                name: None,
+                body: None,
+                html_url: String::new(),
+                prerelease: false,
+                draft: false,
+                assets: Vec::new(),
+            },
+            GitHubRelease {
+                tag_name: "v1.0.0-dukkangames.2".to_owned(),
+                name: None,
+                body: None,
+                html_url: String::new(),
+                prerelease: false,
+                draft: true,
+                assets: Vec::new(),
+            },
+        ];
+        let picked = select_latest_v1_stable_release(&releases).expect("must find v1 stable");
+        assert_eq!(picked.tag_name, "v1.0.0-dukkangames.1");
+
+        // Native shipped runtime files allowed; generated native user files & old v0.8.4 shaders protected.
+        assert!(allowed_release_entry("native/tequila_native.dll").is_some());
+        assert!(allowed_release_entry("native/tequila-native.exe").is_some());
+        assert!(allowed_release_entry("native/D3D12/D3D12Core.dll").is_some());
+        assert!(allowed_release_entry("ATTRIBUTION.md").is_some());
+        assert!(allowed_release_entry("native/render.pack").is_none());
+        assert!(allowed_release_entry("native/prepared.txt").is_none());
+        assert!(is_protected_user_path(Path::new("cache-v06/shaders/pack.bin")));
+        assert!(is_protected_user_path(Path::new("shader-prep-receipt.json")));
+        assert!(is_protected_user_path(Path::new("save-profiles/p1/save.dat")));
+        assert!(is_protected_user_path(Path::new("storage/slot.bin")));
+
+        // Snapshot before v1 captures pre-v1-launcher-config.json for seamless v1 -> v0.8.4 rollback.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(install.join("cache-v06/shaders")).unwrap();
+        fs::write(install.join("DukkanGamesEngine.exe"), b"v084-engine").unwrap();
+        fs::write(install.join("DukkanGamesPort.exe"), b"v084-port").unwrap();
+        fs::write(install.join("cache-v06/shaders/old.bin"), b"old-v084-shaders").unwrap();
+        fs::write(install.join("shader-prep-receipt.json"), br#"{"ok":true}"#).unwrap();
+        fs::write(base.join("launcher-config.json"), br#"{"autoTuneMode":"dukkan-enhanced-2"}"#).unwrap();
+
+        assert!(
+            capture_previous_update_snapshot(&base, &install, "0.8.4-dukkangames.3", "1.0.0-dukkangames.1")
+                .unwrap()
+        );
+        let pre_v1_cfg = previous_backup_dir(&base).join("pre-v1-launcher-config.json");
+        assert!(pre_v1_cfg.is_file(), "pre-v1-launcher-config.json must be captured before v1 upgrade");
+        assert_eq!(
+            fs::read(&pre_v1_cfg).unwrap(),
+            br#"{"autoTuneMode":"dukkan-enhanced-2"}"#
+        );
+
+        // Apply v1 archive containing native/* and verify old shaders + receipt stay intact.
+        let extracted = ExtractedArchive {
+            entries: vec![
+                (PathBuf::from("DukkanGamesEngine.exe"), b"v1-engine".to_vec()),
+                (PathBuf::from("native/tequila_native.dll"), b"native-dll".to_vec()),
+                (PathBuf::from("native/tequila-native.exe"), b"native-exe".to_vec()),
+                (PathBuf::from("native/D3D12/D3D12Core.dll"), b"d3d12-core".to_vec()),
+            ],
+            launcher: b"v1-port".to_vec(),
+            new_shader_files: HashSet::new(),
+        };
+        apply_transactional_update(&extracted, &install, None, |_| Ok(())).unwrap();
+        assert_eq!(fs::read(install.join("native/tequila_native.dll")).unwrap(), b"native-dll");
+        assert_eq!(fs::read(install.join("native/D3D12/D3D12Core.dll")).unwrap(), b"d3d12-core");
+        assert_eq!(fs::read(install.join("cache-v06/shaders/old.bin")).unwrap(), b"old-v084-shaders");
+        assert_eq!(fs::read(install.join("shader-prep-receipt.json")).unwrap(), br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn previous_update_status_and_verify_reject_v1_snapshot_on_v084_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(install.join("native/D3D12")).unwrap();
+        fs::write(install.join("DukkanGamesEngine.exe"), b"v1-engine").unwrap();
+        fs::write(install.join("DukkanGamesPort.exe"), b"v1-port").unwrap();
+        fs::write(install.join("native/tequila_native.dll"), b"native-dll").unwrap();
+        fs::write(install.join("native/tequila-native.exe"), b"native-exe").unwrap();
+        fs::write(install.join("native/D3D12/D3D12Core.dll"), b"d3d12-core").unwrap();
+
+        // Simulate a stale v1.0.0-dukkangames.1 snapshot left in previous-update-backup/.
+        assert!(
+            capture_previous_update_snapshot(
+                &base,
+                &install,
+                "1.0.0-dukkangames.1",
+                "1.0.0-dukkangames.2",
+            )
+            .unwrap()
+        );
+        // Bridging Port v0.8.4 MUST NOT expose or execute a rollback into v1.0+ (bypasses ReBAR + Bridge gate).
+        let status = previous_update_status(&base);
+        assert!(!status.available);
+        assert!(status.previous_version.is_empty());
+        let err = verified_previous_update_files(&base)
+            .err()
+            .expect("v0.8.4 bridge must refuse rolling back into v1.0+");
+        assert!(
+            err.to_string().contains("Upgrade Bridge"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn evaluate_update_disk_preflight_covers_states_thresholds_and_verify_flag() {
+        // Native ok (>= 7 GB)
+        let ok_native =
+            evaluate_update_disk_preflight("native", 7, "C:".to_owned(), 7_500_000_000, 3_000_000_000);
+        assert_eq!(ok_native.status, "ok");
+        assert_eq!(ok_native.target_engine, "native");
+        assert_eq!(ok_native.routing_case, 7);
+        assert_eq!(ok_native.required_bytes, 7_000_000_000);
+        assert_eq!(ok_native.shortage_bytes, 0);
+        assert!(ok_native.can_verify_before_delete);
+
+        // Classic ok (>= 4 GB)
+        let ok_classic =
+            evaluate_update_disk_preflight("classic", 3, "D:".to_owned(), 4_000_000_000, 0);
+        assert_eq!(ok_classic.status, "ok");
+        assert_eq!(ok_classic.target_engine, "classic");
+        assert_eq!(ok_classic.routing_case, 3);
+        assert_eq!(ok_classic.required_bytes, 4_000_000_000);
+        assert_eq!(ok_classic.shortage_bytes, 0);
+        assert!(ok_classic.can_verify_before_delete);
+
+        // Native needs_v06_cleanup with enough space to verify first (>= 500 MB)
+        let cleanup_verify =
+            evaluate_update_disk_preflight("native", 6, "C:".to_owned(), 5_000_000_000, 2_500_000_000);
+        assert_eq!(cleanup_verify.status, "needs_v06_cleanup");
+        assert_eq!(cleanup_verify.shortage_bytes, 2_000_000_000);
+        assert!(cleanup_verify.can_verify_before_delete);
+
+        // Classic needs_v06_cleanup with < 500 MB free (cannot verify before delete)
+        let cleanup_early =
+            evaluate_update_disk_preflight("classic", 1, "C:".to_owned(), 400_000_000, 4_000_000_000);
+        assert_eq!(cleanup_early.status, "needs_v06_cleanup");
+        assert_eq!(cleanup_early.shortage_bytes, 3_600_000_000);
+        assert!(!cleanup_early.can_verify_before_delete);
+
+        // Insufficient even after deleting cache-v06
+        let insuff =
+            evaluate_update_disk_preflight("native", 5, "E:".to_owned(), 2_000_000_000, 3_000_000_000);
+        assert_eq!(insuff.status, "insufficient");
+        assert_eq!(insuff.shortage_bytes, 2_000_000_000);
+        assert!(insuff.can_verify_before_delete);
+    }
+
+    #[test]
+    fn delete_v06_cache_for_upgrade_only_removes_cache_v06_and_preserves_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path();
+        let cache = install.join("cache-v06");
+        let data = install.join("data");
+        let mods = install.join("mods");
+        fs::create_dir_all(cache.join("nested")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(cache.join("a.bin"), vec![1u8; 1024]).unwrap();
+        fs::write(cache.join("nested").join("b.bin"), vec![2u8; 2048]).unwrap();
+        fs::write(data.join("save.dat"), b"player-save").unwrap();
+        fs::write(mods.join("mod.pak"), b"player-mod").unwrap();
+        fs::write(install.join("launcher-config.json"), b"{}").unwrap();
+        fs::write(install.join("activation-receipt.json"), b"{}").unwrap();
+
+        assert_eq!(dir_size_bytes(&cache), 3072);
+        let reclaimed = delete_v06_cache_for_upgrade(install).unwrap();
+        assert_eq!(reclaimed, 3072);
+        assert!(!cache.exists());
+        assert_eq!(delete_v06_cache_for_upgrade(install).unwrap(), 0);
+        assert_eq!(fs::read(data.join("save.dat")).unwrap(), b"player-save");
+        assert_eq!(fs::read(mods.join("mod.pak")).unwrap(), b"player-mod");
+        assert!(install.join("launcher-config.json").is_file());
+        assert!(install.join("activation-receipt.json").is_file());
+        assert!(is_protected_user_path(Path::new("cache-v06")));
     }
 }

@@ -78,6 +78,7 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  NativeRebarStatus,
   Package,
   PathCheckState,
   Paths,
@@ -99,6 +100,7 @@ import type {
   Tab,
   TuneMode,
   TunePresetId,
+  UpdateDiskPreflight,
   UpdateInfo,
   UpdateProgress,
   Values,
@@ -216,8 +218,15 @@ let classicRollbackBusy = false
 let previousUpdateStatus: PreviousUpdateStatus | undefined
 let previousRollbackBusy = false
 let releaseNotesModalOpen = false
+let updateDiskModal: UpdateDiskPreflight | null = null
 let updateSpaceCheck: SpacePreflight | null = null
 let checkingUpdateSpace = false
+let rebarStatus: NativeRebarStatus | null = null
+let rebarChecking = false
+let rebarAutoEnabling = false
+let v1BridgeCountdownSec = 0
+let v1BridgeCountdownTimer: number | null = null
+const V1_BRIDGE_STAY_KEY = 'dukkan-v1-bridge-stayed-version'
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
 let audioMuted = false
@@ -2715,8 +2724,232 @@ function activeUpdateSpace(): SpacePreflight | null {
   return updateSpaceCheck ?? updateInfo?.spaceCheck ?? null
 }
 
+function isMajorV1Target(version: string | undefined | null): boolean {
+  if (!version) return false
+  const clean = version.trim().replace(/^v/i, '')
+  const major = Number.parseInt(clean.split('.')[0] ?? '0', 10)
+  return Number.isFinite(major) && major >= 1
+}
+
+function isV1BridgeRebarReady(): boolean {
+  return (
+    rebarStatus?.status === 'ready' ||
+    rebarStatus?.status === 'compat_only' ||
+    rebarStatus?.status === 'dev_mode_needed' ||
+    rebarStatus?.status === 'dev_mode_off'
+  )
+}
+
+function clearV1BridgeCountdown(): void {
+  if (v1BridgeCountdownTimer !== null) {
+    window.clearInterval(v1BridgeCountdownTimer)
+    v1BridgeCountdownTimer = null
+  }
+}
+
+function startV1BridgeCountdown(seconds = 5): void {
+  clearV1BridgeCountdown()
+  v1BridgeCountdownSec = seconds
+  v1BridgeCountdownTimer = window.setInterval(() => {
+    if (v1BridgeCountdownSec > 0) {
+      v1BridgeCountdownSec -= 1
+      if (releaseNotesModalOpen) {
+        updateV1BridgeAcceptButton()
+      }
+    }
+    if (v1BridgeCountdownSec <= 0) {
+      clearV1BridgeCountdown()
+    }
+  }, 1000)
+}
+
+function updateV1BridgeAcceptButton(): void {
+  const btn = el<HTMLButtonElement>('v1-bridge-accept-btn')
+  if (!btn || !updateInfo) return
+  const space = activeUpdateSpace()
+  const spaceBlocked = Boolean(space && !space.ok)
+  const rebarReady = isV1BridgeRebarReady()
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling || checkingUpdateSpace || rebarChecking || rebarAutoEnabling
+  if (v1BridgeCountdownSec > 0) {
+    btn.disabled = true
+    btn.textContent = t('v1Bridge.acceptCountdown', { sec: v1BridgeCountdownSec })
+  } else if (!rebarReady) {
+    btn.disabled = true
+    btn.textContent = t('v1Bridge.acceptBlockedRebar')
+  } else if (spaceBlocked) {
+    btn.disabled = true
+    btn.textContent = t('v1Bridge.acceptBlockedSpace')
+  } else {
+    btn.disabled = busy
+    btn.textContent = t('v1Bridge.acceptBtn', { version: updateInfo.latestVersion })
+  }
+}
+
+function renderV1BridgeModal(): string {
+  if (!updateInfo) return ''
+  const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
+  const currentVer = updateInfo.currentVersion
+  const targetVer = updateInfo.latestVersion
+  const space = activeUpdateSpace()
+  const spaceBlocked = Boolean(space && !space.ok)
+  const rebar = rebarStatus
+  const rebarReady = rebar?.status === 'ready'
+  const isCompatOnly = rebar?.status === 'compat_only'
+  const isDevOff = rebar?.status === 'dev_mode_needed' || rebar?.status === 'dev_mode_off'
+  const isUnsupported = rebar?.status === 'unsupported_gpu'
+  const isNonNvidia = rebar?.status === 'non_nvidia'
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling || checkingUpdateSpace || rebarChecking || rebarAutoEnabling
+
+  const suppressOptionalRebarTip =
+    rebar?.isLaptop === true && (rebar?.routingCase === 3 || Boolean(rebar?.showOptionalRebarTip))
+  let rebarHtml = ''
+  if (rebarReady) {
+    rebarHtml = `
+      <div class="v1-bridge-rebar-box is-ready" role="status">
+        <h3 class="v1-bridge-rebar-title">${esc(t('v1Bridge.rebarReadyTitle'))}</h3>
+        <p class="v1-bridge-rebar-why">${esc(t('v1Bridge.rebarReadyBody'))}</p>
+        ${rebar?.reason ? `<p class="v1-bridge-rebar-tech" dir="ltr">${esc(rebar.reason)}</p>` : ''}
+      </div>`
+  } else if (isCompatOnly) {
+    rebarHtml = `
+      <div class="v1-bridge-rebar-box is-ready" role="status">
+        <h3 class="v1-bridge-rebar-title">${esc(t('v1Bridge.compatOnlyTitle'))}</h3>
+        <p class="v1-bridge-rebar-why">${esc(t('v1Bridge.compatOnlyBody', { current: currentVer }))}</p>
+        <div class="v1-bridge-rebar-actions">
+          <button type="button" class="btn sm" data-action="recheck-rebar"${rebarChecking || rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('v1Bridge.recheckRebarBtn'))}</span></button>
+        </div>
+      </div>`
+  } else if (!suppressOptionalRebarTip) {
+    const why = isDevOff
+      ? t('v1Bridge.rebarWhyDev')
+      : isUnsupported
+        ? t('v1Bridge.rebarWhyUnsupported', { current: currentVer })
+        : isNonNvidia
+          ? t('v1Bridge.rebarWhyNonNvidia')
+          : t('v1Bridge.rebarWhyOff')
+    const steps: string[] = []
+    if (isDevOff) {
+      steps.push(t('v1Bridge.rebarStepDev'))
+    } else if (!isUnsupported) {
+      steps.push(t('v1Bridge.rebarStepDriver'))
+    }
+    steps.push(t('v1Bridge.rebarStepStay', { current: currentVer }))
+    rebarHtml = `
+      <div class="v1-bridge-rebar-box" role="status">
+        <h3 class="v1-bridge-rebar-title">${esc(t('v1Bridge.rebarBlockedTitle'))}</h3>
+        <p class="v1-bridge-rebar-why">${esc(why)}</p>
+        <p class="v1-bridge-rebar-steps-label">${esc(t('v1Bridge.rebarStepsTitle'))}</p>
+        <ol class="v1-bridge-rebar-steps">
+          ${steps.map(step => `<li>${esc(step)}</li>`).join('')}
+        </ol>
+        ${rebar?.reason ? `<p class="v1-bridge-rebar-tech" dir="ltr">${esc(rebar.reason)}</p>` : ''}
+        <div class="v1-bridge-rebar-actions">
+          ${
+            isDevOff || (!isUnsupported && Boolean(rebar?.needsDevMode) && !rebar?.devModeEnabled)
+              ? `<button type="button" class="btn sm primary" data-action="auto-enable-rebar"${rebarAutoEnabling || rebarChecking ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('v1Bridge.autoEnableBusy') : t('v1Bridge.autoEnableBtn'))}</button>`
+              : ''
+          }
+          ${
+            isDevOff || (!isUnsupported && Boolean(rebar?.needsDevMode) && !rebar?.devModeEnabled)
+              ? `<button type="button" class="btn sm" data-action="open-dev-settings"${rebarAutoEnabling ? ' disabled' : ''}>${esc(t('v1Bridge.openDevSettingsBtn'))}</button>`
+              : ''
+          }
+          <button type="button" class="btn sm" data-action="recheck-rebar"${rebarChecking || rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('v1Bridge.recheckRebarBtn'))}</span></button>
+        </div>
+      </div>`
+  }
+
+  const spaceBoxHtml = space
+    ? `<div class="port-space-box${spaceBlocked ? ' is-blocked' : ''}" role="${spaceBlocked ? 'alert' : 'status'}">
+        <h3 class="port-space-title">${esc(spaceBlocked ? t('updates.spaceBlockedTitle') : t('updates.spaceReadyTitle'))}</h3>
+        <ul class="port-space-list">
+          ${space.drives
+            .map(d =>
+              `<li>${esc(
+                d.ok
+                  ? t('updates.spaceReadyLine', {
+                      drive: d.drive,
+                      free: formatGbShort(d.freeBytes),
+                      required: formatGbShort(d.requiredBytes),
+                    })
+                  : t('updates.spaceBlockedLine', {
+                      drive: d.drive,
+                      free: formatGbShort(d.freeBytes),
+                      required: formatGbShort(d.requiredBytes),
+                      shortage: formatGbShort(d.shortageBytes),
+                    }),
+              )}</li>`,
+            )
+            .join('')}
+        </ul>
+        ${spaceBlocked ? `<p class="port-space-hint">${esc(t('updates.spaceBlockedHint'))}</p>` : ''}
+      </div>`
+    : ''
+
+  let acceptLabel = t('v1Bridge.acceptBtn', { version: targetVer })
+  let acceptDisabled = busy
+  if (v1BridgeCountdownSec > 0) {
+    acceptLabel = t('v1Bridge.acceptCountdown', { sec: v1BridgeCountdownSec })
+    acceptDisabled = true
+  } else if (!isV1BridgeRebarReady()) {
+    acceptLabel = t('v1Bridge.acceptBlockedRebar')
+    acceptDisabled = true
+  } else if (spaceBlocked) {
+    acceptLabel = t('v1Bridge.acceptBlockedSpace')
+    acceptDisabled = true
+  }
+
+  return `
+    <div class="quick-modal-backdrop" id="release-notes-backdrop">
+      <section class="port-modal-dialog v1-bridge-dialog" role="dialog" aria-modal="true" aria-labelledby="release-notes-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <span class="v1-bridge-kicker">${esc(t('v1Bridge.kicker'))}</span>
+            <h2 class="quick-modal-title" id="release-notes-title">${esc(t('v1Bridge.title', { version: targetVer }))}</h2>
+            <p class="quick-modal-sub">${esc(t('v1Bridge.sub', { current: currentVer, size: sizeText }))}</p>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="release-notes-close" data-action="v1-bridge-stay" aria-label="${esc(t('v1Bridge.stayBtn', { current: currentVer }))}">
+            ${icons.close}
+          </button>
+        </header>
+        <div class="v1-bridge-body">
+          <div class="port-caution-box" role="note">
+            <h3 class="port-caution-title">${esc(t('v1Bridge.shaderWarnTitle'))}</h3>
+            <p class="port-caution-body">${esc(t('v1Bridge.shaderWarnBody', { current: currentVer }))}</p>
+          </div>
+          <div class="v1-bridge-grid">
+            <div class="v1-bridge-panel">
+              <h3>${esc(t('v1Bridge.featuresTitle'))}</h3>
+              <ul class="port-modal-features">
+                <li>${esc(t('v1Bridge.featurePerf'))}</li>
+                <li>${esc(t('v1Bridge.featureVisuals'))}</li>
+                <li>${esc(t('v1Bridge.featureQol'))}</li>
+              </ul>
+            </div>
+            <div class="v1-bridge-panel is-safe">
+              <h3>${esc(t('v1Bridge.safeTitle'))}</h3>
+              <p>${esc(t('v1Bridge.safeBody', { current: currentVer }))}</p>
+            </div>
+          </div>
+          ${rebarHtml}
+          ${spaceBoxHtml}
+        </div>
+        <div class="port-modal-actions">
+          <button type="button" class="btn" id="v1-bridge-stay-btn" data-action="v1-bridge-stay">${esc(t('v1Bridge.stayBtn', { current: currentVer }))}</button>
+          <button type="button" class="btn" data-action="recheck-update-space"${checkingUpdateSpace || updateInstalling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('updates.checkSpaceAgain'))}</span></button>
+          <button type="button" class="btn primary" id="v1-bridge-accept-btn" data-action="confirm-install-update"${acceptDisabled ? ' disabled' : ''}>
+            ${esc(acceptLabel)}
+          </button>
+        </div>
+      </section>
+    </div>`
+}
+
 function renderReleaseNotesModal(): string {
   if (!updateInfo) return ''
+  if (isMajorV1Target(updateInfo.latestVersion)) {
+    return renderV1BridgeModal()
+  }
   const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
   const space = activeUpdateSpace()
   const spaceBlocked = Boolean(space && !space.ok)
@@ -2776,6 +3009,61 @@ function renderReleaseNotesModal(): string {
     </div>`
 }
 
+function renderUpdateDiskModal(preflight: UpdateDiskPreflight): string {
+  if (preflight.status === 'needs_v06_cleanup') {
+    const drive = preflight.drive
+    const requiredGb = formatGbShort(preflight.requiredBytes)
+    const freeGb = formatGbShort(preflight.freeBytes)
+    const cacheGb = formatGbShort(preflight.v06CacheBytes)
+    return `
+      <div class="quick-modal-backdrop" id="update-disk-backdrop">
+        <section class="port-modal-dialog update-disk-dialog" id="update-disk-cleanup-modal" role="dialog" aria-modal="true" aria-labelledby="update-disk-cleanup-title">
+          <header class="quick-modal-head">
+            <div class="quick-modal-head-copy">
+              <h2 class="quick-modal-title" id="update-disk-cleanup-title">${esc(t('updateDiskGate.cleanupTitle'))}</h2>
+            </div>
+            <button type="button" class="btn sm icon-only ghost" data-action="close-update-disk-modal" aria-label="${esc(t('updateDiskGate.stayOnCurrentBtn'))}">
+              ${icons.close}
+            </button>
+          </header>
+          <div class="update-disk-body">
+            <p class="update-disk-text">${esc(t('updateDiskGate.cleanupBody', { drive, requiredGb, freeGb, cacheGb }))}</p>
+            <div class="update-disk-stats" role="status">
+              <div class="update-disk-stat"><span class="update-disk-stat-label">${esc(drive)}</span><strong dir="ltr">${esc(freeGb)} / ${esc(requiredGb)} GB</strong></div>
+              <div class="update-disk-stat is-cache"><span class="update-disk-stat-label">cache-v06/</span><strong dir="ltr">${esc(cacheGb)} GB</strong></div>
+            </div>
+          </div>
+          <div class="port-modal-actions">
+            <button type="button" class="btn" id="update-disk-stay-btn" data-action="close-update-disk-modal">${esc(t('updateDiskGate.stayOnCurrentBtn'))}</button>
+            <button type="button" class="btn primary" id="update-disk-delete-btn" data-action="confirm-delete-cache-update">${esc(t('updateDiskGate.deleteAndUpdateBtn'))}</button>
+          </div>
+        </section>
+      </div>`
+  }
+
+  const drive = preflight.drive
+  const shortageGb = formatGbShort(preflight.shortageBytes)
+  return `
+    <div class="quick-modal-backdrop" id="update-disk-backdrop">
+      <section class="port-modal-dialog update-disk-dialog is-blocked" id="update-disk-insufficient-modal" role="alertdialog" aria-modal="true" aria-labelledby="update-disk-insufficient-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="update-disk-insufficient-title">${esc(t('updateDiskGate.insufficientTitle'))}</h2>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" data-action="close-update-disk-modal" aria-label="${esc(t('updateDiskGate.closeBtn'))}">
+            ${icons.close}
+          </button>
+        </header>
+        <div class="update-disk-body">
+          <p class="update-disk-text">${esc(t('updateDiskGate.insufficientBody', { drive, shortageGb }))}</p>
+        </div>
+        <div class="port-modal-actions">
+          <button type="button" class="btn primary" id="update-disk-close-btn" data-action="close-update-disk-modal">${esc(t('updateDiskGate.closeBtn'))}</button>
+        </div>
+      </section>
+    </div>`
+}
+
 function syncQuickModal(preserveFocus = false): void {
   const root = el('modal-root')
   if (!root) return
@@ -2787,10 +3075,26 @@ function syncQuickModal(preserveFocus = false): void {
     return
   }
 
+  if (updateDiskModal) {
+    root.hidden = false
+    root.innerHTML = renderUpdateDiskModal(updateDiskModal)
+    if (!preserveFocus) {
+      const targetId = updateDiskModal.status === 'needs_v06_cleanup' ? 'update-disk-stay-btn' : 'update-disk-close-btn'
+      el(targetId)?.focus({ preventScroll: true })
+    }
+    return
+  }
+
   if (releaseNotesModalOpen && updateInfo?.updateAvailable) {
     root.hidden = false
     root.innerHTML = renderReleaseNotesModal()
-    if (!preserveFocus) el('release-notes-proceed-btn')?.focus({ preventScroll: true })
+    if (!preserveFocus) {
+      if (isMajorV1Target(updateInfo.latestVersion)) {
+        el('v1-bridge-stay-btn')?.focus({ preventScroll: true })
+      } else {
+        el('release-notes-proceed-btn')?.focus({ preventScroll: true })
+      }
+    }
     return
   }
 
@@ -6988,7 +7292,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'install-update':
       if (updateInfo?.updateAvailable) {
-        releaseNotesModalOpen = true
+        if (isMajorV1Target(updateInfo.latestVersion)) {
+          await refreshRebarStatus()
+          releaseNotesModalOpen = true
+          startV1BridgeCountdown(5)
+        } else {
+          releaseNotesModalOpen = true
+        }
         syncQuickModal()
         void refreshUpdateSpaceCheck()
       }
@@ -6996,19 +7306,74 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'recheck-update-space':
       await refreshUpdateSpaceCheck()
       break
+    case 'recheck-rebar':
+      await refreshRebarStatus()
+      break
+    case 'auto-enable-rebar':
+      await autoEnableRebar()
+      break
+    case 'open-dev-settings':
+      await invoke<void>('open_windows_developer_settings').catch(err => setNotice(err, true))
+      break
+    case 'v1-bridge-stay':
+      clearV1BridgeCountdown()
+      releaseNotesModalOpen = false
+      updateDismissed = true
+      if (updateInfo?.latestVersion) {
+        try {
+          localStorage.setItem(V1_BRIDGE_STAY_KEY, updateInfo.latestVersion)
+        } catch {}
+      }
+      syncQuickModal()
+      drawUpdateUi()
+      break
     case 'confirm-install-update': {
-      await refreshUpdateSpaceCheck()
-      const space = activeUpdateSpace()
-      if (space && !space.ok) {
+      if (updateInfo && isMajorV1Target(updateInfo.latestVersion)) {
+        if (v1BridgeCountdownSec > 0) break
+        await Promise.all([refreshRebarStatus(), refreshUpdateSpaceCheck()])
+        const space = activeUpdateSpace()
+        if (!isV1BridgeRebarReady() || (space && !space.ok)) {
+          syncQuickModal(true)
+          break
+        }
+        clearV1BridgeCountdown()
+      } else {
+        await refreshUpdateSpaceCheck()
+        const space = activeUpdateSpace()
+        if (space && !space.ok) {
+          syncQuickModal()
+          break
+        }
+      }
+      let preflight: UpdateDiskPreflight | null = null
+      try {
+        preflight = await invoke<UpdateDiskPreflight>('check_update_disk_preflight')
+      } catch {
+        preflight = null
+      }
+      if (preflight && (preflight.status === 'needs_v06_cleanup' || preflight.status === 'insufficient')) {
+        releaseNotesModalOpen = false
+        updateDiskModal = preflight
         syncQuickModal()
         break
       }
       releaseNotesModalOpen = false
       syncQuickModal()
-      await installUpdate()
+      await installUpdate(false)
       break
     }
+    case 'confirm-delete-cache-update':
+      updateDiskModal = null
+      syncQuickModal()
+      await installUpdate(true)
+      break
+    case 'close-update-disk-modal':
+      updateDiskModal = null
+      syncQuickModal()
+      drawUpdateUi()
+      break
     case 'close-release-notes':
+      clearV1BridgeCountdown()
       releaseNotesModalOpen = false
       updateDismissed = true
       syncQuickModal()
@@ -7210,7 +7575,13 @@ function drawUpdateUi(): void {
 
   const banner = el('update-banner')
   if (!banner) return
-  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const suppressCompatOnlyNag =
+    Boolean(updateInfo?.updateAvailable) &&
+    isMajorV1Target(updateInfo?.latestVersion) &&
+    rebarStatus?.status === 'compat_only'
+  const show =
+    updateInstalling ||
+    (Boolean(updateInfo?.updateAvailable) && !updateDismissed && !suppressCompatOnlyNag)
   banner.hidden = !show
   if (!show) return
 
@@ -7239,30 +7610,86 @@ function drawUpdateUi(): void {
   }
 
   if (updateInfo?.updateAvailable) {
+    const isV1 = isMajorV1Target(updateInfo.latestVersion)
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy
     const space = activeUpdateSpace()
     const badDrive = space && !space.ok ? space.drives.find(d => !d.ok) : undefined
-    const metaText = badDrive
-      ? t('updates.spaceBannerNeed', {
-          drive: badDrive.drive,
-          shortage: formatGbShort(badDrive.shortageBytes),
-        })
-      : t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' })
-    const btnLabel = badDrive ? t('updates.reviewSpaceBtn') : t('actions.updateAndRestart')
+    const rebarBlocked = isV1 && rebarStatus !== null && !isV1BridgeRebarReady()
+    const titleText = isV1
+      ? t('v1Bridge.bannerTitle', { version: updateInfo.latestVersion })
+      : t('updates.availableTitle', { version: updateInfo.latestVersion })
+    const metaText = isV1
+      ? rebarBlocked
+        ? t('v1Bridge.bannerMetaBlocked')
+        : badDrive
+          ? t('updates.spaceBannerNeed', {
+              drive: badDrive.drive,
+              shortage: formatGbShort(badDrive.shortageBytes),
+            })
+          : t('v1Bridge.bannerMetaReady')
+      : badDrive
+        ? t('updates.spaceBannerNeed', {
+            drive: badDrive.drive,
+            shortage: formatGbShort(badDrive.shortageBytes),
+          })
+        : t('updates.availableMeta', { current: updateInfo.currentVersion, size: sizeText, source: updateInfo.source ?? 'GitHub' })
+    const btnLabel = isV1
+      ? t('v1Bridge.bannerReviewBtn')
+      : badDrive
+        ? t('updates.reviewSpaceBtn')
+        : t('actions.updateAndRestart')
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>${esc(t('updates.availableTitle', { version: updateInfo.latestVersion }))}</strong>
+          <strong>${esc(titleText)}</strong>
           <small>${esc(metaText)}</small>
         </div>
         <div class="update-banner-actions">
-          <button type="button" class="btn sm ghost" data-action="dismiss-update">${esc(t('actions.later'))}</button>
+          <button type="button" class="btn sm ghost" data-action="${isV1 ? 'v1-bridge-stay' : 'dismiss-update'}">${esc(isV1 ? t('v1Bridge.stayBtn', { current: updateInfo.currentVersion }) : t('actions.later'))}</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>${esc(btnLabel)}</span>
           </button>
         </div>
       </div>`
+  }
+}
+
+async function refreshRebarStatus(): Promise<void> {
+  if (rebarChecking) return
+  rebarChecking = true
+  if (releaseNotesModalOpen) syncQuickModal(true)
+  try {
+    rebarStatus = await invoke<NativeRebarStatus>('native_rebar_status')
+  } catch {
+    // Keep last known status in non-Tauri preview
+  } finally {
+    rebarChecking = false
+    drawUpdateUi()
+    if (releaseNotesModalOpen) syncQuickModal(true)
+  }
+}
+
+async function autoEnableRebar(): Promise<void> {
+  if (rebarAutoEnabling) return
+  rebarAutoEnabling = true
+  if (releaseNotesModalOpen) syncQuickModal(true)
+  try {
+    const next = await invoke<NativeRebarStatus>('auto_enable_rebar', {
+      larpExe: config.paths.larpExe || null,
+    })
+    rebarStatus = next
+    if (next.status === 'ready') {
+      setNotice(t('v1Bridge.autoEnableDone'))
+    } else {
+      setNotice(t('v1Bridge.autoEnableStillOff', { current: boot.appVersion }), true)
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    rebarAutoEnabling = false
+    drawUpdateUi()
+    if (releaseNotesModalOpen) syncQuickModal(true)
   }
 }
 
@@ -7273,6 +7700,7 @@ async function refreshUpdateSpaceCheck(): Promise<void> {
   try {
     updateSpaceCheck = await invoke<SpacePreflight>('check_update_space', {
       assetSize: updateInfo.assetSize ?? null,
+      v1Bridge: isMajorV1Target(updateInfo.latestVersion),
     })
     drawUpdateUi()
   } catch {
@@ -7285,9 +7713,18 @@ async function refreshUpdateSpaceCheck(): Promise<void> {
 
 async function checkForUpdates(manual: boolean): Promise<void> {
   if (!boot.updatesEnabled || updateChecking || updateInstalling) return
-  if (manual && updateInfo?.updateAvailable && updateDismissed) {
-    updateDismissed = false
-    drawUpdateUi()
+  if (manual && updateInfo?.updateAvailable) {
+    if (isMajorV1Target(updateInfo.latestVersion)) {
+      await refreshRebarStatus()
+      updateDismissed = false
+      releaseNotesModalOpen = true
+      startV1BridgeCountdown(5)
+      drawUpdateUi()
+      syncQuickModal()
+    } else {
+      updateDismissed = false
+      drawUpdateUi()
+    }
     void refreshUpdateSpaceCheck()
     return
   }
@@ -7299,19 +7736,41 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     updateSpaceCheck = info.spaceCheck ?? null
     void refreshPreviousUpdateStatus()
     if (info.updateAvailable) {
-      updateDismissed = false
-      const spaceOk = info.spaceCheck ? info.spaceCheck.ok : true
-      if (!spaceOk) {
-        releaseNotesModalOpen = true
-        syncQuickModal()
-      } else if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
-          !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
-          tab === 'Play') {
-        if (isMinorOrMajorUpgrade(info.currentVersion, info.latestVersion)) {
+      const isV1 = isMajorV1Target(info.latestVersion)
+      if (isV1) {
+        await refreshRebarStatus()
+        let stayedVersion = ''
+        try {
+          if (boot.fromV1Rollback) {
+            localStorage.setItem(V1_BRIDGE_STAY_KEY, info.latestVersion)
+          }
+          stayedVersion = localStorage.getItem(V1_BRIDGE_STAY_KEY) || ''
+        } catch {}
+        if (!manual && (stayedVersion === info.latestVersion || boot.fromV1Rollback)) {
+          updateDismissed = true
+        } else {
+          updateDismissed = false
+          if (manual || (!isBusyProcess() && tab === 'Play')) {
+            releaseNotesModalOpen = true
+            startV1BridgeCountdown(5)
+            syncQuickModal()
+          }
+        }
+      } else {
+        updateDismissed = false
+        const spaceOk = info.spaceCheck ? info.spaceCheck.ok : true
+        if (!spaceOk) {
           releaseNotesModalOpen = true
           syncQuickModal()
-        } else {
-          await installUpdate()
+        } else if (!manual && autoUpdateEnabled() && !isBusyProcess() && !runtimeBusy &&
+            !setupBusy && !savingCount && !Object.keys(pendingSettingWrites).length &&
+            tab === 'Play') {
+          if (isMinorOrMajorUpgrade(info.currentVersion, info.latestVersion)) {
+            releaseNotesModalOpen = true
+            syncQuickModal()
+          } else {
+            await installUpdate()
+          }
         }
       }
     } else if (manual) {
@@ -7325,7 +7784,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   }
 }
 
-async function installUpdate(): Promise<void> {
+async function installUpdate(allowDeleteOldCache = false): Promise<void> {
   if (updateInstalling || previousRollbackBusy || classicRollbackBusy) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
@@ -7341,7 +7800,7 @@ async function installUpdate(): Promise<void> {
   updateChrome()
   try {
     await flushPendingStateBeforeRestart()
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, allowDeleteOldCache })
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined
@@ -7358,7 +7817,15 @@ function wireEvents(): void {
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
 
+    if (target.id === 'update-disk-backdrop') {
+      updateDiskModal = null
+      syncQuickModal()
+      drawUpdateUi()
+      return
+    }
+
     if (target.id === 'release-notes-backdrop') {
+      clearV1BridgeCountdown()
       releaseNotesModalOpen = false
       updateDismissed = true
       syncQuickModal()
@@ -7681,9 +8148,19 @@ function wireEvents(): void {
         return
       }
 
+      if (event.key === 'Escape' && updateDiskModal) {
+        event.preventDefault()
+        event.stopPropagation()
+        updateDiskModal = null
+        syncQuickModal()
+        drawUpdateUi()
+        return
+      }
+
       if (event.key === 'Escape' && releaseNotesModalOpen) {
         event.preventDefault()
         event.stopPropagation()
+        clearV1BridgeCountdown()
         releaseNotesModalOpen = false
         updateDismissed = true
         syncQuickModal()

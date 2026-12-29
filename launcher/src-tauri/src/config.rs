@@ -583,7 +583,7 @@ impl Config {
 
 /// Resolves the v0.6.1+ shader & pipeline cache folder idempotently:
 /// - empty stays empty
-/// - `<dir>\cache` maps to `<dir>\cache-v06`
+/// - `<dir>\cache`, `<dir>\cache-v07`, `<dir>\cache-v08`, `<dir>\cache-native` map to sibling `<dir>\cache-v06`
 /// - `<dir>\cache-v06` stays `<dir>\cache-v06` verbatim (zero double-nesting)
 /// - any other non-empty path `<dir>` maps to `<dir>\cache-v06`
 pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
@@ -594,7 +594,11 @@ pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
         if name.eq_ignore_ascii_case("cache-v06") {
             return raw.to_path_buf();
         }
-        if name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case("cache-v07") {
+        if name.eq_ignore_ascii_case("cache")
+            || name.eq_ignore_ascii_case("cache-v07")
+            || name.eq_ignore_ascii_case("cache-v08")
+            || name.eq_ignore_ascii_case("cache-native")
+        {
             if let Some(parent) = raw.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -1211,6 +1215,30 @@ mod tests {
         assert_eq!(
             resolve_v06_cache_dir(exp_upper),
             PathBuf::from(r"D:\Port\cache-v06")
+        );
+    }
+
+    #[test]
+    fn resolve_v06_cache_dir_maps_cache_native_and_v08_to_sibling_cache_v06() {
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new(r"C:\Game\cache-native")),
+            PathBuf::from(r"C:\Game\cache-v06")
+        );
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new(r"C:\Game\CACHE-NATIVE")),
+            PathBuf::from(r"C:\Game\cache-v06")
+        );
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new("cache-native")),
+            PathBuf::from("cache-v06")
+        );
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new(r"C:\Game\cache-v08")),
+            PathBuf::from(r"C:\Game\cache-v06")
+        );
+        assert_eq!(
+            resolve_v06_cache_dir(Path::new(r"C:\Game\CACHE-V08")),
+            PathBuf::from(r"C:\Game\cache-v06")
         );
     }
 }
