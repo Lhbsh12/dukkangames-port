@@ -1,5 +1,5 @@
-import en from './en.json'
-import ar from './ar.json'
+import en from './en.json' with { type: 'json' }
+import ar from './ar.json' with { type: 'json' }
 
 export type Lang = 'en' | 'ar'
 
@@ -85,6 +85,22 @@ export function trExact(englishText: string): string {
     return `الموصى به لبطاقة ${presetWarn[1]}: ${target}.`
   }
 
+  const presetSelected = /^Using selected preset (.+?) on (\d+ GB VRAM)\.$/.exec(englishText)
+  if (presetSelected) {
+    const target = map[presetSelected[1]] ?? presetSelected[1]
+    return `يستخدم الإعداد المحدد ${target} على بطاقة ${presetSelected[2]}.`
+  }
+
+  const presetCustom = /^Using Custom preset on (\d+ GB VRAM)\.$/.exec(englishText)
+  if (presetCustom) {
+    return `يستخدم الإعداد المخصص على بطاقة ${presetCustom[1]}.`
+  }
+
+  const heapRaised = /^The driver's shader heap is raised \((\d+ MB)\) \(fewer 0x887A0005 device resets\)\.$/.exec(englishText)
+  if (heapRaised) {
+    return `تم رفع ذاكرة مظللات التعريف (${heapRaised[1]}) لتقليل أعطال 0x887A0005.`
+  }
+
   const missingGame = /^Missing: (.+?)\. Re-copy your game dump\.$/.exec(englishText)
   if (missingGame) return `ملفات ناقصة: ${missingGame[1]}. أعد فحص مجلد اللعبة من مثبّت دكّان الألعاب.`
 
@@ -98,7 +114,7 @@ export function trExact(englishText: string): string {
     return `${nonRtxWarn[1]}. دكّان الألعاب بورت يتطلب بطاقة NVIDIA RTX مدعومة.`
   }
 
-  const shadersClean = /^Clean \((\d+) DukkanGames Port shader files, no foreign shader packs\)\.$/.exec(englishText)
+  const shadersClean = /^Clean \((\d+) DukkanGames Port shader file(?:\(s\)|s?), no foreign shader packs\)\.$/.exec(englishText)
   if (shadersClean) {
     return `نظيف (${shadersClean[1]} ملف مظللات رسمي، بدون حزم خارجية).`
   }
@@ -170,6 +186,9 @@ export function trExact(englishText: string): string {
 
   const ext = /^Extracting (.+)$/.exec(englishText)
   if (ext) return `جارٍ فك ضغط ${ext[1]}`
+
+  const gpuVram = /^(.+) · (\d+) GB VRAM$/.exec(englishText)
+  if (gpuVram) return `${gpuVram[1]} · ${gpuVram[2]} غيغابايت VRAM`
 
   return englishText
 }

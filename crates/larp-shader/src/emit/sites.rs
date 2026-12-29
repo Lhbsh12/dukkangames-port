@@ -1,11 +1,13 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715) and v0.6.3, GPL-3.0-or-later.
 //! Host ray queries in place of the console compiler's inlined structure walks.
 //!
 //! The title's trace programs are D3D12 inline ray tracing compiled for the console: each
 //! query is a walk of the console's own structure format, inlined into the program. The
-//! programs listed here by hash have such a walk replaced, at decode time, by synthetic instructions that the lowering turns into a host ray query on a host
-//! structure the layer builds (`larp-gpu` `rt`). Everything else of the program is
-//! translated as before; a program not listed, or one whose code does not pass every check
-//! below, is translated with its walks.
+//! programs listed here by hash can replace such a walk at decode time with synthetic
+//! instructions that lower to a ray query on a host structure built by `larp-gpu`.
+//! Substitution requires both the program proof and compatible host bindings. Five
+//! programs pick a structure from the heap and a sixth needs per-lane descriptor
+//! loads. Tequila currently handles these through its hardware RT replacements.
 //!
 //! A site, in the program's console code (byte offsets):
 //! - **E**, the block the walk's loop is entered at from outside it, and **X**, the block
@@ -63,9 +65,8 @@
 //! and writes only its own lane's registers under its lane's bit of EXEC, so the two halves of
 //! a console wave need nothing of each other for it. Refused, by name: a thread group that
 //! ends in part of a console wave past 32 threads ([`whole_waves`]); a body run once per
-//! instance, or one with a first lane's read that is not a loop over the lanes' values, a
-//! resource loop proven per lane, or one the entry makes the lane's own ([`wave64_body_check`],
-//! [`Entry::own_lanes`]); and, in the lowering, any meeting of the two host waves inside a
+//! instance, or one with a first lane's read that is not a loop over the lanes' values or a
+//! resource loop proven per lane ([`wave64_body_check`]); and any meeting of the two host waves inside a
 //! site's per-lane candidate loop ([`candidate_loops`]).
 //!
 //! Diagnostics builds substitute as release builds do; a site with a body there also counts
@@ -77,7 +78,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::det::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
@@ -90,52 +91,6 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
-const HOST_INITIALIZED: u8 = 1;
-const HOST_RAY_QUERIES: u8 = 2;
-const HOST_TRIANGLE_POSITIONS: u8 = 4;
-const HOST_COMMITTED_GUARD: u8 = 8;
-
-// Device capabilities are published together before the runtime makes cache keys.
-static HOST_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Records the selected device's capabilities for RT translation.
-pub fn set_host_rt(queries: bool, triangle_positions: bool, committed_guard: bool) {
-    let bits = HOST_INITIALIZED
-        | (u8::from(queries) * HOST_RAY_QUERIES)
-        | (u8::from(queries && triangle_positions) * HOST_TRIANGLE_POSITIONS)
-        | (u8::from(queries && committed_guard) * HOST_COMMITTED_GUARD);
-    HOST_RT.store(bits, std::sync::atomic::Ordering::Release);
-}
-
-/// Whether device selection has finished.
-pub fn host_rt_initialized() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_INITIALIZED != 0
-}
-
-/// Whether listed walks become host ray queries. Offline translation assumes tier 1.1
-/// and emits SM 6.6 unless an explicit device profile has been installed.
-pub fn host_ray_queries() -> bool {
-    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let software = *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
-    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
-    !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
-}
-
-/// Whether extended RT translations fetch triangle positions from the acceleration structure.
-pub fn triangle_positions_6_10() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_TRIANGLE_POSITIONS != 0
-}
-
-/// Guard all committed queries on affected Intel devices.
-pub(crate) fn committed_guard() -> bool {
-    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_COMMITTED_GUARD != 0
-}
-
-/// Whether any registered site of this program consumes extended triangle fields.
-pub(crate) fn has_extended_fields(hash: u64) -> bool {
-    table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::extended_fields))
-}
-
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
@@ -146,12 +101,6 @@ const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 /// contact rays as a constant)
 const CULL_NON_OPAQUE: u32 = 0x80;
 const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
-
-/// Disable only for debugging traversal of procedural geometry.
-pub(super) fn skip_procedural() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_RT_SKIP_PROCEDURAL").is_ok_and(|v| v.trim() == "0"))
-}
 
 /// The high bit of [`Site::mask`]: its low byte names the SGPR that holds the instance mask
 /// at E (the program picks it at run time) instead of being the mask itself.
@@ -179,12 +128,8 @@ pub(crate) fn ray_reg(r: u16) -> Reg {
     if r & RAY_SGPR != 0 { Reg::S(r as u8) } else { Reg::V(r as u8) }
 }
 
-/// The high bit of [`Site::view`] (above any code offset): the view load reads a descriptor
-/// the program picks from the view heap by an index it computes (`RootType::ResourceHeap`), not
-/// one at a fixed place of a table. The query traces the structure the heap shows at that
-/// slot (`ResourceDescriptorHeap`; the host shows a host top level at each slot the title
-/// wrote with a structure view), and takes no structure slot ([`SLOT_RTAS`]). An index past
-/// the title's slots traces nothing: a miss.
+/// A heap-selected view. The proof checks its dynamic resource address.
+/// The DXIL path also requires host lifetime tracking before using it.
 pub(crate) const HEAP_VIEW: usize = 1 << 31;
 
 /// The view loaded at `offset` from the view heap ([`HEAP_VIEW`]).
@@ -521,12 +466,15 @@ impl Site {
     /// translation changes.
     pub(crate) fn extended_fields(&self) -> bool {
         use Meaning::*;
-        let lists = |s: &Site| s.loads.iter().any(|l| l.1.extended());
-        if self.opaque_query() {
-            lists(self) || self.outputs.iter().any(|o| matches!(o.1, Instance | HitKind | BaryI | BaryJ))
-        } else {
-            lists(self) || self.group_sites().into_iter().any(lists)
-        }
+        self.needs_positions()
+            || (self.opaque_query() && self.outputs.iter().any(|o| matches!(o.1, Instance | HitKind | BaryI | BaryJ)))
+    }
+
+    /// Only these queries need the position pool and instance array. A site
+    /// can also have extended outputs solely for a hit kind or barycentrics.
+    pub(crate) fn needs_positions(&self) -> bool {
+        let loads_positions = |s: &Site| s.loads.iter().any(|l| l.1.extended());
+        loads_positions(self) || self.group_sites().into_iter().any(loads_positions)
     }
 
     /// The other sites of its group, where the site is one of the table's (found by its
@@ -628,7 +576,17 @@ fn table() -> &'static [Entry] {
         }
         let copy = |e: &Entry| Entry { hash: e.hash, unread: e.unread, own_lanes: e.own_lanes, unrolled: e.unrolled, sites: e.sites };
         let mut all: Vec<Entry> = if only { Vec::new() } else { LISTED.iter().map(copy).collect() };
-        all.extend(read);
+        let mut remaining = RT_COUNTS as usize / 4 - all.iter().map(|e| e.sites.len()).sum::<usize>();
+        for e in read {
+            if let Err(why) = host_compatible(&e) {
+                note(e.hash, &why);
+            } else if e.sites.len() > remaining {
+                note(e.hash, "local sites exceed the diagnostic counter buffer");
+            } else {
+                remaining -= e.sites.len();
+                all.push(e);
+            }
+        }
         Box::leak(all.into_boxed_slice())
     })
 }
@@ -642,16 +600,15 @@ thread_local! {
 mod derive;
 mod local;
 
-/// Programs in the table.
+/// Upper bound for host counters, including the optional local entries.
 pub const PROGRAMS: usize = ENTRIES.len() + local::MAX;
 
 /// Host structure views a program may query: the root SRVs [`SLOT_RTAS`]`..+RTAS_VIEWS`.
 pub const RTAS_VIEWS: u8 = 4;
-/// The root SRV `t<SLOT_RTAS + k>` in `ROOT_CBV_SPACE`: the host top-level structure for the
-/// structure view `k` of the program (`k` the place of a site's view load among the
-/// distinct view loads of the program's sites, [`view_slot`]: sites that trace one view
-/// share its slot), the one whose table slot and dword the user-data dword of kind
-/// [`USER_RTAS`]` + k` names (the shader does not read the dword).
+/// The root SRV `t<SLOT_RTAS + k>` in `ROOT_CBV_SPACE` for the kth distinct
+/// table descriptor in site order. Repeated loads of one descriptor share
+/// a slot. The table slot and dword come from the user-data dword of kind
+/// [`USER_RTAS`]` + k` (the shader does not read the dword).
 pub const SLOT_RTAS: u8 = 248;
 /// The root UAV `u<SLOT_INSTANCES + k>` in `ROOT_CBV_SPACE`, read only: the instance array of
 /// the host top level bound at `t<SLOT_RTAS + k>` (`larp-gpu` `rt`: per instance index, the
@@ -752,7 +709,9 @@ pub fn view_slot(n: u32) -> Option<u32> {
         let len = e.sites.len() as u32;
         if n < first + len {
             let views = program_views(e.sites);
-            return views.iter().position(|&v| v == e.sites[(n - first) as usize].view).map(|k| k as u32);
+            return views.iter().take(usize::from(RTAS_VIEWS))
+                .position(|&v| v == e.sites[(n - first) as usize].view)
+                .map(|k| k as u32);
         }
         first += len;
     }
@@ -770,23 +729,36 @@ fn program_views(sites: &[Site]) -> Vec<usize> {
     views
 }
 
-/// Whether the program with this hash has a site whose view comes from the view heap
-/// ([`Site::heap_view`]): translated with its sites as host ray queries (its translation then
-/// binds a structure slot, [`is_rtas_slot`]: every such program has a site with a view from a
-/// table, [`check_all`]), it traces the structures the heap's slots show, which each bind of it
-/// must keep (as a replacement's `.views` file's `heap` line asks).
+/// Whether this program needs the host to retain the structures shown by
+/// the view heap at each bind, like a replacement with a `heap` line.
 pub fn heap_views(hash: u64) -> bool {
     table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::heap_view))
 }
 
 /// A site ordinal identifies the entry for a substituted program.
+#[allow(dead_code)]
 pub(crate) fn first_synthetic(p: &Program) -> Option<u32> {
     p.blocks.iter().flat_map(|b| &b.insts).find_map(|i| Synthetic::of(&i.machine)).map(|s| s.site)
 }
 
 /// The descriptor load replaced by a heap RTAS handle has no scalar data output.
+#[allow(dead_code)]
 pub(crate) fn heap_view_load(ordinal: u32, offset: usize) -> bool {
     program_of(ordinal).is_some_and(|(_, sites)| sites.iter().any(|s| s.heap_view() && s.view_load() == offset))
+}
+
+/// Whether the substituted entry makes this first-lane read lane-local.
+#[allow(dead_code)]
+pub(crate) fn own_lane_read(ordinal: u32, offset: usize) -> bool {
+    let mut first = 0;
+    for entry in table() {
+        let end = first + entry.sites.len() as u32;
+        if ordinal < end {
+            return entry.own_lanes.contains(&offset);
+        }
+        first = end;
+    }
+    false
 }
 
 /// The distinct structure views a program's sites trace from tables, in table order: a view load's
@@ -830,7 +802,7 @@ pub fn is_rtas_slot(slot: u8) -> bool {
 }
 
 /// The ordinal of the first site of the program with this hash.
-fn first_ordinal(hash: u64) -> u32 {
+pub(super) fn first_ordinal(hash: u64) -> u32 {
     table().iter().take_while(|e| e.hash != hash).map(|e| e.sites.len() as u32).sum()
 }
 
@@ -840,14 +812,10 @@ fn first_ordinal(hash: u64) -> u32 {
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
-    // Walks kept (no host ray queries): translated as a program not listed.
-    if !host_ray_queries() {
-        return false;
-    }
     let Some(Entry { hash: _, unread, own_lanes, unrolled, sites }) = table().iter().find(|e| e.hash == hash) else {
         return false;
     };
-    // (8: shared spare registers, lane flags, groups)
+    // Shared spare registers, lane flags and groups.
     f.u64(7);
     f.list(sites, feed_site);
     // (the registers left unread, the lanes' own reads and the loops taken pass by pass: none
@@ -1045,7 +1013,6 @@ impl Synthetic {
             encoding: Encoding::Vop1,
             opcode: 0,
             words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
-
         }
     }
 
@@ -1203,6 +1170,11 @@ impl Plan {
 /// taken pass by pass ([`unrolled`]).
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<(Plan, Option<Program>), String>> {
     let entry = table().iter().find(|e| e.hash == hash)?;
+    // The finder can prove and export sites for newer backends too. Never
+    // submit a partially supported entry to the current DXIL emitter.
+    if let Err(why) = host_bindings(entry) {
+        return Some(Err(why));
+    }
     let unrolled = match unrolled(entry, p) {
         Ok(u) => u,
         Err(why) => return Some(Err(why)),
@@ -1248,7 +1220,49 @@ struct End<'a> {
     vcc_kept: bool,
 }
 
+// Tequila keeps heap-selected acceleration structures alive only for replacement
+// shaders. Its resource tracker also lacks the per-lane descriptor reads required
+// by own_lanes. Reject the entire entry, including files from LARP_SITES_LOCAL.
+fn host_compatible(entry: &Entry) -> Result<(), String> {
+    host_bindings(entry)?;
+    check_parameters(entry)
+}
+
+fn host_bindings(entry: &Entry) -> Result<(), String> {
+    if entry.sites.iter().any(Site::heap_view) {
+        return Err("a heap-selected structure requires host lifetime tracking".into());
+    }
+    if !entry.own_lanes.is_empty() {
+        return Err("a candidate requires lane-local v_readfirstlane_b32 lowering".into());
+    }
+    Ok(())
+}
+
+fn check_parameters(entry: &Entry) -> Result<(), String> {
+    const SUPPORTED: u32 = FORCE_OPAQUE | FORCE_NON_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH
+        | CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES | CULL_NON_OPAQUE
+        | SKIP_PROCEDURAL_PRIMITIVES;
+    for site in entry.sites {
+        let conflicting = |pair| site.flags & pair == pair;
+        if site.flags & !SUPPORTED != 0
+            || conflicting(FORCE_OPAQUE | FORCE_NON_OPAQUE)
+            || conflicting(CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES)
+            || conflicting(FORCE_OPAQUE | CULL_NON_OPAQUE)
+            || conflicting(FORCE_NON_OPAQUE | CULL_NON_OPAQUE)
+        {
+            return Err(format!("unsupported ray flags {:#x}", site.flags));
+        }
+        if site.mask & !(MASK_SGPR | 0xff) != 0
+            || (site.mask & MASK_SGPR != 0 && site.mask as u8 >= crate::ir::VCC)
+        {
+            return Err(format!("invalid instance mask {:#x}", site.mask));
+        }
+    }
+    Ok(())
+}
+
 fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Result<Plan, String> {
+    check_parameters(entry)?;
     if p.wave64
         && let crate::native::StageIo::Cs(cs) = &native.io
     {
@@ -1259,7 +1273,7 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     // Spare VGPRs: above every register the program names.
     let spare = p.vgprs.max(highest_vgpr(p).map_or(0, |v| u16::from(v) + 1));
     let (field_blocks, reserved) = spares_of(entry.sites, spare)?;
-    let st = crate::structure::structure_rt_sites(p).map_err(|e| format!("structurisation: {e}"))?;
+    let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
     // The resources as the program translates with its walks (its per-lane loops proven
     // there are lowered as one pass). Untracked, none is taken as proven.
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
@@ -1542,7 +1556,7 @@ fn wave64_body_check(p: &Program, range: &Range, own: &[Value], listed: &[usize]
 /// candidate loop, the natural loop of a loop head P (the block holding a [`Kind::Proceed`]):
 /// P and the blocks that reach P's back edges without passing P (P', the body, the commit).
 /// Each lane goes around such a loop on its own, as often as its query has candidates: two
-/// host waves of a console wave may not meet there (`lower.rs` refuses a meeting, a group
+/// host waves of a console wave may not meet there (`rayquery.rs` refuses a meeting, a group
 /// barrier, in such a block).
 pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
     let n = p.blocks.len();
@@ -1577,7 +1591,7 @@ pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
 /// walk outside the body defines that the body reads: what [`lane_checks`]' check 4 would demand
 /// be listed. The same analysis, asked instead of checked.
 fn live_sets(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Result<Vec<(Vec<Reg>, Vec<Reg>)>, String> {
-    let st = crate::structure::structure_rt_sites(p).map_err(|e| format!("structurisation: {e}"))?;
+    let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
@@ -2227,19 +2241,6 @@ fn exec_within(p: &Program, defs: &HashMap<Value, (usize, usize)>, u: Value, r: 
         "s_and_b32" | "s_and_b64" => within(operand(0)) || within(operand(1)),
         _ => false,
     }
-}
-
-/// Whether the substituted entry makes this first-lane read lane-local.
-pub(crate) fn own_lane_read(ordinal: u32, offset: usize) -> bool {
-    let mut first = 0;
-    for entry in table() {
-        let end = first + entry.sites.len() as u32;
-        if ordinal < end {
-            return entry.own_lanes.contains(&offset);
-        }
-        first = end;
-    }
-    false
 }
 
 /// A body run once per instance ([`Range::waterfall`]): each `v_readfirstlane_b32` in it reads
@@ -5292,10 +5293,8 @@ fn picked(inst: &Inst, scc: bool, wave64: bool, vgprs: u16) -> Result<Inst, &'st
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
-    if !host_ray_queries() {
-        return None;
-    }
     let hash = super::by_hash::hash(c);
+    report_derived(hash, native, p);
     match plan(hash, native, p)? {
         Err(why) => {
             note(hash, &format!("translated with its walks: {why}"));
@@ -5318,11 +5317,11 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
     }
 }
 
-/// Reports candidate sites for the offline command.
-pub fn report_offline(c: &crate::Container, native: &crate::NativeProgram, p: &Program) {
-    let hash = super::by_hash::hash(c);
+/// Opt-in diagnostics only. Derived entries still go through the normal
+/// program checks when loaded from disk.
+fn report_derived(hash: u64, native: &crate::NativeProgram, p: &Program) {
     // The sites as the finder reads them, said for every program with a node test (`derive`): a line each.
-    // (`LARP_SITES_DERIVE=brief`: the verdict alone, as `larp sites` asks.)
+    // (`LARP_SITES_DERIVE=brief`: the verdict alone.)
     static DERIVE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let derive = *DERIVE.get_or_init(|| match std::env::var("LARP_SITES_DERIVE").as_deref().map(str::trim) {
         Ok("1") => 1,
@@ -5370,6 +5369,56 @@ pub(crate) fn note(hash: u64, what: &str) {
 }
 
 
+/// Insert a query into the compute fixture used in rayquery's binding test.
+#[cfg(test)]
+pub(in crate::emit) fn fixture_query(p: &Program, ordinal: u32) -> Program {
+    let site = site(ordinal).unwrap();
+    let views = program_views(program_of(ordinal).unwrap().1);
+    let waterfall = site.body.as_ref().is_some_and(|b| !b.scalars.is_empty());
+    let planned = Planned {
+        ordinal, site, spare: 128, fields: 128 + SHARED_SPARES,
+        e: 1, x: 3, body: None, vcc: None,
+        waterfall: waterfall.then_some([96, 97, 98, 99]),
+    };
+    crate::ir::rebuilt(p, |blocks| {
+        let setup = &mut blocks[0];
+        let tail = setup.insts.split_off(setup.insts.len() - 3);
+        let load = setup.insts.iter().position(|i| i.name() == "s_load_dwordx8").unwrap();
+        let template = setup.insts.remove(load);
+        for view in &views {
+            let mut inst = template.clone();
+            inst.machine.offset = *view;
+            setup.insts.push(inst);
+        }
+        setup.exit = Exit::Jump(1);
+        let block = |offset, insts, exit| Block { offset, insts, exit, phis: vec![], preds: vec![] };
+        blocks.push(block(site.entry, vec![], Exit::Jump(2)));
+        blocks.push(block(site.test, vec![], Exit::Jump(3)));
+        blocks.push(block(site.exit, tail, Exit::End));
+        init(&planned, SHARED_SPARES + site.committed_field_count(), blocks, false);
+        if let Some(body) = &site.body {
+            let copy = |at, dst| encoded(vec![0x7e00_0200 | u32::from(dst) << 17], Encoding::Vop1, 1, "v_mov_b32", at, false, 128);
+            for &(at, _) in body.loads {
+                blocks[2].insts.push(copy(at, 110)?);
+            }
+            blocks[2].insts.push(copy(body.c, body.decision)?);
+            for &(at, _) in site.loads {
+                blocks[3].insts.insert(0, copy(at, 110)?);
+            }
+            let range = Range {
+                c: (2, 0), j: (2, blocks[2].insts.len()),
+                blocks: vec![false, false, true, false], waterfall,
+            };
+            body_loop(&planned, &range, blocks, false, 128)?;
+        } else {
+            blocks[1].insts.push(planned.synthetic(Kind::Query).inst(site.entry, false));
+            blocks[1].exit = Exit::Jump(3);
+            drop_unreachable(blocks);
+        }
+        Ok(())
+    }).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5407,6 +5456,7 @@ mod tests {
     #[test]
     fn builtin_inventory_and_candidate_counters() {
         assert_eq!(LISTED.len(), 64);
+        assert_eq!(PROGRAMS, 64 + local::MAX);
         assert_eq!(LISTED.iter().map(|entry| entry.sites.len()).sum::<usize>(), 397);
         assert_eq!(LISTED.iter().map(|entry| entry.hash).collect::<HashSet<_>>().len(), 64);
         let mut count = 0;
@@ -5424,6 +5474,61 @@ mod tests {
             count += 1;
         }
         assert!(count > 0 && count < 397);
+    }
+
+    // Exercise the actual DXIL lowering for every supported site,
+    // using the same controlled descriptor and result sink as rayquery's test.
+    #[test]
+    fn fixed_binding_programs_emit_inline_queries() {
+        use crate::emit::lower::{self, int_image_load_tests::dxil_names};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::emit::validator::Validator;
+        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+        let mut validated = 0;
+        for (ordinal, (e, site)) in LISTED.iter().flat_map(|e| e.sites.iter().map(move |s| (e, s))).enumerate() {
+            if host_bindings(e).is_err() {
+                continue;
+            }
+            let ordinal = ordinal as u32;
+            let output = site.outputs[0].0;
+            let words = [
+                0xbe85_0380, 0xbe87_0380, // high table words
+                0xf408_1902, 0xfa00_0000, // UAV s[100:103], above all candidate scalars
+                0xf40c_0403, 0xfa00_0000, // view template s[16:23]
+                0x7e02_0200, 0x7e04_0201, 0x7e06_0202, 0x7e08_0203,
+                0x7e00_0300 | u32::from(output), // v_mov_b32 v0, output
+                0xe070_0000, 0x8019_0000, 0xbf81_0000, // buffer_store_dword and end
+            ];
+            let root = |root, sgprs, user_data, slot| RootParam {
+                root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot,
+            };
+            let view = |kind, dwords, user_data, slot| UsedResource {
+                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords, user_data, slot,
+            };
+            let native = NativeProgram {
+                stage: HwStage::Cs, wave64: false, vgprs: 128,
+                layout: vec![root(RootType::Constants, 4, 0, 0), root(RootType::Table, 1, 4, 1), root(RootType::Table, 1, 6, 2)],
+                used: vec![view(ResourceType::Uav, 4, 4, 1), view(ResourceType::Srv, 8, 6, 2)],
+                io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
+            let q = fixture_query(&p, ordinal);
+            assert_eq!(first_synthetic(&q), Some(ordinal));
+            let st = crate::structure::structure(&q).unwrap();
+            let res = crate::resource::track(&q, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&q, &native).unwrap();
+            let mut dxil = lower::lower(&lower::Parts {
+                native: &native, p: &q, st: &st, io: &io, res: &res,
+                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+            }).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash)).dxil;
+            assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.rayQuery_TraceRayInline"), "{:016x}", e.hash);
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut dxil).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
+            }
+            validated += 1;
+        }
+        assert_eq!(validated, 384);
     }
 
     #[test]
@@ -5677,6 +5782,40 @@ mod tests {
         assert!(meanings_check(&s).is_ok());
     }
 
+    #[test]
+    fn builtin_parameters_and_host_bindings() {
+        let mut unsupported = Vec::new();
+        for entry in LISTED {
+            check_parameters(entry).unwrap_or_else(|why| panic!("{:016x}: {why}", entry.hash));
+            if host_bindings(entry).is_err() {
+                let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../../shaders/replace/{:016x}.compute.views", entry.hash));
+                let bindings = std::fs::read_to_string(views).unwrap();
+                assert_eq!(bindings.lines().any(|line| line.trim() == "heap"), heap_views(entry.hash));
+                unsupported.push(entry.hash);
+            }
+            for site in entry.sites {
+                meanings_check(site).unwrap_or_else(|why| panic!("{:016x}: {why}", entry.hash));
+            }
+        }
+        // These programs also ship with hardware RT replacements. A fixed
+        // table slot cannot stand in for the heap descriptor selected by a light.
+        assert_eq!(unsupported, [
+            0x002e_93a6_cc2a_a355, 0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85,
+            0x07c9_3bfb_77fe_cebb, 0xdbdb_f362_9872_7135, 0xcaf9_6a32_2914_5fa6,
+        ]);
+        let unsupported = |view, own_lanes| {
+            let mut s = site(0x1000, &[], None, &[]);
+            s.view = view;
+            let sites = Box::leak(vec![s].into_boxed_slice());
+            let e = Entry { hash: 0, sites, unread: &[], own_lanes, unrolled: &[] };
+            host_compatible(&e).is_err()
+        };
+        assert!(unsupported(heap(0x10), &[]));
+        assert!(unsupported(0x10, &[0x20]));
+        assert!(!unsupported(0x10, &[]));
+    }
+
     /// The view from the view heap of the first site of `002e93a6cc2aa355`, `_Quarter`,
     /// `_Eighth` and `_Full` takes no structure slot; the second site's view, from a table,
     /// takes slot 0. Likewise for each trace of `_FullAdaptive`.
@@ -5689,6 +5828,8 @@ mod tests {
             assert_eq!(e.sites.len(), 2);
             assert!(e.sites[0].heap_view() && !e.sites[1].heap_view());
             assert_eq!(e.sites[0].view_load() & HEAP_VIEW, 0);
+            assert!(heap_view_load(first, e.sites[0].view_load()));
+            assert!(!heap_view_load(first, e.sites[1].view_load()));
             assert_eq!(view_slot(first), None);
             assert_eq!(view_slot(first + 1), Some(0));
             assert_eq!(program_views(e.sites), vec![e.sites[1].view]);
@@ -5714,7 +5855,6 @@ mod tests {
         assert!(s.heap_view() && s.view_load() == 0x1ce8);
     }
 
-    /// A body reads a committed output as it was at E only where a commit ends the walk.
     #[test]
     fn committed_outputs_are_at_entry_in_a_body_before_any_commit() {
         let mut s = site(0x1000, &[], Some(BODY), &[]);
@@ -5733,9 +5873,11 @@ mod tests {
         for e in table() {
             assert!(e.unread.iter().all(|&r| e.sites.iter().all(|s| !s.output(Reg::V(r)))), "{:#x}", e.hash);
         }
-        // (Half's, Full's, Fullres's and FullAdaptive's; the two V-buffers with a structure
-        // within a radius)
-        assert_eq!(table().iter().filter(|e| !e.unread.is_empty()).count(), 6);
+        let unread: Vec<_> = LISTED.iter().filter(|e| !e.unread.is_empty()).map(|e| e.hash).collect();
+        assert_eq!(unread, [
+            0x002e_93a6_cc2a_a355, 0x07c9_3bfb_77fe_cebb, 0x4e81_6e1e_f600_ddcf,
+            0x381e_f164_94cc_782d, 0x8e5d_070d_8d47_93ea, 0xdbdb_f362_9872_7135,
+        ]);
     }
 
     /// The console compiler's loop over the lanes' values, as the shadow programs read a
@@ -5776,20 +5918,18 @@ mod tests {
         assert!(!opens(&build(CMPX, NOP)));
     }
 
-    /// The lanes' own reads an entry lists lie in its sites' candidate bodies; the loops it
-    /// takes pass by pass lie after its walks. Only the shadow programs at a quarter and an
-    /// eighth list any.
     #[test]
     fn own_lanes_lie_in_bodies() {
-        for e in table() {
+        for e in LISTED {
             for &at in e.own_lanes {
+                assert!(own_lane_read(first_ordinal(e.hash), at));
                 assert!(e.sites.iter().filter_map(|s| s.body.as_ref()).any(|b| (b.c..b.j).contains(&at)), "{:#x}: {at:#x}", e.hash);
             }
             for &at in e.unrolled {
                 assert!(e.sites.iter().all(|s| at > s.exit), "{:#x}: {at:#x}", e.hash);
             }
         }
-        let listing: Vec<u64> = table().iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
+        let listing: Vec<u64> = LISTED.iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
         assert_eq!(listing, [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xcaf9_6a32_2914_5fa6]);
     }
 

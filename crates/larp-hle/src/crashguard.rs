@@ -1,5 +1,7 @@
 //! A guard for the supported build against a child entity that no longer exists.
 //!
+//! Adapted from larp-more-better v0.6.3 (`af6892c`, GPL-3.0-or-later).
+//!
 //! The title's composite entity (children in an array at `+0x170`, their
 //! count at `+0x16c`) passes its state on to each child with a virtual call
 //! (`+0xdab0f1: call [rax+0x28]`, `rax = [child]`), and later asks each
@@ -56,13 +58,17 @@ fn guard_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| v.trim() == "0")
 }
 
+fn build_matches(blake3_hex: &str) -> bool {
+    blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD)
+}
+
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !guard_enabled(std::env::var("LARP_CHILD_GUARD").ok().as_deref()) {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD) {
+    if !build_matches(blake3_hex) {
         return;
     }
     // SAFETY: the caller's promise; `call_stub` checks the bytes of each site
@@ -80,7 +86,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASK_OLD, ASK_STUB, PASS_ON_OLD, PASS_ON_STUB, guard_enabled};
+    use super::{
+        ASK, ASK_OLD, ASK_STUB, KNOWN_BUILD, PASS_ON, PASS_ON_OLD, PASS_ON_STUB, build_matches,
+        guard_enabled,
+    };
 
     #[test]
     fn child_guard_defaults_on_and_disables_only_on_zero() {
@@ -97,5 +106,16 @@ mod tests {
         assert!(ASK_OLD.len() >= 5);
         assert_eq!(PASS_ON_STUB.last(), Some(&0xc3));
         assert_eq!(ASK_STUB.last(), Some(&0xc3));
+        assert_eq!(PASS_ON, 0x00da_b0ee);
+        assert_eq!(ASK, 0x00da_b157);
+    }
+
+    #[test]
+    fn build_hash_matches_known_retail_build_case_insensitively() {
+        assert!(build_matches(KNOWN_BUILD));
+        assert!(build_matches(&KNOWN_BUILD.to_ascii_uppercase()));
+        assert!(build_matches("b99f876b74d4a77f0123456789abcdef"));
+        assert!(!build_matches("0000000000000000"));
+        assert!(!build_matches(""));
     }
 }

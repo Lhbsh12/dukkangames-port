@@ -1,11 +1,30 @@
-//! Opt-in per-frame phase timeline probe (`LARP_PHASE_LOG=<path>`).
+//! Render-phase tracking and the opt-in per-frame phase timeline probe,
+//! ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
 //!
-//! Zero overhead when `LARP_PHASE_LOG` is unset (one relaxed atomic load per
-//! event). When enabled, captures exact microsecond timestamps of Update,
-//! Reflex sleep, frameheap flip, Render (`run_phases`), all 8 Subrender
-//! workers (including per-worker imbalance and heaviest render phase vtable),
-//! Submit (`Host::submit` + `copy_send`), and `Present` relative to the
-//! previous `PresentEnd` (`t = 0.00 ms`).
+//! **Render-phase tracking** ([`in_run_phases`]): while any thread is inside
+//! the title's `frame_run_render_phases` (the render half: `apps/larp`
+//! `subrender.rs` calls [`run_phases_enter`] / [`run_phases_exit`] around
+//! it), [`in_run_phases`] is true. The SysDependency futex wait spins 128
+//! iterations before sleeping in the update half and none in the render
+//! half (`LARP_PHASE_AWARE_SPIN`, `apps/larp` `thread_policy.rs`). Tracking
+//! costs nothing until [`enable_run_phases_tracking`] is called, and a
+//! thread that dies inside the render half gives its count back.
+//!
+//! **The timeline** (`LARP_PHASE_LOG=<path>`): zero overhead when unset (one
+//! relaxed atomic load per event). When enabled, captures exact microsecond
+//! timestamps of Update, Reflex sleep, frameheap flip, Render
+//! (`run_phases`), all 8 Subrender workers (including per-worker imbalance
+//! and heaviest render phase vtable), Submit (`Host::submit` +
+//! `copy_send`), and `Present` relative to the previous `PresentEnd`
+//! (`t = 0.00 ms`).
+//!
+//! **The stream pool's mip-job clamp** ([`mip_clamp_installed`]): `apps/larp`
+//! publishes here whether its `0x20CF700` `0x7FFF` free-page clamp is in
+//! place, the one spot `larp_gpu::pager` (which cannot see `apps/larp`) can
+//! read before it unlocks a stream pool above 2 GiB free
+//! (`LARP_STREAM_POOL_12G`); the pager reports back through
+//! [`set_stream_pool_unlock_applied`] and the clamp stays a pure
+//! pass-through until it does.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -278,9 +297,7 @@ pub fn run_phases_enter() {
         });
     if became_active {
         RUN_PHASES_DEPTH.fetch_add(1, Ordering::Release);
-        crate::thread_policy::enter_critical_phases_thread();
     }
-    crate::flight::note_phases_begin();
     if !enabled() {
         return;
     }
@@ -307,7 +324,6 @@ pub fn run_phases_exit() {
         let _ = RUN_PHASES_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
             Some(d.saturating_sub(1))
         });
-        crate::thread_policy::exit_critical_phases_thread();
     }
     if !enabled() {
         return;
@@ -480,7 +496,7 @@ pub fn present_end(draws: u64) {
         }
         let sub_first = if min_first == u64::MAX { 0 } else { min_first };
         let sub_imbal = if active_w > 1 && max_last >= min_last { max_last - min_last } else { 0 };
-        let sub_busy_avg = if active_w > 0 { sum_busy / active_w } else { 0 };
+        let sub_busy_avg = sum_busy.checked_div(active_w).unwrap_or(0);
         let rp_dur = if f.run_phases_exit_us >= f.run_phases_enter_us && f.run_phases_enter_us > 0 {
             f.run_phases_exit_us - f.run_phases_enter_us
         } else {
@@ -687,46 +703,146 @@ pub fn parity_finish_frame() {
         return;
     }
     let n = PARITY_CAPTURED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if n < 160 || n > 162 {
+    if !(160..=162).contains(&n) {
         if n > 162 {
             PARITY_ENABLED.store(false, Ordering::Release);
         }
         return;
     }
-    if let Some(path) = PARITY_PATH.get() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Some(path) = PARITY_PATH.get()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(
+            f,
+            "=== FRAME {n} total={total} s0={} s1={} s2={} s3={} ===",
+            a.len(),
+            a2.len(),
+            b.len(),
+            c.len()
+        );
+        for (i, d) in a.iter().chain(a2.iter()).chain(b.iter()).chain(c.iter()).enumerate() {
             let _ = writeln!(
                 f,
-                "=== FRAME {n} total={total} s0={} s1={} s2={} s3={} ===",
-                a.len(),
-                a2.len(),
-                b.len(),
-                c.len()
+                "{i:04} role={} m={:#04x} cmp={} rt={} dsv={} vp={}x{} sh={:016x} rmask={:016x} null={} ch={:016x}",
+                d.role,
+                d.marker,
+                u8::from(d.compute),
+                d.rt_count,
+                u8::from(d.has_dsv),
+                d.vp_w,
+                d.vp_h,
+                d.shader_hash,
+                d.root_mask,
+                d.null_roots,
+                d.const_hash,
             );
-            for (i, d) in a.iter().chain(a2.iter()).chain(b.iter()).chain(c.iter()).enumerate() {
-                let _ = writeln!(
-                    f,
-                    "{i:04} role={} m={:#04x} cmp={} rt={} dsv={} vp={}x{} sh={:016x} rmask={:016x} null={} ch={:016x}",
-                    d.role,
-                    d.marker,
-                    u8::from(d.compute),
-                    d.rt_count,
-                    u8::from(d.has_dsv),
-                    d.vp_w,
-                    d.vp_h,
-                    d.shader_hash,
-                    d.root_mask,
-                    d.null_roots,
-                    d.const_hash,
-                );
-            }
         }
+    }
+}
+
+// ============================================================================
+// Stream pool mip-job clamp handshake (`0x20CF700`, `LARP_STREAM_POOL_12G`)
+// ============================================================================
+
+/// The most free 64 KiB pages `0x20CF700` may store at `[job + 0x24]`:
+/// `0x43C513D` turns them back into bytes with `shl eax, 0x10; movsxd rcx,
+/// eax`, which goes negative from `0x8000` on.
+pub const MIP_JOB_FREE_PAGES_MAX: u32 = 0x7FFF;
+
+static MIP_CLAMP_INSTALLED: AtomicBool = AtomicBool::new(false);
+static STREAM_POOL_UNLOCK_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// `apps/larp` placed (or failed to place) the `0x20CF700` clamp detour.
+pub fn set_mip_clamp_installed(installed: bool) {
+    MIP_CLAMP_INSTALLED.store(installed, Ordering::Release);
+}
+
+/// Whether the `0x20CF700` `0x7FFF` free-page clamp is in place. A stream
+/// pool whose free bytes can pass 2 GiB (`LARP_STREAM_POOL_12G`) must not be
+/// unlocked unless it is.
+#[inline]
+pub fn mip_clamp_installed() -> bool {
+    MIP_CLAMP_INSTALLED.load(Ordering::Acquire)
+}
+
+/// The stream pager raised the title's pool budget above the title's own
+/// (only after checking [`mip_clamp_installed`]); from then on the clamp
+/// clamps.
+pub fn set_stream_pool_unlock_applied(applied: bool) {
+    STREAM_POOL_UNLOCK_APPLIED.store(applied, Ordering::Release);
+}
+
+/// Whether the pager unlocked the stream pool; until then the clamp passes
+/// the title's argument through untouched.
+#[inline]
+pub fn stream_pool_unlock_applied() -> bool {
+    STREAM_POOL_UNLOCK_APPLIED.load(Ordering::Acquire)
+}
+
+/// `free_bytes` as `0x20CF700` may take it: at most [`MIP_JOB_FREE_PAGES_MAX`]
+/// whole 64 KiB pages; zero and negative values pass as they are.
+#[inline]
+pub fn clamp_mip_job_free_bytes(free_bytes: i64) -> u64 {
+    if free_bytes <= 0 {
+        free_bytes as u64
+    } else {
+        (((free_bytes as u64) >> 16).min(u64::from(MIP_JOB_FREE_PAGES_MAX))) << 16
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_job_clamp_keeps_the_page_count_positive_as_an_i32_byte_count() {
+        assert_eq!(clamp_mip_job_free_bytes(0), 0);
+        assert_eq!(clamp_mip_job_free_bytes(-5), (-5i64) as u64);
+        assert_eq!(clamp_mip_job_free_bytes(0x1_0000), 0x1_0000);
+        assert_eq!(clamp_mip_job_free_bytes(0x1_FFFF), 0x1_0000, "whole pages only");
+        assert_eq!(clamp_mip_job_free_bytes(0x7FFF_0000), 0x7FFF_0000);
+        for free in [0x8000_0000i64, 6 << 30, 12 << 30, i64::MAX] {
+            let clamped = clamp_mip_job_free_bytes(free);
+            let pages = (clamped >> 16) as u32;
+            assert_eq!(pages, MIP_JOB_FREE_PAGES_MAX, "{free:#x}");
+            // What 0x43C513D does with the stored page count.
+            assert!(((pages << 16) as i32) > 0, "{free:#x}");
+        }
+    }
+
+    #[test]
+    fn mip_clamp_handshake_starts_closed() {
+        // Nothing in this test binary places the detour or unlocks the pool.
+        assert!(!stream_pool_unlock_applied());
+        set_mip_clamp_installed(true);
+        assert!(mip_clamp_installed());
+        set_mip_clamp_installed(false);
+        assert!(!mip_clamp_installed());
+    }
+
+    #[test]
+    fn run_phases_is_untracked_until_enabled_in_a_fresh_process() {
+        // Child process: tracking is process-global and the other test enables it.
+        const CHILD: &str = "LARP_TEST_PHASE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        run_phases_enter();
+        assert!(!in_run_phases(), "untracked: the render half costs nothing and reads false");
+        run_phases_exit();
+        enable_run_phases_tracking();
+        run_phases_enter();
+        assert!(in_run_phases());
+        run_phases_exit();
+        assert!(!in_run_phases());
+    }
 
     #[test]
     fn in_run_phases_tracks_nesting_cross_thread_isolation_and_thread_exit_cleanup() {

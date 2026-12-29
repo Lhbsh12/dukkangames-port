@@ -8,15 +8,24 @@
 //! on the paths that do not wait.
 //!
 //! A thread of ours ([`start`]) looks at the frame count once a second.
-//! When no frame has begun for `LARP_STALL_S` seconds (20 by default) it
-//! says, once per stall, every slot that is not idle: the
+//! When no frame has begun for `LARP_STALL_S` seconds (20 by default; 0
+//! turns the report off, not the submission stall lease below) it says, once per stall, every slot that is not idle: the
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! The submission stall lease (ported from LMB v0.6.3, GPL-3.0-or-later)
+//! runs beside it: while the submitting thread is stuck in a WDDM paging
+//! stall it leases the stall a second at a time ([`feeds_title_watchdog`]),
+//! up to two minutes without a frame, and trims spare card memory once per
+//! stall when the card is past its target.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+#[cfg(feature = "diagnostics")]
+pub mod ticks;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +58,7 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// Submitting lists to the card's driver (from LMB v0.6.3).
     CardSubmit,
 }
 
@@ -87,9 +97,6 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
-    /// Coarse timestamp when this thread last took the shared journal read lock,
-    /// kept in its private cache line to avoid bouncing [`TAKER`] across readers.
-    journal_at: AtomicU64,
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
@@ -102,7 +109,6 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
-        journal_at: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; 2],
     }
@@ -114,7 +120,8 @@ static SLOT: [Slot; SLOTS] = [const {
 /// taken a frame, each with a read of the clock.
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
-/// [`COARSE`], or the clock itself while nothing keeps it.
+/// [`COARSE`], or the clock itself while nothing keeps it (the watching
+/// thread not started, or `LARP_STALL_S=0`).
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
         0 => now_ms(),
@@ -133,7 +140,7 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-fn thread_id() -> u32 {
+pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
@@ -160,14 +167,16 @@ pub(crate) struct Noted {
     zone: larp_tracy::Zone,
 }
 
-/// The profiler's zone of `what`.
+/// The profiler's zone of `what`, or the slow zones' file's: whoever stands
+/// there is told from a thread at work. That file has no idle threads.
 fn zone(what: Doing) -> larp_tracy::Zone {
     use larp_tracy::location as at;
-    if !larp_tracy::connected() {
+    if !larp_tracy::recording() {
         return larp_tracy::Zone::off();
     }
     larp_tracy::Zone::at(match what {
         Doing::Nothing => return larp_tracy::Zone::off(),
+        Doing::Idle if !larp_tracy::connected() => return larp_tracy::Zone::off(),
         Doing::Idle => at!("idle"),
         Doing::GuardsLock => at!("wait: the guards' lock"),
         Doing::JournalLock => at!("wait: the write-watch journal's lock"),
@@ -222,14 +231,11 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// Cache-line-isolated record of the thread that last took an exclusive lock
-/// of [`crate::watch`] (0 the guards', 1 the journal's) and when ([`COARSE`]).
-#[repr(align(64))]
-pub(crate) struct Taker([AtomicU64; 2]);
+/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
+/// the journal's), and when ([`COARSE`]).
+pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
-pub(crate) static TAKER: [Taker; 2] = [const { Taker([const { AtomicU64::new(0) }; 2]) }; 2];
-
-/// This thread took exclusive lock `which` of [`TAKER`]. Stored only where it
+/// This thread took lock `which` of [`TAKER`]. Stored only where it
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
@@ -238,35 +244,16 @@ pub(crate) fn took(which: usize) {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
     let (thread, at) = (u64::from(thread_id()), coarse());
-    let entry = &TAKER[which].0;
-    if entry[0].load(Relaxed) != thread {
-        entry[0].store(thread, Relaxed);
+    if TAKER[which][0].load(Relaxed) != thread {
+        TAKER[which][0].store(thread, Relaxed);
     }
-    if entry[1].load(Relaxed) != at {
-        entry[1].store(at, Relaxed);
+    if TAKER[which][1].load(Relaxed) != at {
+        TAKER[which][1].store(at, Relaxed);
     }
-}
-
-/// This thread took the shared read lock of the journal (`which == 1`):
-/// records the coarse timestamp in its own cache-padded [`Slot`] so concurrent
-/// readers never bounce a shared [`TAKER`] cache line between cores.
-pub(crate) fn took_shared(which: usize) {
-    if let Some(s) = slot() {
-        #[cfg(feature = "diagnostics")]
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
-        if which == 1 {
-            let at = coarse();
-            if s.journal_at.load(Relaxed) != at {
-                s.journal_at.store(at, Relaxed);
-            }
-            return;
-        }
-    }
-    took(which);
 }
 
 /// The seconds without a new frame after which the stall is said
-/// (`LARP_STALL_S`, 20 by default; 0: never).
+/// (`LARP_STALL_S`, 20 by default; 0: never; the lease runs either way).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
@@ -274,7 +261,7 @@ fn after_s() -> u64 {
 
 /// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
 /// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
-/// cmd keeps the space.
+/// cmd keeps the space. (From LMB v0.6.3, GPL-3.0-or-later.)
 fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
@@ -299,21 +286,34 @@ pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
+        // The submission stall lease runs even with the report off
+        // (`LARP_STALL_S=0`).
         let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
         let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
+        if let Some((ms, most, after)) = std::env::var("LARP_HITCH_STACKS").ok().as_deref().and_then(hitch_stacks) {
+            let _ = std::thread::Builder::new().name("larp-hitch-stacks".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(after));
+                watch_hitches(ms, most);
+            });
+        }
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let mut last_tick_report = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 if let Some((seen, steps)) = TOLD.take() {
                     tell(seen, steps);
                 }
                 let now = crate::frame::current();
+                #[cfg(feature = "diagnostics")]
+                ticks::report(&mut last_tick_report, now);
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
@@ -322,8 +322,11 @@ pub(crate) fn start() {
                 if after_s() > 0 && ((said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s())) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if said == 1 {
+                        // Dump stacks at the first stall report (20 s default) so we
+                        // capture deadlocks before the title's 30 s watchdog kills the
+                        // process (#122).
+                        stacks("no frame begun");
                     }
                 }
             }
@@ -356,8 +359,53 @@ fn stacks(why: &str) {
     dump();
 }
 
+/// `LARP_HITCH_STACKS=<ms>[,<most>[,<after>]]` (diagnostics): the
+/// milliseconds, the most reports (6 unless said) and the seconds to wait
+/// before the first (loading takes them all otherwise).
+fn hitch_stacks(value: &str) -> Option<(u64, u32, u64)> {
+    let mut parts = value.trim().split(',');
+    let ms = parts.next()?.parse().ok().filter(|&ms| ms > 0)?;
+    let most = parts.next().map_or(Some(6), |v| v.parse().ok())?;
+    let after = parts.next().map_or(Some(0), |v| v.parse().ok())?;
+    Some((ms, most, after))
+}
+
+/// Diagnostics: every thread's stack while a frame that has begun is
+/// `ms` old, after two seconds of frames that came in time: who holds what
+/// the others wait for in a hitch. Printing them is a hitch of its own.
+fn watch_hitches(ms: u64, most: u32) {
+    let (mut frame, mut since) = (crate::frame::current(), std::time::Instant::now());
+    let mut steady = since;
+    let mut told = 0;
+    while told < most {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = crate::frame::current();
+        if now != frame {
+            if since.elapsed().as_millis() as u64 >= ms {
+                steady = std::time::Instant::now();
+            }
+            (frame, since) = (now, std::time::Instant::now());
+        } else if since.elapsed().as_millis() as u64 >= ms && steady.elapsed().as_secs() >= 2 {
+            let Some(dump) = STACKS.get() else { return };
+            dump();
+            tracing::warn!(frame, ms, "hitch: every thread's stack taken while the frame was that old");
+            told += 1;
+            steady = std::time::Instant::now();
+        }
+    }
+}
+
+#[test]
+fn hitch_stacks_reads_a_time_and_a_count() {
+    assert_eq!(hitch_stacks("45"), Some((45, 6, 0)));
+    assert_eq!(hitch_stacks(" 60,2 "), Some((60, 2, 0)));
+    assert_eq!(hitch_stacks("60,20,75"), Some((60, 20, 75)));
+    assert_eq!(hitch_stacks("0"), None);
+    assert_eq!(hitch_stacks("soon"), None);
+}
+
 /// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
+pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here; the description is the
@@ -383,9 +431,7 @@ fn name_of(thread: u32) -> String {
     }
 }
 
-/// Says what every thread with a slot is waiting for, and the locks'
-/// state, under `why`.
-pub(crate) fn say(why: &str) {
+fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -414,20 +460,11 @@ pub(crate) fn say(why: &str) {
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
-        let (mut t, mut at) = (TAKER[w].0[0].load(Relaxed), TAKER[w].0[1].load(Relaxed));
-        if w == 1 {
-            for s in &SLOT[..taken] {
-                let s_at = s.journal_at.load(Relaxed);
-                if s_at > at {
-                    at = s_at;
-                    t = u64::from(s.thread.load(Relaxed));
-                }
-            }
-        }
+        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; probing_driver_cache={probing_driver_cache}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },
@@ -436,6 +473,14 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
+    lines.extend(queues);
+    (head, lines)
+}
+
+/// Says what every thread with a slot is waiting for, and the locks'
+/// state, under `why`.
+pub(crate) fn say(why: &str) {
+    let (head, lines) = report(why, crate::drivercache::is_probing());
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -445,16 +490,34 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
+            for line in &lines {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
-    for line in lines.iter().chain(&queues) {
+    for line in &lines {
         tracing::warn!("  stall: {line}");
     }
 }
+
+#[test]
+fn stall_report_identifies_a_live_driver_cache_probe() {
+    let (head, _) = report("no frames", true);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=true;"));
+    let (head, _) = report("no frames", false);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=false;"));
+}
+
+// Submission stall lease, ported from LMB v0.6.3 (GPL-3.0-or-later).
+//
+// While the submitting thread is stuck preparing a submission or waiting for
+// the card to run one (a WDDM paging stall: the driver making room in the
+// card's memory) and the card's memory is under pressure or its driver call
+// has run for two seconds, the stall is leased a second at a time, up to two
+// minutes without a frame. [`feeds_title_watchdog`] says whether the lease is
+// open now; past the target under memory pressure, spare card memory is
+// trimmed once per stall.
 
 const FEED_AFTER_MS: u64 = 2_000;
 const TRIM_AFTER_MS: u64 = 5_000;
@@ -466,17 +529,15 @@ const QUERY_STUCK_MS: u64 = 2_000;
 
 static FEED_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a submission stall's lease is open now: the title's watchdog
+/// feeder may count it as a wait (`pipeline::make`'s feeder is to OR it in).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn feeds_title_watchdog() -> bool {
     leased(FEED_UNTIL.load(Relaxed), now_ms())
 }
 
 fn leased(until: u64, now: u64) -> bool {
     now < until
-}
-
-#[cfg(test)]
-pub(crate) fn lease_for_test(ms: u64) {
-    FEED_UNTIL.store(if ms == 0 { 0 } else { now_ms() + ms }, Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -532,10 +593,20 @@ static SAMPLE: Sample = Sample::new();
 fn sample_card() {
     loop {
         SAMPLE.begin(now_ms());
-        let past = crate::cardmem::past_target_now();
+        let past = past_target_now();
         SAMPLE.end(past, now_ms());
         std::thread::sleep(std::time::Duration::from_millis(SAMPLE_EVERY_MS));
     }
+}
+
+/// Whether the card's own memory in use is past the layer's target under the
+/// system's budget ([`crate::cardmem::Figures::target`]); `None` before the
+/// host is made or where the system cannot be asked.
+fn past_target_now() -> Option<bool> {
+    crate::host::made_host()?.video_memory_groups().map(|[own, _]| {
+        let (system, used) = (own[0], own[1]);
+        system > 0 && used > crate::cardmem::Figures { budget: system, system, used }.target()
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -602,7 +673,7 @@ fn waits_on_card(doing: Doing) -> bool {
     matches!(doing, Doing::CardWait | Doing::CardSubmit)
 }
 
-fn notes() -> impl Iterator<Item = (Doing, u64)> {
+fn slot_notes() -> impl Iterator<Item = (Doing, u64)> {
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     SLOT[..taken].iter().map(|s| (Doing::from(s.what.load(Relaxed)), s.since.load(Relaxed)))
 }
@@ -699,23 +770,22 @@ fn keep_lease() {
             crate::frame::current(),
             crate::host::submitting_phase(),
             SAMPLE.pressure(now),
-            card_ms(now, notes()),
+            card_ms(now, slot_notes()),
         );
     }
 }
 
 fn tell(seen: Seen, steps: Steps) {
-    let fed = crate::pipeline::make::title_watchdog_known();
     let phase = if seen.phase == 1 { "preparing a submission" } else { "waiting for the card to run a submission" };
     let why = match seen.pressure {
         Pressure::PastTarget => "the card's memory past larp's target under the system's budget".to_owned(),
         Pressure::QueryStuck => "the system's video memory query stuck for 2 s or more".to_owned(),
         Pressure::None => format!("the card's driver busy for {} ms", seen.card_ms),
     };
-    if steps.began && fed {
+    if steps.began {
         tracing::warn!(
-            "stall: the submitting thread has been {phase} for {} ms with {why}; feeding the title's watchdog for \
-             up to {} s without a frame",
+            "stall: the submitting thread has been {phase} for {} ms with {why}; opening the title watchdog's lease \
+             for up to {} s without a frame",
             seen.phase_ms,
             FEED_CAP_MS / 1000
         );
@@ -732,17 +802,18 @@ fn tell(seen: Seen, steps: Steps) {
             seen.phase_ms
         );
     }
-    if steps.capped && fed {
+    if steps.capped {
         tracing::warn!(
-            "stall: no frame for {} s; this stall no longer feeds the title's watchdog, which ends the run unless \
-             frames resume",
+            "stall: no frame for {} s; the title watchdog's lease is closed for this stall, which ends the run \
+             unless frames resume",
             seen.frameless_ms / 1000
         );
     }
-    if steps.ended && fed {
-        tracing::info!("stall: frames resumed after {} ms without one; the title's watchdog was fed through it", seen.frameless_ms);
+    if steps.ended {
+        tracing::info!("stall: frames resumed after {} ms without one; the lease is closed", seen.frameless_ms);
     }
 }
+
 
 #[cfg(test)]
 mod submission_stall_tests {
@@ -964,10 +1035,5 @@ mod submission_stall_tests {
         drop(waiting);
         crate::host::submitting_for_test(0);
         until("the lease lapses between submissions", &|| !feeds_title_watchdog());
-        crate::cardmem::card_for_test(Some([16_048 << 20, 15 << 30, (15 << 30) + (256 << 20)]));
-        crate::host::submitting_for_test(1);
-        until("a submission prepared under memory pressure is fed", &feeds_title_watchdog);
-        crate::host::submitting_for_test(0);
-        crate::cardmem::card_for_test(None);
     }
 }

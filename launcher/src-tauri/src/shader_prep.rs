@@ -1,58 +1,360 @@
-//! Mandatory pre-compiled shader verification and completion receipt storage.
+//! Mandatory Native engine readiness status (v1.0).
 //!
-//! Pre-compilation (`DukkanGamesEngine.exe prepare-shaders --pipelines`) warms
-//! the two-level disk cache `<cacheDir>/shaders/<2-hex>/<62-hex>`. Completion is
-//! recorded atomically in `<base>/shader-prep-receipt.json` and re-required only
-//! when GPU/driver, Port engine build, `shader-replace/`, game files, or cache
-//! paths change, or when the shader cache folder becomes empty.
-//! Note: per-shader PostFX toggles (`depth_of_field`, `vignette`, `dark_edges`,
-//! `heat_haze`) are keyed lazily at runtime and do NOT invalidate this receipt.
+//! Replaces the Classic `cache-v06` shader-prep receipt check while preserving the
+//! `ShaderPrepStatus` / `shader_prep_status` IPC contract for any callers.
 
 use std::{
-    fs::{self, File},
-    io::Read,
+    fs,
+    io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::{
-    config::{self, Config, GAME_EXE},
-    hardware::GpuDriverInfo,
-    pcsetup, settings,
-};
+use crate::{config::Config, hardware::GpuDriverInfo, native};
 
-pub const RECEIPT_SCHEMA_VERSION: u32 = 2;
-const RECEIPT_FILENAME: &str = "shader-prep-receipt.json";
-const SHADER_ABI_SIG: &str = concat!("lmb-v061-packfile-v1:", env!("DUKKAN_SHADER_ABI_SIG"));
-const PACKFILE_HEADER_BYTES: u64 = 52;
+pub const CLASSIC_RECEIPT_FILE: &str = "shader-prep-receipt-classic.json";
+pub const LEGACY_RECEIPT_FILE: &str = "shader-prep-receipt.json";
+pub const CLASSIC_CACHE_MIN_FREE_BYTES: u64 = 3_758_096_384; // 3.5 GiB
+pub const NATIVE_CACHE_MIN_FREE_BYTES: u64 = 6_979_321_856; // 6.5 GiB
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ShaderPrepFingerprint {
-    pub schema_version: u32,
+pub struct ClassicShaderPrepReceipt {
+    pub schema: u32,
+    pub status: String,
+    pub engine_build_id: String,
     pub gpu: String,
-    pub driver_id: String,
-    pub build_id: String,
-    pub engine_identity: String,
-    pub shader_replace_sig: String,
-    pub game_sig: String,
-    pub cache_dir: String,
-    #[serde(default)]
-    pub shader_abi_sig: String,
+    pub driver_version: String,
+    pub console: String,
+    pub pipelines: u64,
+    pub created_utc: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ShaderPrepReceipt {
-    pub fingerprint: ShaderPrepFingerprint,
-    pub completed_at_unix: u64,
-    pub translated: Option<u64>,
-    pub total: Option<u64>,
-    pub pipelines: Option<u64>,
+pub struct EngineCapabilities {
+    pub engine: String,
+    pub arabic: bool,
+    pub vise: bool,
+    pub mango: bool,
+    pub jf_native_controls: bool,
+    pub mfg_unlocker: bool,
+    pub hdr: bool,
+    pub ray_reconstruction: bool,
+    pub steady_indirect_light: bool,
+    pub far_rt_reflections: bool,
+    pub requires_dlss_path: bool,
+    pub beer_rr: bool,
+    pub rr_preset: bool,
+    pub nvapi_cvv: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualEngineStatus {
+    pub requested_engine: String,
+    pub active_engine: String,
+    pub fallback_reason: Option<String>,
+    pub transient_probe_failure: bool,
+    pub probe: crate::hardware::NativeRebarStatus,
+    pub native_ready: bool,
+    pub classic_ready: bool,
+    pub classic_receipt: Option<ClassicShaderPrepReceipt>,
+    pub can_upgrade_to_native: bool,
+    pub classic_exe_present: bool,
+    pub native_cache_bytes: u64,
+    pub classic_cache_bytes: u64,
+    pub legacy_cache_bytes: u64,
+    pub native_disk_headroom_ok: bool,
+    pub classic_disk_headroom_ok: bool,
+    pub driver_621_fg_warning: bool,
+    pub driver_version: Option<String>,
+    pub capabilities: EngineCapabilities,
+}
+
+pub fn capabilities_for_engine(engine: &str) -> EngineCapabilities {
+    if engine.eq_ignore_ascii_case("classic") {
+        EngineCapabilities {
+            engine: "classic".into(),
+            arabic: true,
+            vise: true,
+            mango: true,
+            jf_native_controls: true,
+            mfg_unlocker: true,
+            hdr: true,
+            ray_reconstruction: true,
+            steady_indirect_light: false,
+            far_rt_reflections: false,
+            requires_dlss_path: true,
+            beer_rr: false,
+            rr_preset: false,
+            nvapi_cvv: false,
+        }
+    } else {
+        EngineCapabilities {
+            engine: "native".into(),
+            arabic: true,
+            vise: true,
+            mango: true,
+            jf_native_controls: true,
+            mfg_unlocker: true,
+            hdr: true,
+            ray_reconstruction: true,
+            steady_indirect_light: true,
+            far_rt_reflections: true,
+            requires_dlss_path: false,
+            beer_rr: true,
+            rr_preset: true,
+            nvapi_cvv: true,
+        }
+    }
+}
+
+pub fn write_classic_receipt_atomic(
+    install_dir: &Path,
+    receipt: &ClassicShaderPrepReceipt,
+) -> Result<PathBuf> {
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("create receipt directory {}", install_dir.display()))?;
+    let dest = install_dir.join(CLASSIC_RECEIPT_FILE);
+    let part = install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part"));
+    let json = serde_json::to_vec_pretty(receipt).context("serialize classic receipt")?;
+    let mut file = fs::File::create(&part)
+        .with_context(|| format!("create temp receipt {}", part.display()))?;
+    file.write_all(&json)
+        .with_context(|| format!("write temp receipt {}", part.display()))?;
+    file.sync_all()
+        .with_context(|| format!("sync temp receipt {}", part.display()))?;
+    drop(file);
+    fs::rename(&part, &dest)
+        .with_context(|| format!("rename {} to {}", part.display(), dest.display()))?;
+    Ok(dest)
+}
+
+pub fn read_classic_receipt(install_dir: &Path) -> Option<ClassicShaderPrepReceipt> {
+    let part = install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part"));
+    if part.exists() {
+        return None;
+    }
+    let path = install_dir.join(CLASSIC_RECEIPT_FILE);
+    let bytes = fs::read(path).ok()?;
+    let receipt: ClassicShaderPrepReceipt = serde_json::from_slice(&bytes).ok()?;
+    if receipt.schema != 1 || receipt.status != "complete" {
+        return None;
+    }
+    Some(receipt)
+}
+
+fn dir_has_non_empty_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 0 {
+            return true;
+        }
+        if meta.is_dir() && dir_has_non_empty_file(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn classic_cache_has_files(cache_dir: &Path) -> bool {
+    if !cache_dir.is_dir() {
+        return false;
+    }
+    dir_has_non_empty_file(&cache_dir.join("shaders"))
+        || dir_has_non_empty_file(&cache_dir.join("pipelines"))
+}
+
+pub(crate) fn dir_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| dir_size(&entry.path()))
+            .sum()
+    } else if meta.is_file() {
+        meta.len()
+    } else {
+        0
+    }
+}
+
+pub(crate) fn legacy_cache_dir(configured: &Path) -> PathBuf {
+    match configured.file_name().and_then(|s| s.to_str()) {
+        Some(name) if name.eq_ignore_ascii_case("cache-v06") => configured.to_path_buf(),
+        _ => configured
+            .parent()
+            .map(|p| p.join("cache-v06"))
+            .unwrap_or_else(|| configured.join("cache-v06")),
+    }
+}
+
+pub fn recommended_classic_prep_jobs(
+    total_ram_bytes: u64,
+    avail_ram_bytes: u64,
+    logical_cores: usize,
+) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if avail_ram_bytes < 5 * GIB {
+        2
+    } else if total_ram_bytes <= 17 * GIB || avail_ram_bytes < 8 * GIB {
+        logical_cores.clamp(2, 4)
+    } else {
+        logical_cores.clamp(2, 8)
+    }
+}
+
+pub fn free_unused_engine_cache(
+    config: &Config,
+    active_engine: &str,
+    target: &str,
+    busy: bool,
+) -> Result<u64> {
+    if busy {
+        bail!("Cannot clear engine cache while the game or shader preparation is running.");
+    }
+    let active = crate::config::normalize_engine_mode(active_engine);
+    let tgt = target.trim().to_ascii_lowercase();
+    if !matches!(tgt.as_str(), "native" | "classic" | "legacy") {
+        bail!("Unknown cache target: {target}");
+    }
+    if tgt == active {
+        bail!("Cannot clear the currently active engine cache ({tgt}).");
+    }
+
+    let install_dir = config
+        .paths
+        .larp_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let mut freed = 0u64;
+
+    let remove_file = |p: &Path, freed: &mut u64| -> Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            fs::remove_file(p).with_context(|| format!("remove {}", p.display()))?;
+            *freed = freed.saturating_add(len);
+        }
+        Ok(())
+    };
+    let remove_dir = |p: &Path, freed: &mut u64| -> Result<()> {
+        if p.exists() {
+            let bytes = dir_size(p);
+            fs::remove_dir_all(p).with_context(|| format!("remove {}", p.display()))?;
+            *freed = freed.saturating_add(bytes);
+        }
+        Ok(())
+    };
+
+    match tgt.as_str() {
+        "native" => {
+            let dir = crate::config::map_cache_dir_for_engine(&config.paths.cache_dir, "native");
+            remove_dir(&dir, &mut freed)?;
+            remove_file(&install_dir.join(native::FOLDER).join("prepared.txt"), &mut freed)?;
+        }
+        "classic" => {
+            let dir = crate::config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+            remove_dir(&dir, &mut freed)?;
+            remove_file(&install_dir.join(CLASSIC_RECEIPT_FILE), &mut freed)?;
+            remove_file(
+                &install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part")),
+                &mut freed,
+            )?;
+        }
+        "legacy" => {
+            let dir = legacy_cache_dir(&config.paths.cache_dir);
+            remove_dir(&dir, &mut freed)?;
+            remove_file(&install_dir.join(LEGACY_RECEIPT_FILE), &mut freed)?;
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(freed)
+}
+
+pub fn dual_engine_status(
+    config: &Config,
+    probe: &crate::hardware::NativeRebarStatus,
+) -> DualEngineStatus {
+    let requested_engine = crate::config::normalize_engine_mode(&config.launch.engine);
+    let resolved = crate::hardware::resolve_active_engine(&requested_engine, probe);
+    let active_engine = resolved.active;
+    let fallback_reason = resolved.fallback_reason;
+
+    let install_dir = config
+        .paths
+        .larp_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let classic_exe = install_dir.join(crate::updater::CLASSIC_ENGINE_NAME);
+    let classic_exe_present =
+        classic_exe.is_file() || install_dir.join(crate::updater::CLASSIC_ENGINE_REL).is_file();
+
+    let native_cache = crate::config::map_cache_dir_for_engine(&config.paths.cache_dir, "native");
+    let classic_cache = crate::config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+    let legacy_cache = legacy_cache_dir(&config.paths.cache_dir);
+
+    let native_cache_bytes = dir_size(&native_cache);
+    let classic_cache_bytes = dir_size(&classic_cache);
+    let legacy_cache_bytes = dir_size(&legacy_cache);
+
+    let native_state = native::state(config).ok();
+    let native_ready = native_state
+        .as_ref()
+        .is_some_and(|st| st.missing.is_empty() && st.made && st.ready);
+    let free_bytes = native_state
+        .as_ref()
+        .and_then(|st| st.cache_free_bytes)
+        .or_else(|| native::free(&classic_cache));
+    let native_disk_headroom_ok =
+        free_bytes.is_none_or(|free| free >= NATIVE_CACHE_MIN_FREE_BYTES);
+    let classic_disk_headroom_ok =
+        free_bytes.is_none_or(|free| free >= CLASSIC_CACHE_MIN_FREE_BYTES);
+
+    let classic_receipt = read_classic_receipt(install_dir);
+    let classic_ready =
+        classic_exe_present && classic_receipt.is_some() && classic_cache_has_files(&classic_cache);
+    let can_upgrade_to_native =
+        probe.status == "ready" && !probe.transient_failure && !native_ready && classic_ready;
+
+    let driver_version = probe.driver_version.clone();
+    let driver_621_fg_warning = crate::hardware::is_nvidia_driver_621(driver_version.as_deref());
+    let capabilities = capabilities_for_engine(&active_engine);
+
+    DualEngineStatus {
+        requested_engine,
+        active_engine,
+        fallback_reason,
+        transient_probe_failure: probe.transient_failure,
+        probe: probe.clone(),
+        native_ready,
+        classic_ready,
+        classic_receipt,
+        can_upgrade_to_native,
+        classic_exe_present,
+        native_cache_bytes,
+        classic_cache_bytes,
+        legacy_cache_bytes,
+        native_disk_headroom_ok,
+        classic_disk_headroom_ok,
+        driver_621_fg_warning,
+        driver_version,
+        capabilities,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -69,308 +371,24 @@ pub struct ShaderPrepStatus {
     pub space_shortage_bytes: Option<u64>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct LocalGameMeta {
-    data_version: String,
-    roots_hash: String,
-}
-
-pub fn receipt_path(base: &Path) -> PathBuf {
-    base.join(RECEIPT_FILENAME)
-}
-
-fn normalize_path_key(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    resolved
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase()
-}
-
-fn file_stamp(path: &Path) -> (u64, u64) {
-    let Ok(meta) = fs::metadata(path) else {
-        return (0, 0);
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    (meta.len(), mtime)
-}
-
-fn collect_shader_replace_entries(
-    base: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-) {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if sym_meta.is_symlink() {
-            continue;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if sym_meta.file_attributes() & 0x400 != 0 {
-                continue;
-            }
-        }
-        if sym_meta.is_dir() {
-            if depth < 2 {
-                collect_shader_replace_entries(base, &path, depth + 1, out);
-            }
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(base)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        out.push((rel, path));
-    }
-}
-
-fn shader_replace_signature(config: &Config, root: &Path) -> String {
-    if config.launch.shader_replace_mode == "native" {
-        return String::from("native:LARP_SHADER_REPLACE=0");
-    }
-    let Some(dir) = pcsetup::resolve_shader_replace_dir(config, root) else {
-        return String::from("native:LARP_SHADER_REPLACE=0");
-    };
-    let dir_key = normalize_path_key(&dir);
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    collect_shader_replace_entries(&dir, &dir, 0, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    if config.launch.shader_replace_mode != "pack"
-        && !entries.iter().any(|(name, _)| name.ends_with(".dxil"))
-    {
-        return String::from("native:LARP_SHADER_REPLACE=0");
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(dir_key.as_bytes());
-    let mut buf = [0u8; 64 * 1024];
-    for (name, path) in entries {
-        hasher.update(b"\0");
-        hasher.update(name.as_bytes());
-        if let Ok(mut file) = File::open(&path) {
-            let mut total_len = 0u64;
-            while let Ok(n) = file.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                total_len += n as u64;
-                hasher.update(&buf[..n]);
-            }
-            hasher.update(total_len.to_le_bytes());
-        }
-    }
-    format!("{dir_key}|{:x}", hasher.finalize())
-}
-
-fn game_signature(game_dir: &Path) -> String {
-    let dir_key = normalize_path_key(game_dir);
-    let (exe_len, exe_mtime) = file_stamp(&game_dir.join(GAME_EXE));
-    let meta: LocalGameMeta = fs::read(game_dir.join(".dukkan-game-meta.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    format!(
-        "{dir_key}|{}|{}|{exe_len}:{exe_mtime}",
-        meta.data_version.trim(),
-        meta.roots_hash.trim()
-    )
-}
-
-/// Computes the deterministic shader-preparation fingerprint for `config`.
-pub fn compute_fingerprint_with_hardware(
-    config: &Config,
-    root: &Path,
-    hw: &GpuDriverInfo,
-) -> ShaderPrepFingerprint {
-    let exe_key = normalize_path_key(&config.paths.larp_exe);
-    let (exe_len, exe_mtime) = file_stamp(&config.paths.larp_exe);
-    let resolved_cache = config::resolve_v06_cache_dir(&config.paths.cache_dir);
-    let cache_abs = config::absolute(&resolved_cache).unwrap_or(resolved_cache);
-    ShaderPrepFingerprint {
-        schema_version: RECEIPT_SCHEMA_VERSION,
-        gpu: hw.gpu.trim().to_owned(),
-        driver_id: hw.driver_id.trim().to_owned(),
-        build_id: env!("DUKKAN_PORT_BUILD_ID").to_owned(),
-        engine_identity: format!("{exe_key}|{exe_len}:{exe_mtime}"),
-        shader_replace_sig: shader_replace_signature(config, root),
-        game_sig: game_signature(&config.paths.game_dir),
-        cache_dir: normalize_path_key(&cache_abs),
-        shader_abi_sig: SHADER_ABI_SIG.to_owned(),
-    }
-}
-
-#[allow(dead_code)]
-pub fn compute_fingerprint(config: &Config, root: &Path) -> ShaderPrepFingerprint {
-    let hw = crate::hardware::detect_gpu_driver();
-    compute_fingerprint_with_hardware(config, root, &hw)
-}
-
-/// Checks whether `<cache-v06>/shaders` contains either a non-empty LMB v0.6.1
-/// packfile (`shaders.data` + `shaders.index` strictly larger than the 52-byte header)
-/// or committed 2-level fanout entries (`<cache-v06>/shaders/<2-hex>/<62-hex>` when
-/// `LARP_PACKFILE_CACHE=0`), ignoring temporary `.tmp-*` files, lock files, and stubs.
-pub fn shader_cache_has_entries(cache_dir: &Path) -> bool {
-    let resolved = config::resolve_v06_cache_dir(cache_dir);
-    let shaders_dir = resolved.join("shaders");
-    let data = shaders_dir.join("shaders.data");
-    let index = shaders_dir.join("shaders.index");
-    let packfile_populated = fs::metadata(&data).is_ok_and(|m| m.is_file() && m.len() > PACKFILE_HEADER_BYTES)
-        && fs::metadata(&index).is_ok_and(|m| m.is_file() && m.len() > PACKFILE_HEADER_BYTES);
-    if packfile_populated {
-        return true;
-    }
-
-    let Ok(buckets) = fs::read_dir(&shaders_dir) else {
-        return false;
-    };
-    for entry in buckets.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !ft.is_dir()
-            || name_str.len() != 2
-            || !name_str.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            continue;
-        }
-        let Ok(inner) = fs::read_dir(entry.path()) else {
-            continue;
-        };
-        for file in inner.flatten() {
-            let inner_name = file.file_name();
-            if inner_name.to_string_lossy().starts_with(".tmp-") {
-                continue;
-            }
-            if file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub fn load_receipt(base: &Path) -> Option<ShaderPrepReceipt> {
-    let bytes = fs::read(receipt_path(base)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-pub fn save_receipt_with_hardware(
-    base: &Path,
-    config: &Config,
-    root: &Path,
-    hw: &GpuDriverInfo,
-    translated: Option<u64>,
-    total: Option<u64>,
-    pipelines: Option<u64>,
-) -> Result<ShaderPrepReceipt> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let receipt = ShaderPrepReceipt {
-        fingerprint: compute_fingerprint_with_hardware(config, root, hw),
-        completed_at_unix: now,
-        translated,
-        total,
-        pipelines,
-    };
-    let mut bytes = serde_json::to_vec_pretty(&receipt).context("Serializing shader prep receipt")?;
-    bytes.push(b'\n');
-    settings::atomic_write(&receipt_path(base), &bytes)?;
-    Ok(receipt)
-}
-
-#[allow(dead_code)]
-pub fn save_receipt(
-    base: &Path,
-    config: &Config,
-    root: &Path,
-    translated: Option<u64>,
-    total: Option<u64>,
-    pipelines: Option<u64>,
-) -> Result<ShaderPrepReceipt> {
-    let hw = crate::hardware::detect_gpu_driver();
-    save_receipt_with_hardware(base, config, root, &hw, translated, total, pipelines)
-}
-
-pub fn clear_receipt(base: &Path) {
-    let path = receipt_path(base);
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-}
-
 fn paths_ready(config: &Config) -> bool {
     config.validate().is_ok()
-        && config::validate_path("gameDir", &config.paths.game_dir).is_ok()
-        && config::validate_path("larpExe", &config.paths.larp_exe).is_ok()
-        && config::validate_path("cacheDir", &config.paths.cache_dir).is_ok()
-        && config::validate_path("shaderReplace", &config.paths.shader_replace).is_ok()
-}
-
-fn unverified_status(
-    cache_dir: &Path,
-    reason: &'static str,
-    cache_has_entries: bool,
-    completed_at_unix: Option<u64>,
-) -> ShaderPrepStatus {
-    let resolved_cache = config::resolve_v06_cache_dir(cache_dir);
-    let existing = pcsetup::dir_size_bytes_capped(
-        &resolved_cache,
-        crate::updater::NEW_SHADER_CACHE_TARGET_BYTES,
-    );
-    let needed = crate::updater::NEW_SHADER_CACHE_TARGET_BYTES
-        .saturating_sub(existing)
-        .max(crate::updater::MIN_UPDATE_CACHE_GROWTH_BYTES);
-    let preflight = pcsetup::assess_space_requirements(&[(resolved_cache.as_path(), needed)]);
-    let drive = preflight.drives.first();
-    ShaderPrepStatus {
-        verified: false,
-        reason,
-        cache_has_entries,
-        completed_at_unix,
-        space_ok: preflight.ok,
-        space_drive: drive.map(|d| d.drive.clone()),
-        space_free_bytes: drive.map(|d| d.free_bytes),
-        space_required_bytes: drive.map(|d| d.required_bytes),
-        space_shortage_bytes: drive.map(|d| d.shortage_bytes),
-    }
+        && crate::config::validate_path("gameDir", &config.paths.game_dir).is_ok()
+        && crate::config::validate_path("larpExe", &config.paths.larp_exe).is_ok()
+        && crate::config::validate_path("cacheDir", &config.paths.cache_dir).is_ok()
 }
 
 pub fn check_with_hardware(
-    base: &Path,
+    _base: &Path,
     config: &Config,
-    root: &Path,
-    hw: &GpuDriverInfo,
+    _root: &Path,
+    _hw: &GpuDriverInfo,
 ) -> ShaderPrepStatus {
-    let cache_has_entries = shader_cache_has_entries(&config.paths.cache_dir);
     if !paths_ready(config) {
         return ShaderPrepStatus {
             verified: false,
             reason: "missing_paths",
-            cache_has_entries,
+            cache_has_entries: false,
             completed_at_unix: None,
             space_ok: true,
             space_drive: None,
@@ -380,77 +398,96 @@ pub fn check_with_hardware(
         };
     }
 
-    let Some(receipt) = load_receipt(base) else {
-        return unverified_status(&config.paths.cache_dir, "never_prepared", cache_has_entries, None);
+    let Ok(st) = native::state(config) else {
+        return ShaderPrepStatus {
+            verified: false,
+            reason: "missing_paths",
+            cache_has_entries: false,
+            completed_at_unix: None,
+            space_ok: true,
+            space_drive: None,
+            space_free_bytes: None,
+            space_required_bytes: None,
+            space_shortage_bytes: None,
+        };
     };
 
-    if receipt.fingerprint.schema_version != RECEIPT_SCHEMA_VERSION {
-        return unverified_status(&config.paths.cache_dir, "never_prepared", cache_has_entries, None);
-    }
+    let ready = st.missing.is_empty() && st.made && st.ready;
+    let cache_has_entries = st.pipeline_bytes > 0 || st.made;
+    let lacking = st.lacks_room();
+    let (space_ok, space_free_bytes, space_required_bytes, space_shortage_bytes) = match lacking {
+        Some((free, needed)) => (
+            false,
+            Some(free),
+            Some(needed),
+            Some(needed.saturating_sub(free)),
+        ),
+        None => (true, st.cache_free_bytes, Some(st.cache_needed_bytes), Some(0)),
+    };
 
-    let expected = compute_fingerprint_with_hardware(config, root, hw);
-
-    let reason = if receipt.fingerprint.cache_dir != expected.cache_dir {
-        Some("cache_dir_changed")
-    } else if receipt.fingerprint.game_sig != expected.game_sig {
-        Some("game_changed")
-    } else if receipt.fingerprint.gpu != expected.gpu {
-        Some("gpu_changed")
-    } else if receipt.fingerprint.driver_id != expected.driver_id {
-        Some("driver_changed")
-    } else if receipt.fingerprint.shader_replace_sig != expected.shader_replace_sig {
-        Some("shader_replace_changed")
-    } else if receipt.fingerprint.shader_abi_sig != expected.shader_abi_sig
-        || engine_changed(&receipt.fingerprint, &expected, &config.paths.larp_exe)
-    {
-        Some("engine_updated")
-    } else if !cache_has_entries {
-        Some("cache_empty")
+    let reason = if ready {
+        "verified"
+    } else if !st.missing.is_empty() || !st.made {
+        "never_prepared"
     } else {
-        None
+        "cache_empty"
     };
-
-    if let Some(reason) = reason {
-        return unverified_status(
-            &config.paths.cache_dir,
-            reason,
-            cache_has_entries,
-            Some(receipt.completed_at_unix),
-        );
-    }
 
     ShaderPrepStatus {
-        verified: true,
-        reason: "verified",
-        cache_has_entries: true,
-        completed_at_unix: Some(receipt.completed_at_unix),
-        space_ok: true,
-        space_drive: None,
-        space_free_bytes: None,
-        space_required_bytes: None,
-        space_shortage_bytes: None,
+        verified: ready,
+        reason,
+        cache_has_entries,
+        completed_at_unix: None,
+        space_ok,
+        space_drive: Some(crate::pcsetup::drive_label(&config.paths.cache_dir)),
+        space_free_bytes,
+        space_required_bytes,
+        space_shortage_bytes,
     }
 }
 
-fn engine_path_key(identity: &str) -> &str {
-    identity.rsplit_once('|').map_or(identity, |(path, _)| path)
-}
-
-fn engine_changed(
-    receipt: &ShaderPrepFingerprint,
-    expected: &ShaderPrepFingerprint,
-    larp_exe: &Path,
-) -> bool {
-    if receipt.build_id == expected.build_id && receipt.engine_identity == expected.engine_identity {
-        return false;
+pub fn status(config: &Config) -> ShaderPrepStatus {
+    let probe = crate::hardware::native_rebar_status();
+    let dual = dual_engine_status(config, &probe);
+    if dual.active_engine == "classic" || dual.can_upgrade_to_native {
+        let install_dir = config
+            .paths
+            .larp_exe
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let classic_cache =
+            crate::config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+        let has_files = classic_cache_has_files(&classic_cache);
+        let verified = dual.classic_ready;
+        let reason = if verified {
+            "verified"
+        } else if !dual.classic_exe_present || dual.classic_receipt.is_none() {
+            "never_prepared"
+        } else {
+            "cache_empty"
+        };
+        let free_bytes = native::state(config).ok().and_then(|st| st.cache_free_bytes);
+        let shortage = free_bytes.map(|f| CLASSIC_CACHE_MIN_FREE_BYTES.saturating_sub(f));
+        let _ = install_dir;
+        return ShaderPrepStatus {
+            verified,
+            reason,
+            cache_has_entries: has_files,
+            completed_at_unix: None,
+            space_ok: dual.classic_disk_headroom_ok,
+            space_drive: Some(crate::pcsetup::drive_label(&classic_cache)),
+            space_free_bytes: free_bytes,
+            space_required_bytes: Some(CLASSIC_CACHE_MIN_FREE_BYTES),
+            space_shortage_bytes: shortage,
+        };
     }
-    if engine_path_key(&receipt.engine_identity) != engine_path_key(&expected.engine_identity) {
-        return true;
-    }
-    // Preserve warm v0.8.0+ receipts when only launcher code or non-shader engine code updates
-    // (same schema_version and identical SHADER_ABI_SIG) as long as the binary on disk carries a
-    // valid Dukkan Port build stamp; synthetic/foreign replacements still invalidate.
-    crate::updater::installed_build_id(larp_exe).is_none()
+    let hw = crate::hardware::detect_gpu_driver();
+    let root = config
+        .paths
+        .larp_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    check_with_hardware(root, config, root, &hw)
 }
 
 pub fn check(base: &Path, config: &Config, root: &Path) -> ShaderPrepStatus {
@@ -458,324 +495,245 @@ pub fn check(base: &Path, config: &Config, root: &Path) -> ShaderPrepStatus {
     check_with_hardware(base, config, root, &hw)
 }
 
+pub fn clear_receipt(_base: &Path) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Paths;
-
-    struct TestFixture {
-        _temp: tempfile::TempDir,
-        base: PathBuf,
-        root: PathBuf,
-        config: Config,
-        hw: GpuDriverInfo,
-    }
-
-    impl TestFixture {
-        fn new() -> Self {
-            let temp = tempfile::tempdir().unwrap();
-            let base = temp.path().join("base");
-            let root = temp.path().join("port");
-            let game = temp.path().join("game");
-            let cache = temp.path().join("cache-v06");
-            let data = temp.path().join("data");
-            let shaders_replace = root.join("shader-replace");
-            fs::create_dir_all(&base).unwrap();
-            fs::create_dir_all(&shaders_replace).unwrap();
-            fs::create_dir_all(&game).unwrap();
-            fs::create_dir_all(cache.join("shaders")).unwrap();
-            fs::create_dir_all(&data).unwrap();
-
-            let engine = root.join("DukkanGamesEngine.exe");
-            fs::write(&engine, b"engine-v1").unwrap();
-            fs::write(game.join(GAME_EXE), b"game-exe").unwrap();
-            fs::write(shaders_replace.join("00112233.pixel.dxil"), b"dxil").unwrap();
-            fs::write(cache.join("shaders").join("shaders.data"), vec![0xA5; 128]).unwrap();
-            fs::write(cache.join("shaders").join("shaders.index"), vec![0x5A; 104]).unwrap();
-
-            let config = Config {
-                paths: Paths {
-                    game_dir: game,
-                    larp_exe: engine,
-                    data_dir: data,
-                    cache_dir: cache,
-                    bindings: PathBuf::new(),
-                    shader_replace: PathBuf::new(),
-                    mods_dir: PathBuf::new(),
-                },
-                ..Default::default()
-            };
-            let hw = GpuDriverInfo {
-                gpu: "NVIDIA GeForce RTX 4080".into(),
-                vendor: 0x10de,
-                vram_bytes: 16 << 30,
-                driver_id: "572.16".into(),
-                nvidia_driver: Some((572, 16)),
-                adapters: 1,
-            };
-            Self { _temp: temp, base, root, config, hw }
-        }
-    }
+    use crate::config::{GAME_EXE, Paths};
+    use std::fs;
 
     #[test]
-    fn shader_cache_has_entries_handles_packfiles_two_level_fanout_and_stubs() {
+    fn shader_prep_status_delegates_to_native_readiness() {
         let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
         let cache = temp.path().join("cache-v06");
-        let shaders = cache.join("shaders");
-        fs::create_dir_all(&shaders).unwrap();
-        assert!(!shader_cache_has_entries(&cache));
+        let data = temp.path().join("data");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&data).unwrap();
 
-        // LMB creates 52-byte empty packfile headers, shaders.lock, and marker txt files before
-        // any shader is compiled — none of these should count as a warmed cache.
-        fs::write(shaders.join("shaders.data"), [0u8; 52]).unwrap();
-        fs::write(shaders.join("shaders.index"), [0u8; 52]).unwrap();
-        fs::write(shaders.join("shaders.lock"), b"").unwrap();
-        fs::write(shaders.join("no-live-quads-learned.txt"), b"0\n").unwrap();
-        assert!(!shader_cache_has_entries(&cache), "52-byte header-only packfiles must return false");
+        let engine = root.join("DukkanGamesEngine.exe");
+        fs::write(&engine, b"MZ").unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+        for name in native::SHIPPED {
+            let p = root.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"shipped").unwrap();
+        }
 
-        // Writing >52 bytes to both shaders.data and shaders.index counts as populated,
-        // and legacy `<root>/cache` paths resolve idempotently to `cache-v06`.
-        fs::write(shaders.join("shaders.data"), [1u8; 64]).unwrap();
-        fs::write(shaders.join("shaders.index"), [2u8; 104]).unwrap();
-        assert!(shader_cache_has_entries(&cache));
-        assert!(shader_cache_has_entries(&temp.path().join("cache")));
-
-        // Clean packfiles so we also verify the LARP_PACKFILE_CACHE=0 two-hex fanout fallback.
-        fs::remove_file(shaders.join("shaders.data")).unwrap();
-        fs::remove_file(shaders.join("shaders.index")).unwrap();
-        let bucket = shaders.join("de");
-        fs::create_dir_all(&bucket).unwrap();
-        assert!(!shader_cache_has_entries(&cache), "empty bucket must return false");
-
-        fs::write(bucket.join(".tmp-1234-0"), b"partial").unwrap();
-        assert!(!shader_cache_has_entries(&cache), ".tmp-* staging file must not count");
-
-        fs::write(bucket.join("deadbeef"), b"").unwrap();
-        assert!(!shader_cache_has_entries(&cache), "zero-byte file must not count");
-
-        fs::write(bucket.join("deadbeef01"), b"dxil-blob").unwrap();
-        assert!(shader_cache_has_entries(&cache));
-    }
-
-    #[test]
-    fn check_verifies_receipt_and_invalidates_with_exact_reason() {
-        let mut fix = TestFixture::new();
-        let initial = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(!initial.verified);
-        assert_eq!(initial.reason, "never_prepared");
-
-        save_receipt_with_hardware(
-            &fix.base,
-            &fix.config,
-            &fix.root,
-            &fix.hw,
-            Some(120),
-            Some(120),
-            Some(40),
-        )
-        .unwrap();
-        let ok = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(ok.verified);
-        assert_eq!(ok.reason, "verified");
-
-        // GPU change
-        let mut hw2 = fix.hw.clone();
-        hw2.gpu = "NVIDIA GeForce RTX 5080".into();
-        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &hw2).reason, "gpu_changed");
-
-        // Driver change
-        let mut hw3 = fix.hw.clone();
-        hw3.driver_id = "576.02".into();
-        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &hw3).reason, "driver_changed");
-
-        // shader-replace file change
-        fs::write(fix.root.join("shader-replace").join("99887766.compute.dxil"), b"new").unwrap();
-        assert_eq!(
-            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
-            "shader_replace_changed"
-        );
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
-
-        // Game metadata change
-        fs::write(
-            fix.config.paths.game_dir.join(".dukkan-game-meta.json"),
-            br#"{"dataVersion":"2026.12.15","rootsHash":"abc"}"#,
-        )
-        .unwrap();
-        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "game_changed");
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
-
-        // Engine update change
-        fs::write(&fix.config.paths.larp_exe, b"engine-v2-updated").unwrap();
-        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "engine_updated");
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
-
-        // Cache cleared
-        fs::remove_dir_all(fix.config.paths.cache_dir.join("shaders")).unwrap();
-        assert_eq!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason, "cache_empty");
-
-        // Cache dir switched
-        let new_cache = fix._temp.path().join("cache2");
-        fs::create_dir_all(&new_cache).unwrap();
-        fix.config.paths.cache_dir = new_cache;
-        assert_eq!(
-            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
-            "cache_dir_changed"
-        );
-    }
-
-    #[test]
-    fn clear_receipt_removes_marker_cleanly() {
-        let fix = TestFixture::new();
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
-        assert!(receipt_path(&fix.base).is_file());
-        clear_receipt(&fix.base);
-        assert!(!receipt_path(&fix.base).exists());
-    }
-
-    #[test]
-    fn nvidia_od_subdirectory_change_invalidates_shader_prep_receipt() {
-        let fix = TestFixture::new();
-        let od_dir = fix.root.join("shader-replace").join("nvidia-od");
-        fs::create_dir_all(&od_dir).unwrap();
-        let od_file = od_dir.join("191ecaed66eea3b1.compute.dxil");
-        fs::write(&od_file, b"guard-v1").unwrap();
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None).unwrap();
-        assert!(check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).verified);
-
-        fs::write(&od_file, b"guard-v2-updated").unwrap();
-        assert_eq!(
-            check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw).reason,
-            "shader_replace_changed"
-        );
-    }
-
-    #[test]
-    fn reextracting_identical_shader_replace_with_new_mtime_preserves_receipt() {
-        let fix = TestFixture::new();
-        let shader_file = fix.root.join("shader-replace").join("00112233.pixel.dxil");
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, Some(10), Some(10), Some(10))
-            .unwrap();
-        // Rewrite identical bytes after resetting the file (simulates zip re-extract with new mtime).
-        fs::remove_file(&shader_file).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(&shader_file, b"dxil").unwrap();
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(status.verified);
-        assert_eq!(status.reason, "verified");
-    }
-
-    #[test]
-    fn v07x_schema_v1_receipt_requires_fresh_v080_prepare() {
-        let fix = TestFixture::new();
-        assert_eq!(RECEIPT_SCHEMA_VERSION, 2);
-        assert!(SHADER_ABI_SIG.starts_with("lmb-v061-packfile-v1:"));
-        let expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
-        let v076 = ShaderPrepReceipt {
-            fingerprint: ShaderPrepFingerprint {
-                schema_version: 1,
-                build_id: "71466a300000-20261215201426".into(),
-                shader_abi_sig: "7158750e93e83e27249aa48e3e2db7c7921ba3e305e5167ec816b6c3ca26cbc7".into(),
-                ..expected
+        let config = Config {
+            paths: Paths {
+                game_dir: game,
+                larp_exe: engine,
+                data_dir: data,
+                cache_dir: cache.clone(),
+                ..Default::default()
             },
-            completed_at_unix: 1_797_366_464,
-            translated: Some(25_985),
-            total: Some(25_985),
-            pipelines: Some(25_985),
+            ..Default::default()
         };
-        fs::write(
-            receipt_path(&fix.base),
-            serde_json::to_vec_pretty(&v076).unwrap(),
-        )
-        .unwrap();
 
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(!status.verified);
-        assert_eq!(status.reason, "never_prepared");
+        let before = check(&base, &config, &root);
+        assert!(!before.verified);
+        assert_eq!(before.reason, "never_prepared");
+
+        let nat = root.join("native");
+        fs::write(nat.join("render.pack"), b"pack").unwrap();
+        fs::write(nat.join(native::PROGRAM), b"prog").unwrap();
+        let stage1_done = check(&base, &config, &root);
+        assert!(!stage1_done.verified);
+        assert_eq!(stage1_done.reason, "cache_empty");
+
+        fs::write(nat.join("prepared.txt"), b"done").unwrap();
+        let pc = native::pipelines(&cache);
+        fs::create_dir_all(&pc).unwrap();
+        fs::write(pc.join("pipelines.list"), b"list").unwrap();
+
+        let ready = check(&base, &config, &root);
+        assert!(ready.verified);
+        assert_eq!(ready.reason, "verified");
     }
 
     #[test]
-    fn shader_abi_change_still_invalidates_receipt() {
-        let fix = TestFixture::new();
-        let mut expected = compute_fingerprint_with_hardware(&fix.config, &fix.root, &fix.hw);
-        expected.build_id = "other-release-build".into();
-        expected.shader_abi_sig = "0000000000000000000000000000000000000000000000000000000000000000".into();
-        let stale_abi = ShaderPrepReceipt {
-            fingerprint: expected,
-            completed_at_unix: 1_797_300_000,
-            translated: Some(25_985),
-            total: Some(25_985),
-            pipelines: Some(25_985),
+    fn classic_receipt_atomic_write_read_and_orphan_part_rejection() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path();
+        let receipt = ClassicShaderPrepReceipt {
+            schema: 1,
+            status: "complete".into(),
+            engine_build_id: "classic-build-1".into(),
+            gpu: "NVIDIA GeForce RTX 3060".into(),
+            driver_version: "572.16".into(),
+            console: "series-x".into(),
+            pipelines: 1234,
+            created_utc: "2026-12-29T00:00:00Z".into(),
         };
+        let path = write_classic_receipt_atomic(install_dir, &receipt).unwrap();
+        assert!(path.is_file());
+        assert!(!install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part")).exists());
+        assert_eq!(read_classic_receipt(install_dir), Some(receipt.clone()));
+
+        // An orphaned .part file invalidates the receipt read.
         fs::write(
-            receipt_path(&fix.base),
-            serde_json::to_vec_pretty(&stale_abi).unwrap(),
+            install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part")),
+            b"partial",
         )
         .unwrap();
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(!status.verified);
-        assert_eq!(status.reason, "engine_updated");
+        assert_eq!(read_classic_receipt(install_dir), None);
+        fs::remove_file(install_dir.join(format!("{CLASSIC_RECEIPT_FILE}.part"))).unwrap();
+
+        // Corrupt JSON or wrong schema/status returns None.
+        fs::write(install_dir.join(CLASSIC_RECEIPT_FILE), b"{bad json").unwrap();
+        assert_eq!(read_classic_receipt(install_dir), None);
+        let mut wrong = receipt;
+        wrong.schema = 2;
+        fs::write(
+            install_dir.join(CLASSIC_RECEIPT_FILE),
+            serde_json::to_vec(&wrong).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_classic_receipt(install_dir), None);
     }
 
     #[test]
-    fn unverified_status_reports_cache_drive_space_metadata() {
-        let fix = TestFixture::new();
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(!status.verified);
-        assert!(status.space_required_bytes.is_some_and(|b| b >= crate::updater::MIN_UPDATE_CACHE_GROWTH_BYTES));
-        assert!(status.space_drive.is_some());
+    fn recommended_classic_prep_jobs_caps_low_ram_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(recommended_classic_prep_jobs(16 * GIB, 10 * GIB, 12), 4);
+        assert_eq!(recommended_classic_prep_jobs(16 * GIB, 10 * GIB, 2), 2);
+        assert_eq!(recommended_classic_prep_jobs(32 * GIB, 4 * GIB, 16), 2);
+        assert_eq!(recommended_classic_prep_jobs(32 * GIB, 7 * GIB, 16), 4);
+        assert_eq!(recommended_classic_prep_jobs(32 * GIB, 20 * GIB, 16), 8);
     }
 
     #[test]
-    fn same_shader_abi_with_dukkan_engine_update_preserves_receipt() {
-        let fix = TestFixture::new();
-        fs::write(
-            &fix.config.paths.larp_exe,
-            b"MZ\0\0DUKKAN-PORT-BUILD-ID:54947626422b-20261217152527;",
-        )
-        .unwrap();
-        let mut old = save_receipt_with_hardware(
-            &fix.base,
-            &fix.config,
-            &fix.root,
-            &fix.hw,
-            Some(25_758),
-            Some(25_985),
-            Some(60_619),
-        )
-        .unwrap();
-        old.fingerprint.build_id = "other-launcher-build".into();
-        fs::write(receipt_path(&fix.base), serde_json::to_vec_pretty(&old).unwrap()).unwrap();
-        // Simulate extracting a new non-shader engine hotfix build with a new size & mtime.
-        fs::write(
-            &fix.config.paths.larp_exe,
-            b"MZ\0\0padding-for-new-size-DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
-        )
-        .unwrap();
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(status.verified);
-        assert_eq!(status.reason, "verified");
+    fn capabilities_match_native_and_classic_contracts() {
+        let native = capabilities_for_engine("native");
+        assert!(native.steady_indirect_light);
+        assert!(native.far_rt_reflections);
+        assert!(!native.requires_dlss_path);
+        assert!(native.beer_rr);
+        assert!(native.rr_preset);
+        assert!(native.nvapi_cvv);
+
+        let classic = capabilities_for_engine("classic");
+        assert!(classic.arabic);
+        assert!(classic.vise);
+        assert!(classic.mango);
+        assert!(classic.jf_native_controls);
+        assert!(classic.mfg_unlocker);
+        assert!(classic.hdr);
+        assert!(classic.ray_reconstruction);
+        assert!(!classic.steady_indirect_light);
+        assert!(!classic.far_rt_reflections);
+        assert!(classic.requires_dlss_path);
+        assert!(!classic.beer_rr);
+        assert!(!classic.rr_preset);
+        assert!(!classic.nvapi_cvv);
     }
 
     #[test]
-    fn same_shader_abi_still_invalidates_when_engine_path_changes() {
-        let mut fix = TestFixture::new();
-        fs::write(
-            &fix.config.paths.larp_exe,
-            b"MZ\0\0DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
+    fn free_unused_engine_cache_refuses_active_and_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let cache = temp.path().join("cache-native");
+        let classic_cache = temp.path().join("cache-classic");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(classic_cache.join("shaders")).unwrap();
+        fs::write(classic_cache.join("shaders").join("s1.bin"), vec![1u8; 64]).unwrap();
+        fs::write(root.join(CLASSIC_RECEIPT_FILE), b"{}").unwrap();
+
+        let config = Config {
+            paths: Paths {
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                cache_dir: cache,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(free_unused_engine_cache(&config, "native", "native", false).is_err());
+        assert!(free_unused_engine_cache(&config, "native", "classic", true).is_err());
+        assert!(free_unused_engine_cache(&config, "native", "bogus", false).is_err());
+
+        let freed = free_unused_engine_cache(&config, "native", "classic", false).unwrap();
+        assert!(freed >= 66);
+        assert!(!classic_cache.exists());
+        assert!(!root.join(CLASSIC_RECEIPT_FILE).exists());
+    }
+
+    #[test]
+    fn dual_engine_status_sets_can_upgrade_to_native() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let classic_cache = temp.path().join("cache-classic");
+        let native_cache = temp.path().join("cache-native");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(classic_cache.join("pipelines")).unwrap();
+        fs::create_dir_all(&native_cache).unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(root.join(crate::updater::CLASSIC_ENGINE_NAME), b"MZ").unwrap();
+        fs::write(classic_cache.join("pipelines").join("p.bin"), b"data").unwrap();
+        write_classic_receipt_atomic(
+            &root,
+            &ClassicShaderPrepReceipt {
+                schema: 1,
+                status: "complete".into(),
+                engine_build_id: "c1".into(),
+                gpu: "RTX 3080".into(),
+                driver_version: "572.16".into(),
+                console: "series-x".into(),
+                pipelines: 10,
+                created_utc: "2026-12-29T00:00:00Z".into(),
+            },
         )
         .unwrap();
-        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, None, None, None)
-            .unwrap();
-        let alt_exe = fix.root.join("DukkanGamesEngine-alt.exe");
-        fs::write(
-            &alt_exe,
-            b"MZ\0\0DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;",
-        )
-        .unwrap();
-        fix.config.paths.larp_exe = alt_exe;
-        let status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
-        assert!(!status.verified);
-        assert_eq!(status.reason, "engine_updated");
+
+        let config = Config {
+            paths: Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                cache_dir: native_cache,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let probe = crate::hardware::NativeRebarStatus {
+            status: "ready".into(),
+            windows_build: 26100,
+            needs_dev_mode: false,
+            dev_mode_enabled: false,
+            gpu_name: Some("RTX 3080".into()),
+            gpu_tier: "high".into(),
+            gpu_upload_supported: true,
+            nvapi_cvv_bytes: None,
+            pci_bar_bytes: Some(10u64 << 30),
+            can_lacks: None,
+            reason: "ok".into(),
+            adapter_luid: None,
+            driver_version: Some("572.16".into()),
+            transient_failure: false,
+            uefi_boot: true,
+            firmware_year: Some(2024),
+            is_laptop: false,
+            rebar_capable_gpu: true,
+            rebar_platform_modern: true,
+            routing_case: 7,
+            show_optional_rebar_tip: false,
+            show_win11_note: false,
+            needs_auto_drs_setup: false,
+        };
+
+        let st = dual_engine_status(&config, &probe);
+        assert!(st.classic_ready);
+        assert!(!st.native_ready);
+        assert!(st.can_upgrade_to_native);
     }
 }

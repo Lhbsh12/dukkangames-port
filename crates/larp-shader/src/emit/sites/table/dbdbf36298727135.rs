@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // dbdbf36298727135 (wave32, 32-bit node tests), 002e93a6cc2aa355's
 // (002e93a6cc2aa355) walks and candidate body in a program that traces twice: per thread a

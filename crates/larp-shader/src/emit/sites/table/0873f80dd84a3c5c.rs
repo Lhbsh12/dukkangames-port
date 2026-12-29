@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 0873f80dd84a3c5c (wave32, 64-bit node test). Per thread a shadow ray from the
 // pixel's position, moved along its normal by a distance h the pixel's record holds,

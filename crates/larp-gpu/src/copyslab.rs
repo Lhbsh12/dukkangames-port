@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 //! Standing PC-memory slabs for small (< 1 MiB) mirrored title buffer copies
 //! (`LARP_COPY_SLABS`, on by default) and single-maker deduplication
 //! (`LARP_ONE_MAKER`, on by default) in `crate::shadow::lookup`.
@@ -50,9 +51,8 @@ fn pieces_per_heap(i: usize) -> u64 {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_COPY_SLABS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+        let on = !std::env::var("LARP_COPY_SLABS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         tracing::info!(
             on,
             bound_mb = bound() >> 20,
@@ -78,9 +78,8 @@ fn bound() -> u64 {
 pub(crate) fn one_maker_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_ONE_MAKER").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+        let on = !std::env::var("LARP_ONE_MAKER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         tracing::info!(
             on,
             "one maker: deduplicate concurrent host copy creation in shadow::lookup (LARP_ONE_MAKER)"
@@ -134,26 +133,34 @@ fn slabs() -> Option<&'static Slabs> {
     if !on() {
         return None;
     }
-    SLABS.get_or_init(|| {
-        // Require a live D3D12 host before spawning the background worker.
-        let _host = crate::host::host()?;
-        let s = Slabs {
-            classes: (0..CLASSES)
-                .map(|_| Mutex::new(Class { heaps: Vec::new(), free: Vec::new(), dirty: Vec::new(), parked: Vec::new() }))
-                .collect(),
-            bytes: AtomicU64::new(0),
-            heaps_released: AtomicU64::new(0),
-            wake: Condvar::new(),
-            wake_lock: Mutex::new(false),
-        };
-        let spawned = std::thread::Builder::new().name("larp-copy-slabs".into()).spawn(worker);
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "LARP_COPY_SLABS: failed to spawn worker; staying off");
-            return None;
-        }
-        Some(s)
-    })
-    .as_ref()
+    SLABS
+        .get_or_init(|| {
+            // Require a live D3D12 host before spawning the background worker.
+            let _host = crate::host::host()?;
+            let s = Slabs {
+                classes: (0..CLASSES)
+                    .map(|_| {
+                        Mutex::new(Class {
+                            heaps: Vec::new(),
+                            free: Vec::new(),
+                            dirty: Vec::new(),
+                            parked: Vec::new(),
+                        })
+                    })
+                    .collect(),
+                bytes: AtomicU64::new(0),
+                heaps_released: AtomicU64::new(0),
+                wake: Condvar::new(),
+                wake_lock: Mutex::new(false),
+            };
+            let spawned = std::thread::Builder::new().name("larp-copy-slabs".into()).spawn(worker);
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "LARP_COPY_SLABS: failed to spawn worker; staying off");
+                return None;
+            }
+            Some(s)
+        })
+        .as_ref()
 }
 
 fn nudge(s: &Slabs) {
@@ -166,7 +173,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
     let piece = class_bytes(i);
     let n = pieces_per_heap(i);
     let size = piece * n;
-    if s.bytes.load(Relaxed) + size > bound() {
+    if !crate::host::shadow_ram_ok() || s.bytes.load(Relaxed) + size > bound() {
         return false;
     }
     let desc = D3D12_HEAP_DESC {
@@ -181,6 +188,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let _driver = larp_tracy::zone!("driver: a heap made");
     // SAFETY: plain heap creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
@@ -215,17 +223,29 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
         let Some(r) = placed.ok().and(r) else { break };
         let mut data = std::ptr::null_mut();
         // SAFETY: live write-back buffer mapped persistently for the run.
-        if unsafe { r.Map(0, None, Some(&mut data)) }.is_err() {
+        if unsafe { r.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
             break;
         }
-        pieces.push(Piece { resource: r, data: data.cast(), heap: 0, free_since: now });
+        pieces.push(Piece {
+            resource: r,
+            data: data.cast(),
+            heap: 0,
+            free_since: now,
+        });
     }
     if pieces.is_empty() {
         return false;
     }
     let mut class = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
-    let index = class.heaps.iter().position(Option::is_none).unwrap_or(class.heaps.len());
-    let heap = Some(SlabHeap { _heap: heap, pieces: pieces.len() });
+    let index = class
+        .heaps
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(class.heaps.len());
+    let heap = Some(SlabHeap {
+        _heap: heap,
+        pieces: pieces.len(),
+    });
     if index == class.heaps.len() {
         class.heaps.push(heap);
     } else {
@@ -285,7 +305,7 @@ fn surplus_heaps(
 }
 
 fn trim_idle(s: &Slabs, now: Instant) {
-    let ttl = crate::heaps::idle_pool_ttl();
+    let ttl = Duration::from_secs(if crate::host::shadow_ram_ok() { 60 } else { 30 });
     for (i, class) in s.classes.iter().enumerate() {
         let n = pieces_per_heap(i);
         let (pieces, heaps) = {
@@ -294,7 +314,10 @@ fn trim_idle(s: &Slabs, now: Instant) {
                 continue;
             }
             let mut ids = surplus_heaps(
-                class.heaps.iter().map(|heap| heap.as_ref().map_or(0, |heap| heap.pieces)),
+                class
+                    .heaps
+                    .iter()
+                    .map(|heap| heap.as_ref().map_or(0, |heap| heap.pieces)),
                 class.free.iter().map(|p| (p.heap, p.free_since)),
                 2 * (n as usize / 4 + 1),
                 now,
@@ -315,7 +338,10 @@ fn trim_idle(s: &Slabs, now: Instant) {
             if ids.is_empty() {
                 continue;
             }
-            let pieces: Vec<_> = class.free.extract_if(.., |p| ids.binary_search(&p.heap).is_ok()).collect();
+            let pieces: Vec<_> = class
+                .free
+                .extract_if(.., |p| ids.binary_search(&p.heap).is_ok())
+                .collect();
             let heaps: Vec<_> = ids.into_iter().filter_map(|id| class.heaps[id].take()).collect();
             (pieces, heaps)
         };
@@ -331,7 +357,9 @@ fn trim_idle(s: &Slabs, now: Instant) {
 /// Heap count, committed and limit bytes, pieces in use or pending reuse,
 /// and heap releases since startup.
 pub(crate) fn summary() -> (usize, u64, u64, usize, u64) {
-    let Some(s) = SLABS.get().and_then(Option::as_ref) else { return (0, 0, bound(), 0, 0) };
+    let Some(s) = SLABS.get().and_then(Option::as_ref) else {
+        return (0, 0, bound(), 0, 0);
+    };
     let mut heaps = 0;
     let mut occupied = 0;
     for class in &s.classes {
@@ -340,7 +368,13 @@ pub(crate) fn summary() -> (usize, u64, u64, usize, u64) {
         let pieces: usize = class.heaps.iter().flatten().map(|heap| heap.pieces).sum();
         occupied += pieces - class.free.len();
     }
-    (heaps, s.bytes.load(Relaxed), bound(), occupied, s.heaps_released.load(Relaxed))
+    (
+        heaps,
+        s.bytes.load(Relaxed),
+        bound(),
+        occupied,
+        s.heaps_released.load(Relaxed),
+    )
 }
 
 fn zero(p: &Piece, bytes: u64) {
@@ -366,7 +400,11 @@ fn worker() {
     }
     if tracing::enabled!(tracing::Level::DEBUG) {
         let (heaps, bytes, ..) = summary();
-        tracing::debug!(mb = bytes >> 20, heaps, "LARP_COPY_SLABS: initial standing PC heaps ready");
+        tracing::debug!(
+            mb = bytes >> 20,
+            heaps,
+            "LARP_COPY_SLABS: initial standing PC heaps ready"
+        );
     }
     let mut trimmed_at = Instant::now();
     loop {
@@ -391,7 +429,11 @@ fn worker() {
                 for p in &mut dirty {
                     p.free_since = now;
                 }
-                s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.extend(dirty);
+                s.classes[i]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free
+                    .extend(dirty);
             }
             let free_again: Vec<Piece> = {
                 let mut c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +444,10 @@ fn worker() {
                 go
             };
             for p in free_again {
-                crate::host::retire(Back { piece: Some(p), class: i });
+                crate::host::retire(Back {
+                    piece: Some(p),
+                    class: i,
+                });
             }
             let stock = {
                 let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
@@ -478,9 +523,8 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
         }
         if crate::host::references(&p.resource) != 1 {
             tracing::error!("LARP_COPY_SLABS: piece still referenced at hand-out; retiring from stock");
-            // This piece never rejoins the free list, so its heap cannot
-            // pass the all-pieces-free check.
-            std::mem::forget(p);
+            // Recheck outside the hot path, then retire and zero as on return.
+            s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).parked.push(p);
             continue;
         }
         break Some(p);
@@ -492,7 +536,10 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
     if s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64 <= pieces_per_heap(i) / 4 {
         nudge(s);
     }
-    Some(Slab { piece: Some(piece), class: i })
+    Some(Slab {
+        piece: Some(piece),
+        class: i,
+    })
 }
 
 /// Parks a dropped `Shadow`'s slab piece so the worker retires, zeroes, and
@@ -500,7 +547,11 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
 pub(crate) fn give_back(mut slab: Slab) {
     let Some(piece) = slab.piece.take() else { return };
     let Some(s) = slabs() else { return };
-    s.classes[slab.class].lock().unwrap_or_else(|e| e.into_inner()).parked.push(piece);
+    s.classes[slab.class]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .parked
+        .push(piece);
     nudge(s);
 }
 
@@ -515,7 +566,10 @@ struct Making {
 
 fn making() -> &'static Making {
     static M: OnceLock<Making> = OnceLock::new();
-    M.get_or_init(|| Making { keys: Mutex::new(HashMap::new()), done: Condvar::new() })
+    M.get_or_init(|| Making {
+        keys: Mutex::new(HashMap::new()),
+        done: Condvar::new(),
+    })
 }
 
 thread_local! {
@@ -559,13 +613,17 @@ pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn 
     if !one_maker_on() {
         return Turn::Make(None);
     }
-    let key = (start, end, object, in_class);
+    acquire((start, end, object, in_class), || {})
+}
+
+fn acquire(key: MakeKey, waiting: impl FnOnce()) -> Turn {
     if MINE.with(|v| v.borrow().contains(&key)) {
         return Turn::Make(None);
     }
     let m = making();
     let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
     if keys.contains_key(&key) {
+        waiting();
         let began = Instant::now();
         let most = Duration::from_millis(200);
         while keys.contains_key(&key) {
@@ -608,7 +666,16 @@ mod tests {
         assert!(surplus_heaps([8, 8].into_iter(), just_returned, minimum, now, ttl).is_empty());
 
         let surplus = free(0, 8).chain(free(1, 8));
-        assert!(surplus_heaps([8, 8].into_iter(), surplus.clone(), minimum, now - Duration::from_millis(1), ttl).is_empty());
+        assert!(
+            surplus_heaps(
+                [8, 8].into_iter(),
+                surplus.clone(),
+                minimum,
+                now - Duration::from_millis(1),
+                ttl
+            )
+            .is_empty()
+        );
         assert_eq!(surplus_heaps([8, 8].into_iter(), surplus, minimum, now, ttl), [0]);
 
         // A partial heap must account for every successfully placed piece.
@@ -623,7 +690,10 @@ mod tests {
         let free = |heap, n| (0..n).map(move |_| (heap, start));
         let stock = free(0, 8).chain(free(1, 8)).chain(free(2, 5));
         let minimum = 2 * (8 / 4 + 1);
-        assert_eq!(surplus_heaps([8, 8, 8].into_iter(), stock, minimum, start + ttl, ttl), [0]);
+        assert_eq!(
+            surplus_heaps([8, 8, 8].into_iter(), stock, minimum, start + ttl, ttl),
+            [0]
+        );
     }
 
     #[test]
@@ -641,7 +711,8 @@ mod tests {
 
     #[test]
     fn one_maker_deduplicates_and_avoids_self_deadlock() {
-        let Turn::Make(guard) = turn(0x1000, 0x2000, 0, false) else {
+        let key = (0x1000, 0x2000, 0, false);
+        let Turn::Make(guard) = acquire(key, || {}) else {
             panic!("first caller should make");
         };
         assert!(guard.is_some());
@@ -651,9 +722,34 @@ mod tests {
         };
         assert!(nested.is_none());
         // Another thread waits until `guard` drops, then gets `Turn::Waited`.
-        let handle = std::thread::spawn(|| matches!(turn(0x1000, 0x2000, 0, false), Turn::Waited));
-        std::thread::sleep(Duration::from_millis(15));
+        let (send, recv) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || matches!(acquire(key, || send.send(()).unwrap()), Turn::Waited));
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(guard);
         assert!(handle.join().unwrap(), "second thread should observe Turn::Waited");
+    }
+
+    #[test]
+    fn one_maker_keys_are_independent_and_released_by_the_guard() {
+        // Keys unique to this test: the maker table is process-wide.
+        let a = (0x7_0000_1000, 0x7_0000_2000, 7, false);
+        let b = (0x7_0000_1000, 0x7_0000_2000, 7, true);
+        let Turn::Make(Some(first)) = acquire(a, || panic!("a fresh key never waits")) else {
+            panic!("first caller should make");
+        };
+        // Same buffer, other class: another key, made on another thread at once.
+        let other = std::thread::spawn(move || {
+            let made = matches!(acquire(b, || panic!("a different key never waits")), Turn::Make(Some(_)));
+            // Its guard dropped here releases `b` for the next maker.
+            made
+        });
+        assert!(other.join().unwrap());
+        drop(first);
+        // Both released: a new maker of either makes without waiting.
+        let again = std::thread::spawn(move || {
+            [a, b].map(|k| matches!(acquire(k, || panic!("released key never waits")), Turn::Make(Some(_))))
+        });
+        assert_eq!(again.join().unwrap(), [true, true]);
+        assert!(making().keys.lock().unwrap().keys().all(|k| *k != a && *k != b));
     }
 }

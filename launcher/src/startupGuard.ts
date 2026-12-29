@@ -33,11 +33,29 @@ export interface PresetProfileLike {
   vsync: boolean
   rainFix: boolean
   upscalerSharpening: string
+  upscalerSharpener?: string
+  rayReconstruction?: string
+  rrPreset?: string
+  beerRr?: string
+  dlssPresetSetting?: string
   hdr: string
   keptMipsMb?: number | null
   streamBudget?: number | null
   gameSettings?: Record<string, string>
 }
+
+export const V10_TUNE_PRESET_IDS = [
+  '6gb-vram',
+  '8gb-vram',
+  '10gb-vram',
+  '12gb-vram',
+  'series-x',
+  'ps5-pro',
+] as const
+
+export type V10PresetId = (typeof V10_TUNE_PRESET_IDS)[number]
+
+const V10_PRESET_SET: ReadonlySet<string> = new Set(V10_TUNE_PRESET_IDS)
 
 export const NON_TUNE_SETTING_KEYS: ReadonlySet<string> = new Set([
   'language',
@@ -86,7 +104,8 @@ export function doesConfigMatchPreset(
   launch: Record<string, unknown>,
   defaultLaunch: Record<string, unknown>,
 ): boolean {
-  if (mode === 'custom') return false
+  const normMode = normVal(mode)
+  if (normMode === 'custom' || !V10_PRESET_SET.has(normMode)) return false
 
   const expectedUltrawide = profile.ultrawide !== null ? profile.ultrawide : defaultLaunch.ultrawide
   if (normVal(launch.console) !== normVal(profile.console)) return false
@@ -100,6 +119,7 @@ export function doesConfigMatchPreset(
   if (Boolean(launch.allowTearing) !== Boolean(profile.allowTearing)) return false
   if (Boolean(launch.vsync) !== Boolean(profile.vsync)) return false
   if (Boolean(launch.rainFix) !== Boolean(profile.rainFix)) return false
+  if (Boolean(launch.skipIntro ?? true) !== true) return false
   if ((launch.keptMipsMb ?? null) !== (profile.keptMipsMb ?? null)) return false
   if ((launch.streamBudget ?? null) !== (profile.streamBudget ?? null)) return false
   if ((launch.cardBudget ?? null) !== null) return false
@@ -108,15 +128,11 @@ export function doesConfigMatchPreset(
   if (Boolean(launch.weatherFix) !== false) return false
 
   const fgGen = normVal(launch.frameGenerator)
-  if (mode === 'dukkan-enhanced-2' || mode === 'dukkan-enhanced-visuals') {
-    if (fgGen !== 'xess') return false
-    if (normVal(launch.rt) !== 'hardware') return false
-    if (normVal(launch.memoryMode) !== 'auto') return false
-    if (normVal(launch.cpuCoresPolicy) !== 'fast') return false
-    if (normVal(launch.shaderReplaceMode) !== 'auto') return false
-    if (mode === 'dukkan-enhanced-visuals' && Boolean(launch.skipIntro) !== true) return false
-  } else {
-    if (fgGen !== 'auto' && fgGen !== normVal(profile.frameGenerator)) return false
+  const profFgGen = normVal(profile.frameGenerator)
+  if (!profFgGen || profFgGen === 'default') {
+    if (fgGen !== '' && fgGen !== 'auto' && fgGen !== 'default') return false
+  } else if (fgGen !== 'auto' && fgGen !== profFgGen) {
+    return false
   }
 
   const expectedSettings: Record<string, string> = {}
@@ -140,6 +156,12 @@ export function doesConfigMatchPreset(
   setExp('frame_rate', profile.frameRate)
   setExp('motion_blur', profile.motionBlur)
   setExp('upscaler_sharpening', profile.upscalerSharpening)
+  if (profile.upscalerSharpener !== undefined) setExp('upscaler_sharpener', profile.upscalerSharpener)
+  if (profile.rayReconstruction !== undefined) setExp('ray_reconstruction', profile.rayReconstruction)
+  if (profile.rrPreset !== undefined) setExp('rr_preset', profile.rrPreset)
+  if (profile.beerRr !== undefined) setExp('beer_rr', profile.beerRr)
+  if (profile.dlssPresetSetting !== undefined) setExp('dlss_preset', profile.dlssPresetSetting)
+
   if (profile.gameSettings) {
     for (const [k, v] of Object.entries(profile.gameSettings)) {
       if (k === 'texture_quality') continue

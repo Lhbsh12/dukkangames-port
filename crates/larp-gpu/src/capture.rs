@@ -19,6 +19,18 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// With `LARP_CAPTURE_SCENE=1`, read back the rendered scene plane directly
+/// instead of the swap-chain back buffer (avoids occluded swap-chain reads).
+pub(crate) fn scene_only() -> bool {
+    static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCENE.get_or_init(|| std::env::var_os("LARP_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+fn full_res() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("LARP_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -217,16 +229,14 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// At the present of `frame`: the draws run on the host so far.
-pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+/// Share the present thread's world-frame classification with HDR startup.
+pub(crate) fn frame_drew(frame: u64, world: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let before = LAST.swap(drawn, Relaxed);
     if world_on()
-        && drawn.saturating_sub(before) >= 500
+        && world
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+        tracing::info!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
@@ -256,34 +266,135 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+/// A single screenshot requested by Photo Mode (`XAppCaptureTakeScreenshot`).
+static SHOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Requests that the next presented frame be saved at full resolution to `path`.
+pub fn shoot(path: PathBuf) {
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
-            }
+/// Consumes a pending Photo Mode screenshot request, if any.
+pub(crate) fn take_shot() -> Option<PathBuf> {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PixelFormat {
+    Rgba8,
+    Bgra8,
+    Rgb10A2Sdr,
+    Rgb10A2Hdr10 { paper_white: f32 },
+}
+
+fn pq_to_nits(v: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (vp - C1).max(0.0);
+    let den = (C2 - C3 * vp).max(1e-6);
+    10_000.0 * (num / den).powf(1.0 / M1)
+}
+
+/// [`pq_to_nits`] of each 10-bit code: a frame has millions of them.
+static PQ_NITS: std::sync::LazyLock<Vec<f32>> =
+    std::sync::LazyLock::new(|| (0..1024).map(|code| pq_to_nits(code as f32 / 1023.0)).collect());
+
+/// Light on an HDR10 picture, 1 being its paper white, for a picture that has no more than that: as it is up to half
+/// of it, then bent so that what is brighter still differs. The whole range bent the same way (`v / (1 + v)`) would
+/// leave paper white at half its light and the whole picture dull.
+fn roll_off(v: f32) -> f32 {
+    const KNEE: f32 = 0.5;
+    if v <= KNEE { v } else { KNEE + (1.0 - KNEE) * (v - KNEE) / (1.0 - 2.0 * KNEE + v) }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn decode_rgb(pixel: &[u8], fmt: PixelFormat) -> [u8; 3] {
+    match fmt {
+        PixelFormat::Rgba8 => [pixel[0], pixel[1], pixel[2]],
+        PixelFormat::Bgra8 => [pixel[2], pixel[1], pixel[0]],
+        PixelFormat::Rgb10A2Sdr => {
+            let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let conv = |c: u32| ((c * 255 + 511) / 1023) as u8;
+            [conv(w & 0x3FF), conv((w >> 10) & 0x3FF), conv((w >> 20) & 0x3FF)]
+        }
+        PixelFormat::Rgb10A2Hdr10 { paper_white } => {
+            let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let norm = 1.0 / paper_white.max(80.0);
+            let [r, g, b] = [w, w >> 10, w >> 20].map(|code| PQ_NITS[(code & 0x3FF) as usize] * norm);
+            // ITU-R BT.2020 linear -> BT.709 linear, then the roll-off and the sRGB OETF.
+            let r709 = (1.660_491 * r - 0.587_641 * g - 0.072_850 * b).max(0.0);
+            let g709 = (-0.124_550 * r + 1.132_900 * g - 0.008_349 * b).max(0.0);
+            let b709 = (-0.018_151 * r - 0.100_579 * g + 1.118_730 * b).max(0.0);
+            [r709, g709, b709].map(|light| linear_to_srgb_u8(roll_off(light)))
         }
     }
-    let path = folder.join(format!("{name}.png"));
+}
+
+/// Formats a screenshot path for the brief on-screen save toast, stripping
+/// `USERPROFILE` when present so `Pictures\Grand Theft Auto VI\...png` fits cleanly.
+fn format_toast_path(path: &std::path::Path) -> String {
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && let Ok(rel) = path.strip_prefix(profile)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+/// Saves pixel rows as `<name>.png` in the capture folder (at half size unless
+/// `LARP_CAPTURE_FULLRES` is set).
+fn save_as_fmt(name: &str, width: u32, height: u32, pitch: usize, fmt: PixelFormat, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let step = if full_res() { 1usize } else { 2usize };
+    save_png(folder.join(format!("{name}.png")), width, height, pitch, fmt, rows, step, false);
+}
+
+/// Encodes rows to an 8-bit RGB PNG at `path`. Only the rows are taken here;
+/// a thread of its own reads their colours, compresses and writes: on the
+/// presenting thread that held the game up, most of a second for the light
+/// of a large HDR picture.
+fn save_png(
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    fmt: PixelFormat,
+    rows: &[u8],
+    step: usize,
+    notify: bool,
+) {
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Every `step`-th row, without the padding between them.
+    let mut kept = Vec::with_capacity(width as usize * 4 * h as usize);
+    for y in 0..h as usize {
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
+        kept.extend_from_slice(&row[..width as usize * 4]);
+    }
     let write = move || {
+        // Filter byte 0 per row, then RGB of every `step`-th pixel.
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for row in kept.chunks_exact(width as usize * 4) {
+            raw.push(0);
+            for x in 0..w as usize {
+                let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
+                raw.extend_from_slice(&decode_rgb(p, fmt));
+            }
+        }
+        drop(kept);
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
         header.extend(w.to_be_bytes());
@@ -295,43 +406,33 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Ok(()) => {
+                if notify {
+                    tracing::info!(path = %path.display(), "capture: picture saved");
+                    let is_hdr = matches!(fmt, PixelFormat::Rgb10A2Hdr10 { .. });
+                    let badge = if is_hdr { "HDR" } else { "PNG" };
+                    let label = format_toast_path(&path);
+                    if let Some(_guard) =
+                        crate::overlay::Panel::try_show_screenshot("PHOTO SAVED", &label, badge, is_hdr)
+                    {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                    }
+                } else {
+                    tracing::trace!(path = %path.display(), "capture: picture saved");
+                }
+            }
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
     }
-}
-
-/// Writes 8-bit RGB pixels (`w` x `h`, rows top first) as a PNG at `path` (used by `crate::hdrshot`).
-pub(crate) fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: Vec<u8>) {
-    match std::fs::write(path, png_bytes(w, h, &rgb)) {
-        Ok(()) => tracing::info!(path = %path.display(), "screenshot: saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot: not saved"),
-    }
-}
-
-/// `w` x `h` 8-bit RGB rows as a PNG file's bytes.
-pub(crate) fn png_bytes(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-    let row = w as usize * 3;
-    let mut raw = Vec::with_capacity((row + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        raw.extend_from_slice(&rgb[y * row..(y + 1) * row]);
-    }
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(w.to_be_bytes());
-    header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &header);
-    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-    let (idat, _) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(6));
-    chunk(&mut png, b"IDAT", idat);
-    chunk(&mut png, b"IEND", &[]);
-    png
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -439,19 +540,28 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
-#[inline(never)]
+/// Saves a frame read back by [`read_back`] (8-bit RGBA/BGRA and 10-bit R10G10B10A2 SDR/HDR10).
 pub(crate) fn save_read_back(
     frame: u64,
+    shot: Option<PathBuf>,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    let fmt = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => PixelFormat::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => PixelFormat::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            if crate::hdr::hdr_active() {
+                PixelFormat::Rgb10A2Hdr10 {
+                    paper_white: crate::hdr::paper_white(),
+                }
+            } else {
+                PixelFormat::Rgb10A2Sdr
+            }
+        }
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; unsupported format");
             return;
         }
     };
@@ -464,7 +574,12 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if let Some(path) = shot {
+            save_png(path, f.Width, f.Height, f.RowPitch as usize, fmt, rows, 1, true);
+        }
+        if wanted(frame) {
+            save_as_fmt(&format!("frame-{frame}"), f.Width, f.Height, f.RowPitch as usize, fmt, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -831,7 +946,6 @@ pub(crate) fn draw_bytes(
                 crate::barriers::wait(list, crate::barriers::Wait::Dump);
                 barrier = true;
             }
-            list.mark_work();
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
@@ -1178,7 +1292,7 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        crate::barriers::record_textures7(&list.list7, &there);
+        crate::barriers::record_textures(&list.list, &there);
         let read = read_back(&host.device, &list.list, texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
@@ -1189,10 +1303,11 @@ fn dump_one(
             && d.DepthOrArraySize == 1)
             .then(|| read_back_of(&host.device, &list.list, texture, 1))
             .flatten();
-        crate::barriers::record_textures7(&list.list7, &back);
+        crate::barriers::record_textures(&list.list, &back);
         (read, stencil)
     };
     let (read, stencil) = read;
+    list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {
@@ -1233,7 +1348,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as_fmt(&name, f.Width, f.Height, f.Width as usize * 4, PixelFormat::Rgba8, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
@@ -1303,7 +1418,7 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
@@ -1315,7 +1430,7 @@ fn half(h: u16) -> f32 {
     if sign == 1 { -v } else { v }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
 fn small_float(bits: u32, man: u32) -> f32 {
@@ -1328,9 +1443,9 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
+#[cfg(any(test, feature = "diagnostics"))]
+/// Rows of a host format as 8-bit RGBA: 8-bit and packed BGR colors at full UNORM scale,
+/// other channels scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
@@ -1356,6 +1471,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 for x in 0..w {
                     let p = px(x, y, 4);
                     out.extend([p[2], p[1], p[0], 255]);
+                }
+            }
+            return Some(out);
+        }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
                 }
             }
             return Some(out);
@@ -1636,4 +1775,94 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod packed_bgr_tests {
+    #[test]
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn shoot_roundtrips_single_request() {
+        let p = std::path::PathBuf::from("shots/photo.png");
+        super::shoot(p.clone());
+        assert_eq!(super::take_shot(), Some(p));
+        assert_eq!(super::take_shot(), None);
+    }
+
+    #[test]
+    fn rgb10a2_sdr_unpacks_full_range() {
+        let red = 1023u32.to_le_bytes();
+        let green = (1023u32 << 10).to_le_bytes();
+        let blue = (1023u32 << 20).to_le_bytes();
+        let mid = (512u32 | (512u32 << 10) | (512u32 << 20)).to_le_bytes();
+        assert_eq!(super::decode_rgb(&red, super::PixelFormat::Rgb10A2Sdr), [255, 0, 0]);
+        assert_eq!(super::decode_rgb(&green, super::PixelFormat::Rgb10A2Sdr), [0, 255, 0]);
+        assert_eq!(super::decode_rgb(&blue, super::PixelFormat::Rgb10A2Sdr), [0, 0, 255]);
+        assert_eq!(super::decode_rgb(&mid, super::PixelFormat::Rgb10A2Sdr), [128, 128, 128]);
+    }
+
+    #[test]
+    fn rgb10a2_hdr10_tonemaps_paper_white_and_black() {
+        let fmt = super::PixelFormat::Rgb10A2Hdr10 { paper_white: 150.0 };
+        // The 10-bit code nearest to a brightness, on all three channels.
+        let grey = |nits: f32| {
+            let near = |code: &usize| (super::PQ_NITS[*code] - nits).abs();
+            let code = (0..1024usize).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap() as u32;
+            super::decode_rgb(&(code | code << 10 | code << 20).to_le_bytes(), fmt)
+        };
+        assert_eq!(grey(0.0), [0, 0, 0]);
+        // Up to half of paper white the light is kept: an 18 % grey is that of an SDR picture (sRGB 118).
+        for (nits, want) in [(27.0, 118), (75.0, 188), (150.0, 225), (450.0, 245), (1000.0, 251)] {
+            for c in grey(nits) {
+                assert!(c.abs_diff(want) <= 2, "{nits} nits: {c}, not {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_roll_off_rises_all_the_way_and_has_no_step() {
+        let at: Vec<f32> = (0..=20_000).map(|i| super::roll_off(i as f32 / 200.0)).collect();
+        assert!(at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 0.0051), "a step or a fall");
+        assert!(at.iter().all(|v| (0.0..1.0).contains(v)));
+        assert_eq!(super::roll_off(0.5), 0.5);
+    }
+
+    #[test]
+    fn format_toast_path_strips_userprofile_when_present() {
+        let fallback = std::path::Path::new(r"D:\Captures\shot.png");
+        assert_eq!(super::format_toast_path(fallback), r"D:\Captures\shot.png");
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let full = std::path::PathBuf::from(profile)
+                .join("Pictures")
+                .join("Grand Theft Auto VI")
+                .join("2026-12-22_08-48-50-011.png");
+            let formatted = super::format_toast_path(&full);
+            assert!(
+                formatted.ends_with("2026-12-22_08-48-50-011.png")
+                    && formatted.contains("Pictures")
+                    && !formatted.contains("Users"),
+                "unexpected toast path: {formatted}"
+            );
+        }
+    }
 }

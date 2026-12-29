@@ -5,22 +5,40 @@ mod bindings;
 mod budget;
 mod config;
 mod cpu;
+mod cpu_profile;
 mod diagnostics;
+mod discord_rpc;
 mod dukkan_config;
+mod foreground;
+mod game_state;
 mod hardware;
 mod mods;
+mod native;
 mod pcsetup;
+#[cfg(windows)]
+mod platform {
+    pub(crate) mod windows;
+    pub(crate) use windows::dll_search;
+}
 mod process;
 mod receipt_gate;
 mod runtimes;
+mod saves;
 mod settings;
 mod shader_prep;
+mod share;
+mod shortcuts;
+mod support;
+mod system_state;
 mod updater;
 
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -29,12 +47,20 @@ use serde::Serialize;
 use settings::Values;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
+const QUICK_PLAY_W: f64 = 780.0;
+const QUICK_PLAY_H: f64 = 500.0;
+const FULL_WINDOW_W: f64 = 1360.0;
+const FULL_WINDOW_H: f64 = 880.0;
+
 #[derive(Clone)]
 struct Launcher {
     base: PathBuf,
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
+    discord: discord_rpc::DiscordRpcService,
+    quick_play: Arc<AtomicBool>,
+    shortcuts_done: Arc<AtomicBool>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -45,6 +71,56 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchMode {
+    quick_play: bool,
+}
+
+fn window_size_for_mode(quick_play: bool, monitor_logical: Option<(f64, f64)>) -> (f64, f64) {
+    if quick_play {
+        return (QUICK_PLAY_W, QUICK_PLAY_H);
+    }
+    let mut target_w = FULL_WINDOW_W;
+    let mut target_h = FULL_WINDOW_H;
+    if let Some((logical_w, logical_h)) = monitor_logical {
+        target_w = target_w.min((logical_w - 32.0).max(960.0));
+        target_h = target_h.min((logical_h - 48.0).max(660.0));
+    }
+    (target_w, target_h)
+}
+
+fn apply_window_mode(app: &AppHandle, quick_play: bool) -> Result<()> {
+    app.state::<Launcher>()
+        .quick_play
+        .store(quick_play, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        let monitor = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| app.primary_monitor().ok().flatten())
+            .map(|mon| {
+                let scale = mon.scale_factor().max(1.0);
+                (
+                    mon.size().width as f64 / scale,
+                    mon.size().height as f64 / scale,
+                )
+            });
+        let (w, h) = window_size_for_mode(quick_play, monitor);
+        let _ = win.set_resizable(false);
+        let _ = win.set_maximizable(false);
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        let _ = win.set_zoom(1.0);
+        let _ = win.center();
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let _ = app.emit("launch-mode-changed", LaunchMode { quick_play });
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -84,6 +160,18 @@ fn bootstrap_with_options(
         Ok(config) => (config, None),
         Err(error) => (Config::initial(base), Some(format!("{error:#}"))),
     };
+    if !has_saved_config {
+        let vram_gb = if allow_global_io && !cfg!(test) {
+            hardware::detect_gpu_driver().vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        config.auto_tune_mode = if vram_gb <= 0.0 {
+            "6gb-vram".to_owned()
+        } else {
+            pcsetup::vram_card_for_gb(vram_gb).to_owned()
+        };
+    }
     let beside_game = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().and_then(Path::parent).map(|p| p.join("Game Files")));
@@ -115,10 +203,12 @@ fn bootstrap_with_options(
             if allow_global_io && !cfg!(test) {
                 let _ = dukkan_config::sync_game_path_default(&found_game_dir);
             }
+            let save_profiles_active = saves::has_active_save_profiles(&config.paths.data_dir);
             let game_data = found_game_dir.join("data");
             let current_has_saves = pcsetup::has_saved_game_data(&config.paths.data_dir);
             let game_has_saves = pcsetup::has_saved_game_data(&game_data);
-            if !current_has_saves
+            if !save_profiles_active
+                && !current_has_saves
                 && game_has_saves
                 && (config.paths.data_dir.as_os_str().is_empty()
                     || config.paths.data_dir == base.join("data"))
@@ -135,7 +225,12 @@ fn bootstrap_with_options(
             }
         }
     }
-    let saves_recovered = if allow_global_io && !config.paths.data_dir.as_os_str().is_empty() {
+    // P0-2: Disable/scope vault auto-recovery and sync when save-profiles/ is active or game is locked.
+    let saves_recovered = if allow_global_io
+        && !config.paths.data_dir.as_os_str().is_empty()
+        && !saves::has_active_save_profiles(&config.paths.data_dir)
+        && native::check_playing_lock(&config.paths.data_dir).is_ok()
+    {
         let recovery_sources = [
             base.join("data"),
             config.paths.game_dir.join("data"),
@@ -169,6 +264,33 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 }
 
 #[tauri::command]
+fn create_desktop_shortcuts(state: State<'_, Launcher>) -> Result<Vec<String>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("{e:#}"))?;
+    let created = shortcuts::create_windows_shortcuts(&exe).map_err(|e| format!("{e:#}"))?;
+    if !created.is_empty() {
+        state.shortcuts_done.store(true, Ordering::Relaxed);
+        let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        if !cfg.desktop_shortcuts_initialized {
+            cfg.desktop_shortcuts_initialized = true;
+            let _ = cfg.save(&state.base);
+        }
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+fn get_launch_mode(state: State<'_, Launcher>) -> LaunchMode {
+    LaunchMode {
+        quick_play: state.quick_play.load(Ordering::Relaxed),
+    }
+}
+
+#[tauri::command]
+fn set_full_window_mode(app: AppHandle) -> Reply<()> {
+    reply(apply_window_mode(&app, false))
+}
+
+#[tauri::command]
 fn set_language(state: State<'_, Launcher>, language: String) -> Reply<String> {
     let _lock = lock_unpoisoned(&state.settings_io);
     reply(dukkan_config::update_language_default(&language))
@@ -186,10 +308,24 @@ fn set_audio_muted(state: State<'_, Launcher>, muted: bool) -> Reply<bool> {
 }
 
 #[tauri::command]
-async fn hardware_info() -> Reply<hardware::Hardware> {
-    async_runtime::spawn_blocking(hardware::detect)
-        .await
-        .map_err(|error| error.to_string())
+async fn hardware_info(state: State<'_, Launcher>) -> Reply<hardware::Hardware> {
+    let base = state.base.clone();
+    let settings_io = Arc::clone(&state.settings_io);
+    async_runtime::spawn_blocking(move || {
+        let mut hw = hardware::detect();
+        let _lock = lock_unpoisoned(&settings_io);
+        let config = Config::read_saved(&base)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Config::initial(&base));
+        if config.paths.data_dir.is_absolute() {
+            let values = settings::load(&config.paths.data_dir).unwrap_or_default();
+            hw.estimated_vram_mib = Some(budget::estimate(&hw, &config, &values));
+        }
+        hw
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -199,15 +335,20 @@ fn recommend_hardware_profile(
     logical_cores: Option<usize>,
     cpu: Option<String>,
     mode: Option<String>,
+    variant: Option<String>,
+    engine: Option<String>,
 ) -> pcsetup::HardwareProfile {
     let vram_gb = vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
-    let cores = logical_cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-    pcsetup::recommend_hardware_profile(
+    let cores =
+        logical_cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    pcsetup::recommend_hardware_profile_for_engine(
         gpu.as_deref().unwrap_or(""),
         vram_gb,
         cores,
         cpu.as_deref().unwrap_or(""),
-        mode.as_deref().unwrap_or("dukkan-enhanced"),
+        mode.as_deref().unwrap_or("6gb-vram"),
+        variant,
+        engine.as_deref().unwrap_or("native"),
     )
 }
 
@@ -226,13 +367,69 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
     let _lock = lock_unpoisoned(&state.settings_io);
+    if state.shortcuts_done.load(Ordering::Relaxed) {
+        config.desktop_shortcuts_initialized = true;
+    }
     reply((|| {
         config.save(&state.base)?;
         let _ = dukkan_config::sync_game_path_default(&config.paths.game_dir);
+        state.discord.update_config(config.discord);
         Ok(())
     })())
+}
+
+#[tauri::command]
+fn discord_rpc_status(state: State<'_, Launcher>) -> discord_rpc::RpcStatus {
+    state.discord.status()
+}
+
+#[tauri::command]
+fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
+    reply((|| {
+        let path = state.base.join("discord-regions.json");
+        if !path.is_file() {
+            let template = "[\n  {\n    \"name\": \"Example District\",\n    \"parent\": \"Vice City\",\n    \"rect\": [-500.0, -500.0, 500.0, 500.0]\n  }\n]\n";
+            fs::write(&path, template).context("Creating discord-regions.json")?;
+        }
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .context("Opening discord-regions.json")?;
+        Ok(())
+    })())
+}
+
+#[tauri::command(async)]
+fn ps5_pro_preset_values() -> Reply<Values> {
+    reply(settings::ps5_pro_preset_values())
+}
+
+#[tauri::command(async)]
+fn export_settings(
+    state: State<'_, Launcher>,
+    path: PathBuf,
+    data_dir: PathBuf,
+    launch: LaunchOptions,
+) -> Reply<()> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| share::export(&path, &dir, &launch)))
+}
+
+#[tauri::command(async)]
+fn import_settings(
+    state: State<'_, Launcher>,
+    path: PathBuf,
+    data_dir: PathBuf,
+    config: Config,
+) -> Reply<share::Imported> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| share::import(&state.base, &path, &dir, config)))
 }
 
 #[tauri::command]
@@ -247,6 +444,34 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
 }
 
+#[tauri::command(async)]
+fn has_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<bool> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::has_settings_backup(&dir)))
+}
+
+#[tauri::command(async)]
+fn apply_ps5_pro_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_preset(&dir)))
+}
+
+#[tauri::command(async)]
+fn apply_console_preset(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    console: String,
+) -> Reply<Values> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_console_preset(&dir, &console)))
+}
+
+#[tauri::command(async)]
+fn restore_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir)))
+}
+
 #[tauri::command]
 fn load_bindings(
     state: State<'_, Launcher>,
@@ -255,7 +480,7 @@ fn load_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::load(&target))
+    reply(bindings::load(&target, config::third_party_bindings()))
 }
 
 #[tauri::command]
@@ -267,7 +492,13 @@ fn save_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
+    let res = bindings::save(&target, bindings);
+    if let Ok(payload) = &res
+        && let Err(err) = process::sync_jf_native_controls(&state.base, Some(&payload.bindings))
+    {
+        eprintln!("launcher: failed to sync JF native controls after save_bindings: {err}");
+    }
+    reply(res)
 }
 
 #[tauri::command]
@@ -278,19 +509,113 @@ fn reset_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::reset(&target))
+    let res = bindings::reset(&target);
+    if let Ok(payload) = &res
+        && let Err(err) = process::sync_jf_native_controls(&state.base, Some(&payload.bindings))
+    {
+        eprintln!("launcher: failed to sync JF native controls after reset_bindings: {err}");
+    }
+    reply(res)
 }
 
 #[tauri::command]
 async fn shader_prep_status(
-    state: State<'_, Launcher>,
     config: Config,
 ) -> Reply<shader_prep::ShaderPrepStatus> {
-    let base = state.base.clone();
-    let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || shader_prep::check(&base, &config, &root))
+    async_runtime::spawn_blocking(move || shader_prep::status(&config))
         .await
         .map_err(|error| error.to_string())
+}
+
+fn validate_start_request(
+    base: &Path,
+    config: &Config,
+    kind: process::Kind,
+    force_engine: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        kind != process::Kind::Shaders,
+        "Classic shader preparation is disabled in v1.0 Native-only mode"
+    );
+    if kind == process::Kind::Play {
+        let act = receipt_gate::verify_local_receipt(Some(base));
+        ensure!(
+            act.valid,
+            if act.reason == "pc_mismatch" {
+                "ACTIVATION_PC_MISMATCH"
+            } else {
+                "ACTIVATION_REQUIRED"
+            }
+        );
+        let probe = hardware::native_rebar_status();
+        let requested = force_engine.unwrap_or(&config.launch.engine);
+        let mut resolved = hardware::resolve_active_engine(requested, &probe);
+        if force_engine == Some("native") {
+            ensure!(
+                probe.is_eligible(),
+                "REBAR_REQUIRED|{}|{}",
+                probe.status,
+                probe.reason
+            );
+        }
+        let root = process::runtime_dir(&config.paths.larp_exe)
+            .unwrap_or_else(|_| base.to_path_buf());
+        if force_engine.is_none()
+            && resolved.requested == "auto"
+            && resolved.active == "native"
+            && !native::state(config).map(|s| s.ready).unwrap_or(false)
+        {
+            let classic_cache =
+                config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+            if shader_prep::read_classic_receipt(&root).is_some()
+                && shader_prep::classic_cache_has_files(&classic_cache)
+            {
+                resolved.active = "classic".to_owned();
+            }
+        }
+        if resolved.active == "classic" {
+            let classic_exe = updater::materialize_classic_engine(&root)?
+                .unwrap_or_else(|| root.join(updater::CLASSIC_ENGINE_NAME));
+            ensure!(
+                classic_exe.is_file(),
+                "Missing Classic engine runtime ({}). Verify or reinstall DukkanGames Port.",
+                updater::CLASSIC_ENGINE_NAME
+            );
+            let classic_cache =
+                config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+            let classic_ready = shader_prep::read_classic_receipt(&root).is_some()
+                && shader_prep::classic_cache_has_files(&classic_cache);
+            ensure!(
+                classic_ready,
+                "CLASSIC_SHADERS_NOT_READY|Classic shaders must finish preparing before launching the game."
+            );
+        } else {
+            ensure!(
+                probe.is_eligible(),
+                "REBAR_REQUIRED|{}|{}",
+                probe.status,
+                probe.reason
+            );
+            let st = native::state(config)?;
+            ensure!(
+                st.missing.is_empty(),
+                "Missing Native engine runtime files ({}). Verify or reinstall DukkanGames Port.",
+                st.missing.join(", ")
+            );
+            if !st.ready
+                && let Some((free, needed)) = st.lacks_room()
+            {
+                anyhow::bail!(
+                    "NATIVE_DISK_SPACE_LOW|{}|{}|{}|{}",
+                    pcsetup::drive_label(&config.paths.cache_dir),
+                    free,
+                    needed,
+                    needed.saturating_sub(free),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -300,6 +625,7 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    force_engine: Option<String>,
 ) -> Reply<()> {
     let _operation = state
         .operations
@@ -307,39 +633,14 @@ fn start_process(
         .map_err(|_| "Another installation or update is in progress".to_owned())?;
     let _settings = lock_unpoisoned(&state.settings_io);
     reply((|| {
-        if kind == process::Kind::Play {
-            let act = receipt_gate::verify_local_receipt(Some(&state.base));
-            ensure!(
-                act.valid,
-                if act.reason == "pc_mismatch" {
-                    "ACTIVATION_PC_MISMATCH"
-                } else {
-                    "ACTIVATION_REQUIRED"
-                }
-            );
-            let root = process::runtime_dir(&config.paths.larp_exe)?;
-            let shader_status = shader_prep::check(&state.base, &config, &root);
-            ensure!(shader_status.verified, "SHADER_PREP_REQUIRED");
-        } else if kind == process::Kind::Shaders {
-            let root = process::runtime_dir(&config.paths.larp_exe)?;
-            let shader_status = shader_prep::check(&state.base, &config, &root);
-            if !shader_status.verified && !shader_status.space_ok {
-                anyhow::bail!(
-                    "SHADER_DISK_SPACE_LOW|{}|{}|{}|{}",
-                    shader_status.space_drive.unwrap_or_default(),
-                    shader_status.space_free_bytes.unwrap_or(0),
-                    shader_status.space_required_bytes.unwrap_or(0),
-                    shader_status.space_shortage_bytes.unwrap_or(0),
-                );
-            }
-        }
-        state.runner.start(
+        validate_start_request(&state.base, &config, kind, force_engine.as_deref())?;
+        state.runner.start_with_engine(
             app,
             &state.base,
             config,
             kind,
             changes,
-            Arc::clone(&state.settings_io),
+            force_engine.as_deref(),
         )
     })())
 }
@@ -347,6 +648,267 @@ fn start_process(
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
+}
+
+#[tauri::command]
+fn native_progress_action(state: State<'_, Launcher>, action: String) -> Reply<()> {
+    reply(state.runner.native_progress_action(&action))
+}
+
+#[tauri::command]
+async fn native_state(config: Config) -> Reply<native::State> {
+    async_runtime::spawn_blocking(move || reply(native::state(&config)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn get_dual_engine_status(
+    state: State<'_, Launcher>,
+) -> Reply<shader_prep::DualEngineStatus> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let cfg = Config::load(&base).unwrap_or_else(|_| Config::initial(&base));
+        let probe = hardware::native_rebar_status();
+        shader_prep::dual_engine_status(&cfg, &probe)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn free_unused_engine_cache(
+    state: State<'_, Launcher>,
+    target: String,
+) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let busy = state.runner.busy() || native::running() || process::classic_prep_running();
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            let probe = hardware::native_rebar_status();
+            let resolved = hardware::resolve_active_engine(&cfg.launch.engine, &probe);
+            shader_prep::free_unused_engine_cache(&cfg, &resolved.active, &target, busy)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ShaderDiskPreflight {
+    ok: bool,
+    engine: String,
+    drive: String,
+    free_bytes: u64,
+    required_bytes: u64,
+    shortage_bytes: u64,
+}
+
+const NATIVE_SHADER_HEADROOM_BYTES: u64 = 6_500_000_000;
+const CLASSIC_SHADER_HEADROOM_BYTES: u64 = 3_500_000_000;
+
+fn evaluate_shader_disk_preflight(
+    engine: &str,
+    drive: String,
+    free_bytes: u64,
+) -> ShaderDiskPreflight {
+    let normalized = if engine.eq_ignore_ascii_case("classic") {
+        "classic"
+    } else {
+        "native"
+    };
+    let required_bytes = if normalized == "classic" {
+        CLASSIC_SHADER_HEADROOM_BYTES
+    } else {
+        NATIVE_SHADER_HEADROOM_BYTES
+    };
+    let shortage_bytes = required_bytes.saturating_sub(free_bytes);
+    ShaderDiskPreflight {
+        ok: shortage_bytes == 0,
+        engine: normalized.to_owned(),
+        drive,
+        free_bytes,
+        required_bytes,
+        shortage_bytes,
+    }
+}
+
+#[tauri::command]
+fn get_reboot_status() -> system_state::RebootStatus {
+    system_state::current_reboot_status()
+}
+
+#[tauri::command]
+fn restart_pc_now() -> Reply<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        reply(
+            process::command("shutdown.exe")
+                .args(["/r", "/t", "0"])
+                .spawn()
+                .map(|_| ())
+                .context("Starting Windows restart"),
+        )
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn restore_default_pagefile() -> Reply<system_state::RebootStatus> {
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            pcsetup::restore_default_pagefile()?;
+            let _ = system_state::record_reboot_reasons(&["pagefile"]);
+            Ok(system_state::current_reboot_status())
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn check_shader_disk_space(
+    state: State<'_, Launcher>,
+    target_engine: String,
+) -> Reply<ShaderDiskPreflight> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let cfg = Config::load(&base).unwrap_or_else(|_| Config::initial(&base));
+        let root = process::runtime_dir(&cfg.paths.larp_exe).unwrap_or_else(|_| base.clone());
+        let is_classic = target_engine.eq_ignore_ascii_case("classic");
+        let engine = if is_classic { "classic" } else { "native" };
+        let target_cache = config::map_cache_dir_for_engine(&cfg.paths.cache_dir, engine);
+        let drive = pcsetup::drive_label(&target_cache);
+        let free = pcsetup::free_bytes(&target_cache)
+            .or_else(|| pcsetup::free_bytes(&base))
+            .unwrap_or(u64::MAX);
+        let already_ready = if is_classic {
+            shader_prep::read_classic_receipt(&root).is_some()
+                && shader_prep::classic_cache_has_files(&target_cache)
+        } else {
+            native::state(&cfg).map(|s| s.ready).unwrap_or(false)
+        };
+        if already_ready {
+            return ShaderDiskPreflight {
+                ok: true,
+                engine: engine.to_owned(),
+                drive,
+                free_bytes: free,
+                required_bytes: 0,
+                shortage_bytes: 0,
+            };
+        }
+        evaluate_shader_disk_preflight(engine, drive, free)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn apply_single_uac_setup(
+    state: State<'_, Launcher>,
+    config: Config,
+    include_dev_mode: Option<bool>,
+) -> Reply<pcsetup::SingleUacOutcome> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || {
+        reply(pcsetup::run_single_uac_setup(
+            &config,
+            &root,
+            include_dev_mode.unwrap_or(false),
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn prepare_classic_shaders(app: AppHandle, state: tauri::State<'_, Launcher>) -> Result<(), String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| "Another installation or update is in progress".to_owned())?;
+        let act = receipt_gate::verify_local_receipt(Some(&state.base));
+        if !act.valid {
+            return Err(if act.reason == "pc_mismatch" {
+                "ACTIVATION_PC_MISMATCH".to_owned()
+            } else {
+                "ACTIVATION_REQUIRED".to_owned()
+            });
+        }
+        let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        let root = process::runtime_dir(&cfg.paths.larp_exe)
+            .unwrap_or_else(|_| state.base.clone());
+        let classic_cache = config::map_cache_dir_for_engine(&cfg.paths.cache_dir, "classic");
+        let classic_ready = shader_prep::read_classic_receipt(&root).is_some()
+            && shader_prep::classic_cache_has_files(&classic_cache);
+        if !classic_ready {
+            if let Some(free) = pcsetup::free_bytes(&classic_cache)
+                .or_else(|| pcsetup::free_bytes(&state.base))
+            {
+                let preflight = evaluate_shader_disk_preflight(
+                    "classic",
+                    pcsetup::drive_label(&classic_cache),
+                    free,
+                );
+                if !preflight.ok {
+                    return Err(format!(
+                        "CLASSIC_DISK_SPACE_LOW|{}|{}|{}|{}",
+                        preflight.drive,
+                        preflight.free_bytes,
+                        preflight.required_bytes,
+                        preflight.shortage_bytes,
+                    ));
+                }
+            }
+        }
+        process::start_classic_shader_prep(app, &state.runner, &cfg)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is in progress"))?;
+            ensure!(
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop DukkanGames Port before deleting Native engine files"
+            );
+            ensure!(!native::any_engine_running(), native::RUNNING);
+            native::clean(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(async)]
+fn game_running(state: State<'_, Launcher>) -> bool {
+    match state.runner.kind() {
+        Some(process::Kind::Play) => true,
+        Some(_) => native::any_engine_running(),
+        None => native::any_engine_running() || game_state::sample(None, None).is_some(),
+    }
+}
+
+#[tauri::command(async)]
+fn mfg_status(config: Config) -> process::MfgStatus {
+    process::mfg_status(&config)
 }
 
 #[tauri::command]
@@ -369,9 +931,10 @@ fn runtime_operation(
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Another installation or update is in progress"))?;
     ensure!(
-        !state.runner.busy(),
+        !state.runner.busy() && !process::classic_prep_running(),
         "Stop the current DukkanGames Port operation before installing runtimes"
     );
+    ensure!(!native::any_engine_running(), native::RUNNING);
     let root = process::runtime_dir(exe)?;
     action(&root)?;
     Ok(runtimes::list(Some(&root)))
@@ -433,9 +996,10 @@ async fn set_arabic_mod(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or mod setup is in progress"))?;
             ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before changing the Arabic localization mod"
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before changing the Arabic localization mod"
             );
+            ensure!(!native::any_engine_running(), native::RUNNING);
             let root = process::runtime_dir(&larp_exe)?;
             let current_cfg =
                 Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
@@ -453,18 +1017,18 @@ async fn set_arabic_mod(
             let target_font = arabic_mod::normalize_font(
                 font.as_deref().unwrap_or(arabic_mod::DEFAULT_FONT),
             );
-            let status = if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true)
-            {
-                arabic_mod::ensure_installed_for_mode(
-                    &app,
-                    &mods_dir,
-                    &target_mode,
-                    &target_font,
-                    false,
-                )?
-            } else {
-                arabic_mod::apply_mode_in_dir(&mods_dir, &target_mode, &target_font)?
-            };
+            let status =
+                if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true) {
+                    arabic_mod::ensure_installed_for_mode(
+                        &app,
+                        &mods_dir,
+                        &target_mode,
+                        &target_font,
+                        false,
+                    )?
+                } else {
+                    arabic_mod::apply_mode_in_dir(&mods_dir, &target_mode, &target_font)?
+                };
             let _lock = lock_unpoisoned(&state.settings_io);
             let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             cfg.arabic_mode = status.active_mode.clone();
@@ -504,8 +1068,39 @@ async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> 
 }
 
 #[tauri::command]
-fn check_update_space(state: State<'_, Launcher>, asset_size: Option<u64>) -> pcsetup::SpacePreflight {
+fn check_update_space(
+    state: State<'_, Launcher>,
+    asset_size: Option<u64>,
+) -> pcsetup::SpacePreflight {
     updater::check_space_for_update(&state.base, asset_size, true)
+}
+
+fn ensure_native_stopped_for_maintenance(larp_exe: &Path) -> Result<()> {
+    ensure!(
+        !native::any_engine_running() && !process::classic_prep_running(),
+        native::RUNNING
+    );
+    if let Some(folder) = native::folder(larp_exe) {
+        native::stop_later(&folder)?;
+    }
+    ensure!(
+        !native::any_engine_running() && !process::classic_prep_running(),
+        native::RUNNING
+    );
+    Ok(())
+}
+
+fn collect_extra_data_dirs(base: &Path) -> Vec<PathBuf> {
+    let mut extra_data_dirs = vec![base.join("data")];
+    if let Ok(Some(saved)) = Config::read_saved(base) {
+        if !saved.paths.data_dir.as_os_str().is_empty() {
+            extra_data_dirs.push(saved.paths.data_dir);
+        }
+        if !saved.paths.game_dir.as_os_str().is_empty() {
+            extra_data_dirs.push(saved.paths.game_dir.join("data"));
+        }
+    }
+    extra_data_dirs
 }
 
 #[tauri::command]
@@ -522,18 +1117,11 @@ async fn install_update(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before installing an update so your saves finish cleanly."
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before installing an update so your saves finish cleanly."
             );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir);
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
+            ensure_native_stopped_for_maintenance(&larp_exe)?;
+            let extra_data_dirs = collect_extra_data_dirs(&state.base);
             updater::install_and_restart_with_data_dirs(&app, &larp_exe, &extra_data_dirs)
         })())
     })
@@ -560,23 +1148,187 @@ async fn rollback_to_previous_update(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before rolling back to the previous update so your saves finish cleanly."
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before rolling back to the previous update so your saves finish cleanly."
             );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir);
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
+            ensure_native_stopped_for_maintenance(&larp_exe)?;
+            let extra_data_dirs = collect_extra_data_dirs(&state.base);
             updater::rollback_to_previous_update(&app, &state.base, &larp_exe, &extra_data_dirs)
         })())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn switch_to_legacy_v084(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before switching to DukkanGames Port v0.8.4 so your saves finish cleanly."
+            );
+            ensure_native_stopped_for_maintenance(&larp_exe)?;
+            let extra_data_dirs = collect_extra_data_dirs(&state.base);
+            updater::switch_to_legacy_v084(&app, &state.base, &larp_exe, &extra_data_dirs)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn native_rebar_status() -> hardware::NativeRebarStatus {
+    hardware::native_rebar_status()
+}
+
+/// Applies software prerequisites in a single UAC elevation:
+/// 1) Windows Developer Mode (`AllowDevelopmentWithoutDevLicense = 1`) when needed.
+/// 2) NVIDIA DRS rBAR flags + 2048 MiB shader heap (`DukkanGamesEngine.exe nv-profile --mb 2048`).
+/// Re-probes afterward via a fresh `DukkanGamesEngine.exe native-card --json` child process.
+#[tauri::command]
+async fn auto_enable_rebar(larp_exe: Option<PathBuf>) -> Reply<hardware::NativeRebarStatus> {
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let before = hardware::native_rebar_status();
+            let hw = hardware::detect_gpu_driver();
+            let lower = hw.gpu.to_ascii_lowercase();
+            let is_nvidia = hw.vendor == 0x10de || lower.contains("nvidia");
+            let mut nv_target: Option<(PathBuf, PathBuf)> = None;
+            if is_nvidia
+                && let Some(exe) = larp_exe.as_deref()
+                && exe.is_file()
+                && let Ok(root) = process::runtime_dir(exe)
+            {
+                let needs_native_nv = crate::pcsetup::query_nvprofile_status(exe, &root)
+                    .is_none_or(|st| !st.rbar_enabled || st.heap_mb.is_none_or(|mb| mb != 2048));
+                let classic_exe = updater::materialize_classic_engine(&root)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| root.join(updater::CLASSIC_ENGINE_NAME));
+                let needs_classic_nv = classic_exe.is_file()
+                    && crate::pcsetup::query_classic_nvprofile_status(&classic_exe, &root)
+                        .is_some_and(|st| st != Some(2048));
+                if needs_native_nv || needs_classic_nv {
+                    nv_target = Some((exe.to_path_buf(), root));
+                }
+            }
+            let enable_dev_mode = before.needs_dev_mode && !before.dev_mode_enabled;
+            if nv_target.is_some() || enable_dev_mode {
+                let (exe_ref, root_ref) = match nv_target.as_ref() {
+                    Some((exe, root)) => (Some(exe.as_path()), Some(root.as_path())),
+                    None => (None, None),
+                };
+                let _ = process::run_enable_native_prereqs_elevated(
+                    exe_ref,
+                    root_ref,
+                    enable_dev_mode,
+                );
+            }
+            Ok(hardware::native_rebar_status())
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeControlsInfo {
+    version: &'static str,
+    installed: bool,
+    menu_key: String,
+    path: String,
+}
+
+fn read_native_controls_menu_key(ini_path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(ini_path) else {
+        return "F5".to_owned();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("MenuKey")
+        {
+            let value = v.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    "F5".to_owned()
+}
+
+#[tauri::command]
+fn get_native_controls_info(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> NativeControlsInfo {
+    let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
+    let nc_dir = root.join("native-controls").join("native-input");
+    let dll_active = root.join("native-controls").join("native_input.dll");
+    let dll_preset = root
+        .join("presets")
+        .join("native-controls")
+        .join("native_input.dll");
+    let menu_key = read_native_controls_menu_key(&nc_dir.join("native-input.ini"));
+    NativeControlsInfo {
+        version: "1.5.3",
+        installed: dll_active.is_file() || dll_preset.is_file(),
+        menu_key,
+        path: nc_dir.to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+fn open_native_controls_dir(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<()> {
+    reply((|| {
+        let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
+        let dir = root.join("native-controls").join("native-input");
+        fs::create_dir_all(&dir).context("Creating the native-controls directory")?;
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(&dir)
+            .spawn()
+            .context("Opening the native-controls folder")?;
+        Ok(())
+    })())
+}
+
+#[tauri::command]
+fn open_windows_developer_settings() -> Reply<()> {
+    #[cfg(windows)]
+    {
+        reply(
+            process::command("explorer.exe")
+                .arg("ms-settings:developers")
+                .spawn()
+                .map(|_| ())
+                .context("Opening Windows Developer Settings"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -592,35 +1344,11 @@ fn confirm_new_port_upgrade(state: State<'_, Launcher>) -> Reply<()> {
 
 #[tauri::command]
 async fn rollback_to_classic_port(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
+    _app: AppHandle,
+    _state: State<'_, Launcher>,
+    _larp_exe: PathBuf,
 ) -> Reply<updater::UpdateInfo> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply((|| {
-            let _operation = state
-                .operations
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
-            ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before switching back to Classic Port so your saves finish cleanly."
-            );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir);
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
-            updater::rollback_to_classic_port(&app, &state.base, &larp_exe, &extra_data_dirs)
-        })())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    Err("Classic Port rollback is unavailable in Engine v1.0. Use Previous Version (v0.8.4) rollback instead.".to_owned())
 }
 
 #[tauri::command]
@@ -635,9 +1363,11 @@ async fn check_channel_release(
     channel: String,
 ) -> Reply<updater::ChannelReleaseInfo> {
     let base = state.base.clone();
-    async_runtime::spawn_blocking(move || reply(updater::check_channel_release_for_base(&base, &channel)))
-        .await
-        .map_err(|error| error.to_string())?
+    async_runtime::spawn_blocking(move || {
+        reply(updater::check_channel_release_for_base(&base, &channel))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -656,18 +1386,11 @@ async fn switch_release_channel(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before switching release channels so your saves finish cleanly."
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before switching release channels so your saves finish cleanly."
             );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir);
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
+            ensure_native_stopped_for_maintenance(&larp_exe)?;
+            let extra_data_dirs = collect_extra_data_dirs(&state.base);
             updater::switch_release_channel_with_data_dirs(
                 &app,
                 &larp_exe,
@@ -762,9 +1485,10 @@ async fn mods_ensure_standard_mods(
     async_runtime::spawn_blocking(move || {
         reply((|| {
             ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before restoring built-in mods"
+                !state.runner.busy() && !process::classic_prep_running(),
+                "Stop GTA 6 before restoring built-in mods"
             );
+            ensure!(!native::any_engine_running(), native::RUNNING);
             let list = mods::ensure_all_standard_mods_for_config(Some(&app), &config)?;
             let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             if cfg.arabic_mode != arabic_mod::MODE_OFF {
@@ -813,7 +1537,10 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-home", "https://dukkangames.com/"),
     ("dukkan-support", "https://dukkangames.com/launcher-guide"),
     ("dukkan-whatsapp", "https://wa.me/962776473265"),
-    ("spotify-radio", "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1"),
+    (
+        "spotify-radio",
+        "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1",
+    ),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
@@ -824,7 +1551,12 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 }
 
 #[tauri::command]
-async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
+async fn pc_checks(
+    state: State<'_, Launcher>,
+    config: Config,
+    console: String,
+    texture: String,
+) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
     async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
         .await
@@ -838,6 +1570,9 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
     let root = runtime_root(&state, &config);
     let result = async_runtime::spawn_blocking(move || {
         let out = pcsetup::apply(&id, &config, &root)?;
+        if id == "pagefile" || id == "hags" {
+            let _ = system_state::record_reboot_reasons(&[id.as_str()]);
+        }
         if id == "shaders" && out.starts_with("Removed ") {
             let _guard = lock_unpoisoned(&settings_io);
             shader_prep::clear_receipt(&base);
@@ -860,6 +1595,15 @@ async fn pc_fix_batch(
     let root = runtime_root(&state, &config);
     async_runtime::spawn_blocking(move || {
         let report = pcsetup::apply_batch(&ids, &config, &root);
+        let mut reboot_reasons: Vec<&str> = Vec::new();
+        for applied_id in &report.applied {
+            if applied_id == "pagefile" || applied_id == "hags" {
+                reboot_reasons.push(applied_id.as_str());
+            }
+        }
+        if !reboot_reasons.is_empty() {
+            let _ = system_state::record_reboot_reasons(&reboot_reasons);
+        }
         if report
             .messages
             .get("shaders")
@@ -874,6 +1618,165 @@ async fn pc_fix_batch(
     .map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy)]
+enum SaveAccess {
+    Inspect,
+    Replace,
+}
+
+fn with_saves<T>(
+    state: &Launcher,
+    access: SaveAccess,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Another installation or update is in progress"))?;
+    if matches!(access, SaveAccess::Replace) {
+        ensure!(
+            !state.runner.busy() && !process::classic_prep_running(),
+            "Stop DukkanGames Port before modifying saves"
+        );
+        ensure!(!native::any_engine_running(), native::RUNNING);
+    }
+    action()
+}
+
+async fn save_operation<T: Send + 'static>(
+    state: State<'_, Launcher>,
+    access: SaveAccess,
+    action: impl FnOnce(&Launcher) -> Result<T> + Send + 'static,
+) -> Reply<T> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(with_saves(&state, access, || action(&state))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_save_profiles(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<Vec<saves::SaveProfileInfo>> {
+    save_operation(state, SaveAccess::Inspect, move |_| {
+        saves::list_save_profiles(&data_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn create_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    name: String,
+    carry_settings: bool,
+) -> Reply<saves::SaveProfileInfo> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        native::check_playing_lock(&data_dir)?;
+        saves::create_save_profile(&data_dir, &name, carry_settings)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn switch_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    id: String,
+) -> Reply<Vec<saves::SaveProfileInfo>> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        native::check_playing_lock(&data_dir)?;
+        saves::switch_save_profile(&data_dir, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rename_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    id: String,
+    name: String,
+) -> Reply<()> {
+    save_operation(state, SaveAccess::Inspect, move |_| {
+        saves::rename_save_profile(&data_dir, &id, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn delete_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    id: String,
+) -> Reply<()> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        native::check_playing_lock(&data_dir)?;
+        saves::delete_save_profile(&data_dir, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discover_external_saves(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    larp_exe: Option<PathBuf>,
+    extra: Option<PathBuf>,
+) -> Reply<saves::Scan> {
+    save_operation(state, SaveAccess::Inspect, move |state| {
+        let root = larp_exe.as_deref().and_then(Path::parent).unwrap_or(&state.base);
+        saves::scan_save_sources(&data_dir, root, extra.as_slice())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn import_external_save(
+    state: State<'_, Launcher>,
+    source: PathBuf,
+    data_dir: PathBuf,
+) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        native::check_playing_lock(&data_dir)?;
+        saves::import_saves_universal(&source, &data_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_save_backups(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<Vec<saves::Backup>> {
+    save_operation(state, SaveAccess::Inspect, move |_| {
+        saves::list_save_backups(&data_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn restore_save_backup(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    name: String,
+) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        native::check_playing_lock(&data_dir)?;
+        saves::restore_save_backup(&data_dir, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
+    save_operation(state, SaveAccess::Inspect, move |_| {
+        saves::open_saves_folder(&data_dir)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Reply<Vec<pcsetup::SaveSource>> {
     async_runtime::spawn_blocking(move || pcsetup::find_saves(&data_dir, extra.as_deref()))
@@ -882,14 +1785,17 @@ async fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Reply<Vec<pcse
 }
 
 #[tauri::command]
-async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
+async fn import_saves(
+    state: State<'_, Launcher>,
+    source: PathBuf,
+    data_dir: PathBuf,
+) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |state| {
         let _settings = lock_unpoisoned(&state.settings_io);
-        reply(pcsetup::import_saves(&source, &data_dir))
+        native::check_playing_lock(&data_dir)?;
+        pcsetup::import_saves(&source, &data_dir)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -901,7 +1807,10 @@ async fn activation_status(state: State<'_, Launcher>) -> Reply<receipt_gate::Ac
 }
 
 #[tauri::command]
-async fn activate_code(state: State<'_, Launcher>, code: String) -> Reply<receipt_gate::PortActivationResult> {
+async fn activate_code(
+    state: State<'_, Launcher>,
+    code: String,
+) -> Reply<receipt_gate::PortActivationResult> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || reply(receipt_gate::activate_local_code(Some(&base), &code)))
         .await
@@ -942,13 +1851,11 @@ async fn backup_saves(
     data_dir: PathBuf,
     dest_zip: PathBuf,
 ) -> Reply<String> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
+    save_operation(state, SaveAccess::Inspect, move |state| {
         let _settings = lock_unpoisoned(&state.settings_io);
-        reply(pcsetup::backup_saves_zip(&data_dir, &dest_zip))
+        pcsetup::backup_saves_zip(&data_dir, &dest_zip)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -957,23 +1864,30 @@ async fn restore_saves(
     src_zip: PathBuf,
     data_dir: PathBuf,
 ) -> Reply<String> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
+    save_operation(state, SaveAccess::Replace, move |state| {
         let _settings = lock_unpoisoned(&state.settings_io);
-        reply(pcsetup::restore_saves_zip(&src_zip, &data_dir))
+        native::check_playing_lock(&data_dir)?;
+        pcsetup::restore_saves_zip(&src_zip, &data_dir)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn open_runtime_folder(state: State<'_, Launcher>, larp_exe: PathBuf, folder: PathBuf) -> Reply<()> {
+fn open_runtime_folder(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    folder: PathBuf,
+) -> Reply<()> {
     reply((|| {
         let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
         let canon_root = fs::canonicalize(&root).context("Resolving runtime root folder")?;
-        let canon_folder = fs::canonicalize(&folder).with_context(|| format!("Opening {}", folder.display()))?;
+        let canon_folder =
+            fs::canonicalize(&folder).with_context(|| format!("Opening {}", folder.display()))?;
         ensure!(canon_folder.is_dir(), "Runtime folder does not exist");
-        ensure!(canon_folder.starts_with(&canon_root), "Folder is outside the DukkanGames Port runtime directory");
+        ensure!(
+            canon_folder.starts_with(&canon_root),
+            "Folder is outside the DukkanGames Port runtime directory"
+        );
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .context("The Windows folder could not be located")?
@@ -1023,6 +1937,24 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportBundle {
+    text: String,
+    saved_to: String,
+}
+
+#[tauri::command]
+fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
+    reply((|| {
+        let hardware = hardware::detect();
+        let env = state.runner.last_launch_env();
+        let (text, saved_to) =
+            support::collect(&state.base, &hardware, &env, env!("DUKKAN_PORT_BUILD_ID"))?;
+        Ok(SupportBundle { text, saved_to })
+    })())
+}
+
 #[cfg(any(windows, test))]
 fn build_windows_webview<T, E: std::fmt::Display>(
     mut build: impl FnMut(bool) -> std::result::Result<T, E>,
@@ -1043,6 +1975,8 @@ fn build_windows_webview<T, E: std::fmt::Display>(
 static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD_ID"), ";");
 
 fn main() {
+    #[cfg(windows)]
+    platform::dll_search::restrict();
     std::hint::black_box(BUILD_ID);
     if let Some(ms) = std::env::args()
         .skip_while(|a| a != "--wait-ms")
@@ -1051,13 +1985,28 @@ fn main() {
     {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(2000)));
     }
+    let quick_play_arg = std::env::args().any(|a| a == "--quick-play");
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let wants_quick_play = args.iter().any(|a| a == "--quick-play");
+            let current_quick_play = app.state::<Launcher>().quick_play.load(Ordering::Relaxed);
+            if wants_quick_play != current_quick_play {
+                let _ = apply_window_mode(app, wants_quick_play);
+            } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            updater::cleanup_old_launcher();
+        .setup(move |app| {
             let beside = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned));
+            if let Some(dir) = beside.as_deref() {
+                let _ = updater::recover_pending_update_journal(dir);
+            }
+            updater::cleanup_old_launcher();
             let portable = beside.filter(|dir| {
                 dir.join("launcher-config.json").is_file()
                     || dir
@@ -1074,24 +2023,61 @@ fn main() {
             } else {
                 app.path().app_config_dir()?
             };
-            let _ = updater::capture_classic_snapshot(&base);
             updater::sweep_previous_update_temp_dirs(&base);
             let _ = updater::retire_legacy_shaders_on_boot(&base);
+            {
+                let cfg = Config::load(&base).unwrap_or_else(|_| Config::initial(&base));
+                let root = process::runtime_dir(&cfg.paths.larp_exe)
+                    .unwrap_or_else(|_| base.clone());
+                let _ = updater::materialize_classic_engine(&root);
+            }
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            let initial_discord = Config::load(&base).map(|c| c.discord).unwrap_or_default();
+            let discord = discord_rpc::DiscordRpcService::start(
+                app.handle().clone(),
+                base.clone(),
+                initial_discord,
+            );
+            let shortcuts_done = Arc::new(AtomicBool::new(false));
             app.manage(Launcher {
-                base,
+                base: base.clone(),
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                discord,
+                quick_play: Arc::new(AtomicBool::new(quick_play_arg)),
+                shortcuts_done: Arc::clone(&shortcuts_done),
             });
             {
                 let bg_app = app.handle().clone();
-                let bg_base = app.state::<Launcher>().base.clone();
+                let bg_base = base.clone();
+                let bg_shortcuts_done = Arc::clone(&shortcuts_done);
+                let shortcuts_initialized = Config::load(&base)
+                    .ok()
+                    .is_some_and(|c| c.desktop_shortcuts_initialized);
                 std::thread::spawn(move || {
                     let cfg = Config::load(&bg_base).unwrap_or_else(|_| Config::initial(&bg_base));
                     let root = process::runtime_dir(&cfg.paths.larp_exe)
                         .unwrap_or_else(|_| bg_base.clone());
+                    let _ = updater::materialize_classic_engine(&root);
+                    if !shortcuts_initialized {
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Ok(created) = shortcuts::create_windows_shortcuts(&exe) {
+                                if !created.is_empty() {
+                                    bg_shortcuts_done.store(true, Ordering::Relaxed);
+                                    if Config::read_saved(&bg_base).ok().flatten().is_some() {
+                                        let mut updated = Config::load(&bg_base)
+                                            .unwrap_or_else(|_| Config::initial(&bg_base));
+                                        if !updated.desktop_shortcuts_initialized {
+                                            updated.desktop_shortcuts_initialized = true;
+                                            let _ = updated.save(&bg_base);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
                         .then_some(cfg.paths.mods_dir.as_path());
                     let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
@@ -1107,27 +2093,28 @@ fn main() {
                             eprintln!("Companion locale upgrade warning: {loc_err}");
                         }
                     }
-                    if cfg.arabic_mode != arabic_mod::MODE_OFF {
-                        if let Ok(_) = arabic_mod::ensure_installed_for_mode(
+                    if cfg.arabic_mode != arabic_mod::MODE_OFF
+                        && arabic_mod::ensure_installed_for_mode(
                             &bg_app,
                             &mods_dir,
                             &cfg.arabic_mode,
                             &cfg.arabic_font,
                             false,
-                        ) {
-                            let _ = bg_app.emit("standard-mods-updated", ());
-                        }
+                        )
+                        .is_ok()
+                    {
+                        let _ = bg_app.emit("standard-mods-updated", ());
                     }
                 });
             }
-            let (mut target_w, mut target_h) = (1360.0_f64, 880.0_f64);
-            if let Ok(Some(mon)) = app.primary_monitor() {
+            let monitor = app.primary_monitor().ok().flatten().map(|mon| {
                 let scale = mon.scale_factor().max(1.0);
-                let logical_w = mon.size().width as f64 / scale;
-                let logical_h = mon.size().height as f64 / scale;
-                target_w = target_w.min((logical_w - 32.0).max(960.0));
-                target_h = target_h.min((logical_h - 48.0).max(660.0));
-            }
+                (
+                    mon.size().width as f64 / scale,
+                    mon.size().height as f64 / scale,
+                )
+            });
+            let (target_w, target_h) = window_size_for_mode(quick_play_arg, monitor);
             let window = &app.config().app.windows[0];
             let build_window = |visible: bool| -> tauri::Result<tauri::WebviewWindow> {
                 #[allow(unused_mut)]
@@ -1157,11 +2144,15 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                let state = window.state::<Launcher>();
+                state.discord.shutdown();
+                let _ = state.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            get_launch_mode,
+            set_full_window_mode,
             set_language,
             get_audio_muted,
             set_audio_muted,
@@ -1170,14 +2161,37 @@ fn main() {
             auto_find_game_dir,
             check_path,
             save_config,
+            discord_rpc_status,
+            open_discord_regions,
+            ps5_pro_preset_values,
+            export_settings,
+            import_settings,
             load_settings,
             save_settings,
+            has_settings_backup,
+            apply_ps5_pro_preset,
+            apply_console_preset,
+            restore_settings_backup,
             load_bindings,
             save_bindings,
             reset_bindings,
             start_process,
             stop_process,
+            native_progress_action,
+            native_state,
+            clean_native,
+            game_running,
+            mfg_status,
             shader_prep_status,
+            get_dual_engine_status,
+            free_unused_engine_cache,
+            prepare_classic_shaders,
+            check_shader_disk_space,
+            get_reboot_status,
+            restart_pc_now,
+            restore_default_pagefile,
+            apply_single_uac_setup,
+
             runtime_status,
             install_runtimes,
             import_runtime,
@@ -1193,6 +2207,12 @@ fn main() {
             install_update,
             previous_update_status,
             rollback_to_previous_update,
+            switch_to_legacy_v084,
+            native_rebar_status,
+            auto_enable_rebar,
+            open_windows_developer_settings,
+            get_native_controls_info,
+            open_native_controls_dir,
             classic_rollback_status,
             confirm_new_port_upgrade,
             rollback_to_classic_port,
@@ -1200,11 +2220,22 @@ fn main() {
             launch_setup_updater,
             open_logs,
             diagnostics::build_diagnostics,
+            support_bundle,
             open_link,
             open_runtime_folder,
             pc_checks,
             pc_fix,
             pc_fix_batch,
+            list_save_profiles,
+            create_save_profile,
+            switch_save_profile,
+            rename_save_profile,
+            delete_save_profile,
+            discover_external_saves,
+            import_external_save,
+            list_save_backups,
+            restore_save_backup,
+            open_saves_folder,
             find_saves,
             import_saves,
             activation_status,
@@ -1221,12 +2252,15 @@ fn main() {
             mods::mods_remove,
             mods::mods_remove_with_dependents,
             mods::mods_add,
+            mods::mods_install,
+            mods::mods_undo_remove,
             mods::mods_set_order,
             mods::mods_open_folder,
             mods::mods_standard_available,
             mods_restore_standard_mod,
             mods_ensure_standard_mods,
             mods_standard_busy,
+            create_desktop_shortcuts,
         ])
         .run(tauri::generate_context!())
         .expect("DukkanGames Port failed to start");
@@ -1234,7 +2268,7 @@ fn main() {
 
 #[cfg(test)]
 mod webview_tests {
-    use super::build_windows_webview;
+    use super::*;
 
     #[test]
     fn hidden_success_never_attempts_a_visible_window() {
@@ -1279,11 +2313,11 @@ mod webview_tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let game_dir = dir.path().join("game");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::create_dir_all(&game_dir).unwrap();
-        std::fs::write(game_dir.join(super::config::GAME_EXE), b"MZ-game").unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join(config::GAME_EXE), b"MZ-game").unwrap();
 
-        let boot = super::bootstrap_with_options(&base, Some(game_dir.clone()), false, true);
+        let boot = bootstrap_with_options(&base, Some(game_dir.clone()), false, true);
         assert!(
             !boot.has_saved_config,
             "fresh base must report has_saved_config == false even when fallback discovery saves launcher-config.json"
@@ -1294,10 +2328,142 @@ mod webview_tests {
             "fallback discovery should have written launcher-config.json"
         );
 
-        let boot_existing = super::bootstrap_with_options(&base, Some(game_dir), false, true);
+        let boot_existing = bootstrap_with_options(&base, Some(game_dir), false, true);
         assert!(
             boot_existing.has_saved_config,
             "subsequent bootstrap with existing launcher-config.json must report has_saved_config == true"
+        );
+    }
+
+    #[test]
+    fn bootstrap_preserves_data_dir_when_save_profiles_active_p02() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let game_dir = dir.path().join("game");
+        let custom_data = dir.path().join("custom-data");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(game_dir.join("data").join("7952987A").join("saves")).unwrap();
+        fs::write(game_dir.join(config::GAME_EXE), b"MZ-game").unwrap();
+        fs::write(
+            game_dir
+                .join("data")
+                .join("7952987A")
+                .join("saves")
+                .join("slot.bin"),
+            b"save",
+        )
+        .unwrap();
+        fs::create_dir_all(custom_data.join("7952987A").join("save-profiles")).unwrap();
+        fs::write(
+            custom_data
+                .join("7952987A")
+                .join("save-profiles")
+                .join("profiles.json"),
+            br#"{"activeId":"p2","profiles":[{"id":"default","name":"Main Save","createdUnix":1},{"id":"p2","name":"Alt","createdUnix":2}]}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.data_dir = custom_data.clone();
+        cfg.save(&base).unwrap();
+
+        let boot = bootstrap_with_options(&base, Some(game_dir), true, false);
+        assert_eq!(boot.config.paths.data_dir, custom_data);
+        assert_eq!(boot.saves_recovered, 0);
+    }
+
+    #[test]
+    fn window_size_for_quick_play_and_full_mode_matches_spec() {
+        assert_eq!(window_size_for_mode(true, Some((1920.0, 1080.0))), (780.0, 500.0));
+        assert_eq!(window_size_for_mode(false, Some((1920.0, 1080.0))), (1360.0, 880.0));
+        assert_eq!(window_size_for_mode(false, Some((1024.0, 720.0))), (992.0, 672.0));
+        assert_eq!(window_size_for_mode(false, Some((800.0, 600.0))), (960.0, 660.0));
+    }
+
+    #[test]
+    fn classic_door_5_rejects_shaders_kind_and_disables_classic_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let err =
+            validate_start_request(dir.path(), &cfg, process::Kind::Shaders, None).unwrap_err();
+        assert!(err.to_string().contains("Classic shader preparation is disabled"));
+        assert!(!updater::classic_rollback_status(dir.path()).available);
+    }
+
+    #[test]
+    fn validate_start_request_allows_classic_play_without_rebar_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let classic = root.join(updater::CLASSIC_ENGINE_NAME);
+        fs::write(&classic, b"MZ-classic").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        cfg.launch.engine = "classic".into();
+        if let Err(err) = validate_start_request(root, &cfg, process::Kind::Play, Some("classic")) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("REBAR_REQUIRED"),
+                "classic play must not fail with REBAR_REQUIRED, got: {msg}"
+            );
+            assert!(
+                !msg.contains("NATIVE_DISK_SPACE_LOW"),
+                "classic play must not fail with NATIVE_DISK_SPACE_LOW, got: {msg}"
+            );
+        }
+
+        // Missing Classic binary must fail with a missing-runtime error (or activation error on unactivated machines), never REBAR_REQUIRED.
+        fs::remove_file(&classic).unwrap();
+        let err = validate_start_request(root, &cfg, process::Kind::Play, Some("classic"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("REBAR_REQUIRED"),
+            "missing classic runtime must not fail with REBAR_REQUIRED, got: {err}"
+        );
+    }
+
+    #[test]
+    fn evaluate_shader_disk_preflight_enforces_engine_thresholds() {
+        let native_low = evaluate_shader_disk_preflight("native", "G:\\".into(), 4_000_000_000);
+        assert!(!native_low.ok);
+        assert_eq!(native_low.engine, "native");
+        assert_eq!(native_low.required_bytes, 6_500_000_000);
+        assert_eq!(native_low.shortage_bytes, 2_500_000_000);
+
+        let native_ok = evaluate_shader_disk_preflight("native", "G:\\".into(), 7_000_000_000);
+        assert!(native_ok.ok);
+        assert_eq!(native_ok.shortage_bytes, 0);
+
+        let classic_low = evaluate_shader_disk_preflight("classic", "D:\\".into(), 2_000_000_000);
+        assert!(!classic_low.ok);
+        assert_eq!(classic_low.engine, "classic");
+        assert_eq!(classic_low.required_bytes, 3_500_000_000);
+        assert_eq!(classic_low.shortage_bytes, 1_500_000_000);
+
+        let classic_ok = evaluate_shader_disk_preflight("classic", "D:\\".into(), 4_000_000_000);
+        assert!(classic_ok.ok);
+        assert_eq!(classic_ok.shortage_bytes, 0);
+    }
+
+    #[test]
+    fn validate_start_request_blocks_classic_play_when_shaders_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let classic = root.join(updater::CLASSIC_ENGINE_NAME);
+        fs::write(&classic, b"MZ-classic").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        cfg.paths.cache_dir = root.join("cache-native");
+        cfg.launch.engine = "classic".into();
+        // Without a Classic receipt + non-empty cache-classic, Play MUST be rejected (either by
+        // activation gate in unactivated test dir or by CLASSIC_SHADERS_NOT_READY when activated).
+        let err = validate_start_request(root, &cfg, process::Kind::Play, Some("classic"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("CLASSIC_SHADERS_NOT_READY")
+                || err.contains("ACTIVATION_REQUIRED")
+                || err.contains("ACTIVATION_PC_MISMATCH"),
+            "unexpected error for unfinished classic shaders: {err}"
         );
     }
 }

@@ -1,3 +1,7 @@
+// Ported from larp-more-better v0.6.3, GPL-3.0-or-later.
+
+use super::bitcode::{FxHashMap, V};
+
 /// Domain of a fixed descriptor-table UAV write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -105,6 +109,86 @@ impl StoreProvenance {
         self.accesses_resources |= other.accesses_resources;
         self.written_table_uavs
             .extend_from_slice(&other.written_table_uavs);
+    }
+
+    pub(super) fn finish(mut self) -> Self {
+        self.written_table_uavs.sort_unstable();
+        self.written_table_uavs.dedup();
+        self
+    }
+}
+
+/// Handle origins recorded during lowering. Keep these separate from the
+/// result so unused handles never count as writes. The module walker can
+/// reuse this map before and after optimization.
+#[derive(Default)]
+pub(super) struct StoreHandles(FxHashMap<V, StoreProvenance>);
+
+impl StoreHandles {
+    pub(super) fn note_store_handle(&mut self, handle: V, stores: StoreProvenance) {
+        let entry = self
+            .0
+            .entry(handle)
+            .or_insert_with(StoreProvenance::no_stores);
+        if *entry != stores {
+            entry.merge(&stores);
+        }
+    }
+
+    /// Analyze an assembled bitcode call, including the opcode in args[0].
+    /// The caller merges unknown() for non-LDS pointer writes and calls
+    /// finish() after visiting all blocks.
+    pub(super) fn note_call(
+        &self,
+        out: &mut StoreProvenance,
+        name: &str,
+        args: &[V],
+        annotation: impl FnOnce(V) -> Option<(u32, u32)>,
+    ) {
+        use StoreProvenance as Stores;
+        let base = name.strip_prefix("dx.op.").unwrap_or(name);
+        let class = base.split('.').next().unwrap_or(base);
+        let (kind, atomic) = match class {
+            "annotateHandle"
+            | "createHandle"
+            | "createHandleFromBinding"
+            | "createHandleFromHeap"
+            | "createHandleForLib" => {
+                out.accesses_resources = true;
+                return;
+            }
+            "rawBufferStore" | "rawBufferVectorStore" | "bufferStore" | "bufferUpdateCounter" => {
+                (Some(StoreKind::Buffer), class == "bufferUpdateCounter")
+            }
+            "textureStore" | "textureStoreSample" => (Some(StoreKind::Image), false),
+            "atomicBinOp" | "atomicCompareExchange" => (None, true),
+            class if known_no_store(class) => return,
+            _ => return out.merge(&Stores::unknown()),
+        };
+        out.accesses_resources = true;
+        if atomic {
+            out.store_flags |= Stores::HAS_ATOMICS;
+        }
+        let handle = args.get(1).copied();
+        if let Some(stores) = handle.and_then(|h| self.0.get(&h)) {
+            out.merge(stores);
+            return;
+        }
+        // A rewritten handle may have lost its trace. Atomics can still
+        // be classified by the resource shape in the handle annotation.
+        let kind = kind.or_else(|| match annotation(handle?)?.0 & 0xff {
+            1..=9 | 17..=19 => Some(StoreKind::Image),
+            10..=12 => Some(StoreKind::Buffer),
+            _ => None,
+        });
+        if let Some(kind) = kind {
+            out.note_dynamic(kind);
+            if kind == StoreKind::Buffer {
+                out.store_flags |= Stores::STORES_ROOT_UAV | Stores::STORES_RAW_MEMORY_ADDR;
+            }
+        } else {
+            out.merge(&Stores::unknown());
+        }
     }
 }
 
@@ -530,8 +614,8 @@ struct Symbols {
     version: Option<u64>,
     value: u64,
     declarations: Vec<u64>,
-    names: crate::det::HashMap<u64, String>,
-    blockinfo: crate::det::HashMap<u64, Vec<Vec<Field>>>,
+    names: FxHashMap<u64, String>,
+    blockinfo: FxHashMap<u64, Vec<Vec<Field>>>,
 }
 
 impl Symbols {
@@ -609,5 +693,158 @@ impl Symbols {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StoreHandles, StoreKind, StoreProvenance as Stores, V};
+    use crate::emit::{
+        bitcode::{Attr, Term},
+        shader::Shader,
+    };
+
+    #[test]
+    fn fixed_table_stores_are_sorted_unique_and_domain_specific() {
+        let mut handles = StoreHandles::default();
+        let buffer = V::Inst(1);
+        let image = V::Inst(2);
+        for (handle, slot, dword, kind) in [
+            (buffer, 3, 16, StoreKind::Buffer),
+            (buffer, 1, 0, StoreKind::Buffer),
+            (image, 1, 8, StoreKind::Image),
+        ] {
+            let mut origin = Stores::no_stores();
+            origin.note_table(slot, dword, kind);
+            handles.note_store_handle(handle, origin);
+        }
+        let mut stores = Stores::no_stores();
+        for (name, handle) in [
+            ("dx.op.textureStore.f32", image),
+            ("dx.op.rawBufferStore.i32", buffer),
+            ("dx.op.atomicBinOp.i32", buffer),
+        ] {
+            handles.note_call(&mut stores, name, &[V::Const(0), handle], |_| None);
+        }
+        let stores = stores.finish();
+        assert_eq!(
+            stores.store_flags,
+            Stores::STORES_FIXED_TABLE_BUF | Stores::STORES_FIXED_TABLE_IMG | Stores::HAS_ATOMICS
+        );
+        assert_eq!(
+            stores.written_table_uavs,
+            [
+                (1, 0, StoreKind::Buffer),
+                (1, 8, StoreKind::Image),
+                (3, 16, StoreKind::Buffer),
+            ]
+        );
+        assert!(stores.writes_table_buffer(3, 16));
+        assert!(!stores.writes_table_buffer(1, 8));
+        assert!(!stores.writes_any_unknown_buffer());
+    }
+
+    #[test]
+    fn raw_memory_and_fault_ring_are_separate() {
+        let mut handles = StoreHandles::default();
+        let mut out = Stores::no_stores();
+        for (h, flag) in [
+            (V::Inst(2), Stores::STORES_FAULT_RING),
+            (V::Inst(3), Stores::STORES_RAW_MEMORY_ADDR),
+        ] {
+            handles.note_store_handle(
+                h,
+                Stores {
+                    store_flags: flag,
+                    ..Stores::no_stores()
+                },
+            );
+            handles.note_call(&mut out, "rawBufferStore.i32", &[V::Const(0), h], |_| None);
+            assert_eq!(
+                out.stores_raw_memory(),
+                flag == Stores::STORES_RAW_MEMORY_ADDR
+            );
+            assert_eq!(out.writes_table_buffer(0, 8), out.stores_raw_memory());
+            assert!(out.accesses_resources);
+            assert!(!out.writes_root_uav());
+        }
+        assert_eq!(
+            out.store_flags,
+            Stores::STORES_FAULT_RING | Stores::STORES_RAW_MEMORY_ADDR
+        );
+    }
+
+    #[test]
+    fn untracked_writes_use_annotations_or_conservative_coverage() {
+        let handles = StoreHandles::default();
+        let scan = |name, shape: Option<u32>| {
+            let mut out = Stores::no_stores();
+            handles.note_call(&mut out, name, &[V::Const(0), V::Inst(1)], |_| {
+                shape.map(|s| (s | 0x1000, 0))
+            });
+            out
+        };
+        let image = scan("dx.op.atomicCompareExchange.i32", Some(2));
+        assert_eq!(
+            image.store_flags,
+            Stores::HAS_ATOMICS | Stores::STORES_DYNAMIC_HEAP_IMG
+        );
+        assert!(!image.writes_any_unknown_buffer());
+        let buffer = scan("dx.op.atomicBinOp.i32", Some(11));
+        assert!(buffer.writes_root_uav() && buffer.stores_raw_memory());
+        assert_eq!(scan("dx.op.bufferUpdateCounter", None), buffer);
+        assert_eq!(scan("dx.op.atomicBinOp.i32", None), Stores::unknown());
+        assert_eq!(scan("dx.op.futureOp", None), Stores::default());
+        let handle = scan("dx.op.createHandleFromHeap", None);
+        assert!(handle.is_read_only() && handle.accesses_resources);
+        assert_eq!(scan("dx.op.storeOutput.f32", None), Stores::no_stores());
+    }
+
+    fn root_shader(write: bool) -> Vec<u8> {
+        let mut shader = Shader::new(false);
+        shader.threads = Some([1, 1, 1]);
+        let block = shader.entry;
+        let handle = shader.root_uav_handle(0);
+        if write {
+            let zero = shader.m.i32(0);
+            let unused = shader.m.undef(shader.t.i32);
+            let mask = shader.m.i8(1);
+            let align = shader.m.i32(4);
+            shader.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                shader.t.void,
+                140,
+                &[
+                    handle, zero, unused, zero, unused, unused, unused, mask, align,
+                ],
+            );
+        }
+        shader.m.terminate(block, Term::Ret);
+        shader.finish()
+    }
+
+    #[test]
+    fn scan_dxil_distinguishes_injected_stores_from_a_read_only_root() {
+        let reader = Stores::scan_dxil(&root_shader(false));
+        assert!(reader.is_read_only());
+        let writer = Stores::scan_dxil(&root_shader(true));
+        assert!(writer.accesses_resources);
+        assert_eq!(
+            writer.store_flags,
+            Stores::STORES_ROOT_UAV | Stores::STORES_DYNAMIC_HEAP_BUF
+        );
+    }
+
+    #[test]
+    fn malformed_or_unknown_dxil_never_proves_read_only() {
+        let mut writer = root_shader(true);
+        for end in [0, 4, 32, writer.len() / 2, writer.len() - 1] {
+            assert_eq!(Stores::scan_dxil(&writer[..end]), Stores::unknown());
+        }
+        let magic = writer.windows(4).position(|w| w == b"BC\xc0\xde").unwrap();
+        writer[magic + 4] = 0;
+        assert_eq!(Stores::scan_dxil(&writer), Stores::unknown());
     }
 }

@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/tables.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of the title's descriptor-table
 //! builders (target title 1.0.2.1):
 //!

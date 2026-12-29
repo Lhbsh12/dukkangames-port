@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 //! Pool for large (>4 MiB) fed-heap upload buffers (`LARP_OPT_FEED_KEEP_UPLOAD`,
 //! on by default; `0` disables).
 //!
@@ -9,9 +10,9 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::staging::{Made, Want};
+use crate::staging::{self, Piece, Staging};
 
 /// Largest dedicated upload buffer kept in the pool.
 const ONE_MOST: u64 = 32 << 20;
@@ -46,11 +47,14 @@ struct Pool<B> {
 
 // SAFETY: `data` points into a persistently mapped upload buffer owned by `Entry::buffer`;
 // all access is serialized by `POOL`; D3D12 resources are free-threaded.
-unsafe impl<B> Send for Pool<B> {}
+unsafe impl<B: Send> Send for Pool<B> {}
 
 impl<B> Pool<B> {
     const fn new() -> Pool<B> {
-        Pool { kept: Vec::new(), reused: 0 }
+        Pool {
+            kept: Vec::new(),
+            reused: 0,
+        }
     }
 
     fn bytes(&self) -> u64 {
@@ -111,18 +115,77 @@ impl<B> Pool<B> {
 
 static POOL: Mutex<Pool<ID3D12Resource>> = Mutex::new(Pool::new());
 
-pub(super) fn make(want: Want) -> Option<Made> {
-    if !on() {
-        return want.make();
+// Wrap the local staging API without exposing its private arena bookkeeping.
+// Creation and eviction must stay outside the feed/shard locks.
+pub(super) enum Want {
+    Staging(staging::Want),
+    Dedicated(u64),
+}
+
+pub(super) enum Made {
+    Staging(staging::Made),
+    Dedicated(Piece, u64),
+}
+
+fn eligible(len: u64) -> bool {
+    len > 4 << 20 && len <= ONE_MOST && on() && super::FED.get().is_none_or(|heap| heap.fed_mapping().is_none())
+}
+
+pub(super) fn cut_from(staging: &mut Staging, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+    if eligible(len) {
+        if matches!(made, Some(Made::Dedicated(_, room)) if *room >= len)
+            && let Some(Made::Dedicated(piece, _)) = made.take()
+        {
+            return Ok(piece);
+        }
+        return Err(Want::Dedicated(len));
     }
-    let Some(len) = want.own_len() else {
-        return want.make();
-    };
-    let hit = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(len, crate::host::finished());
-    if let Some(e) = hit {
-        return Some(Made::own_buffer(e.buffer, e.data, e.len));
+    if matches!(made, Some(Made::Staging(_)))
+        && let Some(Made::Staging(buffer)) = made.take()
+    {
+        let mut pending = Some(buffer);
+        let result = staging.cut_from(len, &mut pending);
+        *made = pending.map(Made::Staging);
+        return result.map_err(Want::Staging);
     }
-    want.with_len(grown(len)).make()
+    staging.cut(len).map_err(Want::Staging)
+}
+
+impl Want {
+    pub(super) fn make(self) -> Option<Made> {
+        let len = match self {
+            // The title announces a range once: without memory for a whole
+            // arena, make just this piece, as for a close.
+            Self::Staging(want) => return want.make_for_close().map(Made::Staging),
+            Self::Dedicated(len) => len,
+        };
+        let hit = POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(len, crate::host::finished());
+        let (buffer, data, room) = if let Some(e) = hit {
+            (e.buffer, e.data, e.len)
+        } else {
+            let host = crate::host::host()?;
+            let make = |n| {
+                host.upload_buffer(crate::hostmem::Pool::Upload, n)
+                    .map(|(b, p)| (b, p, n))
+            };
+            let room = grown(len);
+            let fresh = make(room).or_else(|| (room != len).then(|| make(len)).flatten())?;
+            super::uploads_made(false, fresh.2);
+            fresh
+        };
+        Some(Made::Dedicated(
+            Piece {
+                buffer,
+                offset: 0,
+                data,
+                arena: None,
+            },
+            room,
+        ))
+    }
 }
 
 fn grown(len: u64) -> u64 {
@@ -132,27 +195,31 @@ fn grown(len: u64) -> u64 {
     (len + len / 8).next_multiple_of(STEP).min(ONE_MOST).max(len)
 }
 
-pub(crate) fn keep(buffer: ID3D12Resource, number: u64) -> Option<ID3D12Resource> {
+/// Dedicated pieces start at byte zero and own their original persistent
+/// mapping. Transfer it with the resource without an extra Map/Unmap pair.
+pub(super) fn keep(buffer: ID3D12Resource, data: *mut u8, number: u64) -> Option<ID3D12Resource> {
     if !on() {
         return Some(buffer);
     }
     // SAFETY: live D3D12 buffer.
     let len = unsafe { buffer.GetDesc() }.Width;
-    if len > ONE_MOST {
+    if !eligible(len) {
         return Some(buffer);
     }
-    let nothing = D3D12_RANGE { Begin: 0, End: 0 };
-    let mut data = std::ptr::null_mut();
-    // SAFETY: upload buffer mapped persistently when created; nested Map/Unmap with empty read/written ranges
-    // returns the same mapped pointer without altering mapping lifetime.
-    let mapped = unsafe { buffer.Map(0, Some(&raw const nothing), Some(&mut data)) }.is_ok();
-    if !mapped || data.is_null() {
+    if data.is_null() {
         return Some(buffer);
     }
-    // SAFETY: pairs with the nested Map above.
-    unsafe { buffer.Unmap(0, Some(&raw const nothing)) };
-    let entry = Entry { buffer, data: data.cast(), len, sent_in: number, idle_sweeps: 0 };
-    let (gone, back) = POOL.lock().unwrap_or_else(|e| e.into_inner()).put(entry, crate::host::finished());
+    let entry = Entry {
+        buffer,
+        data,
+        len,
+        sent_in: number,
+        idle_sweeps: 0,
+    };
+    let (gone, back) = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(entry, crate::host::finished());
     for e in gone {
         crate::host::retire(e.buffer);
     }
@@ -163,7 +230,10 @@ pub(super) fn sweep() {
     if !on() {
         return;
     }
-    let gone = POOL.lock().unwrap_or_else(|e| e.into_inner()).sweep(crate::host::finished());
+    let gone = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sweep(crate::host::finished());
     for e in gone {
         crate::host::retire(e.buffer);
     }
@@ -174,10 +244,32 @@ mod tests {
     use super::*;
 
     fn e(id: u32, len: u64, sent_in: u64) -> Entry<u32> {
-        Entry { buffer: id, data: std::ptr::null_mut(), len, sent_in, idle_sweeps: 0 }
+        Entry {
+            buffer: id,
+            data: std::ptr::null_mut(),
+            len,
+            sent_in,
+            idle_sweeps: 0,
+        }
     }
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 upload pool"]
+    fn large_upload_reuses_the_original_mapping() {
+        let Some(Made::Dedicated(piece, room)) = Want::Dedicated(6 << 20).make() else {
+            panic!("dedicated upload");
+        };
+        let (ptr, address) = (piece.data, unsafe { piece.buffer.GetGPUVirtualAddress() });
+        assert!(keep(piece.buffer, ptr, crate::host::finished()).is_none());
+        let Some(Made::Dedicated(reused, capacity)) = Want::Dedicated(5 << 20).make() else {
+            panic!("reusable upload");
+        };
+        assert_eq!(capacity, room);
+        assert_eq!(reused.data, ptr);
+        assert_eq!(unsafe { reused.buffer.GetGPUVirtualAddress() }, address);
+    }
 
     #[test]
     fn in_use_buffer_is_never_reused() {

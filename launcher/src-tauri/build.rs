@@ -245,9 +245,18 @@ fn emit_shader_abi_sig() {
     println!("cargo:rustc-env=DUKKAN_SHADER_ABI_SIG={sig}");
 }
 
+fn limit_imports_to_system32() {
+    let target = |key: &str| env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bin=DukkanGamesPort=/DEPENDENTLOADFLAG:0x800");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-env-changed=DUKKAN_ALLOW_NON_MSVC");
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_DISCORD_APP_ID");
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_DISCORD_CONFIG_URL");
 
     // Guard against shipping a MinGW/gnullvm release binary: webview2-com-sys only links
     // WebView2LoaderStatic.lib statically under MSVC, falling back to an external
@@ -293,6 +302,7 @@ fn main() {
     println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO={repo}");
     emit_shipped_shaders();
     emit_shader_abi_sig();
+    limit_imports_to_system32();
     let windows = tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_MANIFEST);
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
         .expect("failed to run tauri-build");

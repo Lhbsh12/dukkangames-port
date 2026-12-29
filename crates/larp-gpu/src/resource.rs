@@ -8,13 +8,19 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+
+use crate::host::FastMap;
 
 use larp_formats::texture;
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK,
-    Table, This, guid,
+    self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
+    guid,
 };
+
+mod texture_at_cache;
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -141,6 +147,7 @@ const TEXTURE_3D: u32 = 4;
 /// formats. The console adds 116/117 (10-bit float color), 118-120 (16-bit
 /// depth with 8-bit stencil, two planes: 3 bytes per texel), 189 (signed
 /// 10-bit color), 190 (two 4-bit channels) and 191 (24/8 color).
+#[inline]
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
         1..=4 => (16, 1),
@@ -160,6 +167,14 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    // Some callers consume the planes. Keep their owned result independent
+    // while sizing borrows the immutable layout ([`with_texture_layout`]).
+    with_texture_layout(desc, |t| t.cloned())
+}
+
+/// The layout library's input for a texture description, `None` for what
+/// it does not lay out (buffers, unknown layout fields).
+fn layout_key(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,7 +195,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +205,90 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+}
+
+// CPU layouts cached by their full input, so streaming (fast driving) does
+// not recompute the same layouts. Only layouts, never resources or GPU
+// addresses. Four ways per shard bound the storage without a global flush on
+// misses. Adapted from joshdude/PengVIn 9293224 via VODKA v0.8.0,
+// GPL-3.0-or-later.
+const LAYOUT_SHARDS: usize = 1024;
+const LAYOUT_WAYS: usize = 4;
+type LayoutEntry = (texture::TextureDesc, Option<Arc<texture::Texture>>);
+
+struct LayoutShard {
+    entries: [Option<LayoutEntry>; LAYOUT_WAYS],
+    next: usize,
+}
+
+impl LayoutShard {
+    const fn new() -> Self {
+        Self { entries: [const { None }; LAYOUT_WAYS], next: 0 }
+    }
+
+    fn find(&self, key: &texture::TextureDesc) -> Option<&Option<Arc<texture::Texture>>> {
+        self.entries.iter().flatten().find(|(k, _)| k == key).map(|(_, value)| value)
+    }
+}
+
+fn layout_shard(key: texture::TextureDesc) -> usize {
+    use std::hash::BuildHasher;
+    // The hash only picks the shard; equality checks the whole input.
+    let texture::TextureDesc { dimension, width, height, depth_or_array, mips, format, samples, swizzle } = key;
+    let hash = crate::host::FastHash::default().hash_one((
+        dimension as u32,
+        width,
+        height,
+        depth_or_array,
+        mips,
+        format,
+        samples,
+        swizzle,
+    ));
+    hash as usize % LAYOUT_SHARDS
+}
+
+fn cached_layout(shard: &RwLock<LayoutShard>, key: texture::TextureDesc) -> Option<Arc<texture::Texture>> {
+    if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).find(&key) {
+        return hit.clone();
+    }
+    // Made outside the lock, unsupported layouts too (cached as `None`).
+    let made = texture::Texture::new(&key).ok().map(Arc::new);
+    let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = shard.find(&key) {
+        return hit.clone();
+    }
+    let next = shard.next;
+    let old = shard.entries[next].replace((key, made.clone()));
+    shard.next = (next + 1) % LAYOUT_WAYS;
+    drop(shard);
+    drop(old);
+    made
+}
+
+/// Consecutive placement, sizing and mip queries often describe the same
+/// texture. Borrow one immutable layout per thread without hashing, locking
+/// the shard or changing the Arc count on hits. Never cache a resource.
+fn with_texture_layout<R>(desc: &ResourceDesc, read: impl Fn(Option<&texture::Texture>) -> R) -> R {
+    static LAYOUTS: [RwLock<LayoutShard>; LAYOUT_SHARDS] = [const { RwLock::new(LayoutShard::new()) }; LAYOUT_SHARDS];
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<LayoutEntry>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(key) = layout_key(desc) else {
+        return read(None);
+    };
+    let lookup = || cached_layout(&LAYOUTS[layout_shard(key)], key);
+    // Keep the fallback usable during TLS destruction and nested reads.
+    if let Ok(Some(result)) = LAST.try_with(|last| {
+        let mut last = last.try_borrow_mut().ok()?;
+        if last.as_ref().is_none_or(|(k, _)| *k != key) {
+            *last = Some((key, lookup()));
+        }
+        Some(read(last.as_ref()?.1.as_deref()))
+    }) {
+        return result;
+    }
+    read(lookup().as_deref())
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -198,9 +296,11 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
-    if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
-    {
+    with_texture_layout(desc, |layout| footprint_for_layout(desc, layout))
+}
+
+fn footprint_for_layout(desc: &ResourceDesc, layout: Option<&texture::Texture>) -> Option<AllocationInfo> {
+    if let Some(t) = layout {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
         // The title keeps these sizes in its texture tables, and its streaming
@@ -324,15 +424,15 @@ pub(crate) fn target_format(format: u32) -> u32 {
 
 /// Whether the host copy of the title texture `this` is in a stand-in
 /// format ([`target_format`]): its texels are not laid out as the title's.
+#[inline]
 pub(crate) fn stands_in(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    let r = resource(this);
+    let own = pc_format(r.desc.format);
+    let target = target_format(own);
+    target != own && hosted(r).is_some_and(|(host, _)| host.format == target)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -372,50 +472,59 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
-    /// Cached copyable footprints for the stencil plane's mips and slices
-    /// in [`Twin::through`], computed once at twin creation.
-    pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
-    /// For a depth texture with a stencil plane: the lazily-created twin of its
-    /// depth plane, 16 bits a texel for the console's 16-bit depth-stencil
-    /// formats and a 32-bit float otherwise. Allocated only when a shader binds a
-    /// depth-plane UAV ([`Twin::plane_or_make`]).
-    plane: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
-    /// Host resource description for [`Twin::plane`] when the depth texture has a
-    /// stencil plane; `None` for single-plane depth formats.
+    /// For a depth texture with a stencil plane: the twin of its depth
+    /// plane, 16 bits a texel for the console's 16-bit depth-stencil
+    /// formats and a 32-bit float otherwise. No host colour format holds
+    /// the bits of a 24-bit depth plane, so the two are not copied: a pass
+    /// draws the twin into the plane. Made on first need ([`Twin::plane_or_make`]):
+    /// a view of the plane, or a barrier taking the depth texture into
+    /// unordered access, so depth textures whose depth plane shaders never
+    /// write hold no plane twin. A failed allocation is kept too. Adapted
+    /// from VODKA v0.8.0 lazy depth-plane twins, GPL-3.0-or-later.
+    plane: OnceLock<Option<Arc<HostTexture>>>,
+    /// The description of the depth plane's twin, for a format with a
+    /// stencil plane, whether or not the twin is made yet.
     plane_desc: Option<ResourceDesc>,
-    /// Whether `colour` (`[0]`) and `plane` (`[1]`) were handed out for an unordered
-    /// access view (`twin_resource_if`, `twin_plane_resource_if`) or legacy
-    /// barrier (`twin_resource`) since they were made: what shaders write a
-    /// twin through. Used both to skip unused `twin_in`/`twin_out` transfers
-    /// (`LARP_TWIN_ASKED_GATE`) and for the memory census (`diagnostics`).
+    /// Diagnostics: `colour` and `plane` were handed out for an unordered
+    /// access view or an unordered access barrier ([`twin_resource`],
+    /// [`twin_plane_resource`]) since they were made: what shaders write a
+    /// twin through. For the memory line ([`census`]): twins made with
+    /// their depth texture that nothing ever asked for.
+    #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl Twin {
-    /// Whether this twin has a stencil/depth split (a depth-plane twin is supported).
+    /// Whether the depth texture has a stencil plane, so a depth plane twin
+    /// apart (made or not): stencil copies alone cannot prove the depth
+    /// plane is in sync.
     pub(crate) fn has_plane(&self) -> bool {
         self.plane_desc.is_some()
     }
 
-    /// Returns the depth-plane twin if it has already been allocated (never triggers creation).
-    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
-        self.plane.get().and_then(|p| p.as_ref())
+    /// The depth plane's twin if it was made. Never makes it: what shaders
+    /// could have written is only ever in a twin made before.
+    pub(crate) fn plane_if_made(&self) -> Option<&Arc<HostTexture>> {
+        self.plane.get().and_then(Option::as_ref)
     }
 
-    /// Lazily allocates and returns the depth-plane twin when a shader binds a UAV on it.
-    fn plane_or_make(&self) -> Option<&std::sync::Arc<HostTexture>> {
+    /// The depth plane's twin, made on the first call (for a format with a
+    /// stencil plane), shared after.
+    pub(crate) fn plane_or_make(&self) -> Option<&Arc<HostTexture>> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        const UNORDERED_ACCESS: u32 = 0x8;
         let d = self.plane_desc?;
         self.plane
             .get_or_init(|| {
-                use windows::Win32::Graphics::Direct3D12::*;
-                const UNORDERED_ACCESS: u32 = 0x8;
                 let host = crate::host::host()?;
                 let heap = D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
                 };
                 let mut texture: Option<ID3D12Resource> = None;
-                // SAFETY: `d` is a valid host texture description; out pointer ours.
+                let _driver = larp_tracy::zone!("driver: a depth twin made");
+                // SAFETY: the saved description has the host layout, as in
+                // `twin_texture`; the out pointer is ours.
                 let made = unsafe {
                     host.device.CreateCommittedResource(
                         &heap,
@@ -428,28 +537,60 @@ impl Twin {
                 };
                 if let Err(e) = made {
                     tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+                    return None;
                 }
-                texture.map(|texture| {
-                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-                    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-                    crate::host::name(&texture, || {
-                        format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-                    });
-                    std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-                })
+                let texture = texture?;
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+                crate::host::name(&texture, || format!("depth plane twin {}x{} f{}", d.width, d.height, d.format));
+                Some(Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)))
             })
             .as_ref()
     }
 
-    /// Whether the colour (`[0]`) and depth-plane (`[1]`) twins have ever been
-    /// bound for unordered access.
-    pub(crate) fn asked(&self) -> (bool, bool) {
-        (
-            self.asked[0].load(std::sync::atomic::Ordering::Relaxed),
-            self.asked[1].load(std::sync::atomic::Ordering::Relaxed),
-        )
+    /// Whether a copy of the subresources `sub` between the depth texture
+    /// and this twin, in either direction (`HostList::twin_in`, `twin_out`),
+    /// always leaves the two holding the same there (or finds them already
+    /// the same, `HostList`'s own proof): the twin of a depth texture of
+    /// one plane, for any range (copied directly, `CopyResource` or by
+    /// subresource); the stencil plane's twin of a texture with a stencil
+    /// plane, for the whole texture only (copied through [`Twin::through`],
+    /// where a range may not be copied at all). Only these copies prove a
+    /// pair in sync for the list's twin ledger (`crate::barriers`), which
+    /// leaves out a copy into the twin that would copy what it holds.
+    ///
+    /// The copy into a stencil plane's twin copies the stencil plane alone
+    /// (the depth plane's twin is never given the plane, `record_twin_copy`'s
+    /// shortcut), so the stencil plane is all such a proof needs to cover.
+    pub(crate) fn copies_keep_pair(&self, sub: [u32; 6]) -> bool {
+        copies_keep_pair(self.through.is_some(), sub)
     }
 }
+
+/// [`Twin::copies_keep_pair`] of a twin copied through a buffer (`through`)
+/// or not.
+fn copies_keep_pair(through: bool, sub: [u32; 6]) -> bool {
+    !through || sub == crate::barriers::WHOLE
+}
+
+/// Whether a dispatch of a pipeline that stores `stores`
+/// (`crate::pipeline::replaced::Stores`, from its store provenance or a
+/// replacement's [`crate::pipeline::replaced::classify_replacement`]) keeps
+/// every depth texture and its twins as they were, so a list's proof that
+/// a pair is in sync survives it (`HostList::note_gpu_commands`): with
+/// `LARP_STORE_PROVENANCE` on, one that stores to no image (buffers only,
+/// or nothing) cannot write a twin, and a dispatch writes no depth
+/// texture. A draw can (its depth target), so this is a dispatch's only.
+/// Off: false, and the caller's own rule stands.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn dispatch_keeps_twins(stores: crate::pipeline::replaced::Stores) -> bool {
+    crate::perf_flags::store_provenance() && !stores.writes_images()
+}
+
+/// Copies into twins the in-list twin ledger left out since the start
+/// (`crate::barriers`, `LARP_STORE_PROVENANCE`): the depth texture went
+/// only through layouts no one writes it in since the list last copied
+/// between it and its twin, and neither changed.
+pub(crate) static TWIN_COPIES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for Twin {
     fn drop(&mut self) {
@@ -469,59 +610,36 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The twin's texture, for legacy barrier diagnostics of `this`.
+/// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted_ref(this, true)?;
-    if let Some(t) = twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    let twin = hosted(resource(this))?.1.as_ref()?;
+    #[cfg(feature = "diagnostics")]
+    if !twin.asked[0].load(std::sync::atomic::Ordering::Relaxed) {
+        twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.as_ref().map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    Some(&twin.colour.texture)
 }
 
-/// Calls `f` with the colour twin's texture of `this`, and marks `asked[0]`
-/// only when `f` succeeds (`Some(r)`), so depth-plane UAV probes that fall back
-/// to `twin_plane_resource_if` never falsely mark the stencil twin as used.
-pub(crate) fn twin_resource_if<'a, R>(
+/// The texture of the twin of the depth plane of `this`, a depth texture
+/// with a stencil plane, for the unordered access views of that plane.
+pub(crate) fn twin_plane_resource<'a>(
     this: This,
-    f: impl FnOnce(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<R>,
-) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, R)> {
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted_ref(this, true)?;
-    let twin = twin.as_ref()?;
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    let tex = unsafe { &*std::ptr::from_ref(&twin.colour.texture) };
-    let r = f(tex)?;
-    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    Some((tex, r))
-}
-
-/// Calls `f` with the lazily-allocated depth-plane twin's texture of `this`,
-/// and marks `asked[1]` only when `f` succeeds (`Some(r)`).
-pub(crate) fn twin_plane_resource_if<'a, R>(
-    this: This,
-    f: impl FnOnce(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<R>,
-) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, R)> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted_ref(this, true)?;
-    let twin = twin.as_ref()?;
+    let twin = hosted(resource(this))?.1.as_ref()?;
     let plane = twin.plane_or_make()?;
-    // SAFETY: as in `twin_resource_if`; `OnceLock` keeps `plane` alive until `Twin` drops.
-    let tex = unsafe { &*std::ptr::from_ref(&plane.texture) };
-    let r = f(tex)?;
-    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    Some((tex, r))
+    #[cfg(feature = "diagnostics")]
+    if !twin.asked[1].load(std::sync::atomic::Ordering::Relaxed) {
+        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(&plane.texture)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -532,6 +650,22 @@ pub(crate) fn twin_plane_resource_if<'a, R>(
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
 /// otherwise. Without a twin such views stay null.
+///
+/// **Made with the host copy, not at its first unordered use.** A twin
+/// made later would save its bytes (up to 100 to 300 MB at 4K) for the
+/// depth textures no unordered access view is ever made of, but every
+/// reader finds it through [`host_side`], which the barriers call for each
+/// barrier naming the texture (`crate::barriers` `Read::twins`: the copy of
+/// the depth texture into the twin as it enters the unordered access
+/// layout, and back as it leaves) and which every shader view of it calls
+/// too (`crate::descriptor` `TextureSide::of`). Made there, it would be
+/// made for nearly every such texture anyway. Made only by the unordered
+/// access views ([`twin_resource`]), a barrier into that layout recorded
+/// before the title writes the view (the order of a list that writes its
+/// views as it records) would find no twin and copy nothing in, and the
+/// barrier out of it, finding one, would copy the twin's zeros over the
+/// depth texture. Telling the barriers' layouts apart needs `host_side` to
+/// know them, so the twin stays eager here.
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -567,6 +701,7 @@ fn twin_texture(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
+    let _driver = larp_tracy::zone!("driver: a depth twin made");
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
     let made = unsafe {
@@ -587,7 +722,6 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -595,20 +729,19 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let (through, through_rows) = if stencil {
+    let through = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; `rows` has `planes` entries and `bytes` is ours.
+        // SAFETY: a plain query; the out pointer is ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                Some(rows.as_mut_ptr()),
+                None,
                 None,
                 None,
                 Some(&mut bytes),
@@ -618,31 +751,25 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        (Some(buffer), rows.into_boxed_slice())
+        Some(buffer)
     } else {
-        (None, Vec::new().into_boxed_slice())
+        None
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    // Allocated lazily on first UAV bind (`Twin::plane_or_make`).
-    let plane_desc = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
-        Some(d)
-    } else {
-        None
-    };
+    // Described here, made on first need ([`Twin::plane_or_make`]).
+    let plane_desc = stencil.then(|| {
+        d.format = if (118..=120).contains(&desc.format) { 53 } else { 39 };
+        d
+    });
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
-        through_rows,
-        plane: std::sync::OnceLock::new(),
+        plane: OnceLock::new(),
         plane_desc,
+        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
 }
@@ -689,61 +816,16 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
+#[inline]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    // A stand-in target is typed.
-    (format != own && format != target_format(own)).then_some(own)
-}
-
-/// Exact default RTV (`depth == false`) or DSV (`depth == true`) description words
-/// for a typeless host copy when the title passed `pDesc == NULL` (`R21 ef166ce`).
-pub(crate) fn default_target_view_words(this: This, depth: bool) -> Option<[u32; 6]> {
-    let own = view_format(this)?;
-    let d = &resource(this).desc;
-    let slices = u32::from(d.depth_or_array_size).max(1);
-    let msaa = d.sample_count > 1;
-    if depth {
-        match d.dimension {
-            2 => Some(if slices > 1 {
-                [own, 2, 0, 0, 0, slices]
-            } else {
-                [own, 1, 0, 0, 0, 0]
-            }),
-            3 => Some(if msaa && slices > 1 {
-                [own, 6, 0, 0, slices, 0]
-            } else if msaa {
-                [own, 5, 0, 0, 0, 0]
-            } else if slices > 1 {
-                [own, 4, 0, 0, 0, slices]
-            } else {
-                [own, 3, 0, 0, 0, 0]
-            }),
-            _ => None,
-        }
-    } else {
-        match d.dimension {
-            2 => Some(if slices > 1 {
-                [own, 3, 0, 0, slices, 0]
-            } else {
-                [own, 2, 0, 0, 0, 0]
-            }),
-            3 => Some(if msaa && slices > 1 {
-                [own, 7, 0, slices, 0, 0]
-            } else if msaa {
-                [own, 6, 0, 0, 0, 0]
-            } else if slices > 1 {
-                [own, 5, 0, 0, slices, 0]
-            } else {
-                [own, 4, 0, 0, 0, 0]
-            }),
-            TEXTURE_3D => Some([own, 8, 0, 0, slices, 0]),
-            _ => None,
-        }
+    if this.is_null() {
+        return None;
     }
+    let r = resource(this);
+    let format = hosted(r)?.0.format;
+    let own = pc_format(r.desc.format);
+    (format != own && format != target_format(own)).then_some(own)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -782,6 +864,36 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+/// A source box limits the bytes written, but both pitches and the
+/// distance between slices still come from the destination footprint.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadbackRows {
+    pub(crate) row: usize,
+    first_line: usize,
+    column: usize,
+    rows: usize,
+    slices: usize,
+    slice_rows: usize,
+    host_pitch: usize,
+    title_pitch: usize,
+}
+
+impl ReadbackRows {
+    pub(crate) fn offsets(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..self.slices).flat_map(move |slice| {
+            (0..self.rows).map(move |line| {
+                let index = self.first_line + slice * self.slice_rows + line;
+                (index * self.host_pitch + self.column, index * self.title_pitch + self.column)
+            })
+        })
+    }
+
+    pub(crate) fn span(self) -> usize {
+        (self.first_line + (self.slices - 1) * self.slice_rows + self.rows - 1) * self.title_pitch
+            + self.column + self.row
+    }
+}
+
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
@@ -792,20 +904,41 @@ impl PlacedFootprint {
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them (multiples of 256
-    /// bytes), then the bytes that buffer needs, the bytes of a row, the
-    /// rows, and the title's own pitch.
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
+    /// with 256-byte pitched rows, its size and the rows to land.
+    pub(crate) fn host_rows(&self, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> Option<(PlacedFootprint, u64, ReadbackRows)> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
+        if w == 0 || h == 0 || d == 0 || z.checked_add(d)? > self.depth
+            || !u64::from(x).is_multiple_of(block) || !u64::from(y).is_multiple_of(block)
+            || u64::from(x.checked_add(w)?).div_ceil(block) > u64::from(self.width).div_ceil(block)
+            || u64::from(y.checked_add(h)?).div_ceil(block) > u64::from(self.height).div_ceil(block)
+        {
+            return None;
+        }
+        let slice_rows = u64::from(self.height).div_ceil(block);
+        let lines = slice_rows * u64::from(self.depth);
         let row = u64::from(self.width).div_ceil(block) * element;
+        if lines > 1 && row > u64::from(self.row_pitch) {
+            return None;
+        }
         let pitch = row.max(1).next_multiple_of(256);
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        let size = pitch.checked_mul(lines)?;
+        u64::from(self.row_pitch).checked_mul(lines)?;
+        let rows = ReadbackRows {
+            row: (u64::from(w).div_ceil(block) * element) as usize,
+            first_line: (u64::from(z) * slice_rows + u64::from(y) / block) as usize,
+            column: (u64::from(x) / block * element) as usize,
+            rows: u64::from(h).div_ceil(block) as usize,
+            slices: d as usize,
+            slice_rows: slice_rows as usize,
+            host_pitch: pitch as usize,
+            title_pitch: self.row_pitch as usize,
+        };
+        Some((host, size, rows))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -940,153 +1073,29 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter().copied().map(Some), |_, _| ())) };
+    unsafe { out.write(place(descs.iter(), |_, _| ())) };
     out
 }
 
-/// The newer description (`D3D12_RESOURCE_DESC1`, its layout checked against
-/// the windows crate's type below): the plain description and the sampler
-/// feedback mip region.
+/// The newer description: the plain one, then a sampler feedback mip
+/// region (width, height, depth).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    dimension: u32,
-    alignment: u64,
-    width: u64,
-    height: u32,
-    depth_or_array_size: u16,
-    mip_levels: u16,
-    format: u32,
-    sample_count: u32,
-    sample_quality: u32,
-    layout: u32,
-    flags: u32,
+    desc: ResourceDesc,
     mip_region: [u32; 3],
 }
-const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
-
-    assert!(size_of::<ResourceDesc1>() == 64);
-    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
-    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
-    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(D3D12_RESOURCE_DESC1, Dimension));
-    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(D3D12_RESOURCE_DESC1, Alignment));
-    assert!(offset_of!(ResourceDesc1, width) == offset_of!(D3D12_RESOURCE_DESC1, Width));
-    assert!(offset_of!(ResourceDesc1, height) == offset_of!(D3D12_RESOURCE_DESC1, Height));
-    assert!(
-        offset_of!(ResourceDesc1, depth_or_array_size)
-            == offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
-    );
-    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(D3D12_RESOURCE_DESC1, MipLevels));
-    assert!(offset_of!(ResourceDesc1, format) == offset_of!(D3D12_RESOURCE_DESC1, Format));
-    assert!(
-        offset_of!(ResourceDesc1, sample_count)
-            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
-    );
-    assert!(
-        offset_of!(ResourceDesc1, sample_quality)
-            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
-    );
-    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(D3D12_RESOURCE_DESC1, Layout));
-    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(D3D12_RESOURCE_DESC1, Flags));
-    assert!(
-        offset_of!(ResourceDesc1, mip_region)
-            == offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
-    );
-    assert!(size_of::<[u32; 3]>() == size_of::<D3D12_MIP_REGION>());
-};
-
-impl ResourceDesc1 {
-    fn is_sampler_feedback(&self) -> bool {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
-            DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
-        };
-        self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE.0 as u32
-            || self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE.0 as u32
-    }
-
-    /// Projects a non-sampler-feedback `D3D12_RESOURCE_DESC1` onto the 56-byte
-    /// [`ResourceDesc`]. `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are
-    /// rejected at every [`ResourceDesc1`] entry point (`u64::MAX` from
-    /// [`allocation_info2`], [`E_NOTIMPL`] from [`create_committed3`] and
-    /// [`create_at_address`]) before calling `as_desc`, so
-    /// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
-    /// resources.
-    fn as_desc(self) -> ResourceDesc {
-        ResourceDesc {
-            dimension: self.dimension,
-            alignment: self.alignment,
-            width: self.width,
-            height: self.height,
-            depth_or_array_size: self.depth_or_array_size,
-            mip_levels: self.mip_levels,
-            format: self.format,
-            sample_count: self.sample_count,
-            sample_quality: self.sample_quality,
-            layout: self.layout,
-            flags: self.flags,
-        }
-    }
-
-    fn from_desc(desc: ResourceDesc) -> Self {
-        Self {
-            dimension: desc.dimension,
-            alignment: desc.alignment,
-            width: desc.width,
-            height: desc.height,
-            depth_or_array_size: desc.depth_or_array_size,
-            mip_levels: desc.mip_levels,
-            format: desc.format,
-            sample_count: desc.sample_count,
-            sample_quality: desc.sample_quality,
-            layout: desc.layout,
-            flags: desc.flags,
-            mip_region: [0; 3],
-        }
-    }
-}
-
-/// Reads a canonical 14-word `D3D12_RESOURCE_DESC` image from a raw 64-byte
-/// `D3D12_RESOURCE_DESC1` pointer before struct conversion: word 1 (alignment
-/// padding after `dimension`) is left untouched via `MaybeUninit<u32>` so
-/// uninitialized struct padding bytes are never read as `u32`, and word 13
-/// (`SamplerFeedbackMipRegion.Width` in `DESC1`, tail padding in `DESC`) is
-/// zeroed. `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are rejected at every
-/// [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`) before reaching
-/// `desc1_words`, so `SamplerFeedbackMipRegion` is never discarded on
-/// sampler-feedback resources.
-unsafe fn desc1_words(desc: *const ResourceDesc1) -> [u32; 14] {
-    // SAFETY: caller ensures `desc` points to a readable 64-byte `ResourceDesc1`.
-    let raw = unsafe {
-        desc.cast::<[std::mem::MaybeUninit<u32>; 16]>()
-            .read_unaligned()
-    };
-    let mut words = [0u32; 14];
-    // SAFETY: word 0 (`dimension`) and words 2..13 (`alignment`..`flags`) are
-    // initialized non-padding fields of `ResourceDesc1`.
-    unsafe {
-        words[0] = raw[0].assume_init();
-        for i in 2..13 {
-            words[i] = raw[i].assume_init();
-        }
-    }
-    words
-}
+const _: () = assert!(size_of::<ResourceDesc1>() == 72);
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
     size: u64,
 }
 
-/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`, inferred
-/// from the title's calls): [`allocation_info`] for 64-byte
-/// `D3D12_RESOURCE_DESC1` descriptions, also telling where each resource goes.
+/// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
+/// descriptions, also telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
@@ -1095,34 +1104,27 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let count = if descs.is_null() { 0 } else { count as usize };
-    let total = place(
-        (0..count).map(|i| {
-            // SAFETY: the title passes `count` contiguous 64-byte descriptions.
-            let desc1 = unsafe { descs.add(i).read_unaligned() };
-            if desc1.is_sampler_feedback() {
-                tracing::warn!(?desc1, "sampler feedback resources are not supported");
-                None
-            } else {
-                Some(desc1.as_desc())
-            }
-        }),
-        |i, info| {
-            if !each.is_null() {
-                // SAFETY: the title passes room for `count` entries.
-                unsafe { each.add(i).write(info) };
-            }
-        },
-    );
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+        if !each.is_null() {
+            // SAFETY: the title passes room for `count` entries.
+            unsafe { each.add(i).write(info) };
+        }
+    });
     // SAFETY: the caller passes room for the value.
     unsafe { out.write(total) };
     out
 }
 
 /// Resources placed one after another: the whole footprint, telling `each`
-/// where every resource goes. Unknown sizes give `u64::MAX`.
-fn place(
-    descs: impl Iterator<Item = Option<ResourceDesc>>,
+/// where every resource goes. Unknown sizes give the documented `u64::MAX`.
+fn place<'a>(
+    descs: impl Iterator<Item = &'a ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -1130,13 +1132,8 @@ fn place(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some((desc, one)) = desc.and_then(|desc| {
-            let Some(one) = footprint(&desc) else {
-                tracing::warn!(?desc, "no size for this resource");
-                return None;
-            };
-            Some((desc, one))
-        }) else {
+        let Some(one) = footprint(desc) else {
+            tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
                 AllocationInfo1 {
@@ -1348,6 +1345,8 @@ impl Drop for Backing {
 #[repr(C)]
 struct Resource {
     object: Object,
+    // Stable for the backing's lifetime, including the heap reference it owns.
+    address: *mut u8,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
@@ -1373,17 +1372,21 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// The look (`crate::coldtargets`) it was last used in
+    /// ([`HostTexture::layouts_used`]; 0: never), and whether its memory was
+    /// evicted since. Both change under the layouts' lock.
+    named: std::sync::atomic::AtomicU32,
+    away: std::sync::atomic::AtomicBool,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
-    /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
-    /// texture's description, avoiding `GetDesc()` on every RTV bind.
-    view_bounds: (u32, u32),
     /// The bytes the host gives it.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// Actual format, including typeless copies and driver-specific stand-ins.
+    format: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1414,26 +1417,21 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// The last subresource-0 layout a barrier recorded in any list left
+    /// it in, submitted or not: only kept while raw reflections are armed
+    /// (`crate::rrraw`, [`HostTexture::recorded_layout0`]).
+    recorded_layout0: std::sync::atomic::AtomicU32,
     /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
     pooled: bool,
-    /// Title texture backed by an address in the render-target alias pool
-    /// (`crate::regions::pool_range_of`), whether placed in a shared pool heap
-    /// or committed with memory of its own (e.g., 16-32 GB GPUs with
-    /// `LARP_ALIAS_SHARE=0`).
-    in_alias_pool: bool,
     /// True when S3 fast-clear added `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET`
-    /// to a title UAV-only alias-pool texture so `DISCARD_ZERO` uses ROP
+    /// to a title UAV-only alias-pool texture so discard-zero uses ROP
     /// fast-clear (`Taken::Cleared`) instead of `CopyTextureRegion`.
     s3_upgraded_rtv: bool,
-    /// True only while a freshly committed (`!pooled`) host texture is still
-    /// guaranteed WDDM/D3D12 zero-initialized at birth (never written or
-    /// transitioned yet), allowing the first `UNDEFINED -> * + DISCARD` to
-    /// elide redundant zeroing when `LARP_S3_FAST_CLEAR` is enabled.
+    /// Kept disabled (see `take_known_zero_at_birth`, LMB v0.8.0 P1-1):
+    /// recording-time elision is unsafe under out-of-order command list
+    /// submission, list re-execution, and DISCARD color-compression invalidation.
     known_zero_at_birth: std::sync::atomic::AtomicBool,
-    /// Cached DXGI format & sample count from `GetDesc()` at creation so
-    /// `barriers.rs` classifies `LAYOUT_UNDEFINED` discards without a hot-path
-    /// COM `GetDesc()` call.
-    format: u32,
+    /// Cached sample count from `GetDesc()` at creation.
     samples: u32,
     /// Immutable host resource description captured once in [`HostTexture::new`]
     /// so discard-zeroing never re-queries `ID3D12Resource::GetDesc` per frame.
@@ -1579,35 +1577,10 @@ struct Layouts {
     each: Vec<u32>,
 }
 
-fn apply_stated(layouts: &mut Layouts, shape: [u32; 3], sub: [u32; 6], layout: u32) {
-    let [mips, slices, planes] = shape;
-    if sub[1] == 0 && sub[0] == u32::MAX {
-        layouts.all = layout;
-        layouts.each.clear();
-        return;
-    }
-    if layouts.each.is_empty() {
-        if layouts.all == layout {
-            return;
-        }
-        layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-    }
-    if sub[1] == 0 {
-        if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-            *l = layout;
-        }
-    } else {
-        for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
-            for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
-                for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
-                    layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                }
-            }
-        }
-    }
-    if layouts.each.iter().all(|&l| l == layout) {
-        layouts.all = layout;
-        layouts.each.clear();
+impl Layouts {
+    /// All of it in no layout.
+    fn unlaid(&self) -> bool {
+        self.each.is_empty() && self.all == crate::barriers::LAYOUT_UNDEFINED
     }
 }
 
@@ -1622,11 +1595,11 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once; read lock-free on the
-    /// hot path). Taken out again only when the title releases the resource.
+    /// The host copy (and twin) once made (write-once; lock-free reads).
+    /// Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
-    /// Serializes first-time creation into `made` (never acquired once set).
-    making: std::sync::Mutex<()>,
+    /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
+    make_lock: std::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1740,14 +1713,8 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed {
-        let p = p as This;
+    for entry in placed_at(address) {
+        let Some(p) = entry.get() else { continue };
         if !within(p, size) {
             continue;
         }
@@ -1770,32 +1737,32 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct Textures {
+    objects: std::collections::BTreeSet<usize>,
+    // TARGETS_AT only remembers the newest writer. Count all real owners,
+    // including overlapping heap placements and read-only address aliases.
+    anchors: std::collections::BTreeMap<u64, usize>,
+}
 
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+static TEXTURES: Mutex<Textures> = Mutex::new(Textures {
+    objects: std::collections::BTreeSet::new(),
+    anchors: std::collections::BTreeMap::new(),
+});
+
+fn drop_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PLACED_DROP_EVICT", "evict views at the last texture release")
+}
+
+fn textures() -> std::sync::MutexGuard<'static, Textures> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) type TextureTable = std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>;
-
-#[inline(never)]
-pub(crate) fn lock_texture_table() -> TextureTable {
-    textures()
-}
-
-#[inline(never)]
-pub(crate) fn lock_live_texture(resource: usize) -> Option<TextureTable> {
-    let live = textures();
-    live.contains(&resource).then_some(live)
 }
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: LazyLock<RwLock<FastMap<u64, usize>>> = LazyLock::new(RwLock::default);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1828,7 +1795,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
@@ -1881,18 +1848,13 @@ pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-    live: Option<&TextureTable>,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)?;
-        if live.is_some_and(|live| !live.contains(&written)) {
-            return None;
-        }
-        let written = written as This;
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+        let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
@@ -1905,32 +1867,10 @@ pub(crate) fn cast_at(
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
+    match hosted(resource(written)) {
+        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, Arc::clone(copy)))),
         _ => Some(Err(Left::NotCastable)),
     }
-}
-
-/// Whether `texture` is the host copy of the title texture the host writes
-/// at `address`. Makes none, and waits for none being made, which is then
-/// taken for `texture`.
-pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
-    // Under the table's lock to the end: a texture leaves it before it is
-    // freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&at) = targets.get(&address) else { return false };
-    let r = resource(at as This);
-    if let Some((copy, _)) = r.host.made.get() {
-        return copy.texture == *texture;
-    }
-    // (Not waited for: `making` is held over a copy's making, which may take
-    // the table's.)
-    let _making = match r.host.making.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return true,
-    };
-    r.host.made.get().is_some_and(|(copy, _)| copy.texture == *texture)
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -1949,6 +1889,7 @@ fn fills(desc: &ResourceDesc) -> bool {
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
+#[inline]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
@@ -2006,24 +1947,26 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
-/// Borrowed host side of title texture `this`: lock-free fast path once made,
-/// serialized creation on first use when `make` is true. `None` for buffers
-/// and for textures the host refuses.
-fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let r = resource(this);
+/// Borrow the published pair until resource release. Only callers keeping
+/// a copy beyond that lifetime need to clone its Arc.
+#[inline]
+fn hosted(r: &Resource) -> Option<&Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(made) = r.host.made.get() {
-        return Some(made);
-    }
-    if !make || r.host.refused.load(Relaxed) {
+    r.host.made.get().or_else(|| make_hosted(r))
+}
+
+#[cold]
+fn make_hosted(r: &Resource) -> Option<&Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if r.host.refused.load(Relaxed) {
         return None;
     }
-    let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(made) = r.host.made.get() {
-        return Some(made);
+    let this: This = std::ptr::from_ref(r).cast();
+    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = r.host.made.get() {
+        return Some(m);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -2060,6 +2003,13 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
         )
     });
     let twin = twin_texture(&r.desc, &texture);
+    // A depth texture made in unordered access may be written by shaders
+    // with no barrier taking it there first: its depth plane twin now.
+    if crate::barriers::unordered_layout(r.host.layout)
+        && let Some(twin) = &twin
+    {
+        let _ = twin.plane_or_make();
+    }
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
@@ -2072,12 +2022,9 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
         );
     }
     let mut host = HostTexture::new(texture, layout);
-    host.in_alias_pool = host.pooled || (at != 0 && crate::regions::pool_range_of(at).is_some());
     host.init_s3_birth_state(s3_upgraded_rtv, r);
     let depth = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if r.desc.flags & depth.0 as u32 == 0 {
-        // Narrowed discard-zero Auto uses title clear metadata. S3's synthetic
-        // optimized clear value stays local to host_texture's creation calls.
         let (clear_fmt, clear_color) = resolve_host_clear(host.format, host.clear_format, r.desc.flags, r.host.clear);
         host.clear_format = clear_fmt;
         host.clear_color = clear_color;
@@ -2092,6 +2039,9 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     }
     COPIES_MADE.fetch_add(1, Relaxed);
     let host = std::sync::Arc::new(host);
+    if r.desc.flags & depth.0 as u32 != 0 {
+        crate::depthmem::made(&host, r.host.clear);
+    }
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
     // submission, and fed from then on. Under the lock: a thread that
@@ -2100,17 +2050,12 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
+    crate::coldtargets::made(at, &host, twin.is_some() || host.filled);
     let _ = r.host.made.set((host, twin));
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
     r.host.made.get()
-}
-
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
-fn hosted(this: This, make: bool) -> Option<Made> {
-    hosted_ref(this, make).cloned()
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -2120,12 +2065,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// making fills it from the statement. Whether it was. `resource` may be
 /// gone by now (whoever found it holds nothing of it): it is looked up
 /// under the table's lock, which a texture leaves before it is freed.
-pub(crate) fn host_copy_stated(resource: This) -> bool {
+pub(crate) fn host_copy_stated(this: This) -> bool {
     let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
-        && host_waits(resource)
-        && hosted(resource, true).is_some()
+    all.objects.contains(&(this as usize))
+        && crate::descriptor::waits(this as usize)
+        && host_waits(this)
+        && hosted(resource(this)).is_some()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2137,9 +2082,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(&resource(this).host.made.get()?.0.texture)
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -2220,7 +2163,7 @@ pub(crate) fn census() -> Census {
     let pool = crate::regions::pool_ranges();
     let mut sizes: Vec<(u64, usize)> = Vec::new();
     let all = textures();
-    for &at in all.iter() {
+    for &at in all.objects.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -2378,13 +2321,12 @@ impl HostTexture {
         let format = desc.Format.0 as u32;
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            named: std::sync::atomic::AtomicU32::new(0),
+            away: std::sync::atomic::AtomicBool::new(false),
             shape: shape_of(&texture, &desc),
-            view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             pooled: crate::poolheap::pooled(&texture),
-            in_alias_pool: false,
             s3_upgraded_rtv: false,
             known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
-            format,
             samples: desc.SampleDesc.Count,
             desc,
             clear_format: crate::barriers::clear_format(format),
@@ -2395,6 +2337,7 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            format,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2402,33 +2345,37 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
         }
     }
 
-    /// A texture of the layer's own that rests in legacy state `rest`
-    /// ([`HostTexture::rest`]).
-    fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
-        own.rest = Some(rest);
-        own
+    /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        Self::new(texture, layout)
     }
 
-    /// The host copy of a resource object at a loaded handle
-    /// (`crate::mips`): the handle's own texture, which rests in `rest`
-    /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
-    /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut own = HostTexture::own(texture, rest);
-        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
-        own.bytes = 0;
-        own
+    /// As [`HostTexture::new_for_test`], taken to lie in the alias pool.
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new_for_test(texture, layout);
+        copy.pooled = true;
+        copy
     }
 
-    /// The state it rests in, if it is a texture of the layer's own
-    /// ([`HostTexture::rest`]).
-    pub(crate) fn rest(&self) -> Option<u32> {
-        self.rest
+    /// A barrier recorded in some list leaves subresources `sub` in host
+    /// layout `layout` (`crate::barriers::stated_layout`): noted when that
+    /// covers subresource 0 ([`HostTexture::recorded_layout0`]).
+    pub(crate) fn note_stated_layout0(&self, sub: [u32; 6], layout: u32) {
+        if layout != crate::barriers::LAYOUT_KEEP && crate::barriers::subresource_in_range(self.shape(), sub, 0) {
+            self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The last subresource-0 layout noted by
+    /// [`HostTexture::note_stated_layout0`], the made layout before any.
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether it lies in the alias pool's heap, where its memory may be
@@ -2437,26 +2384,17 @@ impl HostTexture {
         self.pooled
     }
 
-    /// Whether this title texture belongs to the render-target alias pool
-    /// (shared in `poolheap` OR committed with memory of its own when alias
-    /// sharing is off on 16-32 GB GPUs).
-    pub(crate) fn in_alias_pool(&self) -> bool {
-        self.pooled || self.in_alias_pool
-    }
-
-    /// Whether S3 fast-clear upgraded this texture from title UAV-only to
-    /// host `ALLOW_RENDER_TARGET`.
-    #[cfg(test)]
-    pub(crate) fn s3_upgraded_rtv(&self) -> bool {
-        self.s3_upgraded_rtv
+    /// A pooled UAV upgraded for discard-zero has the copy path's byte-zero semantics.
+    pub(crate) fn pooled_clearable_uav(&self) -> bool {
+        self.pooled && self.s3_upgraded_rtv
     }
 
     /// Atomically consumes the one-shot birth-zero guarantee on a freshly
     /// committed texture, returning `true` at most once.
     #[inline]
     pub(crate) fn take_known_zero_at_birth(&self) -> bool {
-        // Disabled (Opus P1-1): recording-time elision is unsafe under
-        // out-of-order command list submission, list re-execution, and
+        // Disabled (matching LMB v0.8.0 P1-1): recording-time elision is unsafe
+        // under out-of-order command list submission, list re-execution, and
         // DISCARD color-compression invalidation; keep ROP fast-clear instead.
         let _ = self.known_zero_at_birth.swap(false, std::sync::atomic::Ordering::AcqRel);
         false
@@ -2475,9 +2413,6 @@ impl HostTexture {
     fn init_s3_birth_state(&mut self, s3_upgraded_rtv: bool, r: &Resource) {
         use std::sync::atomic::Ordering::{Acquire, Release};
         self.s3_upgraded_rtv = s3_upgraded_rtv;
-        // Only textures created in `LAYOUT_UNDEFINED` (guaranteed unwriteable until
-        // their first barrier) and committed (`!pooled`) can be birth-zero; exclude
-        // `R10G10B10_XR_BIAS_A2_UNORM` (89) where zero bits != 0.0.
         let birth_zero = crate::barriers::s3_fast_clear_enabled()
             && !self.pooled
             && r.host.layout == crate::barriers::LAYOUT_UNDEFINED
@@ -2487,12 +2422,6 @@ impl HostTexture {
             && !r.host.host_written.load(Acquire);
         let _ = birth_zero;
         self.known_zero_at_birth.store(false, Release);
-    }
-
-    /// Whether the texture is still known zero at birth (diagnostics/tests).
-    #[cfg(test)]
-    pub(crate) fn is_known_zero_at_birth(&self) -> bool {
-        self.known_zero_at_birth.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// True when the texture has no non-zero creation clear color, so birth
@@ -2523,6 +2452,11 @@ impl HostTexture {
     /// Cached concrete RTV clear format (`None` for non-RTV / typeless BC / depth).
     pub(crate) fn clear_format(&self) -> Option<u32> {
         self.clear_format
+    }
+
+    /// The color in the title's creation clear value, when supplied.
+    pub(crate) fn clear_color(&self) -> Option<[f32; 4]> {
+        self.clear_color
     }
 
     /// Cached host allocation size in bytes (`GetResourceAllocationInfo` at creation).
@@ -2588,9 +2522,6 @@ impl HostTexture {
                     let fp = placed[k].Footprint;
                     let rows = num_rows[k];
                     let rb = row_bytes[k];
-                    // Require 1 storage row == 1 texel row (`rows == fp.Height`) so BC
-                    // block-compressed or invalid 0-pitch formats fall back safely, and
-                    // verify a single row fits inside the fixed `zero_texels` buffer.
                     if fp.Width == 0
                         || fp.Height == 0
                         || fp.Depth == 0
@@ -2619,7 +2550,7 @@ impl HostTexture {
 
     /// Lazily allocates and initializes persistent non-shader-visible CPU RTV
     /// handles for all `(mip, slice)` plane-0 targets of this texture so
-    /// `clear_range` skips per-frame `GetDesc` + `CreateRenderTargetView`.
+    /// `clear_range_cached` skips per-frame `GetDesc` + `CreateRenderTargetView`.
     pub(crate) fn ensure_clear_rtvs(&self) -> Option<&CachedRtvViews> {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::{
@@ -2678,54 +2609,31 @@ impl HostTexture {
         };
 
         // Wrap immediately so any race loser or unwind recycles slots via `Drop`.
-        let views = CachedRtvViews {
-            mips,
-            slices,
-            handles,
-        };
+        let views = CachedRtvViews { mips, slices, handles };
         let rtv_format = DXGI_FORMAT(rtv_fmt_raw as i32);
         for slice in 0..slices {
             for mip in 0..mips {
                 let idx = (mip + slice * mips) as usize;
-                let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: views.handles[idx],
-                };
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: rtv_format,
-                    ..Default::default()
-                };
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.handles[idx] };
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: rtv_format, ..Default::default() };
                 match kind {
                     crate::barriers::RtvKind::Texture3D => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV {
-                            MipSlice: mip,
-                            FirstWSlice: 0,
-                            WSize: u32::MAX,
-                        };
+                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
                     }
                     crate::barriers::RtvKind::Texture2DArray => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                        view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
-                            MipSlice: mip,
-                            FirstArraySlice: slice,
-                            ArraySize: 1,
-                            PlaneSlice: 0,
-                        };
+                        view.Anonymous.Texture2DArray =
+                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
                     }
                     crate::barriers::RtvKind::Texture2D => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV {
-                            MipSlice: mip,
-                            PlaneSlice: 0,
-                        };
+                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
                     }
                     crate::barriers::RtvKind::Texture1DArray => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV {
-                            MipSlice: mip,
-                            FirstArraySlice: slice,
-                            ArraySize: 1,
-                        };
+                        view.Anonymous.Texture1DArray =
+                            D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 };
                     }
                     crate::barriers::RtvKind::Texture1D => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
@@ -2734,8 +2642,7 @@ impl HostTexture {
                 }
                 // SAFETY: exclusive arena CPU RTV slot, live resource and valid subresource view.
                 unsafe {
-                    host.device
-                        .CreateRenderTargetView(&self.texture, Some(&view), handle);
+                    host.device.CreateRenderTargetView(&self.texture, Some(&view), handle);
                 }
             }
         }
@@ -2743,11 +2650,37 @@ impl HostTexture {
         self.zero_rtvs.get().and_then(Option::as_ref)
     }
 
+    /// A texture of the layer's own that rests in legacy state `rest`
+    /// ([`HostTexture::rest`]).
+    pub(crate) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
+        own.rest = Some(rest);
+        own
+    }
+
+    /// The host copy of a resource object at a loaded handle
+    /// (`crate::mips`): the handle's own texture, which rests in `rest`
+    /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
+    /// handle's texture (`crate::texevents`), not here.
+    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut own = HostTexture::own(texture, rest);
+        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        own.bytes = 0;
+        own
+    }
+
+    /// The state it rests in, if it is a texture of the layer's own
+    /// ([`HostTexture::rest`]).
+    pub(crate) fn rest(&self) -> Option<u32> {
+        self.rest
+    }
+
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = self.layouts_used();
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
         } else {
@@ -2758,8 +2691,36 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        apply_stated(&mut layouts, self.shape, sub, layout);
+        let [mips, slices, planes] = self.shape;
+        let mut layouts = self.layouts_used();
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            layouts.all = layout;
+            layouts.each.clear();
+            return;
+        }
+        if layouts.each.is_empty() {
+            if layouts.all == layout {
+                return;
+            }
+            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+        }
+        if sub[1] == 0 {
+            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                    }
+                }
+            }
+        }
+        if layouts.each.iter().all(|&l| l == layout) {
+            layouts.all = layout;
+            layouts.each.clear();
+        }
     }
 
     /// The layout of flattened subresource `subresource` after the lists
@@ -2770,12 +2731,92 @@ impl HostTexture {
         if subresource >= total {
             return None;
         }
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = self.layouts_used();
         if layouts.each.is_empty() {
             Some(layouts.all)
         } else {
             layouts.each.get(subresource as usize).copied()
         }
+    }
+
+    /// Its layouts, for a use to come: a barrier of the title's in a list
+    /// about to be sent, what the layer records of its own, or a use in a list
+    /// being recorded ([`HostTexture::used`]). An evicted texture's memory is
+    /// asked back first.
+    fn layouts_used(&self) -> std::sync::MutexGuard<'_, Layouts> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        self.named.store(crate::coldtargets::now(), Ordering::Relaxed);
+        if self.away.load(Ordering::Relaxed) {
+            self.bring_back();
+        }
+        layouts
+    }
+
+    /// A list being recorded uses it (`crate::host::HostList::uses`): a view
+    /// in a table a shader declares, read or not, or a copy the layer records
+    /// out of it (`crate::texture::alias`), which asks for no layouts. Noted
+    /// once a look, under the lock: an eviction at the same time either finds
+    /// the note or is found here.
+    #[inline]
+    pub(crate) fn used(&self) {
+        if self.named() != crate::coldtargets::now() {
+            drop(self.layouts_used());
+        }
+    }
+
+    /// Under the layouts' lock.
+    #[cold]
+    fn bring_back(&self) {
+        let started = std::time::Instant::now();
+        if !crate::residency::bring_back(&self.texture) {
+            return; // Said there. Its next use asks again.
+        }
+        self.away.store(false, Ordering::Relaxed);
+        crate::coldtargets::not_away(self.bytes, true);
+        tracing::info!(
+            texture = self.said(),
+            mb = self.bytes >> 20,
+            us = started.elapsed().as_micros() as u64,
+            "alias pool: an evicted copy's memory asked back"
+        );
+    }
+
+    /// Evicts it, if the title has it whole in no layout and nothing used
+    /// it since look `named`. The lock is held over the call: a list that
+    /// uses it meanwhile waits, and finds it evicted.
+    pub(crate) fn evict_at_rest(&self, named: u32) -> bool {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let rests = layouts.unlaid() && self.named() == named && !self.away();
+        if rests && crate::residency::evict(&self.texture) {
+            crate::coldtargets::away(self.bytes);
+            self.away.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Whether the title's last barriers left it whole in no layout: what it
+    /// holds is given up, and its next use begins with a barrier.
+    pub(crate) fn in_no_layout(&self) -> bool {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).unlaid()
+    }
+
+    pub(crate) fn named(&self) -> u32 {
+        self.named.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the host gives it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Its size, format and flags, for a line of the log.
+    pub(crate) fn said(&self) -> String {
+        format!("{}x{}x{} f{} flags {:#x}", self.desc.Width, self.desc.Height, self.desc.DepthOrArraySize, self.format, self.flags)
     }
 
     /// Its mips, array slices and planes.
@@ -2818,7 +2859,6 @@ impl HostTexture {
     /// Its contents go up at the title's events from now on; whether they
     /// did before.
     pub(crate) fn feed(&self) -> bool {
-        self.clear_known_zero_at_birth();
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2834,17 +2874,19 @@ impl HostTexture {
     pub(crate) fn take_list_write(&self) -> bool {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
-
-    pub(crate) fn clear_color(&self) -> Option<[f32; 4]> {
-        self.clear_color
-    }
 }
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.flags & 0x3 != 0 {
+            crate::host::invalidate_target_views();
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.away() {
+            crate::coldtargets::not_away(self.bytes, false);
+        }
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);
@@ -2856,42 +2898,29 @@ impl Drop for HostTexture {
     }
 }
 
-/// Resolves `(clear_format, clear_color)` for discard-zero RTV clears from the
-/// resource's DXGI format, creation flags, and optional `D3D12_CLEAR_VALUE`
-/// (`[fmt, r, g, b, a]`).
-/// - Rejects non-finite clear channels (NaN/Inf).
-/// - For `TYPELESS` resources, translates `clear_fmt` through `pc_format` (and
-///   `target_format` for RT/UAV textures) and adopts it only when it is a
-///   concrete color RTV format in the same DXGI format `family` as
-///   `resource_format`; otherwise falls back to `(default_clear_format, None)` so
-///   any fallback clear stays format-invariant all-zeros `[0.0; 4]`.
-fn resolve_host_clear(
-    resource_format: u32,
-    default_clear_format: Option<u32>,
-    desc_flags: u32,
-    clear_value: Option<[u32; 5]>,
-) -> (Option<u32>, Option<[f32; 4]>) {
-    const TARGET_OR_UNORDERED: u32 = 1 | 4;
-    let Some([clear_fmt, cr, cg, cb, ca]) = clear_value else {
-        return (default_clear_format, None);
-    };
-    let color = [cr, cg, cb, ca].map(f32::from_bits);
-    let finite = color.iter().all(|c| c.is_finite());
-    if crate::barriers::is_typeless_format(resource_format) {
-        let mut mapped = pc_format(clear_fmt);
-        if desc_flags & TARGET_OR_UNORDERED != 0 {
-            mapped = target_format(mapped);
-        }
-        if let Some(concrete) = crate::barriers::clear_format_from_clear_value(mapped)
-            && family(concrete) == family(resource_format)
-        {
-            (Some(concrete), finite.then_some(color))
-        } else {
-            (default_clear_format, None)
-        }
-    } else {
-        (default_clear_format, finite.then_some(color))
+// One host device per process. Zero means unknown. Never cache a failed query.
+static PLANE_COUNTS: [AtomicU8; 192] = [const { AtomicU8::new(0) }; 192];
+
+fn plane_count(cache: &[AtomicU8], format: i32, ask: impl FnOnce() -> Option<u8>) -> u8 {
+    let slot = cache.get(format as usize);
+    if let Some(n) = slot.map(|s| s.load(Ordering::Relaxed)).filter(|&n| n != 0) {
+        return n;
     }
+    let Some(n) = ask().filter(|&n| n != 0) else { return 1 };
+    if let Some(slot) = slot {
+        slot.store(n, Ordering::Relaxed);
+    }
+    n
+}
+
+#[test]
+fn plane_cache_retries_failure_and_bypasses_unknown_formats() {
+    let cache = [AtomicU8::new(0)];
+    assert_eq!(plane_count(&cache, 0, || None), 1);
+    assert_eq!(plane_count(&cache, 0, || Some(2)), 2);
+    assert_eq!(plane_count(&cache, 0, || unreachable!()), 2);
+    assert_eq!(plane_count(&cache, 1, || Some(3)), 3);
+    assert_eq!(plane_count(&cache, -1, || None), 1);
 }
 
 /// The mips, array slices (one for a volume) and planes of host texture
@@ -2903,29 +2932,25 @@ fn shape_of(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
+    let planes = plane_count(&PLANE_COUNTS, desc.Format.0, || {
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain queries on a live texture, with a sized format structure.
+        unsafe {
+            texture.GetDevice(&mut device).ok()?;
+            device?.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32).ok()?;
         }
-    }
+        Some(info.PlaneCount)
+    });
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(planes)]
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory lines.
+/// for the memory line.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).values().map(|v| v.len() as u64).sum()
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2934,52 +2959,69 @@ pub(crate) fn placed_textures() -> u64 {
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_resource_with_bounds(this).map(|(r, _)| r)
-}
-
-/// Like [`host_resource`], also returning the host texture's cached
-/// `(MipLevels, DepthOrArraySize)` bounds so callers skip `GetDesc()`.
-pub(crate) fn host_resource_with_bounds<'a>(
-    this: This,
-) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, (u32, u32))> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted_ref(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
-    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.view_bounds))
+    Some(&hosted(resource(this))?.0.texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
-pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+pub(crate) fn host_copy(this: This) -> Option<Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, true).map(|made| made.0.clone())
+    let host = Arc::clone(&hosted(resource(this))?.0);
+    if made_for_views(this) {
+        // As in host_side, acquire ownership before releasing the placed pin.
+        handed_off(this);
+    }
+    Some(host)
+}
+
+/// Keeps a title texture referenced until dropped.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` is a synchronized refcounted title resource address.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`].
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    // SAFETY: a registered texture cannot finish dropping while this table is locked.
+    (all.objects.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.
+#[inline]
 pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true)
-}
-
-/// Scoped borrow of a title texture's host copy and optional twin without
-/// cloning `Arc`s on repeated barrier entries in the same call.
-pub(crate) fn with_host_side<R>(
-    this: This,
-    f: impl FnOnce(&std::sync::Arc<HostTexture>, Option<&std::sync::Arc<Twin>>) -> R,
-) -> Option<R> {
-    if this.is_null() {
-        return None;
+    let made = hosted(resource(this))?.clone();
+    if made_for_views(this) {
+        // The host Arc now excludes reclamation. An idle recording thread
+        // need not keep its last large texture alive until its next lookup.
+        handed_off(this);
     }
-    let (copy, twin) = hosted_ref(this, true)?;
-    Some(f(copy, twin.as_ref()))
+    Some(made)
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2991,15 +3033,7 @@ pub(crate) fn host_wrote(this: This) -> bool {
 /// The host writes texture `this` by a copy or resolve: whether it had not
 /// before.
 pub(crate) fn note_host_written(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    let r = resource(this);
-    let was = r.host.host_written.swap(true, std::sync::atomic::Ordering::Release);
-    if let Some((host, _)) = r.host.made.get() {
-        host.clear_known_zero_at_birth();
-    }
-    !was
+    !this.is_null() && !resource(this).host.host_written.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Diagnostics: whether a title texture's host copy is fed by the title's
@@ -3017,7 +3051,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, false).map(|made| made.0.clone())
+    Some(Arc::clone(&resource(this).host.made.get()?.0))
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -3062,12 +3096,41 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// Resolves `(clear_format, clear_color)` for discard-zero RTV clears from the
+/// resource's DXGI format, creation flags, and optional `D3D12_CLEAR_VALUE`.
+fn resolve_host_clear(
+    resource_format: u32,
+    default_clear_format: Option<u32>,
+    desc_flags: u32,
+    clear_value: Option<[u32; 5]>,
+) -> (Option<u32>, Option<[f32; 4]>) {
+    const TARGET_OR_UNORDERED: u32 = 1 | 4;
+    let Some([clear_fmt, cr, cg, cb, ca]) = clear_value else {
+        return (default_clear_format, None);
+    };
+    let color = [cr, cg, cb, ca].map(f32::from_bits);
+    let finite = color.iter().all(|c| c.is_finite());
+    if crate::barriers::is_typeless_format(resource_format) {
+        let mut mapped = pc_format(clear_fmt);
+        if desc_flags & TARGET_OR_UNORDERED != 0 {
+            mapped = target_format(mapped);
+        }
+        if let Some(concrete) = crate::barriers::clear_format_from_clear_value(mapped)
+            && family(concrete) == family(resource_format)
+        {
+            (Some(concrete), finite.then_some(color))
+        } else {
+            (default_clear_format, None)
+        }
+    } else {
+        (default_clear_format, finite.then_some(color))
+    }
+}
+
 /// Returns the concrete RTV clear format for `(dimension, format)` when the
 /// live D3D12 device supports single-plane color render-target creation for
 /// that format and dimension. Results are cached per `(device_raw, dimension, format)`.
-fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
+pub(crate) fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
@@ -3084,7 +3147,6 @@ fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
     if format == 0 {
         return None;
     }
-    // Fast reject depth, 96-bit RGB, R1, R9G9B9E5, BC*, multi-plane video, and sampler feedback formats.
     if matches!(format, 5..=8 | 19..=22 | 40 | 44..=47 | 55 | 66..=84 | 94..=114 | 130..=132 | 189..=190) {
         return None;
     }
@@ -3092,7 +3154,7 @@ fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
     let host = crate::host::host()?;
     let device_raw = host.device.as_raw() as usize;
 
-    static CACHE: Mutex<Option<(usize, HashMap<(u32, u32), Option<u32>>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(usize, FastMap<(u32, u32), Option<u32>>)>> = Mutex::new(None);
     {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_dev, map)) = cache.as_ref()
@@ -3103,10 +3165,7 @@ fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
         }
     }
 
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO {
-        Format: DXGI_FORMAT(format as i32),
-        PlaneCount: 0,
-    };
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: DXGI_FORMAT(format as i32), PlaneCount: 0 };
     // SAFETY: plain device feature query on a live device.
     let single_plane = unsafe {
         host.device.CheckFeatureSupport(
@@ -3140,7 +3199,7 @@ fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
     let map = match &mut *cache {
         Some((cached_dev, map)) if *cached_dev == device_raw => map,
         slot => {
-            *slot = Some((device_raw, HashMap::new()));
+            *slot = Some((device_raw, FastMap::default()));
             &mut slot.as_mut().unwrap().1
         }
     };
@@ -3150,19 +3209,18 @@ fn s3_rtv_clear_format(dimension: u32, format: u32) -> Option<u32> {
 
 /// Upgrades an eligible UAV-only alias-pool texture description to include
 /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` when `LARP_S3_FAST_CLEAR` is
-/// enabled. Shared by `create_at_address` (`poolheap::member`) and
-/// `host_texture` so `poolheap` layout/matching sees identical flags.
+/// enabled and `LARP_DISCARD_ZERO=all` needs non-pooled clears.
 fn s3_upgrade_alias_pool_desc(d: &mut ResourceDesc, at: usize) -> bool {
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
+    const ROW_MAJOR: u32 = 1;
     if !crate::barriers::s3_fast_clear_enabled() {
         return false;
     }
     if at == 0 || crate::regions::pool_range_of(at).is_none() {
         return false;
     }
-    const ROW_MAJOR: u32 = 1;
     if !matches!(d.dimension, 2..=4)
         || d.layout == ROW_MAJOR
         || d.sample_count > 1
@@ -3206,21 +3264,32 @@ fn host_texture(
     }
     let host = crate::host::host()?;
     let mut d = host_desc(desc);
-    let half = title.is_some() && crate::ui_half::wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels, at);
-    if half {
-        (d.width, d.height) = crate::ui_half::HALF;
-    }
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     let orig_flags = d.flags;
-    let mut s3_upgraded_rtv = title.is_some() && s3_upgrade_alias_pool_desc(&mut d, at);
+    // SAFETY: the description has the host layout (checked size, same fields).
+    let base = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let in_pool = if title.is_some() && at != 0 { crate::poolheap::texture(at, &base) } else { None };
+    let pooled_upgrade = in_pool.as_ref().is_some_and(|(_, flags)| flags.0 as u32 != orig_flags);
+    let mut s3_upgraded_rtv = if let Some((_, flags)) = &in_pool {
+        d.flags = flags.0 as u32;
+        pooled_upgrade
+    } else {
+        // Under Auto => pooled(), only upgrade non-pooled alias textures in All mode.
+        title.is_some()
+            && at != 0
+            && crate::regions::pool_range_of(at).is_some()
+            && !crate::cardmem::share_pool()
+            && matches!(crate::barriers::discard_zero_mode(), crate::barriers::DiscardZeroMode::All)
+            && s3_upgrade_alias_pool_desc(&mut d, at)
+    };
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
         DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
-    let clear_value = (!clear.is_null()).then(|| {
+    let clear_value = (!clear.is_null() && !pooled_upgrade).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
@@ -3230,13 +3299,17 @@ fn host_texture(
         value
     });
     let in_alias_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
-    let synthetic_clear = if crate::barriers::s3_fast_clear_enabled()
+    let synthetic_clear = if pooled_upgrade {
+        Some([d.format, 0, 0, 0, 0])
+    } else if crate::barriers::s3_fast_clear_enabled()
         && title.is_some()
         && clear_value.is_none()
         && in_alias_pool
         && d.flags & TARGET != 0
         && d.flags & DEPTH == 0
         && d.sample_count <= 1
+        && (in_pool.is_some()
+            || matches!(crate::barriers::discard_zero_mode(), crate::barriers::DiscardZeroMode::All))
     {
         s3_rtv_clear_format(d.dimension, d.format).map(|fmt| [fmt, 0, 0, 0, 0])
     } else {
@@ -3268,11 +3341,11 @@ fn host_texture(
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        name(&texture, d.flags, false);
+        crate::host::note_texture(what, &texture);
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        name(&texture, d.flags, false);
-        crate::host::note_texture(what, &texture);
         return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
@@ -3281,8 +3354,7 @@ fn host_texture(
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
     }
-    // SAFETY: the description has the host layout (checked size, same
-    // fields).
+    // SAFETY: the description has the host layout (checked size, same fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
     let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: plain.Dimension,
@@ -3298,27 +3370,24 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    // A committed read-only texture (no target, depth, or unordered flag) is
-    // created not resident and handed to the paging queue (`crate::residency`,
-    // `LARP_ASYNC_RESIDENT`), so creation never blocks the title thread on
-    // synchronous WDDM paging.
+    // A read-only texture (no target, depth or unordered flag) is created
+    // not resident and handed to the paging queue, the host queues waiting
+    // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
+    // does not wait for the paging on the title's thread.
     let heap_flags = std::cell::Cell::new(if d.flags & (TARGET | DEPTH | UNORDERED) == 0 {
         crate::residency::texture_heap_flag(&host.device)
     } else {
         D3D12_HEAP_FLAG_NONE
     });
-    let make = |desc1_use: &D3D12_RESOURCE_DESC1,
-                plain_use: &D3D12_RESOURCE_DESC,
-                clear_use: Option<&[u32; 5]>,
-                use_pool: bool,
-                casts: &[u32]| {
+    let mut plain_use = plain;
+    let mut desc1_use = desc1;
+    let mut clear_use = clear_value.or(synthetic_clear);
+    let mut use_pool = true;
+    let make = |desc1_arg: &D3D12_RESOURCE_DESC1, plain_arg: &D3D12_RESOURCE_DESC, clear_arg: Option<&[u32; 5]>, try_pool: bool, casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if use_pool
-            && let Some(place) = &in_pool
-        {
+        if try_pool && let Some((place, _)) = &in_pool {
             let offset = match place {
                 crate::poolheap::Where::Placed(_, offset) => *offset,
                 crate::poolheap::Where::Tiled(..) => 0,
@@ -3332,9 +3401,9 @@ fn host_texture(
                         device.CreatePlacedResource2(
                             pool_heap,
                             *offset,
-                            desc1_use,
+                            desc1_arg,
                             D3D12_BARRIER_LAYOUT(state as i32),
-                            clear_use.map(|v| std::ptr::from_ref(v).cast()),
+                            clear_arg.map(|v| std::ptr::from_ref(v).cast()),
                             (!formats.is_empty()).then_some(formats.as_slice()),
                             &mut texture,
                         )
@@ -3342,12 +3411,15 @@ fn host_texture(
                 }
                 crate::poolheap::Where::Tiled(..) => {
                     let _zone = larp_tracy::zone!("host texture: CreateReservedResource2");
-                    let reserved = crate::poolheap::reserved_desc(plain_use);
+                    let reserved = crate::poolheap::reserved_desc(plain_arg);
+                    // SAFETY: as the committed creation below, a texture
+                    // in 64 KiB tiles; its tiles are mapped before any list
+                    // that uses it runs (`crate::poolheap::map`).
                     unsafe {
                         device.CreateReservedResource2(
                             &reserved,
                             D3D12_BARRIER_LAYOUT(state as i32),
-                            clear_use.map(|v| std::ptr::from_ref(v).cast()),
+                            clear_arg.map(|v| std::ptr::from_ref(v).cast()),
                             None::<&ID3D12ProtectedResourceSession>,
                             (!formats.is_empty()).then_some(formats.as_slice()),
                             &mut texture,
@@ -3379,7 +3451,16 @@ fn host_texture(
                 }
             }
         }
+        // A small one nothing writes: in a heap that is there already.
+        if in_pool.is_none()
+            && clear_arg.is_none()
+            && let Some(t) = crate::texslab::texture(device, desc1_arg, D3D12_BARRIER_LAYOUT(state as i32), &formats)
+        {
+            pooled.set(true);
+            return Ok(Some(t));
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+        let started = std::time::Instant::now();
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
@@ -3387,22 +3468,19 @@ fn host_texture(
             device.CreateCommittedResource3(
                 &heap,
                 heap_flags.get(),
-                desc1_use,
+                desc1_arg,
                 D3D12_BARRIER_LAYOUT(state as i32),
-                clear_use.map(|v| std::ptr::from_ref(v).cast()),
+                clear_arg.map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
             )
         };
+        note_slow_creation(started.elapsed(), desc1_arg, heap_flags.get());
         made.map(|()| texture)
     };
-    let mut desc1_use = desc1;
-    let mut plain_use = plain;
-    let mut clear_use = clear_value.or(synthetic_clear);
-    let mut use_pool = true;
     let mut made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
-    // A host that refuses a not-resident texture creates it resident, as before.
+    // A host that refuses a texture not resident makes it resident, as before.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !matches!(made, Ok(Some(_))) {
         heap_flags.set(D3D12_HEAP_FLAG_NONE);
         made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
@@ -3450,7 +3528,6 @@ fn host_texture(
             );
         });
         casts.clear();
-        // Restore upgraded desc & pooling if casts caused the refusal.
         if orig_flags != d.flags {
             desc1_use = desc1;
             plain_use = plain;
@@ -3470,30 +3547,30 @@ fn host_texture(
             made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
         }
     }
-    // Not resident: hand to the paging queue before publication; if refused,
-    // recreate resident, as before.
-    if heap_flags.get() != D3D12_HEAP_FLAG_NONE
-        && !pooled.get()
-        && let Ok(Some(t)) = &made
-        && !crate::residency::enqueue(&host.device, t)
-    {
-        drop(made);
-        heap_flags.set(D3D12_HEAP_FLAG_NONE);
-        made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
+    // Not resident: to the paging queue before anything else sees it; if
+    // that is refused, made again resident, as before.
+    let mut paging = None;
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !pooled.get() && let Ok(Some(t)) = &made {
+        paging = crate::residency::enqueue(&host.device, t);
+        if paging.is_none() {
+            drop(made);
+            heap_flags.set(D3D12_HEAP_FLAG_NONE);
+            made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
+        }
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
+            // (One placed in the alias pool's heap, or in a heap of
+            // `crate::texslab`'s, is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if let Some(priority) = crate::residency::for_texture_flags(desc1_use.Flags.0 as u32) {
-                    crate::residency::set_resource(&host.device, &t, priority);
-                }
             }
             name(&t, desc1_use.Flags.0 as u32, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            if half {
-                crate::ui_half::halved(&t);
+            // No title texture escapes ungated, including views built
+            // before the next drain or while a list is being recorded.
+            if let Some(ticket) = paging {
+                ticket.publish();
             }
             Some((t, casts.into_boxed_slice(), s3_upgraded_rtv))
         }
@@ -3502,6 +3579,24 @@ fn host_texture(
             None
         }
     }
+}
+
+/// The creation of a committed texture took longer than a third of a frame
+/// at 60 fps on the thread that asked for it (a recording one, most often):
+/// which texture it was.
+fn note_slow_creation(took: std::time::Duration, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS) {
+    if took.as_micros() < 5_500 {
+        return;
+    }
+    tracing::info!(
+        ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+        size = format_args!("{}x{}x{}", desc.Width, desc.Height, desc.DepthOrArraySize),
+        mips = desc.MipLevels,
+        format = desc.Format.0,
+        flags = format_args!("{:#x}", desc.Flags.0),
+        resident = heap.0 & windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 == 0,
+        "slow creation of a committed texture"
+    );
 }
 
 /// A texture's console memory and description; `None` for buffers and for
@@ -3515,6 +3610,7 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 }
 
 /// A buffer's host memory and size; `None` for textures.
+#[inline]
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
@@ -3524,8 +3620,15 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    #[inline]
     fn data(&self) -> *mut u8 {
-        match self.backing {
+        self.address
+    }
+}
+
+impl Backing {
+    fn data(&self) -> *mut u8 {
+        match *self {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
@@ -3542,6 +3645,7 @@ impl Resource {
     }
 }
 
+#[inline]
 fn resource<'a>(this: This) -> &'a Resource {
     // SAFETY: called from resource methods only.
     unsafe { &*this.cast::<Resource>() }
@@ -3560,14 +3664,40 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_resource_inner(desc, heap, heap_flags, backing, state, clear, casts, false, iid, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hand_out_resource_inner(
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    heap_flags: u32,
+    backing: Backing,
+    state: u32,
+    clear: *const c_void,
+    casts: &[u32],
+    placed: bool,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    if placed {
+        resource.host.placed.store(true, Ordering::Relaxed);
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
+        let anchor = !placed && drop_evict();
+        {
+            let mut all = textures();
+            all.objects.insert(at);
+            if anchor {
+                *all.anchors.entry(resource.data() as u64).or_default() += 1;
+            }
+        }
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
             object_changed(resource.data() as u64);
@@ -3579,7 +3709,33 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+    let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if made == S_OK && !placed && depth_unordered(&desc) {
+        crate::depthahead::created(at);
+    }
+    made
+}
+
+/// Whether the title asks for depth and unordered access both: such a
+/// texture gets a colour twin ([`twin_texture`]).
+fn depth_unordered(desc: &ResourceDesc) -> bool {
+    desc.dimension != BUFFER && desc.flags & 6 == 6
+}
+
+/// Makes the host copy and the twin of the title's texture object at
+/// `address`, a [`depth_unordered`] one, as its first use would
+/// (`crate::depthahead`): the bytes they take. None if the title let go of it
+/// or it has them.
+pub(crate) fn copy_ahead(address: usize) -> Option<u64> {
+    let held = held_texture(address)?;
+    let this = held.get();
+    // (Another texture may lie where the one noted was.)
+    if !depth_unordered(&resource(this).desc) || !host_waits(this) {
+        return None;
+    }
+    let (copy, twin) = host_side(this)?;
+    Some(copy.bytes + twin.map_or(0, |twin| twin.colour.bytes))
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -3597,10 +3753,11 @@ fn new_resource(
         desc,
         heap,
         heap_flags,
+        address: backing.data(),
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
-            making: std::sync::Mutex::new(()),
+            make_lock: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3620,10 +3777,25 @@ impl Drop for Resource {
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            // Declare the batch first so even unwinding releases it off-lock.
+            // Lock order: TEXTURES -> PLACED_TEXTURES -> EVICTED_HELD.
+            let mut batch = None;
+            {
+                let mut all = textures();
+                if all.objects.remove(&(std::ptr::from_ref(self) as usize))
+                    && !self.host.placed.load(Ordering::Relaxed)
+                    && let std::collections::btree_map::Entry::Occupied(mut n) = all.anchors.entry(self.data() as u64)
+                {
+                    *n.get_mut() -= 1;
+                    if *n.get() == 0 {
+                        let (at, _) = n.remove_entry();
+                        batch = PlacedEvicted::take_address(at);
+                    }
+                }
+            }
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -3636,7 +3808,7 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
                     objects.retain(|&o| o != this);
@@ -3646,6 +3818,7 @@ impl Drop for Resource {
                     }
                 }
             }
+            drop(batch);
         }
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
@@ -3681,6 +3854,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -3695,41 +3869,6 @@ impl Drop for Resource {
             crate::mips::object_gone(handle);
         }
     }
-}
-
-#[cfg(test)]
-#[inline(never)]
-pub(crate) fn committed_for_paging_test() -> This {
-    let desc = ResourceDesc {
-        dimension: 3, alignment: 0, width: 16, height: 16, depth_or_array_size: 1,
-        mip_levels: 1, format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
-    };
-    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
-    let mut this = std::ptr::null();
-    let hr = create_committed(
-        std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this,
-    );
-    assert_eq!(hr, S_OK);
-    this
-}
-
-#[cfg(test)]
-#[inline(never)]
-pub(crate) fn addressed_for_paging_test(address: u64, words: &[u32; 14]) -> This {
-    let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let desc = ResourceDesc1::from_desc(desc);
-    let mut this = std::ptr::null();
-    let hr = create_at_address(
-        crate::device::device(), address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this,
-    );
-    assert_eq!(hr, S_OK);
-    this
-}
-
-#[cfg(test)]
-#[inline(never)]
-pub(crate) fn release_paging_test_texture(this: This) {
-    assert_eq!(resource_release(this), 0);
 }
 
 pub(crate) extern "system" fn create_committed(
@@ -3807,7 +3946,7 @@ pub(crate) extern "system" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
-    desc: *const ResourceDesc1,
+    desc: *const ResourceDesc,
     layout: u32,
     clear: *const c_void,
     _protected: This,
@@ -3816,21 +3955,6 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let desc = if desc.is_null() {
-        None
-    } else {
-        // SAFETY: when non-null, the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
-        let desc1 = unsafe { desc.read_unaligned() };
-        if desc1.is_sampler_feedback() {
-            tracing::warn!(?desc1, "sampler feedback resources are not supported");
-            if !out.is_null() {
-                // SAFETY: checked non-null; the title passes room for a pointer.
-                unsafe { out.write(std::ptr::null()) };
-            }
-            return E_NOTIMPL;
-        }
-        Some(desc1.as_desc())
-    };
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -3841,15 +3965,12 @@ pub(crate) extern "system" fn create_committed3(
         crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::debug!(
-                ?desc,
-                ?casts,
-                "format views: the title made a committed resource with a castable list (said once; counted)"
-            );
+            // SAFETY: the title passes a description (null is tolerated).
+            let desc = unsafe { desc.as_ref() }.copied();
+            tracing::debug!(?desc, ?casts, "format views: the title made a committed resource with a castable list (said once; counted)");
         });
     }
-    let desc_ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-    committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
+    committed(heap, heap_flags, desc, layout, clear, casts, iid, out)
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
@@ -3858,46 +3979,46 @@ pub(crate) extern "system" fn create_committed3(
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
-/// description; `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are rejected at
-/// every [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`), so
-/// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
-/// resources.
+/// description; its sampler feedback region is not needed.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
-    desc: *const ResourceDesc1,
+    desc: *const ResourceDesc,
     layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if desc.is_null() {
+    create_at_address_inner(this, address, desc, layout, clear, iid, out, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_at_address_inner(
+    this: This,
+    address: u64,
+    desc: *const ResourceDesc,
+    layout: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+    placed: bool,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
-    }
-    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
-    let desc1 = unsafe { desc.read_unaligned() };
-    if desc1.is_sampler_feedback() {
-        tracing::warn!(?desc1, "sampler feedback resources are not supported");
-        if !out.is_null() {
-            // SAFETY: checked non-null; the title passes room for a pointer.
-            unsafe { out.write(std::ptr::null()) };
-        }
-        return E_NOTIMPL;
-    }
-    // Read raw words from the caller's `D3D12_RESOURCE_DESC1` pointer before
-    // `as_desc()` constructs a Rust `ResourceDesc` with uninitialized padding.
-    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
-    let (words, desc) = (unsafe { desc1_words(desc) }, desc1.as_desc());
+    };
     if address == 0 {
         return E_INVALIDARG;
     }
     if crate::mips::is_handle(address) {
-        return at_handle(address, desc, &words, layout, clear, iid, out);
+        return at_handle(address, desc, layout, clear, iid, out);
     }
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         crate::mips::arena_texture(address, false, &words);
     }
     tracing::trace!(
@@ -3914,7 +4035,7 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    let made = hand_out_resource(
+    let made = hand_out_resource_inner(
         desc,
         DEFAULT,
         0,
@@ -3922,6 +4043,7 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         clear,
         &[],
+        placed,
         iid,
         out,
     );
@@ -3941,8 +4063,7 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let mut d = host_desc(&desc);
-            let _ = s3_upgrade_alias_pool_desc(&mut d, address as usize);
+            let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -3961,7 +4082,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -3985,16 +4106,10 @@ pub(crate) extern "system" fn create_at_address(
 /// passed to it, and it is in its resting state when any list that names
 /// it runs (its upload's drain goes ahead of every list of the submission
 /// that first could; `crate::mips` counts a layout that writes).
-fn at_handle(
-    handle: u64,
-    desc: ResourceDesc,
-    words: &[u32; 14],
-    layout: u32,
-    clear: *const c_void,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
+fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -4024,8 +4139,7 @@ fn at_handle(
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: LazyLock<RwLock<FastMap<u64, Vec<usize>>>> = LazyLock::new(RwLock::default);
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -4051,16 +4165,9 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         let host = r.host.made.get().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
-        .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
+    let mut found: Vec<_> = placed_at(address).into_iter().filter_map(|p| Some(at(p.get()?, true))).collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
@@ -4073,11 +4180,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&address)
         .then_some(ObjectAt::Created)
@@ -4129,28 +4236,23 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     );
     // The viewed texture and the title's objects under their tables' locks
-    // (a texture leaves them before it is freed); the textures for placed
-    // views are kept for the run.
+    // (a texture leaves them before it is freed).
     if let Some(v) = viewed {
         let all = textures();
-        if all.contains(&(v as usize)) {
+        if all.objects.contains(&(v as usize)) {
             let _ = write!(out, "; the slot's view names {}", one(v));
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
-        let _ = write!(out, "; for placed views {}", one(p as This));
+    for entry in placed_at(address) {
+        if let Some(p) = entry.get().filter(|&p| Some(p) != viewed) {
+            let _ = write!(out, "; for placed views {}", one(p));
+        }
     }
     out
 }
@@ -4161,7 +4263,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::placed_texture_changed(address);
+    crate::descriptor::stage::changed(address, address + 1);
 }
 
 /// The kind of texture object [`object_at`] found.
@@ -4174,17 +4276,23 @@ pub(crate) enum ObjectAt {
 }
 
 /// `desc` (resource description words, of a texture of `mips` levels)
-/// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// with its levels from `first` on as the whole texture. Each spatial
+/// extent halves down to 1. Array layers (including cube faces) stay fixed.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
-    // SAFETY: 56 bytes in the description's layout.
-    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    d.width = (d.width >> first.min(63)).max(1);
-    d.height = (d.height >> first.min(31)).max(1);
-    d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
-    let mut out = [0u32; 14];
-    // SAFETY: as above, into 56 bytes.
-    unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+    // Keep the other words intact, including ResourceDesc's padding. Word 7
+    // packs DepthOrArraySize below MipLevels.
+    let mut out = *desc;
+    let width = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let width = (width >> first.min(63)).max(1);
+    out[4] = width as u32;
+    out[5] = (width >> 32) as u32;
+    out[6] = (desc[6] >> first.min(31)).max(1);
+    let mut depth_or_array = desc[7] & 0xffff;
+    if desc[0] == TEXTURE_3D {
+        depth_or_array = (depth_or_array >> first.min(31)).max(1);
+    }
+    let levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX));
+    out[7] = depth_or_array | (levels << 16);
     out
 }
 
@@ -4197,8 +4305,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     if d.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&d)?;
-    Some(t.planes.first()?.layout.clone())
+    with_texture_layout(&d, |t| Some(t?.planes.first()?.layout.clone()))
 }
 
 /// The description [`placed_host_texture`] makes the host texture of
@@ -4218,37 +4325,474 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
-#[cfg(test)]
-pub(crate) fn title_texture_for_test(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, 0, std::ptr::null(), Some(&[]), 0, None).map(|(texture, _, _)| texture)
-}
-
-pub(crate) fn placed_host_texture(
-    desc: &[u32; 14],
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    let (texture, _, _) = host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes))?;
-    Some((texture, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address),
-/// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Reserve the key before creation so concurrent misses cannot register
+/// duplicate objects in TARGETS_AT. The table never holds a lock through
+/// creation, driver calls, or the final Release.
+#[derive(Default)]
+struct Placed {
+    object: OnceLock<usize>,
+}
+
+impl Placed {
+    fn get(&self) -> Option<This> {
+        self.object.get().copied().filter(|&p| p != 0).map(|p| p as This)
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(p) = self.get() {
+            resource_release(p);
+        }
+    }
+}
+
+type Descriptions = FastMap<[u32; 14], Arc<Placed>>;
+
+/// [`PLACED_TEXTURES`]: the descriptions by address (looked up by hash),
+/// and the same addresses in order, for the textures in a range of memory
+/// that is unmapped ([`placed_unmapped`]).
+#[derive(Default)]
+struct PlacedTable {
+    by_address: FastMap<u64, Descriptions>,
+    ordered: std::collections::BTreeSet<u64>,
+}
+
+impl PlacedTable {
+    fn get(&self, address: &u64) -> Option<&Descriptions> {
+        self.by_address.get(address)
+    }
+
+    fn get_mut(&mut self, address: &u64) -> Option<&mut Descriptions> {
+        self.by_address.get_mut(address)
+    }
+
+    fn descriptions(&mut self, address: u64) -> (&mut Descriptions, bool) {
+        let mut first = false;
+        let entries = self.by_address.entry(address).or_insert_with(|| {
+            first = true;
+            self.ordered.insert(address);
+            Descriptions::default()
+        });
+        (entries, first)
+    }
+
+    fn remove(&mut self, address: &u64) -> Option<Descriptions> {
+        let removed = self.by_address.remove(address)?;
+        self.ordered.remove(address);
+        Some(removed)
+    }
+
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn values(&self) -> impl Iterator<Item = &Descriptions> {
+        self.by_address.values()
+    }
+
+    /// The addresses in `[at, end)`, in order: O(log n) plus their count.
+    fn within(&self, at: u64, end: u64) -> Vec<u64> {
+        if end <= at {
+            return Vec::new();
+        }
+        self.ordered.range(at..end).copied().collect()
+    }
+}
+
+static PLACED_TEXTURES: LazyLock<RwLock<PlacedTable>> = LazyLock::new(RwLock::default);
+
+fn placed_at(address: u64) -> Vec<Arc<Placed>> {
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&address).map_or_else(Vec::new, |v| v.values().cloned().collect())
+}
+
+// The streaming allocator ends Class::Streamed on release. Other virtual
+// ranges lose their first page last (the smallest mips start there). Check
+// a bounded batch outside the pager lock and skip any mapping in flux.
+static PLACED_SCAN: Mutex<std::collections::VecDeque<(u64, bool)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn streamed(address: u64) -> bool {
+    crate::finals::in_class(crate::finals::Class::Streamed, address as usize)
+}
+
+fn remove_unused<T>(entries: &mut FastMap<[u32; 14], Arc<T>>, unused: impl Fn(&T) -> bool) -> Vec<T> {
+    remove_unused_of(entries, |_| true, unused)
+}
+
+/// [`remove_unused`] of the entries whose key is `of`'s.
+fn remove_unused_of<T>(
+    entries: &mut FastMap<[u32; 14], Arc<T>>,
+    of: impl Fn(&[u32; 14]) -> bool,
+    unused: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut removed = Vec::new();
+    let keys: Vec<_> = entries.iter().filter_map(|(key, entry)| {
+        (of(key) && Arc::strong_count(entry) == 1 && unused(entry)).then_some(*key)
+    }).collect();
+    for key in keys {
+        // Atomically exclude weak TLS upgrades. A successful lookup can
+        // also have handed off a host Arc since the first check.
+        match Arc::try_unwrap(entries.remove(&key).unwrap()) {
+            Ok(value) if unused(&value) => removed.push(value),
+            Ok(value) => { entries.insert(key, Arc::new(value)); }
+            Err(pin) => { entries.insert(key, pin); }
+        }
+    }
+    removed
+}
+
+#[test]
+fn placed_eviction_excludes_pins_and_invalidates_weak_hits() {
+    let key = [0; 14];
+    let mut map = FastMap::default();
+    let pin = Arc::new(42);
+    let weak = Arc::downgrade(&pin);
+    map.insert(key, pin.clone());
+    assert!(remove_unused(&mut map, |_| true).is_empty());
+    drop(pin);
+    assert!(remove_unused(&mut map, |_| false).is_empty());
+    assert_eq!(remove_unused(&mut map, |_| true), [42]);
+    assert!(weak.upgrade().is_none());
+    assert!(map.is_empty());
+}
+
+#[test]
+fn placed_eviction_rechecks_a_concurrent_handoff() {
+    let mut map = FastMap::default();
+    map.insert([1; 14], Arc::new(7));
+    let calls = std::cell::Cell::new(0);
+    let removed = remove_unused(&mut map, |_| calls.replace(calls.get() + 1) == 0);
+    assert_eq!(calls.get(), 2);
+    assert!(removed.is_empty());
+    assert_eq!(*map[&[1; 14]], 7);
+}
+
+/// Placed textures of memory unmapped (`crate::pager`) taken out of
+/// [`PLACED_TEXTURES`] by [`placed_unmapped_take`]: when dropped, the staged
+/// views of their addresses are made again at their next use and the
+/// textures retired (kept until the submissions running now have run).
+/// Dropped with no lock of the allocator's or the title's held.
+#[must_use]
+#[derive(Default)]
+pub(crate) struct PlacedEvicted {
+    changed: Vec<u64>,
+    removed: Vec<Placed>,
+}
+
+impl PlacedEvicted {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty()
+    }
+
+    /// Caller holds TEXTURES. Removes all placed views at `at` from
+    /// `PLACED_TEXTURES`, publishes held weak entries to `EVICTED_HELD`
+    /// (leaf lock), and leaves notification/retirement to `Drop` after unlock.
+    fn take_address(at: u64) -> Option<Self> {
+        let (removed, still_held) = {
+            let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+            let entries = map.remove(&at)?;
+            if entries.is_empty() {
+                return None;
+            }
+            take_all(entries)
+        };
+        note_evicted_held(still_held);
+        Some(Self { changed: vec![at], removed })
+    }
+}
+
+impl Drop for PlacedEvicted {
+    fn drop(&mut self) {
+        for &address in &self.changed {
+            object_changed(address);
+        }
+        if !self.removed.is_empty() {
+            crate::host::retire(std::mem::take(&mut self.removed));
+        }
+    }
+}
+
+/// Textures placed in memory unmapped, taken out of [`PLACED_TEXTURES`] at
+/// the unmap (`LARP_PLACED_UNMAP_EVICT`, default on).
+fn unmap_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PLACED_UNMAP_EVICT", "placed textures of unmapped memory let go at the unmap")
+}
+
+/// Whether the placed texture `entry`, of memory unmapped, may go: none was
+/// made for it (or the making was refused), or no staged view and no list
+/// holds its host copy (only the resource does), or it has none yet. Its
+/// contents need not be kept: the memory they were of is gone. Whether a
+/// thread holds the entry itself is [`remove_unused`]'s check.
+fn unmapped_unused(entry: &Placed) -> bool {
+    let Some(p) = entry.get() else { return true };
+    resource(p).host.made.get().is_none_or(|(h, _)| Arc::strong_count(h) == 1)
+}
+
+/// Placed textures of memory unmapped that were in use at the unmap (a
+/// thread held the entry, or a staged view or list its host copy): their
+/// address, description, entry, and the frame of the unmap. Looked at
+/// again by [`sweep_placed`] while the memory stays unmapped.
+static PLACED_UNMAPPED_LATER: Mutex<Vec<(u64, [u32; 14], std::sync::Weak<Placed>, u64)>> = Mutex::new(Vec::new());
+
+/// How long (frames) [`PLACED_UNMAPPED_LATER`] keeps looking at an entry,
+/// and how many it keeps; past either it is left to the scan.
+const UNMAPPED_LATER_FRAMES: u64 = 600;
+const UNMAPPED_LATER_MOST: usize = 4096;
+
+/// The title's memory `[at, at + len)` was unmapped (`crate::pager`, a
+/// release of GPU chunks; [`placed_unmapped_take`] with the allocator's
+/// lock held, this where no lock is held).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn placed_unmapped(at: u64, len: u64) {
+    drop(placed_unmapped_take(at, len));
+}
+
+/// The placed textures in `[at, at + len)`, memory unmapped: taken out of
+/// [`PLACED_TEXTURES`] now, before the allocator can hand the addresses
+/// out again (its warm pool gives the block freed last first), and told
+/// and retired when the result is dropped ([`PlacedEvicted`]). The scan
+/// ([`sweep_placed`]) looks at 64 addresses a frame and keeps any whose
+/// memory is mapped again, so a texture whose address was handed out again
+/// before the scan came to it was never let go: its host copy stayed for
+/// the run (300 MB to 2.5 GB over a 15 to 60 minute drive).
+///
+/// Every entry goes (W5A), in use or not. Entries in use at the unmap used
+/// to stay in the table until a sweep found them idle, and the warm pool
+/// handing the block out again at once meant a new texture of the same
+/// description there found the old one (its host copy, its old bytes) for
+/// a frame or more: the texture flashed what the block held before. Those
+/// in use hold what they need themselves: a staged view or a recorded list
+/// holds the host copy, a thread the entry. One only the table holds is
+/// retired as before; one a thread still holds drops with its last holder,
+/// and is kept from lookups meanwhile ([`evicted_held`]). An address with
+/// no entries left stays in the table, empty, until the scan comes to it
+/// (its scan entry is queued once per address in the table).
+pub(crate) fn placed_unmapped_take(at: u64, len: u64) -> PlacedEvicted {
+    let mut out = PlacedEvicted::default();
+    if len == 0 || !unmap_evict() {
+        return out;
+    }
+    let end = at.saturating_add(len);
+    let mut held = Vec::new();
+    {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        for address in map.within(at, end) {
+            let Some(entries) = map.get_mut(&address) else { continue };
+            if entries.is_empty() {
+                continue;
+            }
+            // Give the hash table's room back.
+            let (removed, still_held) = take_all(std::mem::take(entries));
+            out.changed.push(address);
+            out.removed.extend(removed);
+            held.extend(still_held);
+        }
+    }
+    note_evicted_held(held);
+    out
+}
+
+/// Every entry of `entries`: (those only the table held, to retire; those
+/// a thread still holds, as weak references).
+fn take_all<T>(entries: FastMap<[u32; 14], Arc<T>>) -> (Vec<T>, Vec<std::sync::Weak<T>>) {
+    let mut removed = Vec::new();
+    let mut held = Vec::new();
+    for (_, entry) in entries {
+        // Atomically excludes weak upgrades (`texture_at_cache`): one that
+        // fails here is held, and a lookup that finds it later is refused.
+        match Arc::try_unwrap(entry) {
+            Ok(value) => removed.push(value),
+            Err(entry) => held.push(Arc::downgrade(&entry)),
+        }
+    }
+    (removed, held)
+}
+
+/// Placed textures [`placed_unmapped_take`] took out of the table while a
+/// thread still held them (a pin of `texture_at_cache`, a making under
+/// way). A thread's lookup cache keeps a weak answer of each, which
+/// upgrades while it lives: a block handed out again with the same
+/// description would find the old texture there. [`texture_at`] refuses an
+/// answer of theirs and goes to the table. Pruned as they drop.
+static EVICTED_HELD: Mutex<Vec<std::sync::Weak<Placed>>> = Mutex::new(Vec::new());
+/// Whether [`EVICTED_HELD`] has any, read without its lock at each lookup.
+static EVICTED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_evicted_held(held: Vec<std::sync::Weak<Placed>>) {
+    if held.is_empty() {
+        return;
+    }
+    let mut all = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.strong_count() > 0);
+    all.extend(held);
+    EVICTED_ANY.store(true, Ordering::Release);
+}
+
+/// Per-frame reap of dropped weak entries in [`EVICTED_HELD`] so lookup fast
+/// paths return to the lock-free `EVICTED_ANY == false` branch even when
+/// streaming stops.
+pub(crate) fn reap_evicted_held_tick() {
+    if !EVICTED_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut all = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.strong_count() > 0);
+    if all.is_empty() {
+        EVICTED_ANY.store(false, Ordering::Release);
+    }
+}
+
+/// Whether `this` is the texture of an entry [`placed_unmapped_take`] took
+/// out while it was held, and which still lives.
+fn evicted_held(this: This) -> bool {
+    if !EVICTED_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    // An upgrade may be the last reference by the time it drops: dropped
+    // after the lock (a drop releases the resource object).
+    let mut alive = Vec::new();
+    let found = {
+        let mut all = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        if all.is_empty() {
+            EVICTED_ANY.store(false, Ordering::Release);
+        }
+        alive.extend(all.iter().filter_map(std::sync::Weak::upgrade));
+        alive.iter().any(|p| p.get() == Some(this))
+    };
+    drop(alive);
+    found
+}
+
+thread_local! {
+    /// [`texture_at`]'s answer from the table when the lookup cache gave an
+    /// evicted one ([`evicted_held`]): held across the raw-pointer handoff,
+    /// as `texture_at_cache` pins its own answers.
+    static FRESH_PIN: std::cell::RefCell<Option<Arc<Placed>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The caller holds `this`'s host copy: neither pin need keep it.
+fn handed_off(this: This) {
+    texture_at_cache::handed_off(this);
+    let _ = FRESH_PIN.try_with(|pin| {
+        let mut pin = pin.borrow_mut();
+        if pin.as_ref().and_then(|entry| entry.get()) == Some(this) {
+            *pin = None;
+        }
+    });
+}
+
+/// [`PLACED_UNMAPPED_LATER`]'s entries whose memory is still unmapped and
+/// that are no longer in use: let go. One whose address is mapped again
+/// (it may be the same texture again) or that waited too long is left to
+/// the scan.
+fn sweep_placed_unmapped(frame: u64) {
+    let queue = std::mem::take(&mut *PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    if queue.is_empty() {
+        return;
+    }
+    let mut again = Vec::new();
+    let mut evicted = PlacedEvicted::default();
+    for (address, key, weak, at) in queue {
+        if weak.strong_count() == 0 || frame.saturating_sub(at) > UNMAPPED_LATER_FRAMES || streamed(address) {
+            continue;
+        }
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = map.get_mut(&address) else { continue };
+        if !entries.get(&key).is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), weak.as_ptr())) {
+            continue;
+        }
+        let removed = remove_unused_of(entries, |k| *k == key, unmapped_unused);
+        drop(map);
+        if removed.is_empty() {
+            again.push((address, key, weak, at));
+        } else {
+            evicted.changed.push(address);
+            evicted.removed.extend(removed);
+        }
+    }
+    if !again.is_empty() {
+        let mut queue = PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner());
+        let room = UNMAPPED_LATER_MOST.saturating_sub(queue.len());
+        queue.extend(again.into_iter().take(room));
+    }
+    drop(evicted);
+}
+
+pub(crate) fn sweep_placed() {
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current();
+    // The host submission lock serializes sweeps.
+    if FRAME.load(Ordering::Relaxed) == frame {
+        return;
+    }
+    FRAME.store(frame, Ordering::Relaxed);
+    reap_evicted_held_tick();
+    sweep_placed_unmapped(frame);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::optimization("LARP_PLACED_RECLAIM")) {
+        return;
+    }
+    let mut scan = PLACED_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = scan.len().min(64);
+    let batch: Vec<_> = scan.drain(..n).collect();
+    drop(scan);
+    let mut again = Vec::with_capacity(n);
+    for (address, was_streamed) in batch {
+        let at = address as usize;
+        // False positives here only postpone a check. A negative result
+        // is confirmed while remaps are excluded.
+        if !was_streamed && crate::titleviews::shown(at, 1) {
+            again.push((address, streamed(address)));
+            continue;
+        }
+        let Some(reading) = crate::watch::title_memory_reading_now(at, 1) else {
+            again.push((address, was_streamed));
+            continue;
+        };
+        let live = streamed(address);
+        if live || (!was_streamed && (crate::titleviews::shown(at, 1) || crate::texture::committed(at as *const u8, 1))) {
+            again.push((address, live));
+            continue;
+        }
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = map.get_mut(&address) else { continue };
+        let removed = remove_unused(entries, |entry| {
+            let Some(p) = entry.get() else { return false };
+            let r = resource(p);
+            // Staged views and recorded lists retain the host Arc. Only
+            // reclaim read-only copies; GPU-written contents are unique.
+            fills(&r.desc) && !host_wrote(p)
+                && r.host.made.get().is_some_and(|(h, _)| Arc::strong_count(h) == 1)
+        });
+        if entries.is_empty() {
+            map.remove(&address);
+        } else {
+            again.push((address, was_streamed));
+        }
+        drop(map);
+        drop(reading);
+        if !removed.is_empty() {
+            object_changed(address);
+            crate::host::retire(removed);
+        }
+    }
+    PLACED_SCAN.lock().unwrap_or_else(|e| e.into_inner()).extend(again);
+}
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
-/// only: the filler is whatever the title's stack held, so the set has an
-/// entry for every value it ever saw there and none ever leaves it, and
-/// only the memory line reads the count.
+/// (address and description), counted only in diagnostics builds.
 #[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -4281,6 +4825,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// struct padding (after `dimension`, and at the end) where the title leaves
 /// uninitialized stack values, so two views of the same texture can differ
 /// only there.
+#[inline]
 pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
     let mut key = *desc;
     key[1] = 0;
@@ -4299,15 +4844,17 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if first == 0 || d.dimension == BUFFER {
-        return placed_bytes(desc);
+    if d.dimension == BUFFER {
+        return None;
     }
-    let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
-        return Some(whole);
-    };
-    let bytes = t.planes[0].layout.bytes_from(first);
-    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    with_texture_layout(&d, |layout| {
+        let whole = footprint_for_layout(&d, layout)?.size;
+        let Some(t) = layout.filter(|t| first != 0 && t.planes.len() == 1) else {
+            return Some(whole);
+        };
+        let bytes = t.planes[0].layout.bytes_from(first);
+        Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    })
 }
 
 /// The first mip a placed texture's view shows. Every view kind with
@@ -4329,76 +4876,14 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
-fn parse_texture_at_cache(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
-/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
-/// off / `0`; `1`/`on`/`true`/`yes` enables).
-fn texture_at_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
-        if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
-        }
-        on
-    })
-}
-
-/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
-const TEXTURE_AT_TLS_MAX: usize = 16_384;
-
-/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
-/// of the process).
-struct TextureAtCache {
-    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
-    max: usize,
-}
-
-impl TextureAtCache {
-    fn new(max: usize) -> Self {
-        Self { entries: crate::host::FastMap::default(), max }
-    }
-
-    fn get_or_insert_with(
-        &mut self,
-        address: u64,
-        key: [u32; 14],
-        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
-    ) -> Option<usize> {
-        if let Some(&r) = self.entries.get(&(address, key)) {
-            return Some(r);
-        }
-        let r = lookup(address, &key)?;
-        if self.entries.len() >= self.max {
-            self.entries.clear();
-        }
-        self.entries.insert((address, key), r);
-        Some(r)
-    }
-}
-
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
-///
-/// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
-/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
-/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
-/// lifetime of the process, so cached non-null pointers remain valid for the run.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`). Count even on a thread-local hit.
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -4414,57 +4899,314 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if !texture_at_cache_on() {
-        return texture_at_table(address, &key);
+    let this = texture_at_cache::lookup(address, &key, texture_at_table)?;
+    if !evicted_held(this) {
+        return Some(this);
     }
-    thread_local! {
-        static SEEN: std::cell::RefCell<TextureAtCache> =
-            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
-    }
-    SEEN.with(|s| {
-        s.borrow_mut()
-            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
-            .map(|r| r as This)
-    })
+    // A cached answer of a texture taken out at an unmap (W5A): the table's.
+    texture_at_cache::handed_off(this);
+    let fresh = texture_at_table(address, &key)?;
+    let this = fresh.get()?;
+    FRESH_PIN.try_with(|pin| pin.replace(Some(fresh))).ok()?;
+    Some(this)
 }
 
-/// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
-/// canonicalized `desc` from [`placed_desc_key`]).
-fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<Arc<Placed>> {
+    let found = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner())
+        .get(&address).and_then(|v| v.get(desc)).cloned();
+    let entry = found.unwrap_or_else(|| {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let (by_desc, first) = map.descriptions(address);
+        let entry = by_desc.entry(*desc).or_default().clone();
+        drop(map);
+        if first {
+            let was_streamed = streamed(address);
+            PLACED_SCAN.lock().unwrap_or_else(|e| e.into_inner()).push_back((address, was_streamed));
+        }
+        entry
+    });
+    let object = entry.object.get_or_init(|| make_placed(address, desc).map_or(0, |p| p as usize));
+    if *object == 0 {
+        // A refusal is retryable. A concurrent retry may already have won.
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(by_desc) = map.get_mut(&address)
+            && by_desc.get(desc).is_some_and(|p| Arc::ptr_eq(p, &entry))
+        {
+            by_desc.remove(desc);
+        }
+        return None;
     }
+    Some(entry)
+}
+
+#[test]
+fn concurrent_placed_misses_share_one_identity() {
+    let memory = Box::new([0u8; 256]);
+    let address = memory.as_ptr() as u64;
+    let desc = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            start.wait();
+            texture_at(address, &desc).unwrap() as usize
+        })).collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(results.iter().all(|&p| p == results[0]));
+    });
+    let entries = PLACED_TEXTURES.write().unwrap().remove(&address).unwrap();
+    PLACED_SCAN.lock().unwrap().retain(|&(a, _)| a != address);
+    assert_eq!(entries.len(), 1);
+    let object = entries[&desc].get().unwrap() as usize;
+    drop(entries);
+    assert!(!textures().objects.contains(&object));
+}
+
+#[cfg(test)]
+pub(crate) fn texture_at_address_for_test(address: u64, format: u32, flags: u32, size: [u32; 2]) -> This {
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: u64::from(size[0]), height: size[1], depth_or_array_size: 1,
+        mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+    };
+    let mut this = std::ptr::null();
+    let hr = create_at_address(std::ptr::null(), address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+    assert_eq!(hr, S_OK);
+    this
+}
+
+#[cfg(test)]
+pub(crate) fn placed_view_for_test(address: u64, format: u32, size: [u32; 2]) -> This {
+    texture_at(address, &[3, 0, 0, 0, size[0], 0, size[1], 0x10001, format, 1, 0, 0, 0, 0]).expect("a placed view")
+}
+
+#[cfg(test)]
+#[inline(never)]
+pub(crate) fn release_paging_test_texture(this: This) {
+    assert_eq!(resource_release(this), 0);
+}
+
+#[cfg(test)]
+pub(crate) fn placed_keys_at(address: u64) -> Option<Vec<[u32; 14]>> {
+    let map = PLACED_TEXTURES.read().unwrap();
+    map.get(&address).map(|d| d.keys().copied().collect())
+}
+
+#[cfg(test)]
+pub(crate) fn forget_placed(address: u64) {
+    PLACED_TEXTURES.write().unwrap().remove(&address);
+    PLACED_SCAN.lock().unwrap().retain(|&(a, _)| a != address);
+}
+
+/// A table entry at `address` for which no texture is made (none is read).
+#[cfg(test)]
+pub(crate) fn place_unmade(address: u64, desc: [u32; 14]) {
+    PLACED_TEXTURES.write().unwrap().descriptions(address).0.insert(desc, Arc::new(Placed::default()));
+}
+
+/// The warm pool hands a freed block's address out again first, and the
+/// scan keeps an address mapped again: the texture placed there before
+/// stayed for the run. Let go at the unmap, a new texture at the same
+/// address is the only one there.
+#[test]
+fn unmapped_placed_textures_go_before_their_address_is_handed_out_again() {
+    let memory = Box::new([0u8; 4096]);
+    let address = memory.as_ptr() as u64;
+    let old = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+    let object = texture_at(address, &old).unwrap();
+    texture_at_cache::handed_off(object);
+    // The scan was never going to see it (the memory is "mapped" again).
+    assert!(textures().objects.contains(&(object as usize)));
+    let evicted = placed_unmapped_take(address, 4096);
+    assert!(!evicted.is_empty());
+    // Out of the table at once; the address stays, empty, for the scan.
+    assert_eq!(placed_keys_at(address), Some(Vec::new()));
+    assert!(PLACED_TEXTURES.read().unwrap().within(address, address + 1) == [address]);
+    drop(evicted);
+    assert!(!textures().objects.contains(&(object as usize)));
+    // The block is handed out again, for a texture of another shape.
+    let new = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+    let again = texture_at(address, &new).unwrap();
+    texture_at_cache::handed_off(again);
+    assert_eq!(placed_keys_at(address), Some(vec![new]));
+    // Its address was not queued for the scan a second time.
+    assert_eq!(PLACED_SCAN.lock().unwrap().iter().filter(|&&(a, _)| a == address).count(), 1);
+    // The same description again is a new texture, not the old one.
+    drop(placed_unmapped_take(address, 1));
+    let third = texture_at(address, &old).unwrap();
+    texture_at_cache::handed_off(third);
+    assert_eq!(placed_keys_at(address), Some(vec![old]));
+    forget_placed(address);
+    assert!(!textures().objects.contains(&(third as usize)));
+}
+
+/// Entries never made (or whose making is not done) went round the scan
+/// for good; at the unmap they go. Only the range is looked at, and an
+/// entry a thread holds goes from the table too (W5A), living on with its
+/// holder.
+#[test]
+fn unmapped_range_takes_unmade_entries_and_held_ones() {
+    // Addresses nothing maps: no texture is made for them.
+    let base = 0x7ff0_dead_0000_u64;
+    let desc = |n: u32| [3, 0, 0, 0, n, 0, n, 0x10001, 28, 1, 0, 0, 0, 0];
+    let held = Arc::new(Placed::default());
+    {
+        let mut map = PLACED_TEXTURES.write().unwrap();
+        for (i, at) in [base, base + 0x1000, base + 0x2000].into_iter().enumerate() {
+            map.descriptions(at).0.insert(desc(4 + i as u32), Arc::new(Placed::default()));
+        }
+        map.descriptions(base + 0x1000).0.insert(desc(64), held.clone());
+    }
+    let evicted = placed_unmapped_take(base + 0x1000, 0x1000);
+    // The unused one to retire; the held one only out of the table.
+    assert_eq!((evicted.changed.clone(), evicted.removed.len()), (vec![base + 0x1000], 1));
+    assert_eq!(Arc::strong_count(&held), 1);
+    drop(evicted);
+    assert_eq!(placed_keys_at(base), Some(vec![desc(4)]));
+    assert_eq!(placed_keys_at(base + 0x1000), Some(Vec::new()));
+    assert_eq!(placed_keys_at(base + 0x2000), Some(vec![desc(6)]));
+    // Nothing waits for a sweep.
+    assert!(!PLACED_UNMAPPED_LATER.lock().unwrap().iter().any(|e| e.0 == base + 0x1000));
+    sweep_placed_unmapped(crate::frame::current());
+    let weak = Arc::downgrade(&held);
+    drop(held);
+    assert!(weak.upgrade().is_none());
+    // Nothing for an empty range; the rest go with theirs.
+    assert!(placed_unmapped_take(base, 0).is_empty());
+    placed_unmapped(base, 0x3000);
+    for at in [base, base + 0x1000, base + 0x2000] {
+        assert_eq!(placed_keys_at(at), Some(Vec::new()));
+        forget_placed(at);
+    }
+    assert!(PLACED_TEXTURES.read().unwrap().within(base, base + 0x3000).is_empty());
+}
+
+/// W5A: every entry goes at the unmap; one a thread holds is not retired
+/// but refused to lookups while it lives, and forgotten once it drops.
+#[test]
+fn unmap_takes_held_entries_and_refuses_their_cached_answers() {
+    let mut map: FastMap<[u32; 14], Arc<u32>> = FastMap::default();
+    let pinned = Arc::new(7);
+    map.insert([1; 14], Arc::new(5));
+    map.insert([2; 14], pinned.clone());
+    let (removed, held) = take_all(map);
+    assert_eq!(removed, [5]);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].upgrade().as_deref(), Some(&7));
+    drop(pinned);
+    assert!(held[0].upgrade().is_none());
+
+    // A held entry with a made object (a stand-in pointer: never released,
+    // the object is only compared).
+    let fake = 0x7ff0_beef_0000_usize as This;
+    assert!(!evicted_held(fake));
+    let entry = Arc::new(Placed::default());
+    entry.object.set(fake as usize).unwrap();
+    note_evicted_held(vec![Arc::downgrade(&entry)]);
+    assert!(evicted_held(fake));
+    assert!(!evicted_held(0x7ff0_beef_1000_usize as This));
+    // Forgotten as it drops (with nothing to release).
+    let mut entry = Arc::into_inner(entry).unwrap();
+    entry.object.take();
+    assert!(entry.get().is_none());
+    drop(entry);
+    assert!(!evicted_held(fake));
+    assert!(EVICTED_HELD.lock().unwrap().iter().all(|w| w.strong_count() > 0));
+}
+
+#[test]
+fn last_anchor_detaches_placed_views_and_tick_reaps_weak_pins() {
+    let memory = Box::new([0u8; 256]);
+    let at = memory.as_ptr() as u64;
+    let view_desc = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+    // SAFETY: view_desc is a complete texture description.
+    let desc = unsafe { view_desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let make_anchor = || {
+        let mut out = std::ptr::null();
+        let heap = HeapProperties { kind: 0, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+        assert_eq!(
+            hand_out_resource(
+                desc,
+                heap,
+                0,
+                Backing::Address(at as *mut u8),
+                0,
+                std::ptr::null(),
+                &[],
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        Held(out)
+    };
+    let first = make_anchor();
+    let last = make_anchor();
+    let pinned = texture_at_table(at, &view_desc).unwrap();
+    let this = pinned.get().unwrap();
+    drop(first);
+    assert!(placed_keys_at(at).is_some(), "view stays while another anchor lives");
+    if drop_evict() {
+        drop(last);
+        assert!(placed_keys_at(at).is_none(), "last anchor detaches placed view");
+        assert!(EVICTED_ANY.load(Ordering::Acquire));
+        reap_evicted_held_tick();
+        assert!(EVICTED_HELD.lock().unwrap().iter().any(|w| w.upgrade().and_then(|p| p.get()) == Some(this)));
+        drop(pinned);
+        reap_evicted_held_tick();
+        assert!(!EVICTED_HELD.lock().unwrap().iter().any(|w| w.upgrade().and_then(|p| p.get()) == Some(this)));
+    } else {
+        drop(last);
+        assert!(placed_keys_at(at).is_some(), "disabled drop eviction keeps view");
+        drop(pinned);
+        forget_placed(at);
+    }
+    PLACED_SCAN.lock().unwrap().retain(|&(a, _)| a != at);
+}
+
+#[test]
+fn placed_table_keeps_its_addresses_in_order() {
+    let mut t = PlacedTable::default();
+    for at in [30, 10, 20] {
+        assert!(t.descriptions(at).1);
+    }
+    let (entries, first) = t.descriptions(10);
+    assert!(!first);
+    entries.insert([1; 14], Arc::new(Placed::default()));
+    assert_eq!(t.within(10, 30), [10, 20]);
+    assert_eq!(t.within(0, u64::MAX), [10, 20, 30]);
+    assert!(t.within(20, 20).is_empty() && t.within(30, 10).is_empty());
+    assert_eq!(t.remove(&20).map(|d| d.len()), Some(0));
+    assert!(t.remove(&20).is_none());
+    assert_eq!(t.within(0, 40), [10, 30]);
+    assert_eq!(t.values().map(|d| d.len()).sum::<usize>(), 1);
+    assert!(t.get(&10).is_some() && t.get(&20).is_none());
+}
+
+fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
-    let d1 = ResourceDesc1::from_desc(d);
     let mut out = std::ptr::null();
-    let made = create_at_address(
+    let made = create_at_address_inner(
         std::ptr::null(),
         address,
-        &d1,
+        &d,
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
         &mut out,
+        true,
     );
-    if made != S_OK {
+    if made != S_OK || out.is_null() {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&address)
             .into_iter()
@@ -4541,7 +5283,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed_quarantined::<Resource>(this)
+    object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -4642,13 +5384,13 @@ extern "system" fn gpu_address(this: This) -> u64 {
     #[cfg(feature = "diagnostics")]
     if at >> 40 != 0 && !matches!(r.backing, Backing::Handle(_)) {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
-        let backing = match r.backing {
-            Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
-            Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
-            Backing::Address(_) => "at a title address".into(),
-            Backing::Handle(_) => "at a loaded handle".into(),
-        };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
+            let backing = match r.backing {
+                Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+                Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
+                Backing::Address(_) => "at a title address".into(),
+                Backing::Handle(_) => "at a loaded handle".into(),
+            };
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
         });
     }
@@ -4698,748 +5440,305 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 #[cfg(test)]
-mod texture_at_cache_tests {
+mod lookup_tests {
     use super::*;
 
-    #[test]
-    fn texture_at_cache_defaults_off_and_honors_enable_values() {
-        assert!(!parse_texture_at_cache(None));
-        assert!(!parse_texture_at_cache(Some("")));
-        assert!(!parse_texture_at_cache(Some("0")));
-        assert!(!parse_texture_at_cache(Some("off")));
-        assert!(!parse_texture_at_cache(Some("FALSE")));
-        assert!(!parse_texture_at_cache(Some(" no ")));
-        assert!(!parse_texture_at_cache(Some("invalid")));
-
-        assert!(parse_texture_at_cache(Some("1")));
-        assert!(parse_texture_at_cache(Some("on")));
-        assert!(parse_texture_at_cache(Some("TRUE")));
-        assert!(parse_texture_at_cache(Some(" yes ")));
+    fn addressed_resource(dimension: u32, flags: u32, data: &mut [u8]) -> Box<Resource> {
+        let desc = ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: data.len() as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        new_resource(desc, heap, 0, Backing::Address(data.as_mut_ptr()), 0, std::ptr::null(), &[])
     }
 
     #[test]
-    fn texture_at_tls_cache_hits_canonical_key_skips_none_and_bounds_size() {
-        let mut cache = TextureAtCache::new(2);
-        let mut raw_a = [0u32; 14];
-        raw_a[0] = 3;
-        raw_a[1] = 0xDEAD_BEEF; // filler word stripped by placed_desc_key
-        raw_a[13] = 0xCAFE_BABE; // filler word stripped by placed_desc_key
-        let mut raw_a_other_filler = raw_a;
-        raw_a_other_filler[1] = 0x1111_2222;
-        raw_a_other_filler[13] = 0x3333_4444;
-        let key_a = placed_desc_key(&raw_a);
-        assert_eq!(key_a, placed_desc_key(&raw_a_other_filler));
+    fn six_readers_share_buffer_metadata_without_making_a_texture() {
+        let mut data = [0u8; 137];
+        let buffer = addressed_resource(BUFFER, 0, &mut data);
+        let address = data.as_mut_ptr() as usize;
+        // Both the resource and its backing outlive every scoped reader.
+        let object = std::ptr::from_ref(&*buffer) as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(move || {
+                    let this = object as This;
+                    for _ in 0..1024 {
+                        assert_eq!(buffer_bytes(this), Some((address as *mut u8, 137)));
+                        assert!(!title_fills(this));
+                        assert_eq!(view_format(this), None);
+                        assert!(!stands_in(this));
+                        assert!(host_side(this).is_none());
+                        assert!(twin_resource(this).is_none());
+                        assert!(twin_plane_resource(this).is_none());
+                    }
+                });
+            }
+        });
+        assert!(buffer.host.made.get().is_none());
+        assert!(!buffer.host.refused.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
-        let mut key_b = key_a;
-        key_b[2] = 1024;
-        let mut key_c = key_a;
-        key_c[2] = 2048;
+    #[test]
+    fn refused_textures_keep_their_fill_policy_and_never_publish_a_copy() {
+        let mut data = [0u8; 16];
+        for flags in [0, 1, 2, 4, 6, 8] {
+            let texture = addressed_resource(3, flags, &mut data);
+            let this = std::ptr::from_ref(&*texture).cast();
+            assert!(host_copy_made(this).is_none());
+            texture.host.refused.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(title_fills(this), matches!(flags, 0 | 8));
+            assert!(buffer_bytes(this).is_none());
+            assert!(host_resource(this).is_none());
+            assert!(host_copy(this).is_none());
+            assert!(host_side(this).is_none());
+            assert!(twin_resource(this).is_none());
+            assert!(twin_plane_resource(this).is_none());
+            assert!(texture.host.made.get().is_none());
+        }
+    }
 
-        let mut misses = 0u32;
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_a, |_, _| {
-                misses += 1;
-                Some(0xA001)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
-
-        // Same canonical key hits without calling lookup.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, placed_desc_key(&raw_a_other_filler), |_, _| {
-                misses += 1;
-                Some(0xBAD0)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
-
-        // None is never cached.
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(misses, 3);
-
-        // Second distinct entry fills up to max=2; third triggers bounded clear.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_b, |_, _| {
-                misses += 1;
-                Some(0xB002)
-            }),
-            Some(0xB002)
-        );
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_c, |_, _| {
-                misses += 1;
-                Some(0xC003)
-            }),
-            Some(0xC003)
-        );
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(misses, 5);
+    #[test]
+    fn element_preserves_block_sizes_and_console_formats() {
+        assert_eq!(element(69), Some((2, 1)));
+        assert_eq!(element(70), Some((8, 4)));
+        assert_eq!(element(73), Some((16, 4)));
+        assert_eq!(element(118), Some((3, 1)));
+        assert_eq!(element(190), Some((1, 1)));
+        assert_eq!(element(191), Some((4, 1)));
+        assert_eq!(element(192), None);
+        assert_eq!(element(u32::MAX), None);
     }
 }
 
 #[cfg(test)]
-mod resource_desc1_tests {
-    use core::mem::{align_of, offset_of, size_of};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
-        DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE, DXGI_SAMPLE_DESC,
-    };
-
+mod placed_mip_tests {
     use super::*;
 
-    fn plain(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
-        D3D12_RESOURCE_DESC {
-            Dimension: d.Dimension,
-            Alignment: d.Alignment,
-            Width: d.Width,
-            Height: d.Height,
-            DepthOrArraySize: d.DepthOrArraySize,
-            MipLevels: d.MipLevels,
-            Format: d.Format,
-            SampleDesc: d.SampleDesc,
-            Layout: d.Layout,
-            Flags: d.Flags,
+    #[test]
+    fn boxed_readback_preserves_row_tails_and_slice_gaps() {
+        let dst = PlacedFootprint { offset: 32, format: 28, width: 80, height: 4, depth: 3, row_pitch: 336 };
+        let (host, size, rows) = dst.host_rows([0; 3], [2, 2, 2]).unwrap();
+        assert_eq!((host.offset, host.row_pitch, size), (0, 512, 6144));
+        assert_eq!(rows.row, 8);
+        assert_eq!(rows.span(), 1688);
+        assert_eq!(rows.offsets().collect::<Vec<_>>(), [(0, 0), (512, 336), (2048, 1344), (2560, 1680)]);
+        let mut title = vec![0xff; 336 * 12];
+        for (_, at) in rows.offsets() {
+            title[at..at + rows.row].fill(0);
+        }
+        assert_eq!(title.iter().filter(|&&v| v == 0).count(), 32);
+        assert_eq!(title[8], 0xff);
+        assert_eq!(title[672], 0xff);
+        assert_eq!(title[1688], 0xff);
+    }
+
+    #[test]
+    fn smaller_mip_lands_only_at_the_requested_destination() {
+        let dst = PlacedFootprint { offset: 512, format: 28, width: 80, height: 4, depth: 3, row_pitch: 336 };
+        let (_, size, rows) = dst.host_rows([78, 2, 1], [2, 2, 2]).unwrap();
+        assert_eq!(rows.offsets().collect::<Vec<_>>(), [(3384, 2328), (3896, 2664), (5432, 3672), (5944, 4008)]);
+        assert_eq!(rows.span() as u64, dst.bytes().unwrap());
+        let mut title = vec![0xff; rows.span()];
+        let mut staging = vec![0; size as usize];
+        for (src, dst) in rows.offsets() {
+            staging[src..src + 8].fill(42);
+            title[dst..dst + rows.row].copy_from_slice(&staging[src..src + rows.row]);
+        }
+        assert_eq!(title.iter().filter(|&&b| b == 42).count(), 32);
+        assert!(!title.contains(&0));
+        for origin in [[79, 2, 1], [78, 3, 1], [78, 2, 2], [u32::MAX, 0, 0]] {
+            assert!(dst.host_rows(origin, [2, 2, 2]).is_none());
         }
     }
 
     #[test]
-    fn resource_desc1_matches_d3d12_abi_layout_and_allocation_info2_stride() {
-        assert_eq!(size_of::<ResourceDesc>(), size_of::<D3D12_RESOURCE_DESC>());
-        assert_eq!(size_of::<D3D12_RESOURCE_DESC>(), 56);
-        assert_eq!(size_of::<D3D12_RESOURCE_DESC1>(), 64);
-        assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
-        assert_eq!(align_of::<ResourceDesc1>(), align_of::<D3D12_RESOURCE_DESC1>());
-        assert_eq!(
-            offset_of!(D3D12_RESOURCE_DESC1, Flags) + size_of::<u32>(),
-            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion),
-            "SamplerFeedbackMipRegion follows Flags in D3D12_RESOURCE_DESC's 4-byte tail padding"
-        );
+    fn readback_uses_block_rows_and_checks_box_extents() {
+        let dst = PlacedFootprint { offset: 0, format: 71, width: 16, height: 12, depth: 1, row_pitch: 48 };
+        let (_, _, full) = dst.host_rows([0; 3], [16, 12, 1]).unwrap();
+        assert_eq!((full.row, full.span()), (32, 128));
+        let (_, _, part) = dst.host_rows([0; 3], [8, 8, 1]).unwrap();
+        assert_eq!((part.row, part.span()), (16, 64));
+        assert_eq!(part.offsets().collect::<Vec<_>>(), [(0, 0), (256, 48)]);
+        assert!(dst.host_rows([0; 3], [20, 8, 1]).is_none());
+        assert!(dst.host_rows([0; 3], [4, 4, 0]).is_none());
+        let (_, _, shifted) = dst.host_rows([4, 4, 0], [8, 8, 1]).unwrap();
+        assert_eq!(shifted.offsets().collect::<Vec<_>>(), [(264, 56), (520, 104)]);
+        assert_eq!(shifted.span(), 120);
+        assert!(dst.host_rows([2, 4, 0], [8, 8, 1]).is_none());
+    }
+    use windows::Win32::Graphics::Direct3D12::*;
 
-        let descs = [
-            D3D12_RESOURCE_DESC1 {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Alignment: 0,
-                Width: 256,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: Default::default(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: Default::default(),
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
-                    Width: 1,
-                    Height: 2,
-                    Depth: 3,
-                },
-            },
-            D3D12_RESOURCE_DESC1 {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Alignment: 0,
-                Width: 512,
-                Height: 256,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                Flags: Default::default(),
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
-                    Width: 4,
-                    Height: 4,
-                    Depth: 1,
-                },
-            },
-            D3D12_RESOURCE_DESC1 {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Alignment: 0,
-                Width: 192 * 1024,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: Default::default(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: Default::default(),
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
-                    Width: 8,
-                    Height: 8,
-                    Depth: 1,
-                },
-            },
-        ];
-        assert_eq!(size_of_val(&descs), 3 * 64);
+    fn volume(width: u32, height: u32, depth: u32) -> [u32; 14] {
+        // RGBA8, implicit full chain, SW_64KB_S.
+        [
+            TEXTURE_3D, 0, 0, 0, width, 0, height, depth, 28, 1, 0, 0x109, 0, 0,
+        ]
+    }
 
-        let plain_descs = descs.each_ref().map(plain);
-        let mut expected_total = AllocationInfo {
-            size: 0,
-            alignment: 0,
-        };
-        allocation_info(
-            &mut expected_total,
-            std::ptr::null(),
-            0,
-            plain_descs.len() as u32,
-            plain_descs.as_ptr().cast::<ResourceDesc>(),
-        );
+    #[test]
+    fn nested_layout_queries_keep_the_outer_texture_and_check_the_full_key() {
+        let words = volume(64, 64, 32);
+        // SAFETY: the fixture is a full description in the title layout.
+        let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let other = ResourceDesc { width: 256, ..desc };
+        with_texture_layout(&desc, |outer| {
+            let layout = &outer.unwrap().planes[0].layout;
+            let inner = footprint(&other).unwrap();
+            assert!(inner.size > layout.size);
+            assert_eq!(layout.desc.width, 64);
+        });
+        assert!(footprint(&other).unwrap().size > footprint(&desc).unwrap().size);
+    }
 
-        let mut total = AllocationInfo {
-            size: 0,
-            alignment: 0,
-        };
-        let mut each = [
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-        ];
-        allocation_info2(
-            &mut total,
-            std::ptr::null(),
-            0,
-            descs.len() as u32,
-            descs.as_ptr().cast::<ResourceDesc1>(),
-            each.as_mut_ptr(),
-        );
-        assert_eq!(each[0].offset, 0);
-        assert_eq!(each[0].size, KIB_64);
-        assert_eq!(each[0].alignment, KIB_64);
-        assert!(each[1].size >= 512 * 256 * 4);
-        assert_eq!(each[1].offset, KIB_64.next_multiple_of(each[1].alignment));
-        assert_eq!(
-            each[2].offset,
-            (each[1].offset + each[1].size).next_multiple_of(KIB_64)
-        );
-        assert_eq!(each[2].size, 192 * 1024);
-        assert_eq!(each[2].alignment, KIB_64);
-        assert_eq!(total.size, expected_total.size);
-        assert_eq!(total.alignment, expected_total.alignment);
-        assert_eq!(total.size, each[2].offset + each[2].size);
-
-        // Also verify `allocation_info2` handles a 4-byte-aligned (not 8-byte-aligned) pointer.
-        #[repr(align(8))]
-        struct MisalignedBuf([u8; 4 + 3 * 64]);
-        let mut unaligned = MisalignedBuf([0u8; 4 + 3 * 64]);
-        // SAFETY: `descs` is 192 initialized bytes copied into `unaligned.0[4..196]`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                descs.as_ptr().cast::<u8>(),
-                unaligned.0.as_mut_ptr().add(4),
-                size_of_val(&descs),
-            );
+    #[test]
+    fn placement_reuses_layout_but_rechecks_alignment_and_mip_range() {
+        let mut key = volume(64, 64, 32);
+        let layout = placed_layout(&key).unwrap();
+        let whole = placed_bytes(&key).unwrap();
+        assert_eq!(placed_bytes_from(&key, 0), Some(whole));
+        for first in 1..6 {
+            assert_eq!(placed_bytes_from(&key, first), Some(layout.bytes_from(first).next_multiple_of(KIB_64).min(whole)));
         }
-        let unaligned_ptr = unsafe { unaligned.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
-        assert_eq!(unaligned_ptr as usize % 8, 4);
+        key[2] = MIB_4 as u32;
+        assert_eq!(placed_bytes_from(&key, 0), Some(whole.next_multiple_of(MIB_4)));
+        key[2] += 1;
+        assert_eq!(placed_bytes_from(&key, 0), None);
+        key[0] = BUFFER;
+        assert_eq!(placed_bytes_from(&key, 1), None);
+    }
 
-        let mut unaligned_total = AllocationInfo {
-            size: 0,
-            alignment: 0,
+    fn streamed(key: &[u32; 14], first: u32) -> D3D12_RESOURCE_DESC {
+        let shape = crate::texevents::handle_shape(key, first).unwrap();
+        let (base, held) = shape.levels();
+        assert_eq!((base, held), (first, first));
+        let words = placed_desc_from(key, base, shape.layout().desc.mips);
+        placed_host_desc(&words).unwrap()
+    }
+
+    #[test]
+    fn volume_upload_fills_exactly_the_rebased_depth() {
+        let key = volume(64, 64, 32);
+        let layout = placed_layout(&key).unwrap();
+        let host = streamed(&key, 1);
+        assert_eq!(host.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+        assert_eq!((host.Width, host.Height), (32, 32));
+        assert_eq!((host.DepthOrArraySize, host.MipLevels), (16, 6));
+
+        // The read still holds the full tiled image. Mark the first texel
+        // in each source slice and detile into a simulated host footprint.
+        let mut tiled = vec![0; layout.size as usize];
+        for z in 0..layout.subresource_depth(1) {
+            tiled[layout.offset(1, 0, 0, z).unwrap() as usize] = (z + 1) as u8;
+        }
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: host.Format,
+                Width: host.Width as u32,
+                Height: host.Height,
+                Depth: u32::from(host.DepthOrArraySize),
+                RowPitch: 256,
+            },
         };
-        let mut unaligned_each = [
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-            AllocationInfo1 {
-                offset: 0,
-                alignment: 0,
-                size: 0,
-            },
-        ];
-        allocation_info2(
-            &mut unaligned_total,
-            std::ptr::null(),
-            0,
-            descs.len() as u32,
-            unaligned_ptr,
-            unaligned_each.as_mut_ptr(),
-        );
-        assert_eq!(unaligned_total.size, total.size);
-        assert_eq!(unaligned_total.alignment, total.alignment);
-        for i in 0..3 {
-            assert_eq!(unaligned_each[i].offset, each[i].offset);
-            assert_eq!(unaligned_each[i].alignment, each[i].alignment);
-            assert_eq!(unaligned_each[i].size, each[i].size);
+        let part = crate::texture::Part {
+            mip: 1,
+            slice: 0,
+            footprint,
+            rows: host.Height,
+        };
+        let stride = 256 * host.Height as usize;
+        let mut upload = vec![0; stride * usize::from(host.DepthOrArraySize)];
+        assert!(crate::texture::detile_into(
+            &layout,
+            &tiled,
+            upload.as_mut_ptr(),
+            &[part]
+        ));
+        for (z, slice) in upload.chunks_exact(stride).enumerate() {
+            assert_eq!(slice[0], (z + 1) as u8);
         }
     }
 
     #[test]
-    fn create_committed3_and_create_at_address_accept_desc1_without_reading_padding_or_requiring_align8() {
-        use std::mem::MaybeUninit;
-
-        // Build a raw 16-word `D3D12_RESOURCE_DESC1` image where word 1 (alignment
-        // padding) stays `MaybeUninit::uninit()` and words 13..16 hold non-zero
-        // `SamplerFeedbackMipRegion` values.
-        let mut raw = [MaybeUninit::<u32>::uninit(); 16];
-        raw[0].write(3); // TEXTURE2D
-        // raw[1] intentionally stays uninitialized padding!
-        raw[2].write(0x1_0000);
-        raw[3].write(0);
-        raw[4].write(512);
-        raw[5].write(0);
-        raw[6].write(256);
-        raw[7].write(1 | (4 << 16)); // depth_or_array_size = 1, mip_levels = 4
-        raw[8].write(28); // DXGI_FORMAT_R8G8B8A8_UNORM
-        raw[9].write(1);
-        raw[10].write(0);
-        raw[11].write(0);
-        raw[12].write(0x4); // ALLOW_UNORDERED_ACCESS
-        raw[13].write(0xCAFE_BABE); // SamplerFeedbackMipRegion.Width
-        raw[14].write(0xBAAD_F00D); // SamplerFeedbackMipRegion.Height
-        raw[15].write(0x1234_5678); // SamplerFeedbackMipRegion.Depth
-
-        // SAFETY: `raw` is a 64-byte `ResourceDesc1` with all non-padding fields initialized.
-        let words = unsafe { desc1_words(raw.as_ptr().cast::<ResourceDesc1>()) };
-        assert_eq!(words[0], 3);
-        assert_eq!(
-            words[1], 0,
-            "struct alignment padding word 1 must be zeroed"
-        );
-        assert_eq!(words[2], 0x1_0000);
-        assert_eq!(words[4], 512);
-        assert_eq!(words[6], 256);
-        assert_eq!(words[7], 1 | (4 << 16));
-        assert_eq!(words[8], 28);
-        assert_eq!(words[9], 1);
-        assert_eq!(words[12], 0x4);
-        assert_eq!(
-            words[13], 0,
-            "SamplerFeedbackMipRegion.Width at word 13 must not leak into 14-word desc"
-        );
-        assert_eq!(placed_desc_key(&words), words);
-
-        let desc1 = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: 4096,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: Default::default(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: Default::default(),
-            SamplerFeedbackMipRegion: D3D12_MIP_REGION {
-                Width: 4,
-                Height: 8,
-                Depth: 1,
-            },
-        };
-        // Place `desc1` at a 4-byte-aligned (not 8-byte-aligned) address to exercise
-        // unaligned reads in both `create_committed3` and `create_at_address`.
-        #[repr(align(8))]
-        struct MisalignedDesc1([u8; 4 + 64]);
-        let mut unaligned_desc1 = MisalignedDesc1([0u8; 4 + 64]);
-        // SAFETY: `desc1` is 64 initialized bytes copied into `unaligned_desc1.0[4..68]`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&raw const desc1).cast::<u8>(),
-                unaligned_desc1.0.as_mut_ptr().add(4),
-                size_of::<D3D12_RESOURCE_DESC1>(),
-            );
-        }
-        let desc1_ptr = unsafe { unaligned_desc1.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
-        assert_eq!(desc1_ptr as usize % 8, 4);
-
-        let heap = HeapProperties {
-            kind: 1,
-            cpu_pages: 0,
-            pool: 0,
-            creation_nodes: 1,
-            visible_nodes: 1,
-        };
-        let casts = [28u32, 29u32];
-
-        let mut out = std::ptr::null();
-        assert_eq!(
-            create_committed3(
-                std::ptr::null(),
-                &heap,
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                &RESOURCE_IIDS[0],
-                &mut out,
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            create_committed3(
-                std::ptr::null(),
-                &heap,
-                0,
-                desc1_ptr,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                casts.len() as u32,
-                casts.as_ptr(),
-                &RESOURCE_IIDS[0],
-                &mut out,
-            ),
-            S_OK
-        );
-        assert!(!out.is_null());
-        assert_eq!(resource(out).desc.dimension, BUFFER);
-        assert_eq!(resource(out).desc.width, 4096);
-        assert_eq!(&*resource(out).host.casts, &casts);
-        assert_eq!(resource_release(out), 0);
-
-        let backing = [0u8; 4096];
-        let addr = backing.as_ptr() as u64;
-        let mut placed_out = std::ptr::null();
-        assert_eq!(
-            create_at_address(
-                std::ptr::null(),
-                addr,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                &RESOURCE_IIDS[0],
-                &mut placed_out,
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            create_at_address(
-                std::ptr::null(),
-                0,
-                desc1_ptr,
-                0,
-                std::ptr::null(),
-                &RESOURCE_IIDS[0],
-                &mut placed_out,
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            create_at_address(
-                std::ptr::null(),
-                addr,
-                desc1_ptr,
-                0,
-                std::ptr::null(),
-                &RESOURCE_IIDS[0],
-                &mut placed_out,
-            ),
-            S_OK
-        );
-        assert!(!placed_out.is_null());
-        assert_eq!(resource(placed_out).desc.dimension, BUFFER);
-        assert_eq!(resource(placed_out).desc.width, 4096);
-        assert_eq!(gpu_address(placed_out), addr);
-        assert_eq!(resource_release(placed_out), 0);
-    }
-
-    #[test]
-    fn desc1_entry_points_reject_sampler_feedback_formats() {
-        let valid_buf = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: 256,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: Default::default(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: Default::default(),
-            SamplerFeedbackMipRegion: Default::default(),
-        };
-        let valid_tex = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Alignment: 0,
-            Width: 512,
-            Height: 256,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: Default::default(),
-            SamplerFeedbackMipRegion: Default::default(),
-        };
-        let heap = HeapProperties {
-            kind: 1,
-            cpu_pages: 0,
-            pool: 0,
-            creation_nodes: 1,
-            visible_nodes: 1,
-        };
-        let backing = [0u8; 4096];
-        let addr = backing.as_ptr() as u64;
-        let sentinel: This = (&raw const heap).cast::<Object>();
-
-        for format in [
-            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
-            DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
-        ] {
-            let feedback_tex = D3D12_RESOURCE_DESC1 {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Alignment: 0,
-                Width: 512,
-                Height: 256,
-                DepthOrArraySize: 1,
-                MipLevels: 4,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
-                    Width: 4,
-                    Height: 4,
-                    Depth: 1,
-                },
+    fn retained_volume_levels_match_in_both_streaming_directions() {
+        for key in [volume(61, 53, 31), volume(4, 4, 64), volume(64, 32, 3)] {
+            let layout = placed_layout(&key).unwrap();
+            let mips = layout.desc.mips;
+            let extent = |host: &D3D12_RESOURCE_DESC, level: u32| {
+                (
+                    (host.Width >> level).max(1),
+                    (host.Height >> level).max(1),
+                    (u32::from(host.DepthOrArraySize) >> level).max(1),
+                )
             };
-            let descs = [valid_buf, feedback_tex, valid_tex];
-
-            #[repr(align(8))]
-            struct MisalignedBuf([u8; 4 + 3 * 64]);
-            let mut unaligned = MisalignedBuf([0u8; 4 + 3 * 64]);
-            // SAFETY: `descs` is 192 initialized bytes copied into `unaligned.0[4..196]`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    descs.as_ptr().cast::<u8>(),
-                    unaligned.0.as_mut_ptr().add(4),
-                    size_of_val(&descs),
-                );
-            }
-            let unaligned_array_ptr =
-                unsafe { unaligned.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
-            let unaligned_feedback_ptr = unsafe { unaligned_array_ptr.add(1) };
-            assert_eq!(unaligned_array_ptr as usize % 8, 4);
-            assert_eq!(unaligned_feedback_ptr as usize % 8, 4);
-            assert!(!unsafe { unaligned_array_ptr.read_unaligned() }.is_sampler_feedback());
-            assert!(unsafe { unaligned_feedback_ptr.read_unaligned() }.is_sampler_feedback());
-
-            let mut single_total = AllocationInfo {
-                size: 123,
-                alignment: 456,
-            };
-            let mut single_each = AllocationInfo1 {
-                offset: 1,
-                alignment: 2,
-                size: 3,
-            };
-            allocation_info2(
-                &mut single_total,
-                std::ptr::null(),
-                0,
-                1,
-                unaligned_feedback_ptr,
-                &mut single_each,
-            );
-            assert_eq!(
-                single_total,
-                AllocationInfo {
-                    size: u64::MAX,
-                    alignment: 0,
-                }
-            );
-            assert_eq!(
-                single_each,
-                AllocationInfo1 {
-                    offset: u64::MAX,
-                    alignment: 0,
-                    size: u64::MAX,
-                }
-            );
-
-            let mut multi_total = AllocationInfo {
-                size: 123,
-                alignment: 456,
-            };
-            let mut multi_each = [AllocationInfo1 {
-                offset: 11,
-                alignment: 22,
-                size: 33,
-            }; 3];
-            allocation_info2(
-                &mut multi_total,
-                std::ptr::null(),
-                0,
-                descs.len() as u32,
-                unaligned_array_ptr,
-                multi_each.as_mut_ptr(),
-            );
-            assert_eq!(
-                multi_total,
-                AllocationInfo {
-                    size: u64::MAX,
-                    alignment: 0,
-                }
-            );
-            assert_eq!(
-                multi_each[0],
-                AllocationInfo1 {
-                    offset: 0,
-                    alignment: KIB_64,
-                    size: KIB_64,
-                }
-            );
-            assert_eq!(
-                multi_each[1],
-                AllocationInfo1 {
-                    offset: u64::MAX,
-                    alignment: 0,
-                    size: u64::MAX,
-                }
-            );
-
-            let casts = [28u32];
-            let mut committed_out: This = sentinel;
-            assert_eq!(
-                create_committed3(
-                    std::ptr::null(),
-                    &heap,
-                    0,
-                    unaligned_feedback_ptr,
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    casts.len() as u32,
-                    casts.as_ptr(),
-                    &RESOURCE_IIDS[0],
-                    &mut committed_out,
-                ),
-                E_NOTIMPL
-            );
-            assert!(committed_out.is_null());
-
-            let mut placed_out: This = sentinel;
-            assert_eq!(
-                create_at_address(
-                    std::ptr::null(),
-                    addr,
-                    unaligned_feedback_ptr,
-                    0,
-                    std::ptr::null(),
-                    &RESOURCE_IIDS[0],
-                    &mut placed_out,
-                ),
-                E_NOTIMPL
-            );
-            assert!(placed_out.is_null());
-        }
-    }
-
-    #[test]
-    fn resolve_host_clear_preserves_typeless_clear_format_and_rejects_non_finite() {
-        let white = [1.0f32.to_bits(); 4];
-        // Typeless R8G8B8A8_TYPELESS (27) with same-family SRGB clear value (29) adopts format 29.
-        let (fmt, color) = super::resolve_host_clear(27, Some(28), 1, Some([29, white[0], white[1], white[2], white[3]]));
-        assert_eq!(fmt, Some(29));
-        assert_eq!(color, Some([1.0; 4]));
-
-        // Cross-family concrete format on typeless resource (e.g. R16G16B16A16_FLOAT=10 or
-        // R11G11B10_FLOAT=26 or R9G9B9E5_SHAREDEXP=67 on R8G8B8A8_TYPELESS=27) is rejected.
-        for mismatched in [10u32, 26, 67, 85] {
-            let (fmt, color) =
-                super::resolve_host_clear(27, Some(28), 1, Some([mismatched, white[0], white[1], white[2], white[3]]));
-            assert_eq!(fmt, Some(28), "mismatched clear fmt {mismatched}");
-            assert_eq!(color, None, "mismatched clear fmt {mismatched}");
-        }
-
-        // Typeless with non-color or console-remapped depth clear format (118 -> 45) falls back to zero-only clear.
-        for bad_depth in [40u32, 118] {
-            let (fmt, color) =
-                super::resolve_host_clear(39, Some(41), 1, Some([bad_depth, white[0], white[1], white[2], white[3]]));
-            assert_eq!(fmt, Some(41), "depth clear fmt {bad_depth}");
-            assert_eq!(color, None, "depth clear fmt {bad_depth}");
-        }
-
-        // Non-finite clear value (NaN) is rejected on both concrete and typeless textures.
-        let nan = f32::NAN.to_bits();
-        let (fmt, color) = super::resolve_host_clear(28, Some(28), 1, Some([28, nan, 0, 0, 0]));
-        assert_eq!(fmt, Some(28));
-        assert_eq!(color, None);
-    }
-
-    #[test]
-    fn stated_subresource_range_clamps_u32_max_all_remaining_without_overflow() {
-        let shape = [4, 3, 2]; // 4 mips x 3 slices x 2 planes = 24 subresources
-        let mut layouts = super::Layouts { all: 0, each: Vec::new() };
-
-        // Start at non-zero mip/slice/plane with u32::MAX ("all remaining") counts.
-        super::apply_stated(&mut layouts, shape, [1, u32::MAX, 1, u32::MAX, 1, u32::MAX], 7);
-        assert_eq!(layouts.each.len(), 24);
-        for plane in 0..2u32 {
-            for slice in 0..3u32 {
-                for mip in 0..4u32 {
-                    let idx = (mip + slice * 4 + plane * 12) as usize;
-                    let want = if plane >= 1 && slice >= 1 && mip >= 1 { 7 } else { 0 };
-                    assert_eq!(layouts.each[idx], want, "mip={mip} slice={slice} plane={plane}");
+            for (before, after) in [(0, 1), (1, 3), (3, 1), (1, 0), (0, mips - 1)] {
+                let from = streamed(&key, before);
+                let to = streamed(&key, after);
+                assert_eq!(u32::from(to.MipLevels), mips - after);
+                for level in before.max(after)..mips {
+                    let mip = &layout.mips[level as usize];
+                    let expected = (u64::from(mip.width), mip.height, mip.depth);
+                    assert_eq!(extent(&from, level - before), expected);
+                    assert_eq!(extent(&to, level - after), expected);
                 }
             }
         }
+    }
 
-        // Covering the whole texture with u32::MAX counts collapses back to `all`.
-        super::apply_stated(&mut layouts, shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 9);
-        assert_eq!(layouts.all, 9);
-        assert!(layouts.each.is_empty());
+    #[test]
+    fn explicit_full_chain_and_array_layers_survive_rebasing() {
+        for (dimension, height, layers) in [(2, 1, 7), (3, 32, 12), (TEXTURE_3D, 32, 15)] {
+            let packed = (7 << 16) | layers;
+            let key = [dimension, 0, 0, 0, 64, 0, height, packed, 28, 1, 0, 1, 0, 0];
+            assert_eq!(placed_desc_from(&key, 0, 7), key);
+            let host = streamed(&key, 3);
+            let expected = if dimension == TEXTURE_3D { 1 } else { layers };
+            assert_eq!(u32::from(host.DepthOrArraySize), expected);
+            assert_eq!(
+                (host.Width, host.Height, host.MipLevels),
+                (8, (height >> 3).max(1), 4)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod twin_ledger_tests {
+    use super::*;
+    use crate::pipeline::replaced::Stores;
+
+    #[test]
+    fn only_copies_that_always_run_prove_a_pair_in_sync() {
+        let whole = crate::barriers::WHOLE;
+        let mip = [1, 1, 0, 1, 0, 1];
+        let flat = [3, 0, 0, 0, 0, 0];
+        // One plane: any range is copied directly.
+        for sub in [whole, mip, flat] {
+            assert!(copies_keep_pair(false, sub));
+        }
+        // A stencil plane copied through a buffer: whole textures only (a
+        // range may not be copied at all, `LARP_PLANE_RANGES`).
+        assert!(copies_keep_pair(true, whole));
+        assert!(!copies_keep_pair(true, mip));
+        assert!(!copies_keep_pair(true, flat));
+    }
+
+    #[test]
+    fn only_dispatches_storing_no_image_keep_twins() {
+        let on = crate::perf_flags::store_provenance();
+        assert_eq!(dispatch_keeps_twins(Stores::ReadOnly), on);
+        assert_eq!(dispatch_keeps_twins(Stores::Buffer), on);
+        assert!(!dispatch_keeps_twins(Stores::Image));
+        assert!(!dispatch_keeps_twins(Stores::Mixed));
     }
 }

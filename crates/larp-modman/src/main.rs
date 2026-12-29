@@ -1,4 +1,4 @@
-//! `DukkanGamesMods`: standalone CLI for the `mods\` folder beside the engine.
+//! `tequila-mods`: manages the `mods` folder beside it from the command line.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-DukkanGamesMods [--dir <mods folder>] <command>
+tequila-mods [--dir <mods folder>] <command>
 
-  list                       show mods and their load order
-  enable <name>              move a user mod back from disabled\\
-  disable <name>             move a user mod to disabled\\
-  add <file> [--overwrite]   copy a .dll or .asi into the mods folder
-  remove <name>              move a user mod to removed\\
-  order <name> <position>    set when an enabled user mod loads (1 = first)
-  off                        turn all third-party user mods off (keeps Arabic)
-  on                         turn user mods back on
+  list                        show the mods and their load order
+  enable <name>               move a mod back from disabled\\
+  disable <name>              move a mod to disabled\\
+  add <file> [--overwrite]    copy a .dll or .asi into the mods folder
+  remove <name>               move a mod to removed\\
+  order <name> <position>     set when a mod loads (1 = first)
+  off                         turn all mods off
+  on                          turn mods back on
 
-The default folder is 'mods' beside DukkanGamesMods.exe. Changes apply the next
+The default folder is 'mods' beside tequila-mods.exe. Changes apply the next
 time the game starts.";
 
 const WARNING: &str = "Mods are native code with full access to your PC. \
@@ -65,7 +65,6 @@ fn run(
 ) -> Result<(), Failure> {
     let usage = |message: &str| Failure::Usage(message.into());
     let mut dir = None;
-
     if let Some(at) = args.iter().position(|a| a == "--dir") {
         if at + 1 >= args.len() {
             return Err(usage("--dir needs a folder"));
@@ -87,6 +86,7 @@ fn run(
         .or(default_dir)
         .ok_or_else(|| usage("give the mods folder with --dir"))?;
     let rest = &args[1..];
+    // Names that are not Unicode are refused by the library's name check.
     let text = |a: &OsString| a.to_string_lossy().into_owned();
     if overwrite && command != "add" {
         return Err(usage("--overwrite only goes with add"));
@@ -117,20 +117,20 @@ fn run(
             let position = text(position)
                 .parse()
                 .map_err(|_| usage("the position is a number, 1 for first"))?;
-            larp_modman::set_order(&dir, &text(name), position)?;
+            larp_modman::set_position(&dir, &text(name), position)?;
             print_list(&dir, env_off, out)?;
         }
         ("off", []) => {
             larp_modman::set_all_off(&dir, true)?;
-            writeln!(out, "All user mods are off (Arabic localization stays active).")?;
+            writeln!(out, "All mods are off.")?;
         }
         ("on", []) => {
             larp_modman::set_all_off(&dir, false)?;
-            writeln!(out, "User mods are on.")?;
+            writeln!(out, "Mods are on.")?;
             if env_off {
                 writeln!(
                     out,
-                    "LARP_NO_MODS=1 is still set here, which turns all mods off."
+                    "LARP_NO_MODS=1 is still set here, which turns them off."
                 )?;
             }
         }
@@ -143,7 +143,7 @@ fn print_list(dir: &Path, env_off: bool, out: &mut dyn Write) -> io::Result<()> 
     let mods = larp_modman::list(dir)?;
     writeln!(out, "Mods folder: {}", dir.display())?;
     if larp_modman::is_all_off(dir) {
-        writeln!(out, "All user mods are OFF ({}).", larp_modman::OFF_MARKER)?;
+        writeln!(out, "All mods are OFF ({}).", larp_modman::OFF_MARKER)?;
     }
     if env_off {
         writeln!(out, "All mods are OFF here (LARP_NO_MODS=1).")?;
@@ -153,25 +153,15 @@ fn print_list(dir: &Path, env_off: bool, out: &mut dyn Write) -> io::Result<()> 
     }
     writeln!(
         out,
-        "{:>3}  {:<10}  {:<4}  {:>10}  name",
+        "{:>3}  {:<8}  {:<4}  {:>10}  name",
         "#", "state", "kind", "bytes"
     )?;
     for m in mods {
-        let position = match (m.managed_by, m.position) {
-            (Some(larp_modman::ManagedOwner::ArabicLocalization), _) => "ar".to_owned(),
-            (None, Some(p)) => p.to_string(),
-            (None, None) => "-".to_owned(),
-        };
-        let state = if m.managed_by.is_some() {
-            "arabic"
-        } else if m.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        };
+        let position = m.position.map_or_else(|| "-".to_owned(), |p| p.to_string());
+        let state = if m.enabled { "enabled" } else { "disabled" };
         writeln!(
             out,
-            "{position:>3}  {state:<10}  {:<4}  {:>10}  {}",
+            "{position:>3}  {state:<8}  {:<4}  {:>10}  {}",
             m.kind.as_str(),
             m.size,
             m.name
@@ -187,6 +177,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    /// The exit code `main` would give, and what was printed.
     fn cli(dir: &Path, args: &[&str]) -> (u8, String) {
         let mut all: Vec<OsString> = vec!["--dir".into(), dir.into()];
         all.extend(args.iter().map(OsString::from));
@@ -200,8 +191,8 @@ mod tests {
     }
 
     #[test]
-    fn drives_every_command_and_refuses_arabic_mutations() {
-        let root = std::env::temp_dir().join(format!("dukkan-mods-cli-{}", std::process::id()));
+    fn drives_every_command() {
+        let root = std::env::temp_dir().join(format!("tequila-mods-cli-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (dir, source) = (root.join("mods"), root.join("menu.dll"));
         fs::create_dir_all(&root).unwrap();
@@ -219,16 +210,8 @@ mod tests {
         assert_eq!(cli(&dir, &["enable", "menu.dll"]).0, 0);
         assert!(cli(&dir, &["order", "menu.dll", "1"]).1.contains("enabled"));
         assert_eq!(cli(&dir, &["off"]).0, 0);
-        assert!(cli(&dir, &["list"]).1.contains("All user mods are OFF"));
+        assert!(cli(&dir, &["list"]).1.contains("All mods are OFF"));
         assert_eq!(cli(&dir, &["on"]).0, 0);
-
-        fs::write(dir.join("gta6_arabic_fr.dll"), "ar").unwrap();
-        let listed = cli(&dir, &["list"]);
-        assert_eq!(listed.0, 0);
-        assert!(listed.1.contains("arabic") && listed.1.contains("gta6_arabic_fr.dll"));
-        assert_eq!(cli(&dir, &["disable", "gta6_arabic_fr.dll"]).0, 1);
-        assert_eq!(cli(&dir, &["remove", "gta6_arabic_fr.dll"]).0, 1);
-
         assert_eq!(cli(&dir, &["remove", "menu.dll"]).0, 0);
         assert_eq!(cli(&dir, &["remove", "menu.dll"]).0, 1);
         for wrong in [

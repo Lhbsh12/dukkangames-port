@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/lod.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of the guest engine's hot LOD scale & multiplier
 //! lookup functions (target title 1.0.2.1):
 //!

@@ -38,17 +38,19 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: launcher/pnpm-lock.yaml
 
-      - name: Verify i18n dictionaries
-        run: node launcher/scripts/verify-i18n.mjs
+      - name: Verify i18n dictionaries & frontend contracts
+        run: |
+          node launcher/scripts/verify-i18n.mjs
+          node launcher/scripts/verify-rollback-preservation.mjs
 
       - name: Install launcher dependencies
         run: pnpm --dir launcher install --frozen-lockfile
 
-      - name: Type-check launcher UI
-        run: pnpm --dir launcher exec tsc --noEmit
-
-      - name: Build launcher UI
-        run: pnpm --dir launcher build
+      - name: Type-check, build & test launcher UI
+        run: |
+          pnpm --dir launcher exec tsc --noEmit
+          pnpm --dir launcher build
+          npx --yes tsx --test launcher/tests/*.test.ts
 
   rust-and-package-windows:
     runs-on: windows-latest
@@ -88,6 +90,7 @@ jobs:
         with:
           workspaces: |
             . -> target
+            native -> target/native
             launcher/src-tauri -> target/launcher
           prefix-key: "v1-port-msvc"
 
@@ -122,6 +125,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path packaging/frontier-launcher/tests/launch-options.Tests.ps1) {
             pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Ensure Agility SDK D3D12Core.dll
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'target/D3D12/D3D12Core.dll' -PathType Leaf)) {
+            ./scripts/get-runtimes.ps1 -Destination (Join-Path (Resolve-Path '.') 'target') -Components D3D12
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 

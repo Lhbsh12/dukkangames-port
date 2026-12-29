@@ -274,6 +274,11 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
     }
 }
 
+pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values) -> i64 {
+    let fit = measure(hw, config, values);
+    (f64::from(fit.estimated_gb) * 1024.0).round() as i64
+}
+
 /// Builds the neutral `Config fit:` triage line appended to copied diagnostics.
 pub(crate) fn format_diagnostics_triage(
     hw: &Hardware,
@@ -323,17 +328,33 @@ mod tests {
     use crate::{hardware::architecture, settings};
 
     fn adapter(name: &str, memory: f64) -> Hardware {
+        let cpu_info = crate::cpu_profile::CpuInfo {
+            logical_cores: 8,
+            ..Default::default()
+        };
         Hardware {
             arch: architecture(Some(name)),
             gpu: Some(name.into()),
             vendor_id: None,
             vram_bytes: (memory > 0.0).then_some((memory * 1_073_741_824.0) as usize),
+            vram_budget_bytes: None,
+            ram_bytes: None,
             logical_cores: 8,
             cpu: None,
             os: String::new(),
             driver: None,
             monitor_max_width: None,
             monitor_max_height: None,
+            display_width: None,
+            display_height: None,
+            estimated_vram_mib: None,
+            cpu_info,
+            cpu_auto: crate::cpu_profile::AutoChoice {
+                profile: None,
+                values: crate::cpu_profile::AUTO_OTHER,
+                reason: String::new(),
+            },
+            cpu_profiles: Vec::new(),
         }
     }
 

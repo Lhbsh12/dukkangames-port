@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // caf96a3229145fa6 (wave64, 64-bit node tests): per thread one ray whose direction
 // components are neither NaN nor infinite (0x21c0 to 0x225c), from v37 v38 v41 along v31 v33

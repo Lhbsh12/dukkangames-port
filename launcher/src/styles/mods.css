@@ -1,9 +1,65 @@
 /* Mods Tab — Built-in 2x2 grid, Host strip, Arabic read-only card & Custom Mods (EN/AR RTL) */
 
 .mods-stack {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.mods-problem {
+  max-width: 78ch;
+  margin: 0;
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mods-notes {
+  margin: 4px 0 0;
+  padding: 0;
+  padding-inline-start: 18px;
+}
+
+.mods-notes li {
+  overflow-wrap: anywhere;
+}
+
+.mods-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.mods-empty strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.mods-empty-icon svg {
+  width: 24px;
+  height: 24px;
+  color: var(--fg-subtle);
+}
+
+.mods-drop {
+  position: absolute;
+  z-index: 5;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  border: 2px dashed var(--vice-rose);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  color: var(--fg);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.3;
+  pointer-events: none;
 }
 
 .mods-header-bar {
@@ -15,7 +71,7 @@
   padding: 14px 18px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: linear-gradient(160deg, var(--surface-glass), rgba(10, 16, 32, 0.90));
+  background: linear-gradient(160deg, var(--surface-glass), rgba(11, 18, 38, 0.92));
   box-shadow: var(--glass-highlight), 0 8px 22px rgba(0, 0, 0, 0.24);
 }
 
@@ -135,22 +191,23 @@
   border: 1px solid var(--border);
   background: var(--surface);
   box-shadow: var(--glass-highlight);
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease), box-shadow 180ms var(--ease);
 }
 
 .mods-builtin-card:hover {
   background: var(--surface-hover);
   border-color: var(--border-strong);
+  box-shadow: var(--glass-highlight), 0 0 0 1px rgba(244, 63, 142, 0.16);
 }
 
 .mods-builtin-card.is-active {
-  border-color: rgba(110, 231, 183, 0.42);
-  background: linear-gradient(160deg, rgba(16, 44, 38, 0.36), var(--surface));
-  box-shadow: var(--glass-highlight), 0 0 0 1px rgba(110, 231, 183, 0.14);
+  border-color: color-mix(in srgb, var(--accent-hover) 52%, var(--vice-rose));
+  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 18%, var(--surface)), color-mix(in srgb, var(--vice-rose) 8%, var(--surface)));
+  box-shadow: var(--glass-highlight), 0 0 0 1px rgba(244, 63, 142, 0.18);
 }
 
 .mods-builtin-card.is-active:hover {
-  border-color: rgba(110, 231, 183, 0.58);
+  border-color: color-mix(in srgb, var(--vice-rose) 58%, var(--accent-hover));
 }
 
 .mods-builtin-card.is-restorable {
@@ -225,12 +282,13 @@
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface);
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease), box-shadow 180ms var(--ease);
 }
 
 .mods-row:hover {
   background: var(--surface-hover);
   border-color: var(--border-strong);
+  box-shadow: 0 0 0 1px rgba(244, 63, 142, 0.14);
 }
 
 .mods-arabic-list {
@@ -366,14 +424,14 @@
 
 .mods-restore-btn {
   white-space: nowrap;
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--vice-rose));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 20%, transparent), color-mix(in srgb, var(--vice-rose) 14%, transparent));
   color: var(--fg);
 }
 
 .mods-restore-btn:hover:not(:disabled) {
-  border-color: var(--accent-hover);
-  background: rgba(37, 99, 235, 0.24);
+  border-color: var(--vice-rose);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.28), rgba(244, 63, 142, 0.20));
 }
 
 .mods-kind-tag {
@@ -478,7 +536,7 @@
 .mods-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), #60a5fa);
+  background: var(--vice-gradient);
   transition: width 120ms ease;
 }
 

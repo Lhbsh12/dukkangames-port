@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3 (apps/larp/src/vehfree.rs and crates/larp-game/src/hooks.rs).
 //! The vehicles' two-layer GPU buffer pool ("standard_vehicle_2lyr_compute",
-//! `larp_game::hooks::VehFreeList`): its list walks capped, opt-in.
+//! `VehFreeList`): its list walks capped by default.
 //!
 //! Runs play-20261205-154606 and play-20261206-183355 froze for good: a
 //! title job thread walked the pool's free list in `sub_142626830` (first
@@ -53,19 +55,62 @@
 //! the free-first rule it stays sound. That race is not seen in a run yet:
 //! the guard's "still linked" line is what would show it.
 //!
-//! `vehlock.rs` (`LARP_VEH_LOCK`, on by default) closes the race itself:
-//! `sub_140BC0380` runs whole under the pool's lock, so the model's grows
-//! never interleave (`grows_under_the_lock_keep_the_lists_sound` below).
-//! The guard stays, on by default, as the check that it worked and a
-//! backstop for any other path; its walks run inside that lock as before.
+//! `vehlock.rs` serializes the three detours, including the walk and the
+//! operation it protects. A grow can span multiple detours, so the
+//! free-first rule still matters when two grows interleave.
 //!
 //! Every writer of the lists holds the title lock (title+0x76B8E70) and so
 //! do the callers of all three functions, so the walk made here reads the
 //! lists as the title's own will. With neither switch on nothing is placed.
 
+use crate::poolfix::image;
+use larp_game::hooks::Function;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+#[derive(Clone, Copy)]
+struct VehFreeList {
+    first_fit: Function,
+    last_fit: Function,
+    free: Function,
+    count: usize,
+    table: usize,
+    first_free: usize,
+    head: usize,
+    sentinel: usize,
+    header: usize,
+    header_len: usize,
+    records: usize,
+    record_count: usize,
+}
+
+const TABLE: VehFreeList = VehFreeList {
+    first_fit: Function {
+        rva: 0x262_6830,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+        rip_relative: &[],
+    },
+    last_fit: Function {
+        rva: 0x262_6930,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+        rip_relative: &[],
+    },
+    free: Function {
+        rva: 0xAD_5100,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        rip_relative: &[],
+    },
+    count: 0x908_F01C,
+    table: 0x908_F020,
+    first_free: 0x908_F02E,
+    head: 0x908_F030,
+    sentinel: 0x908_F032,
+    header: 0x908_F018,
+    header_len: 0x30,
+    records: 0x908_EFF0,
+    record_count: 0x908_F040,
+};
 
 /// Bytes of one node.
 const NODE: usize = 20;
@@ -105,7 +150,13 @@ impl Node {
     /// Not in either list: what `sub_140AD5100` returns early on (size 0,
     /// every link none), and what an unused node is.
     fn unlinked(&self) -> bool {
-        self.size == 0 && [self.addr_next, self.addr_prev, self.free_next, self.free_prev] == [NONE; 4]
+        self.size == 0
+            && [
+                self.addr_next,
+                self.addr_prev,
+                self.free_next,
+                self.free_prev,
+            ] == [NONE; 4]
     }
 
     fn text(&self, index: u16) -> String {
@@ -122,7 +173,11 @@ impl Node {
 }
 
 fn link(at: u16) -> String {
-    if at == NONE { "-".to_owned() } else { at.to_string() }
+    if at == NONE {
+        "-".to_owned()
+    } else {
+        at.to_string()
+    }
 }
 
 /// The pool as the title's globals give it, read under its lock.
@@ -142,6 +197,11 @@ impl Pool<'_> {
     fn node(&self, at: u16) -> Option<Node> {
         let at = usize::from(at);
         (at < self.count()).then(|| Node::read(&self.nodes[at * NODE..(at + 1) * NODE]))
+    }
+
+    fn owner(&self, at: u16) -> Option<Node> {
+        self.node(at)
+            .filter(|_| at < self.first_free && at != self.head && at != self.sentinel)
     }
 
     /// A free-block node (`sub_140AD52D0`).
@@ -185,7 +245,10 @@ fn walk(pool: &Pool, start: u16, step: impl Fn(&Node) -> Step) -> Result<(u16, N
     let mut prev = None;
     for _ in 0..=pool.count() {
         let Some(node) = pool.node(at) else {
-            return Err(Walk::Off { index: at, after: prev });
+            return Err(Walk::Off {
+                index: at,
+                after: prev,
+            });
         };
         match step(&node) {
             Step::Stop => return Ok((at, node)),
@@ -202,7 +265,10 @@ fn walk(pool: &Pool, start: u16, step: impl Fn(&Node) -> Step) -> Result<(u16, N
     loop {
         let i = usize::from(at);
         if seen[i] != usize::MAX {
-            return Err(Walk::Loops { from: seen[i], path });
+            return Err(Walk::Loops {
+                from: seen[i],
+                path,
+            });
         }
         seen[i] = path.len();
         path.push(at);
@@ -220,7 +286,10 @@ fn walk(pool: &Pool, start: u16, step: impl Fn(&Node) -> Step) -> Result<(u16, N
 /// about 80 GB past the table.
 fn links_in(pool: &Pool, at: u16, links: &[u16]) -> Walk {
     match links.iter().find(|&&l| pool.node(l).is_none()) {
-        Some(&index) => Walk::Off { index, after: Some(at) },
+        Some(&index) => Walk::Off {
+            index,
+            after: Some(at),
+        },
         None => Walk::Ends,
     }
 }
@@ -234,7 +303,10 @@ fn links_in(pool: &Pool, at: u16, links: &[u16]) -> Walk {
 /// links in `sub_1426268F0`).
 fn first_fit(pool: &Pool, size: u32) -> Walk {
     let Some(head) = pool.node(pool.head) else {
-        return Walk::Off { index: pool.head, after: None };
+        return Walk::Off {
+            index: pool.head,
+            after: None,
+        };
     };
     if head.free_next == pool.sentinel {
         return Walk::Ends;
@@ -248,7 +320,11 @@ fn first_fit(pool: &Pool, size: u32) -> Walk {
         }
     });
     match found {
-        Ok((at, n)) if n.size == size => links_in(pool, at, &[n.addr_prev, n.addr_next, n.free_prev, n.free_next]),
+        Ok((at, n)) if n.size == size => links_in(
+            pool,
+            at,
+            &[n.addr_prev, n.addr_next, n.free_prev, n.free_next],
+        ),
         Ok((at, n)) if n.size > size => links_in(pool, at, &[n.addr_prev]),
         Ok(_) => Walk::Ends,
         Err(w) => w,
@@ -262,7 +338,10 @@ fn first_fit(pool: &Pool, size: u32) -> Walk {
 /// (its `addr_prev`, 0x1426269B9, and its free links in `sub_1426268F0`).
 fn last_fit(pool: &Pool, size: u32) -> Walk {
     let Some(sentinel) = pool.node(pool.sentinel) else {
-        return Walk::Off { index: pool.sentinel, after: None };
+        return Walk::Off {
+            index: pool.sentinel,
+            after: None,
+        };
     };
     if sentinel.free_prev == pool.head {
         return Walk::Ends;
@@ -276,7 +355,11 @@ fn last_fit(pool: &Pool, size: u32) -> Walk {
         }
     });
     match found {
-        Ok((at, n)) if n.size == size => links_in(pool, at, &[n.addr_next, n.addr_prev, n.free_prev, n.free_next]),
+        Ok((at, n)) if n.size == size => links_in(
+            pool,
+            at,
+            &[n.addr_next, n.addr_prev, n.free_prev, n.free_next],
+        ),
         Ok((at, n)) if n.size > size => links_in(pool, at, &[n.addr_next]),
         Ok(_) => Walk::Ends,
         Err(w) => w,
@@ -305,15 +388,21 @@ fn spare(pool: &Pool) -> u16 {
 /// new block where this one would go on through the owner, so this one
 /// ending means the title's does.
 fn free_walk(pool: &Pool, owner: u16) -> Walk {
-    let Some(node) = pool.node(owner) else {
-        return Walk::Off { index: owner, after: None };
+    let Some(node) = pool.owner(owner) else {
+        return Walk::Off {
+            index: owner,
+            after: None,
+        };
     };
     if node.unlinked() {
         return Walk::Ends;
     }
     for neighbour in [node.addr_prev, node.addr_next] {
         if pool.node(neighbour).is_none() {
-            return Walk::Off { index: neighbour, after: Some(owner) };
+            return Walk::Off {
+                index: neighbour,
+                after: Some(owner),
+            };
         }
     }
     match (pool.is_free(node.addr_prev), pool.is_free(node.addr_next)) {
@@ -333,7 +422,11 @@ fn free_walk(pool: &Pool, owner: u16) -> Walk {
     if node.addr_prev < pool.first_free {
         let first_free = pool.first_free;
         let found = walk(pool, node.addr_prev, |n| {
-            if n.addr_prev >= first_free { Step::Stop } else { Step::Next(n.addr_prev) }
+            if n.addr_prev >= first_free {
+                Step::Stop
+            } else {
+                Step::Next(n.addr_prev)
+            }
         });
         match found {
             Ok((at, n)) => end = (n.addr_prev, at),
@@ -344,7 +437,10 @@ fn free_walk(pool: &Pool, owner: u16) -> Walk {
     let (at, after) = end;
     match pool.node(at) {
         Some(n) if at != pool.sentinel && pool.node(n.free_next).is_some() => Walk::Ends,
-        _ => Walk::Off { index: at, after: Some(after) },
+        _ => Walk::Off {
+            index: at,
+            after: Some(after),
+        },
     }
 }
 
@@ -373,13 +469,21 @@ fn describe(pool: &Pool, found: &Walk) -> String {
         Walk::Ends => "it ends".to_owned(),
         Walk::Loops { path, from } => {
             let cycle = &path[*from..];
-            let named: Vec<String> = cycle.iter().take(NAMED).map(|&i| pool.node(i).unwrap().text(i)).collect();
+            let named: Vec<String> = cycle
+                .iter()
+                .take(NAMED)
+                .map(|&i| pool.node(i).unwrap().text(i))
+                .collect();
             format!(
                 "it comes back to node {} after {} steps: a loop of {} nodes{} [{}]",
                 cycle[0],
                 path.len(),
                 cycle.len(),
-                if cycle.len() > NAMED { format!(", the first {NAMED}") } else { String::new() },
+                if cycle.len() > NAMED {
+                    format!(", the first {NAMED}")
+                } else {
+                    String::new()
+                },
                 named.join("; ")
             )
         }
@@ -390,7 +494,11 @@ fn describe(pool: &Pool, found: &Walk) -> String {
                 pool.count(),
                 pool.node(*a).map_or_else(|| a.to_string(), |n| n.text(*a))
             ),
-            None => format!("it would start at node {} (of {})", link(*index), pool.count()),
+            None => format!(
+                "it would start at node {} (of {})",
+                link(*index),
+                pool.count()
+            ),
         },
         Walk::NoSpare { at } => format!(
             "no unused free-block node for the freed block: the title's search for one stops on node {} (of {}), {}",
@@ -413,18 +521,27 @@ fn dump_text(why: &str, header_rva: usize, header: &[u8], pool: &Pool) -> String
     let mut text = format!(
         "veh pool dump (LARP_VEH_FREELIST_GUARD): {why}\n  globals at title+{header_rva:#x}: {}\n  \
          nodes={} first_free={} head={} sentinel={}\n",
-        header.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        header
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
         pool.count(),
         pool.first_free,
         pool.head,
         pool.sentinel
     );
-    for (what, list) in [("addr_next", named_twice(pool, |n| n.addr_next)), ("free_next", named_twice(pool, |n| n.free_next))] {
+    for (what, list) in [
+        ("addr_next", named_twice(pool, |n| n.addr_next)),
+        ("free_next", named_twice(pool, |n| n.free_next)),
+    ] {
         for (node, by) in list {
             let _ = writeln!(text, "  node {node} is the {what} of {by:?}");
         }
     }
-    let _ = writeln!(text, "  node addr_next addr_prev free_next free_prev offset size tail");
+    let _ = writeln!(
+        text,
+        "  node addr_next addr_prev free_next free_prev offset size tail"
+    );
     let mut unused = 0;
     for i in 0..pool.count() {
         let n = pool.node(i as u16).unwrap();
@@ -444,7 +561,10 @@ fn dump_text(why: &str, header_rva: usize, header: &[u8], pool: &Pool) -> String
             n.tail
         );
     }
-    let _ = writeln!(text, "  ({unused} unused nodes not listed: size 0, every link none, offset 0)");
+    let _ = writeln!(
+        text,
+        "  ({unused} unused nodes not listed: size 0, every link none, offset 0)"
+    );
     text
 }
 
@@ -564,7 +684,12 @@ mod host {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
-        fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+        fn RtlCaptureStackBackTrace(
+            skip: u32,
+            count: u32,
+            frames: *mut *mut c_void,
+            hash: *mut u32,
+        ) -> u16;
     }
 
     pub(super) fn thread() -> u32 {
@@ -577,7 +702,14 @@ mod host {
     pub(super) fn title_chain(base: usize, size: usize) -> Vec<usize> {
         let mut frames = [std::ptr::null_mut(); 32];
         // SAFETY: room for the frames asked for.
-        let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let n = unsafe {
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
         frames[..usize::from(n)]
             .iter()
             .map(|&f| f as usize)
@@ -603,22 +735,18 @@ fn chain_text(chain: &[usize]) -> String {
     if chain.is_empty() {
         return "none".to_owned();
     }
-    chain.iter().map(|f| format!("title+{f:#x}")).collect::<Vec<_>>().join(" < ")
+    chain
+        .iter()
+        .map(|f| format!("title+{f:#x}"))
+        .collect::<Vec<_>>()
+        .join(" < ")
 }
 
 /// Where the pool's globals are in the image, and the switches.
 struct Places {
     base: usize,
     image_size: usize,
-    records: usize,
-    record_count: usize,
-    count: usize,
-    table: usize,
-    first_free: usize,
-    head: usize,
-    sentinel: usize,
-    header: usize,
-    header_len: usize,
+    layout: VehFreeList,
     realloc_free: bool,
 }
 
@@ -643,18 +771,25 @@ unsafe fn with_pool<T>(p: &Places, f: impl FnOnce(&Pool, &[u8]) -> T) -> Option<
     // SAFETY: the title's globals in its mapped image; the lock is held, so
     // nothing writes them meanwhile.
     unsafe {
-        let count = ((p.base + p.count) as *const u32).read() as usize;
-        let table = ((p.base + p.table) as *const usize).read();
-        if table == 0 || count == 0 || count > usize::from(u16::MAX) {
+        let v = &p.layout;
+        let count = ((p.base + v.count) as *const u32).read() as usize;
+        let table = ((p.base + v.table) as *const usize).read();
+        // The title sign-extends links before indexing. Even an in-range
+        // link with bit 15 set would access memory outside this table.
+        if table == 0
+            || count == 0
+            || count > i16::MAX as usize + 1
+            || table.checked_add(count * NODE).is_none()
+        {
             return None;
         }
         let pool = Pool {
             nodes: std::slice::from_raw_parts(table as *const u8, count * NODE),
-            first_free: ((p.base + p.first_free) as *const u16).read(),
-            head: ((p.base + p.head) as *const u16).read(),
-            sentinel: ((p.base + p.sentinel) as *const u16).read(),
+            first_free: ((p.base + v.first_free) as *const u16).read(),
+            head: ((p.base + v.head) as *const u16).read(),
+            sentinel: ((p.base + v.sentinel) as *const u16).read(),
         };
-        let header = std::slice::from_raw_parts((p.base + p.header) as *const u8, p.header_len);
+        let header = std::slice::from_raw_parts((p.base + v.header) as *const u8, v.header_len);
         Some(f(&pool, header))
     }
 }
@@ -668,14 +803,15 @@ unsafe fn record(p: &Places, owner: u16) -> Option<(u32, bool, Record)> {
     // SAFETY: the title's globals in its mapped image; the record is in the
     // table the title made for `records` of them.
     unsafe {
-        let records = ((p.base + p.record_count) as *const u32).read();
+        let records = ((p.base + p.layout.record_count) as *const u32).read();
         let (index, second) = record_of(owner, records)?;
-        let table = ((p.base + p.records) as *const usize).read();
+        let table = ((p.base + p.layout.records) as *const usize).read();
         if table == 0 {
             return None;
         }
-        let bytes = ((table + RECORD * index as usize) as *const [u8; RECORD]).read_unaligned();
-        Some((index, second, Record::read(&bytes)))
+        let mut bytes = [0; RECORD];
+        image::read(table.checked_add(RECORD * index as usize)?, &mut bytes)
+            .then(|| (index, second, Record::read(&bytes)))
     }
 }
 
@@ -688,10 +824,17 @@ fn to_stalls_log(text: &str) {
         return;
     };
     let path = std::path::Path::new(&dir).join("stalls.log");
-    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(mut file) => {
             let _ = file.write_all(text.as_bytes());
-            tracing::warn!("veh pool: the node table and the pool's globals are in {} (larp-stalls.log in the run)", path.display());
+            tracing::warn!(
+                "veh pool: the node table and the pool's globals are in {} (larp-stalls.log in the run)",
+                path.display()
+            );
         }
         Err(e) => tracing::warn!("veh pool: no dump: {}: {e}", path.display()),
     }
@@ -708,7 +851,12 @@ fn refused(what: &str, pool: &Pool, header: &[u8], p: &Places, found: &Walk) {
         );
     }
     if !DUMPED_LOOP.swap(true, Ordering::Relaxed) {
-        to_stalls_log(&dump_text(&format!("{what}: {account}"), p.header, header, pool));
+        to_stalls_log(&dump_text(
+            &format!("{what}: {account}"),
+            p.layout.header,
+            header,
+            pool,
+        ));
     }
 }
 
@@ -724,16 +872,23 @@ unsafe fn free_checked(p: &Places, owner: u64) -> Result<u64, ()> {
             let found = free_walk(pool, owner as u16);
             let refuse = found != Walk::Ends;
             if refuse {
-                refused(&format!("the free of owner node {} (sub_140AD5100)", owner as u16), pool, header, p, &found);
+                refused(
+                    &format!("the free of owner node {} (sub_140AD5100)", owner as u16),
+                    pool,
+                    header,
+                    p,
+                    &found,
+                );
             }
             refuse
         })
     };
-    if refuse == Some(true) {
+    if refuse != Some(false) {
         return Err(());
     }
     // SAFETY: the function as it was, with its own argument.
-    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(FREE.load(Ordering::Acquire)) };
+    let original: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(FREE.load(Ordering::Acquire)) };
     Ok(original(owner))
 }
 
@@ -746,18 +901,43 @@ extern "system" fn freed(owner: u64) -> u64 {
 
 /// An alloc (first or last fit): the owner's state looked at, then the
 /// walk; the title's function runs if it would end.
-fn alloc(original: &AtomicUsize, which: &str, owner: u64, size: u64, walk_of: fn(&Pool, u32) -> Walk) -> u64 {
+fn alloc(
+    original: &AtomicUsize,
+    which: &str,
+    owner: u64,
+    size: u64,
+    walk_of: fn(&Pool, u32) -> Walk,
+) -> u64 {
     let p = PLACES.get().expect("placed after the places");
     let index = owner as u16;
     // SAFETY: the title's callers hold the lock.
-    let linked = unsafe { with_pool(p, |pool, header| pool.node(index).filter(|n| !n.unlinked()).map(|n| (n, header.to_vec()))) }.flatten();
-    if let Some((node, header)) = linked {
+    let Some(node) = (unsafe {
+        with_pool(p, |pool, header| {
+            let Some(node) = pool.owner(index) else {
+                refused(
+                    "invalid allocation owner",
+                    pool,
+                    header,
+                    p,
+                    &Walk::Off { index, after: None },
+                );
+                return None;
+            };
+            Some(node)
+        })
+    })
+    .flatten() else {
+        return 0;
+    };
+    if !node.unlinked() {
         let count = LINKED.fetch_add(1, Ordering::Relaxed) + 1;
         let line = linked_line(count);
         let probe = if line == Line::Full {
             // SAFETY: as above.
-            let owner_record = unsafe { record(p, index) }
-                .map_or_else(|| "no record".to_owned(), |(i, second, r)| r.text(i, second));
+            let owner_record = unsafe { record(p, index) }.map_or_else(
+                || "no record".to_owned(),
+                |(i, second, r)| r.text(i, second),
+            );
             format!(
                 "; thread {}, {owner_record}, title chain {}",
                 host::thread(),
@@ -788,7 +968,11 @@ fn alloc(original: &AtomicUsize, which: &str, owner: u64, size: u64, walk_of: fn
         }
         if !DUMPED_LINKED.swap(true, Ordering::Relaxed) {
             // SAFETY: as above.
-            unsafe { with_pool(p, |pool, _| to_stalls_log(&dump_text(&what, p.header, &header, pool))) };
+            unsafe {
+                with_pool(p, |pool, header| {
+                    to_stalls_log(&dump_text(&what, p.layout.header, header, pool))
+                })
+            };
         }
         if p.realloc_free {
             // SAFETY: as above.
@@ -803,22 +987,40 @@ fn alloc(original: &AtomicUsize, which: &str, owner: u64, size: u64, walk_of: fn
             let found = walk_of(pool, size as u32);
             let refuse = found != Walk::Ends;
             if refuse {
-                refused(&format!("the alloc ({which}) of {} for owner node {index}", size as u32), pool, header, p, &found);
+                refused(
+                    &format!(
+                        "the alloc ({which}) of {} for owner node {index}",
+                        size as u32
+                    ),
+                    pool,
+                    header,
+                    p,
+                    &found,
+                );
             }
             refuse
         })
     };
-    if refuse == Some(true) {
+    if refuse != Some(false) {
         return 0;
     }
     // SAFETY: the function as it was, with its own arguments.
-    let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
     original(owner, size)
 }
 
 /// In place of `sub_142626830(owner, size) -> found`.
 extern "system" fn first_fit_alloc(owner: u64, size: u64) -> u64 {
-    crate::vehlock::held(|| alloc(&FIRST_FIT, "first fit, sub_142626830", owner, size, first_fit))
+    crate::vehlock::held(|| {
+        alloc(
+            &FIRST_FIT,
+            "first fit, sub_142626830",
+            owner,
+            size,
+            first_fit,
+        )
+    })
 }
 
 /// In place of `sub_142626930(owner, size) -> found`.
@@ -826,74 +1028,182 @@ extern "system" fn last_fit_alloc(owner: u64, size: u64) -> u64 {
     crate::vehlock::held(|| alloc(&LAST_FIT, "last fit, sub_142626930", owner, size, last_fit))
 }
 
+fn verified(base: usize, image_size: usize, v: &VehFreeList) -> bool {
+    let entries = [v.free, v.first_fit, v.last_fit];
+    // The header includes all globals except the records pointer.
+    let fits = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|end| end <= image_size);
+    if base.checked_add(image_size).is_none()
+        || !fits(v.header, v.header_len)
+        || !fits(v.records, size_of::<usize>())
+        || entries.iter().any(|f| !fits(f.rva, f.entry.len()))
+    {
+        tracing::warn!("veh pool: title image does not contain the required sites");
+        return false;
+    }
+    image::verify_entries(base, &entries)
+}
+
 /// Detours the pool's two allocs and its free in the image at `base`, if a
 /// switch is on and it is a build we have them for. Call before the title
 /// runs.
+#[allow(dead_code)]
 pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
     let (guard, realloc_free) = switches(
         std::env::var("LARP_VEH_FREELIST_GUARD").ok().as_deref(),
         std::env::var("LARP_VEH_REALLOC_FREE").ok().as_deref(),
     );
     if !guard && !realloc_free {
-        tracing::info!("veh pool: LARP_VEH_FREELIST_GUARD=0: the vehicle buffer pool's walks are not guarded");
+        tracing::info!(
+            "veh pool: LARP_VEH_FREELIST_GUARD=0: the vehicle buffer pool's walks are not guarded"
+        );
         return;
     }
     if realloc_free && !guard {
-        tracing::info!("veh pool: LARP_VEH_REALLOC_FREE frees through the guarded free: LARP_VEH_FREELIST_GUARD is on too");
+        tracing::info!(
+            "veh pool: LARP_VEH_REALLOC_FREE frees through the guarded free: LARP_VEH_FREELIST_GUARD is on too"
+        );
     }
-    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.veh_free_list) else {
-        tracing::warn!("hook: none for this build (vehicle buffer pool): no LARP_VEH_FREELIST_GUARD");
+    if !blake3_hex.eq_ignore_ascii_case(image::BUILD) {
+        tracing::warn!("veh pool: unsupported title build");
         return;
-    };
-    let _ = PLACES.set(Places {
-        base,
-        image_size,
-        records: v.records,
-        record_count: v.record_count,
-        count: v.count,
-        table: v.table,
-        first_free: v.first_free,
-        head: v.head,
-        sentinel: v.sentinel,
-        header: v.header,
-        header_len: v.header_len,
-        realloc_free,
-    });
-    // The free first: the allocs call it.
-    let placed = [
-        (&v.free, freed as *const () as usize, &FREE, "free sub_140AD5100"),
-        (&v.first_fit, first_fit_alloc as *const () as usize, &FIRST_FIT, "first fit sub_142626830"),
-        (&v.last_fit, last_fit_alloc as *const () as usize, &LAST_FIT, "last fit sub_142626930"),
-    ]
-    .into_iter()
-    .filter(|&(f, hook, original, name)| {
+    }
+    let v = TABLE;
+    if !verified(base, image_size, &v) {
+        return;
+    }
+    if PLACES
+        .set(Places {
+            base,
+            image_size,
+            layout: v,
+            realloc_free,
+        })
+        .is_err()
+    {
+        tracing::warn!("veh pool: hooks already initialized");
+        return;
+    }
+    // The allocs depend on the guarded free. Never fall back to an
+    // unverified title function when installing its trampoline fails.
+    for (f, hook, original, name) in [
+        (
+            &v.free,
+            freed as *const () as usize,
+            &FREE,
+            "free sub_140AD5100",
+        ),
+        (
+            &v.first_fit,
+            first_fit_alloc as *const () as usize,
+            &FIRST_FIT,
+            "first fit sub_142626830",
+        ),
+        (
+            &v.last_fit,
+            last_fit_alloc as *const () as usize,
+            &LAST_FIT,
+            "last fit sub_142626930",
+        ),
+    ] {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`; the entry is
         // compared by the call; the hook has the function's signature; no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("hook: vehicle buffer pool {name} at title+{:#x} not placed: {e}", f.rva);
-                false
-            }
+        if let Err(e) =
+            unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            tracing::warn!(
+                "veh pool: {name} at title+{:#x} not placed: {e}, skipping remaining hooks",
+                f.rva
+            );
+            return;
         }
-    })
-    .count();
-    if FREE.load(Ordering::Acquire) == 0 {
-        // The allocs' free-first calls the function itself.
-        FREE.store(base + v.free.rva, Ordering::Release);
     }
     tracing::info!(
         "veh pool: walks of the vehicle buffer pool's lists are capped at its node count; a walk that would not end \
-         is not run and the title gets \"no room\" (LARP_VEH_FREELIST_GUARD, on by default; {placed} of 3 functions \
+         is not run and the title gets \"no room\" (LARP_VEH_FREELIST_GUARD, on by default; all 3 functions \
          detoured; \
          allocs for a still-linked owner node {})",
-        if realloc_free { "free it first (LARP_VEH_REALLOC_FREE)" } else { "are said, not changed" }
+        if realloc_free {
+            "free it first (LARP_VEH_REALLOC_FREE)"
+        } else {
+            "are said, not changed"
+        }
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_three_vehicle_entries_must_match_and_fit_the_image() {
+        let mut v = TABLE;
+        let mut bytes = Vec::new();
+        for f in [&mut v.free, &mut v.first_fit, &mut v.last_fit] {
+            f.rva = bytes.len();
+            bytes.extend_from_slice(f.entry);
+        }
+        v.header = bytes.len();
+        v.records = v.header;
+        bytes.resize(v.header + v.header_len, 0);
+        let base = bytes.as_ptr() as usize;
+        assert!(verified(base, bytes.len(), &v));
+        assert!(!verified(base, bytes.len() - 1, &v));
+        assert!(!verified(usize::MAX, bytes.len(), &v));
+        for i in 0..v.header {
+            bytes[i] ^= 1;
+            assert!(!verified(base, bytes.len(), &v));
+            bytes[i] ^= 1;
+        }
+    }
+
+    #[test]
+    fn missing_or_unindexable_node_tables_never_reach_the_title_free() {
+        // Copy the title's header layout, placing it at offset zero.
+        let mut layout = TABLE;
+        layout.count -= layout.header;
+        layout.table -= layout.header;
+        layout.first_free -= layout.header;
+        layout.head -= layout.header;
+        layout.sentinel -= layout.header;
+        layout.header = 0;
+        let mut header = [0u64; 6];
+        let p = Places {
+            base: header.as_mut_ptr() as usize,
+            image_size: std::mem::size_of_val(&header),
+            layout,
+            realloc_free: true,
+        };
+        let nodes = Model::new(1, 100).bytes();
+        let address = nodes.as_ptr() as u64;
+        for (count, table) in [(7u64, 0), (0, address), (0x8001, address), (7, u64::MAX)] {
+            header[0] = count << 32;
+            header[1] = table;
+            // SAFETY: exclusively owned header, invalid tables must be
+            // rejected before reading any nodes or calling a trampoline.
+            assert_eq!(unsafe { with_pool(&p, |pool, _| pool.count()) }, None);
+        }
+        header[0] = 7 << 32;
+        header[1] = address;
+        header[2] = 2 << 48;
+        header[3] = 5 | (6 << 16);
+        // SAFETY: header and all seven nodes live through the walk.
+        assert_eq!(
+            unsafe { with_pool(&p, |pool, _| first_fit(pool, 100)) },
+            Some(Walk::Ends)
+        );
+        std::hint::black_box(&header);
+    }
+
+    #[test]
+    fn reserved_nodes_are_never_owners() {
+        let m = Model::new(4, 1000);
+        for index in [m.first_free, m.head, m.sentinel, NONE] {
+            assert_eq!(
+                m.check(|p| free_walk(p, index)),
+                Walk::Off { index, after: None }
+            );
+        }
+    }
 
     /// The pool's lists as the title keeps them, in memory: a model of
     /// `sub_145BA9270` (init), `sub_142626830` (alloc), `sub_140AD5100`
@@ -908,8 +1218,15 @@ mod tests {
         outside: Node,
     }
 
-    const UNUSED: Node =
-        Node { addr_next: NONE, addr_prev: NONE, free_next: NONE, free_prev: NONE, offset: 0, size: 0, tail: 0 };
+    const UNUSED: Node = Node {
+        addr_next: NONE,
+        addr_prev: NONE,
+        free_next: NONE,
+        free_prev: NONE,
+        offset: 0,
+        size: 0,
+        tail: 0,
+    };
 
     impl Model {
         fn new(records: u16, arena: u32) -> Self {
@@ -926,7 +1243,15 @@ mod tests {
             m.n(h).addr_next = b;
             m.n(s).free_prev = b;
             m.n(s).addr_prev = b;
-            *m.n(b) = Node { addr_next: s, addr_prev: h, free_next: s, free_prev: h, offset: 0, size: arena, tail: 0 };
+            *m.n(b) = Node {
+                addr_next: s,
+                addr_prev: h,
+                free_next: s,
+                free_prev: h,
+                offset: 0,
+                size: arena,
+                tail: 0,
+            };
             m
         }
 
@@ -938,7 +1263,7 @@ mod tests {
         }
 
         fn bytes(&self) -> Vec<u8> {
-            let mut b = Vec::new();
+            let mut b = Vec::with_capacity(self.nodes.len() * NODE);
             for n in &self.nodes {
                 for v in [n.addr_next, n.addr_prev, n.free_next, n.free_prev] {
                     b.extend(v.to_le_bytes());
@@ -952,7 +1277,12 @@ mod tests {
 
         fn check<T>(&self, f: impl FnOnce(&Pool) -> T) -> T {
             let bytes = self.bytes();
-            f(&Pool { nodes: &bytes, first_free: self.first_free, head: self.head, sentinel: self.sentinel })
+            f(&Pool {
+                nodes: &bytes,
+                first_free: self.first_free,
+                head: self.head,
+                sentinel: self.sentinel,
+            })
         }
 
         fn unlink_free(&mut self, v: u16) {
@@ -1050,7 +1380,8 @@ mod tests {
                 self.merge(a, next);
                 return Some(());
             }
-            let r = (self.first_free..self.sentinel).find(|&r| self.nodes[usize::from(r)].size == 0)?;
+            let r =
+                (self.first_free..self.sentinel).find(|&r| self.nodes[usize::from(r)].size == 0)?;
             if r == self.head {
                 return None;
             }
@@ -1135,9 +1466,22 @@ mod tests {
                 }
                 free = false;
             }
-            let came_back = if free { m.free(o) } else { m.alloc(o, size).map(|_| ()) };
+            let came_back = if free {
+                m.free(o)
+            } else {
+                m.alloc(o, size).map(|_| ())
+            };
             if came_back.is_none() {
-                return End::Refused(!free, m.check(|p| if free { free_walk(p, o) } else { first_fit(p, size) }));
+                return End::Refused(
+                    !free,
+                    m.check(|p| {
+                        if free {
+                            free_walk(p, o)
+                        } else {
+                            first_fit(p, size)
+                        }
+                    }),
+                );
             }
             if !m.sound() {
                 broken = true;
@@ -1159,7 +1503,9 @@ mod tests {
 
     #[test]
     fn a_double_alloc_breaks_the_lists_and_freeing_first_does_not() {
-        let broken = (0..200).filter(|&seed| !matches!(run(seed, true, false, false), End::Sound)).count();
+        let broken = (0..200)
+            .filter(|&seed| !matches!(run(seed, true, false, false), End::Sound))
+            .count();
         assert!(broken > 100, "{broken} of 200 runs broke");
         for seed in 0..200 {
             let end = run(seed, true, true, false);
@@ -1170,7 +1516,7 @@ mod tests {
     /// Two threads grow owner node `o` with `sub_140BC0380`'s three
     /// steps each: the unlocked size check, the free (if too small), the
     /// alloc (if too small). Unlocked, the six steps interleave at random;
-    /// `locked` (`vehlock.rs`), one thread's three run together. Between
+    /// `locked` models the stronger case of serializing an entire grow. Between
     /// rounds a random owner is freed, so the pool keeps changing. `true`
     /// while the lists stay sound and no node is linked twice.
     fn grows(seed: u64, locked: bool) -> bool {
@@ -1221,8 +1567,14 @@ mod tests {
     #[test]
     fn the_guard_refuses_the_loops_a_double_alloc_makes() {
         let ends: Vec<End> = (0..200).map(|seed| run(seed, true, false, true)).collect();
-        let alloc_loops = ends.iter().filter(|e| matches!(e, End::Refused(true, Walk::Loops { .. }))).count();
-        let free_refused = ends.iter().filter(|e| matches!(e, End::Refused(false, _))).count();
+        let alloc_loops = ends
+            .iter()
+            .filter(|e| matches!(e, End::Refused(true, Walk::Loops { .. })))
+            .count();
+        let free_refused = ends
+            .iter()
+            .filter(|e| matches!(e, End::Refused(false, _)))
+            .count();
         assert!(alloc_loops > 0, "no alloc walk loop in 200 runs: {ends:?}");
         assert!(free_refused > 0, "no free walk refused in 200 runs");
         // The loop named is one: its first node is where it came back to.
@@ -1248,7 +1600,15 @@ mod tests {
         m.nodes = vec![UNUSED; 7];
         (m.first_free, m.head, m.sentinel) = (2, 5, 6);
         for (i, next, prev) in [(2u16, 3u16, 4u16), (3, 4, 2), (4, 2, 3)] {
-            *m.n(i) = Node { addr_next: next, addr_prev: prev, free_next: next, free_prev: prev, offset: 0, size: 10, tail: 0 };
+            *m.n(i) = Node {
+                addr_next: next,
+                addr_prev: prev,
+                free_next: next,
+                free_prev: prev,
+                offset: 0,
+                size: 10,
+                tail: 0,
+            };
         }
         m.n(5).free_next = 2;
         m.n(6).free_prev = 4;
@@ -1258,22 +1618,49 @@ mod tests {
     #[test]
     fn both_fits_refuse_a_loop_and_name_its_nodes() {
         let m = looped();
-        assert_eq!(m.check(|p| first_fit(p, 11)), Walk::Loops { path: vec![2, 3, 4], from: 0 });
-        assert_eq!(m.check(|p| last_fit(p, 11)), Walk::Loops { path: vec![4, 3, 2], from: 0 });
+        assert_eq!(
+            m.check(|p| first_fit(p, 11)),
+            Walk::Loops {
+                path: vec![2, 3, 4],
+                from: 0
+            }
+        );
+        assert_eq!(
+            m.check(|p| last_fit(p, 11)),
+            Walk::Loops {
+                path: vec![4, 3, 2],
+                from: 0
+            }
+        );
         // Room in the loop: the title's walk stops at the first block.
         assert_eq!(m.check(|p| first_fit(p, 10)), Walk::Ends);
         let text = m.check(|p| describe(p, &first_fit(p, 11)));
         assert!(text.contains("a loop of 3 nodes"), "{text}");
-        assert!(text.contains("2: offset=0 size=10 addr=4<>3 free=4<>3"), "{text}");
+        assert!(
+            text.contains("2: offset=0 size=10 addr=4<>3 free=4<>3"),
+            "{text}"
+        );
     }
 
     #[test]
     fn a_link_past_the_table_is_refused() {
         let mut m = looped();
         m.n(3).free_next = 40;
-        assert_eq!(m.check(|p| first_fit(p, 11)), Walk::Off { index: 40, after: Some(3) });
+        assert_eq!(
+            m.check(|p| first_fit(p, 11)),
+            Walk::Off {
+                index: 40,
+                after: Some(3)
+            }
+        );
         m.n(5).free_next = NONE;
-        assert_eq!(m.check(|p| first_fit(p, 11)), Walk::Off { index: NONE, after: None });
+        assert_eq!(
+            m.check(|p| first_fit(p, 11)),
+            Walk::Off {
+                index: NONE,
+                after: None
+            }
+        );
     }
 
     #[test]
@@ -1302,15 +1689,39 @@ mod tests {
         }
         // 1's walk goes 0 -> ...; make 0's addr_prev 1 (a loop of owners).
         m.n(0).addr_prev = 1;
-        assert_eq!(m.check(|p| free_walk(p, 1)), Walk::Loops { path: vec![0, 1], from: 0 });
+        assert_eq!(
+            m.check(|p| free_walk(p, 1)),
+            Walk::Loops {
+                path: vec![0, 1],
+                from: 0
+            }
+        );
         m.n(0).addr_prev = m.sentinel;
         let sentinel = m.sentinel;
-        assert_eq!(m.check(|p| free_walk(p, 1)), Walk::Off { index: sentinel, after: Some(0) });
+        assert_eq!(
+            m.check(|p| free_walk(p, 1)),
+            Walk::Off {
+                index: sentinel,
+                after: Some(0)
+            }
+        );
         m.n(0).addr_prev = 70;
-        assert_eq!(m.check(|p| free_walk(p, 1)), Walk::Off { index: 70, after: Some(0) });
+        assert_eq!(
+            m.check(|p| free_walk(p, 1)),
+            Walk::Off {
+                index: 70,
+                after: Some(0)
+            }
+        );
         // A neighbour past the table.
         m.n(1).addr_next = 90;
-        assert_eq!(m.check(|p| free_walk(p, 1)), Walk::Off { index: 90, after: Some(1) });
+        assert_eq!(
+            m.check(|p| free_walk(p, 1)),
+            Walk::Off {
+                index: 90,
+                after: Some(1)
+            }
+        );
     }
 
     #[test]
@@ -1327,18 +1738,48 @@ mod tests {
         // always.
         let mut m = fresh();
         m.n(8).addr_prev = NONE;
-        assert_eq!(m.check(|p| first_fit(p, 10)), Walk::Off { index: NONE, after: Some(8) });
-        assert_eq!(m.check(|p| first_fit(p, 1000)), Walk::Off { index: NONE, after: Some(8) });
+        assert_eq!(
+            m.check(|p| first_fit(p, 10)),
+            Walk::Off {
+                index: NONE,
+                after: Some(8)
+            }
+        );
+        assert_eq!(
+            m.check(|p| first_fit(p, 1000)),
+            Walk::Off {
+                index: NONE,
+                after: Some(8)
+            }
+        );
         // Last fit takes it only on an exact fit.
         assert_eq!(m.check(|p| last_fit(p, 10)), Walk::Ends);
-        assert_eq!(m.check(|p| last_fit(p, 1000)), Walk::Off { index: NONE, after: Some(8) });
+        assert_eq!(
+            m.check(|p| last_fit(p, 1000)),
+            Walk::Off {
+                index: NONE,
+                after: Some(8)
+            }
+        );
         // Last fit links the owner in after the block: its addr_next,
         // always; first fit only on an exact fit.
         let mut m = fresh();
         m.n(8).addr_next = 40;
-        assert_eq!(m.check(|p| last_fit(p, 10)), Walk::Off { index: 40, after: Some(8) });
+        assert_eq!(
+            m.check(|p| last_fit(p, 10)),
+            Walk::Off {
+                index: 40,
+                after: Some(8)
+            }
+        );
         assert_eq!(m.check(|p| first_fit(p, 10)), Walk::Ends);
-        assert_eq!(m.check(|p| first_fit(p, 1000)), Walk::Off { index: 40, after: Some(8) });
+        assert_eq!(
+            m.check(|p| first_fit(p, 1000)),
+            Walk::Off {
+                index: 40,
+                after: Some(8)
+            }
+        );
         // The free links: only an exact fit takes the block out.
         for free_link in [true, false] {
             let mut m = fresh();
@@ -1349,14 +1790,29 @@ mod tests {
             }
             assert_eq!(m.check(|p| first_fit(p, 10)), Walk::Ends);
             assert_eq!(m.check(|p| last_fit(p, 10)), Walk::Ends);
-            assert_eq!(m.check(|p| first_fit(p, 1000)), Walk::Off { index: 0x8000, after: Some(8) });
-            assert_eq!(m.check(|p| last_fit(p, 1000)), Walk::Off { index: 0x8000, after: Some(8) });
+            assert_eq!(
+                m.check(|p| first_fit(p, 1000)),
+                Walk::Off {
+                    index: 0x8000,
+                    after: Some(8)
+                }
+            );
+            assert_eq!(
+                m.check(|p| last_fit(p, 1000)),
+                Walk::Off {
+                    index: 0x8000,
+                    after: Some(8)
+                }
+            );
         }
         // The log line names the block.
         let mut m = fresh();
         m.n(8).addr_prev = NONE;
         let text = m.check(|p| describe(p, &first_fit(p, 10)));
-        assert!(text.contains("it would read node - (of 19) after node 8: offset=0 size=1000"), "{text}");
+        assert!(
+            text.contains("it would read node - (of 19) after node 8: offset=0 size=1000"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1373,13 +1829,25 @@ mod tests {
         assert_eq!(m.check(|p| free_walk(p, 2)), Walk::Ends);
         let sound = m.nodes.clone();
         m.n(8).free_next = NONE;
-        assert_eq!(m.check(|p| free_walk(p, 2)), Walk::Off { index: NONE, after: Some(8) });
+        assert_eq!(
+            m.check(|p| free_walk(p, 2)),
+            Walk::Off {
+                index: NONE,
+                after: Some(8)
+            }
+        );
         // Owner 0 merges with one block only: the next block's links are
         // not used.
         assert_eq!(m.check(|p| free_walk(p, 0)), Walk::Ends);
         m.nodes.clone_from(&sound);
         m.n(8).addr_next = 50;
-        assert_eq!(m.check(|p| free_walk(p, 2)), Walk::Off { index: 50, after: Some(8) });
+        assert_eq!(
+            m.check(|p| free_walk(p, 2)),
+            Walk::Off {
+                index: 50,
+                after: Some(8)
+            }
+        );
         m.nodes.clone_from(&sound);
         m.free(2).unwrap();
         assert!(m.sound());
@@ -1402,7 +1870,10 @@ mod tests {
         let (head, count) = (m.head, m.nodes.len() as u16);
         assert_eq!(m.check(|p| free_walk(p, 1)), Walk::NoSpare { at: head });
         let text = m.check(|p| describe(p, &free_walk(p, 1)));
-        assert!(text.contains("stops on node 17 (of 19), the head, where the title stops on an int3"), "{text}");
+        assert!(
+            text.contains("stops on node 17 (of 19), the head, where the title stops on an int3"),
+            "{text}"
+        );
         // Owners next to a free block merge and need none.
         assert_eq!(m.check(|p| free_walk(p, 2)), Walk::Ends);
         // Head and sentinel of a size too: past the table.
@@ -1444,9 +1915,23 @@ mod tests {
         bytes[24] = 2;
         bytes[36..40].copy_from_slice(&3u32.to_le_bytes());
         let r = Record::read(&bytes);
-        assert_eq!(r, Record { nodes: [0x459, 0x459 + 1400], sizes: [0x81, 7], refs: 2, handles: 3 });
-        assert_eq!(r.text(0x459, false), "record 1113 (first buffer): nodes 1113/2513 sizes 129/7 refs 2 handles 3");
-        assert_eq!(chain_text(&[0xBC_0576, 0xBC_03B5]), "title+0xbc0576 < title+0xbc03b5");
+        assert_eq!(
+            r,
+            Record {
+                nodes: [0x459, 0x459 + 1400],
+                sizes: [0x81, 7],
+                refs: 2,
+                handles: 3
+            }
+        );
+        assert_eq!(
+            r.text(0x459, false),
+            "record 1113 (first buffer): nodes 1113/2513 sizes 129/7 refs 2 handles 3"
+        );
+        assert_eq!(
+            chain_text(&[0xBC_0576, 0xBC_03B5]),
+            "title+0xbc0576 < title+0xbc03b5"
+        );
         assert_eq!(chain_text(&[]), "none");
     }
 
@@ -1458,7 +1943,10 @@ mod tests {
         m.alloc(0, 50).unwrap();
         let text = m.check(|p| dump_text("test", 0x908_F018, &[0xAB, 0x01], p));
         assert!(text.starts_with("veh pool dump (LARP_VEH_FREELIST_GUARD): test\n  globals at title+0x908f018: ab01\n"), "{text}");
-        assert!(text.contains("nodes=19 first_free=8 head=17 sentinel=18"), "{text}");
+        assert!(
+            text.contains("nodes=19 first_free=8 head=17 sentinel=18"),
+            "{text}"
+        );
         assert!(text.contains("is the addr_next of"), "{text}");
         assert!(text.contains("unused nodes not listed"), "{text}");
         assert!(text.contains("\n  0 "), "{text}");

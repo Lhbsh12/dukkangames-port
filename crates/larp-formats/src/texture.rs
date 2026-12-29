@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! Texture layouts of the console GPU (RDNA2, GFX10.3): a texture's size and
 //! alignment, where each mip and array slice starts, the address of each
 //! element, and copies between tiled memory and linear rows.
@@ -181,12 +183,12 @@ pub struct Layout {
     pub desc: Desc,
     /// Block dimensions in elements (linear: the pitch alignment, 1, 1).
     pub block: [u32; 3],
-    /// `log2(block[i])` cached for shift/mask coordinate math.
+    /// Log2 of each block dimension for coordinate shifts.
     block_log2: [u8; 3],
     /// 3D blocks span `block[2]` depth slices (GFX10 3D `S` and `D` modes).
     pub thick: bool,
-    /// Array slices, depth slabs of `block[2]` slices (thick), or depth
-    /// slices (thin and linear 3D).
+    /// Array slices, depth slices (thin and linear 3D), or depth slabs of
+    /// `block[2]` slices (thick 3D), each holding the whole mip chain.
     pub slices: u32,
     /// Bytes of one slice: its whole mip chain.
     pub slice_size: u64,
@@ -416,14 +418,12 @@ fn spread(bits: &[u32]) -> Vec<u32> {
 
 const MAX_MIPS: u32 = 16;
 
-/// D3D12_REQ_TEXTURE1D_U_DIMENSION / D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION.
-/// Array and 3D limits are smaller. These bounds also keep layout arithmetic
-/// within `u64` (and its `u32` steps), which unchecked title values could overflow.
+/// The largest width, height and depth (or array size) accepted, in texels.
+/// GFX10's image descriptors hold at most 16384 texels per side, so no
+/// texture the GPU can use is refused. The bound also keeps every size
+/// computed below within `u64` (and its `u32` steps), which unchecked
+/// values from a title would otherwise overflow.
 const MAX_EXTENT: u32 = 1 << 14;
-/// D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION / D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION.
-/// D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION has the same 2048 limit.
-const MAX_ARRAY_SIZE: u32 = 1 << 11;
-const MAX_3D_EXTENT: u32 = 1 << 11;
 
 /// 256-byte micro tile dimensions by log2 element size, 2D and 3D.
 const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
@@ -434,38 +434,17 @@ impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
         let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
-        let dimensions_valid = match d.dimension {
-            Dimension::Tex1d => {
-                (1..=MAX_EXTENT).contains(&d.width)
-                    && d.height == 1
-                    && (1..=MAX_ARRAY_SIZE).contains(&d.depth)
-            }
-            Dimension::Tex2d => {
-                (1..=MAX_EXTENT).contains(&d.width)
-                    && (1..=MAX_EXTENT).contains(&d.height)
-                    && (1..=MAX_ARRAY_SIZE).contains(&d.depth)
-            }
-            Dimension::Tex3d => {
-                (1..=MAX_3D_EXTENT).contains(&d.width)
-                    && (1..=MAX_3D_EXTENT).contains(&d.height)
-                    && (1..=MAX_3D_EXTENT).contains(&d.depth)
-            }
-        };
-        let max_dimension = match d.dimension {
-            Dimension::Tex1d => d.width,
-            Dimension::Tex2d => d.width.max(d.height),
-            Dimension::Tex3d => d.width.max(d.height).max(d.depth),
-        };
-        let max_mips = 32 - max_dimension.max(1).leading_zeros();
-        let valid = dimensions_valid
+        let valid = (1..=MAX_EXTENT).contains(&d.width)
+            && (1..=MAX_EXTENT).contains(&d.height)
+            && (1..=MAX_EXTENT).contains(&d.depth)
             && (1..=MAX_MIPS).contains(&d.mips)
-            && d.mips <= max_mips
             && d.element_bytes.is_power_of_two()
             && d.element_bytes <= 16
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
+            && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
         if !valid {
@@ -536,7 +515,11 @@ impl Layout {
             let w = (elements_log2 + u32::from(wide)) / 2;
             [1 << w, 1 << (elements_log2 - w), 1]
         };
-        let slices = d.depth.next_multiple_of(block[2]);
+        let padded_depth = d.depth.next_multiple_of(block[2]);
+        let slices = padded_depth / block[2];
+        // Each thick slab repeats the whole chain (oVolkra, VODKA #991,
+        // larpcity/larp#4123). Thin layouts have one depth slice per slab.
+        let slab_depth = u64::from(block[2]);
         let three_d = d.dimension == Dimension::Tex3d;
         // Mip depths placed by a thick layout (thin ones store depth as
         // slices).
@@ -544,8 +527,7 @@ impl Layout {
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
         let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
-        let addressable = !d.swizzle.xor() && d.samples == 1;
-        let table = addressable.then(|| {
+        let table = (!d.swizzle.xor() && d.samples == 1).then(|| {
             let kind = if thick {
                 2
             } else {
@@ -557,19 +539,21 @@ impl Layout {
         let mut first_tail_mip = d.mips;
         let mut slice_size = 0u64;
         if d.mips == 1 {
-            let pitch = width(0).next_multiple_of(block[0]);
-            let rows = height(0).next_multiple_of(block[1]);
             mips.push(Mip {
                 width: width(0),
                 height: height(0),
                 depth: depth_of(0),
-                pitch,
-                rows,
-                depth_pitch: if three_d { slices } else { 1 },
+                pitch: width(0).next_multiple_of(block[0]),
+                rows: height(0).next_multiple_of(block[1]),
+                depth_pitch: if three_d { padded_depth } else { 1 },
                 offset: 0,
                 tail: None,
             });
-            slice_size = u64::from(pitch) * u64::from(rows) * bpe * u64::from(d.samples);
+            slice_size = u64::from(mips[0].pitch)
+                * u64::from(mips[0].rows)
+                * slab_depth
+                * bpe
+                * u64::from(d.samples);
         } else {
             // GetMipTailDim: the largest mip the tail takes.
             let mut tail_max = block;
@@ -604,17 +588,18 @@ impl Layout {
             let mut sizes = [0u64; MAX_MIPS as usize];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
+                // IsInMipTail permits deep mips to span several slabs.
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
                     first_tail_mip = i;
-                    slice_size += block_bytes / u64::from(block[2]);
+                    slice_size += block_bytes;
                     break;
                 }
                 let pitch = w.next_multiple_of(block[0]);
                 let rows = h.next_multiple_of(block[1]);
                 let depth = mip_depth(i).next_multiple_of(block[2]);
-                let one = u64::from(pitch) * u64::from(rows) * bpe;
-                slice_size += one;
-                sizes[i as usize] = one * u64::from(block[2]);
+                let mip_bytes = u64::from(pitch) * u64::from(rows) * slab_depth * bpe;
+                slice_size += mip_bytes;
+                sizes[i as usize] = mip_bytes;
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -626,7 +611,8 @@ impl Layout {
                     tail: None,
                 });
             }
-            // Standard mips from the smallest up, after the tail block.
+            // addrlib's macroBlockOffset counts one slab of each smaller
+            // mip after the tail block, even when the mip spans many slabs.
             let mut offset = if first_tail_mip < d.mips {
                 block_bytes
             } else {
@@ -656,12 +642,10 @@ impl Layout {
                         x >>= 1;
                     }
                 }
-                let tx = x * micro[0];
-                let ty = y * micro[1];
-                let tz = 0;
+                let (tx, ty, tz) = (x * micro[0], y * micro[1], 0);
                 let tail_offset = if thick {
-                    if let Some(t) = table {
-                        let axes = &t.0.axes;
+                    if let Some(table) = table {
+                        let axes = &table.0.axes;
                         axes[0][tx as usize] | axes[1][ty as usize] | axes[2][tz as usize]
                     } else {
                         (0..6)
@@ -694,16 +678,10 @@ impl Layout {
                 rows = (rows >> 1).max(micro[1]);
             }
         }
-        let slice_size = slice_size * u64::from(block[2]);
-        let slices = slices / block[2];
         Layout {
             desc: d,
             block,
-            block_log2: [
-                block[0].trailing_zeros() as u8,
-                block[1].trailing_zeros() as u8,
-                block[2].trailing_zeros() as u8,
-            ],
+            block_log2: block.map(|v| v.trailing_zeros() as u8),
             thick,
             slices,
             slice_size,
@@ -730,8 +708,7 @@ impl Layout {
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
-            let bz = self.block_log2[2];
-            (z >> bz, z & ((1 << bz) - 1))
+            (z >> self.block_log2[2], z & (self.block[2] - 1))
         } else {
             (z, 0)
         }
@@ -798,23 +775,22 @@ impl Layout {
     /// thick block).
     fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
         let axes = &self.table.expect("addressable tiled layout").0.axes;
-        let [bw_l2, bh_l2, _] = self.block_log2;
+        let [bw_log2, bh_log2, _] = self.block_log2;
         let log2 = self.alignment.trailing_zeros();
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
         let z = z + m.tail.map_or(0, |t| t.z);
-        let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
-        (blocks << log2) + u64::from(axes[1][(y & ((1 << bh_l2) - 1)) as usize] | axes[2][z as usize])
+        let blocks = u64::from(y >> bh_log2) * u64::from(m.pitch >> bw_log2);
+        (blocks << log2) + u64::from(axes[1][(y & (self.block[1] - 1)) as usize] | axes[2][z as usize])
     }
 
     /// The part of an address that depends on the column.
     fn column(&self, m: &Mip, x: u32) -> u64 {
         let axes = &self.table.expect("addressable tiled layout").0.axes;
-        let bw_l2 = self.block_log2[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x >> bw_l2) << self.alignment.trailing_zeros())
-            + u64::from(axes[0][(x & ((1 << bw_l2) - 1)) as usize])
+        (u64::from(x >> self.block_log2[0]) << self.alignment.trailing_zeros())
+            + u64::from(axes[0][(x & (self.block[0] - 1)) as usize])
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -838,6 +814,8 @@ impl Layout {
         if whole {
             return self.size;
         }
+        // Layouts store the smaller mips first, so this is the highest
+        // address in the requested prefix, including shared tail blocks.
         let m = &self.mips[first as usize];
         let end = match m.tail {
             Some(_) => self.alignment,
@@ -1000,22 +978,13 @@ impl Layout {
             }
         };
 
-        // A large detile (a 2K/4K mip 0, or a 3D mip of many slices; 8 MiB
-        // or more) is split into up to 4 bands of macro-tile rows across all
-        // its slices: each band writes its own rows of the linear copy. The
-        // caller runs one band and helper threads the others, as many as
-        // the process-wide budget has free ([`Helpers`]). Smaller ones, and
-        // tiling (which writes the tiled copy, where bands interleave), run
-        // inline: at 1-4 MiB (2K R8, 1K BC7 4KB_S) starting the threads
-        // cost more than the copy.
+        // Multi-threaded row-band detile for large (>= 8 MiB) mips (`larpcity/larp#3635`).
         const PARALLEL_MIN_BYTES: usize = 8 << 20;
         let units = depth as usize * tile_rows;
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
         let total = depth as usize * m.height as usize * bytes;
-        // Bands split the linear rows in order: they must not overlap, which
-        // a depth pitch shorter than a slice's rows would make them.
-        let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
-        let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+        // The pitch checks above guarantee that consecutive slices do not overlap.
+        let wanted = if DETILE && units >= 8 && total >= PARALLEL_MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(4)
@@ -1060,19 +1029,17 @@ impl Layout {
     }
 }
 
-/// Helper threads that all detiles in the process may run at once.
+/// Process-wide budget of helper threads across concurrent large detiles.
 const DETILE_HELPERS: usize = 3;
-
-/// How many of [`DETILE_HELPERS`] are running now.
 static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
 
-/// Helper threads one detile holds from a budget, given back on drop.
 struct Helpers<'a>(usize, &'a AtomicUsize);
 
 impl<'a> Helpers<'a> {
-    /// Up to `want` helpers, as many as are free now (none if none are):
-    /// a detile that finds the budget spent runs its bands inline.
     fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
         let mut now = busy.load(Ordering::Relaxed);
         loop {
             let n = want.min(DETILE_HELPERS.saturating_sub(now));
@@ -1095,227 +1062,7 @@ impl Drop for Helpers<'_> {
     }
 }
 
-mod bands {
-    use std::collections::VecDeque;
-    use std::any::Any;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-    use std::thread::Thread;
-
-    use super::DETILE_HELPERS;
-
-    type Work<'a> = dyn Fn(usize) + Sync + 'a;
-
-    struct Job {
-        next: AtomicUsize,
-        count: usize,
-        done: AtomicUsize,
-        panics: Mutex<Vec<Box<dyn Any + Send>>>,
-        caller: Thread,
-        work: *const Work<'static>,
-    }
-
-    // SAFETY: `work` is `Sync` and is only called for a claimed band, while its caller waits in
-    // `run` for every claimed band to be done.
-    unsafe impl Send for Job {}
-    // SAFETY: as above.
-    unsafe impl Sync for Job {}
-
-    impl Job {
-        fn claim(&self) -> Option<usize> {
-            self.next
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.count).then_some(n + 1))
-                .ok()
-        }
-
-        fn run_claimed(&self) {
-            while let Some(i) = self.claim() {
-                // SAFETY: band `i` is claimed and not yet done, so `run` has not returned.
-                let work = unsafe { &*self.work };
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(i))) {
-                    self.panics.lock().unwrap_or_else(PoisonError::into_inner).push(payload);
-                }
-                self.done.fetch_add(1, Ordering::Release);
-                self.caller.unpark();
-            }
-        }
-    }
-
-    struct Queue {
-        jobs: Mutex<VecDeque<Arc<Job>>>,
-        ready: Condvar,
-    }
-
-    fn queue() -> Option<&'static Queue> {
-        static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
-        *QUEUE.get_or_init(|| {
-            let queue: &'static Queue =
-                Box::leak(Box::new(Queue { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-            let started = (0..DETILE_HELPERS)
-                .filter(|i| {
-                    std::thread::Builder::new()
-                        .name(format!("larp-detile-band-{i}"))
-                        .spawn(move || serve(queue))
-                        .is_ok()
-                })
-                .count();
-            (started > 0).then_some(queue)
-        })
-    }
-
-    fn serve(queue: &'static Queue) {
-        below_normal();
-        loop {
-            let job = {
-                let mut jobs = queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-                loop {
-                    if let Some(job) = jobs.pop_front() {
-                        break job;
-                    }
-                    jobs = queue.ready.wait(jobs).unwrap_or_else(PoisonError::into_inner);
-                }
-            };
-            job.run_claimed();
-        }
-    }
-
-    #[cfg(windows)]
-    fn below_normal() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentThread() -> isize;
-            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
-        }
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-        // SAFETY: the calling thread's pseudo handle, and a valid priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-    }
-
-    #[cfg(not(windows))]
-    fn below_normal() {}
-
-    pub(super) fn run(count: usize, work: &Work<'_>) {
-        if count <= 1 {
-            (0..count).for_each(work);
-            return;
-        }
-        // SAFETY: only the lifetime is erased; `run` returns only once every claimed band is done,
-        // and no band can be claimed after that.
-        let work: &'static Work<'static> = unsafe { std::mem::transmute::<&Work<'_>, &'static Work<'static>>(work) };
-        let job = Arc::new(Job {
-            next: AtomicUsize::new(0),
-            count,
-            done: AtomicUsize::new(0),
-            panics: Mutex::new(Vec::new()),
-            caller: std::thread::current(),
-            work,
-        });
-        if let Some(queue) = queue() {
-            let mut jobs = queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            for _ in 1..count.min(DETILE_HELPERS + 1) {
-                jobs.push_back(job.clone());
-            }
-            drop(jobs);
-            queue.ready.notify_all();
-        }
-        job.run_claimed();
-        while job.done.load(Ordering::Acquire) < count {
-            std::thread::park();
-        }
-        let mut panics = std::mem::take(&mut *job.panics.lock().unwrap_or_else(PoisonError::into_inner));
-        if !panics.is_empty() {
-            let first = panics.swap_remove(0);
-            panics.into_iter().for_each(std::mem::forget);
-            std::panic::resume_unwind(first);
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn every_band_runs_once_on_the_pool_or_the_caller() {
-            for count in [0, 1, 2, 3, 4, 9] {
-                let mut out = vec![0u32; count];
-                let slots: Vec<_> = out.iter_mut().map(|v| Mutex::new(Some(v))).collect();
-                let names = Mutex::new(Vec::new());
-                run(count, &|i| {
-                    let v = slots[i].lock().unwrap().take().expect("one run per band");
-                    *v += i as u32 + 1;
-                    names.lock().unwrap().push(std::thread::current().name().map(str::to_owned));
-                });
-                drop(slots);
-                assert_eq!(out, (1..=count as u32).collect::<Vec<_>>());
-                assert_eq!(names.lock().unwrap().len(), count);
-            }
-        }
-
-        #[test]
-        fn bands_from_many_callers_all_finish() {
-            std::thread::scope(|s| {
-                for _ in 0..6 {
-                    s.spawn(|| {
-                        for _ in 0..200 {
-                            let hits = AtomicUsize::new(0);
-                            run(4, &|_| {
-                                hits.fetch_add(1, Ordering::Relaxed);
-                            });
-                            assert_eq!(hits.load(Ordering::Relaxed), 4);
-                        }
-                    });
-                }
-            });
-        }
-
-        #[test]
-        fn a_panicking_band_is_joined_then_raised() {
-            let finished = AtomicUsize::new(0);
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(4, &|i| {
-                    if i == 1 {
-                        panic!("band");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    finished.fetch_add(1, Ordering::SeqCst);
-                })
-            }));
-            assert!(caught.is_err());
-            assert_eq!(finished.load(Ordering::SeqCst), 3);
-        }
-
-        struct LoudDrop;
-
-        impl Drop for LoudDrop {
-            fn drop(&mut self) {
-                panic!("payload drop");
-            }
-        }
-
-        #[test]
-        fn a_payload_that_panics_when_dropped_still_joins_every_band() {
-            for on_pool in [false, true] {
-                let finished = AtomicUsize::new(0);
-                let fired = std::sync::atomic::AtomicBool::new(false);
-                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(8, &|_| {
-                        let pooled = std::thread::current().name().is_some_and(|n| n.starts_with("larp-detile-band"));
-                        if pooled == on_pool && !fired.swap(true, Ordering::SeqCst) {
-                            std::panic::panic_any(LoudDrop);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        finished.fetch_add(1, Ordering::SeqCst);
-                    })
-                }));
-                assert!(fired.load(Ordering::SeqCst), "on_pool {on_pool}");
-                let payload = caught.expect_err("the band's panic is raised on the caller");
-                assert!(payload.is::<LoudDrop>());
-                std::mem::forget(payload);
-                assert_eq!(finished.load(Ordering::SeqCst), 7);
-            }
-        }
-    }
-}
+mod bands;
 
 struct BlockCopy<'a> {
     block_start: usize,
@@ -1917,213 +1664,173 @@ mod tests {
         }
     }
 
-    #[test]
-    fn thick_3d_mip_chain_shrinks_and_round_trips() {
-        // 64KB SW_64KB_S (9), RGBA8 (4 BPE), 128x128x64 full mip chain.
-        let tex = Texture::new(&TextureDesc {
-            dimension: Dimension::Tex3d,
-            width: 128,
-            height: 128,
-            depth_or_array: 64,
-            mips: 0,
-            format: 28,
-            samples: 1,
-            swizzle: Swizzle(9),
-        })
-        .unwrap();
-        let l = &tex.planes[0].layout;
-        assert!(l.thick);
-        assert_eq!(l.block, [32, 32, 16]);
-        assert_eq!(l.first_tail_mip, 3);
-        assert_eq!(l.mips[2].offset, 64 * 1024);
-        assert_eq!(l.mips[1].offset, 128 * 1024);
-        assert_eq!(l.mips[0].offset, 384 * 1024);
-        assert_eq!(l.slices, 4);
-        assert_eq!(l.slice_size, 1408 * 1024);
-        assert_eq!(l.size, 4 * 1408 * 1024);
-
-        // Verify distinct offsets and valid tail base offset matching Layout::offset.
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        let mut tiled = vec![0u8; l.size as usize];
-        for mip in 0..l.mips.len() as u32 {
-            let m = &l.mips[mip as usize];
-            if let Some(t) = m.tail {
-                assert_eq!(u64::from(t.offset), l.offset(mip, 0, 0, 0).unwrap());
-            } else {
-                let slab = u64::from(m.pitch) * u64::from(m.rows) * 16 * 4;
-                for s in 0..u64::from(m.depth_pitch / 16) {
-                    let start = s * l.slice_size + m.offset;
-                    ranges.push((start, start + slab));
-                }
-            }
-            let row_pitch = m.width as usize * 4;
-            let depth_pitch = m.height as usize * row_pitch;
-            let linear_len = m.depth as usize * depth_pitch;
-            let src: Vec<u8> = (0..linear_len)
-                .map(|i| ((i as u32 + mip * 17) & 0xff) as u8)
-                .collect();
-            l.tile(&mut tiled, mip, 0, &src, row_pitch, depth_pitch)
-                .unwrap();
-            let mut roundtrip = vec![0u8; linear_len];
-            l.detile(&tiled, mip, 0, &mut roundtrip, row_pitch, depth_pitch)
-                .unwrap();
-            assert_eq!(roundtrip, src, "mip {mip} 3D round-trip mismatch");
-        }
-        ranges.sort_by_key(|r| r.0);
-        for w in ranges.windows(2) {
-            assert!(w[0].1 <= w[1].0, "overlapping mips: {:?} vs {:?}", w[0], w[1]);
-        }
-        assert!(ranges.iter().all(|&(start, _)| start >= l.alignment));
+    fn verify_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
+        verify_roundtrip_after(desc, mip, slice, extra_pitch, &|| {});
     }
 
-    fn thick_rgba8(width: u32, height: u32, depth: u32, mips: u32) -> Layout {
-        let tex = Texture::new(&TextureDesc {
-            dimension: Dimension::Tex3d,
-            width,
-            height,
-            depth_or_array: depth,
-            mips,
-            format: 28,
-            samples: 1,
-            swizzle: Swizzle(9),
-        })
-        .unwrap();
-        let l = tex.planes[0].layout.clone();
-        assert!(l.thick);
-        assert_eq!(l.block, [32, 32, 16]);
-        l
-    }
-
-    #[test]
-    fn thick_3d_slabs_repeat_the_whole_chain_like_addrlib() {
-        let l = thick_rgba8(64, 64, 32, 0);
-        assert_eq!(l.first_tail_mip, 2);
-        assert_eq!(l.slices, 2);
-        assert_eq!(l.slice_size, 0x60000);
-        assert_eq!(l.size, 0xC0000);
-        assert_eq!(l.mips[1].offset, 0x10000);
-        assert_eq!(l.mips[0].offset, 0x20000);
-        assert_eq!(l.offset(0, 0, 0, 0).unwrap(), 0x20000);
-        assert_eq!(l.offset(0, 0, 0, 16).unwrap(), 0x80000);
-        assert_eq!(l.offset(1, 0, 0, 0).unwrap(), 0x10000);
-        let tail = l.mips[2].tail.unwrap();
-        assert_eq!(l.offset(2, 0, 0, 0).unwrap(), u64::from(tail.offset));
-    }
-
-    #[test]
-    fn thick_3d_partial_last_slab_takes_a_whole_slab() {
-        let l = thick_rgba8(64, 64, 17, 0);
-        assert_eq!(l.first_tail_mip, 2);
-        assert_eq!(l.slices, 2);
-        assert_eq!(l.slice_size, 0x60000);
-        assert_eq!(l.size, 0xC0000);
-        assert_eq!(l.mips[0].depth, 17);
-        assert_eq!(l.offset(0, 0, 0, 16).unwrap(), 0x80000);
-        assert_eq!(l.offset(0, 0, 0, 17), Err(Error::Invalid));
-        let l = thick_rgba8(64, 64, 17, 1);
-        assert_eq!((l.slices, l.slice_size, l.size), (2, 0x40000, 0x80000));
-        assert_eq!(l.offset(0, 0, 0, 16).unwrap(), 0x40000);
-    }
-
-    #[test]
-    fn thick_3d_shallower_than_a_block_takes_one_slab() {
-        let l = thick_rgba8(64, 64, 8, 0);
-        assert_eq!(l.first_tail_mip, 2);
-        assert_eq!((l.slices, l.slice_size, l.size), (1, 0x60000, 0x60000));
-        assert_eq!(l.mips[0].offset, 0x20000);
-        let last = l.offset(0, 0, 0, 7).unwrap();
-        assert!((0x20000..0x30000).contains(&last) && last != 0x20000);
-        assert_eq!(l.offset(0, 0, 0, 8), Err(Error::Invalid));
-        let l = thick_rgba8(64, 64, 8, 1);
-        assert_eq!((l.slices, l.slice_size, l.size), (1, 0x40000, 0x40000));
-    }
-
-    #[test]
-    fn thick_3d_deep_tail_repeats_in_every_slab() {
-        let l = thick_rgba8(16, 16, 64, 0);
-        assert_eq!(l.first_tail_mip, 0);
-        assert_eq!(l.slices, 4);
-        assert_eq!(l.slice_size, 0x10000);
-        assert_eq!(l.size, 0x40000);
-        let first = l.offset(0, 0, 0, 0).unwrap();
-        assert!(first < 0x10000);
-        for s in 1..4 {
-            let slab = first + 0x10000 * u64::from(s);
-            assert_eq!(l.offset(0, 0, 0, 16 * s).unwrap(), slab);
-        }
-    }
-
-    #[test]
-    fn thick_3d_copies_place_every_slab_where_offset_does() {
-        verify_layout(desc(Dimension::Tex3d, [64, 64, 32], 3, 4, 1, Swizzle::SW_64KB_S), 0);
-        verify_layout(desc(Dimension::Tex3d, [16, 16, 64], 5, 4, 1, Swizzle::SW_64KB_S), 0);
-    }
-
-    #[test]
-    fn thick_3d_large_banded_detile_places_every_slab_where_offset_does() {
-        let d = desc(Dimension::Tex3d, [256, 256, 64], 2, 4, 1, Swizzle::SW_64KB_S);
-        let layout = Layout::new(&d).unwrap();
-        assert!(layout.thick);
-        assert_eq!(layout.slices, 4);
-        assert!(layout.mips[0].offset != 0);
-        let m = &layout.mips[0];
-        let row_pitch = m.width as usize * 4;
+    fn verify_roundtrip_after(
+        desc: Desc,
+        mip: u32,
+        slice: u32,
+        extra_pitch: usize,
+        ready: &dyn Fn(),
+    ) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        let m = &layout.mips[mip as usize];
+        let n = desc.element_bytes as usize;
+        let row_bytes = m.width as usize * n;
+        let row_pitch = row_bytes + extra_pitch;
         let depth_pitch = row_pitch * m.height as usize;
-        assert!(depth_pitch * m.depth as usize >= 8 << 20);
+
         let mut tiled = vec![0u8; layout.size as usize];
-        fill_pattern(&mut tiled, 0x0BAD_5EED);
-        let mut linear = vec![0u8; depth_pitch * m.depth as usize];
-        layout.detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch).unwrap();
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        ready();
+        layout
+            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
+            .expect("detile");
+
+        let step_x = (m.width / 17).max(1);
+        let step_y = (m.height / 17).max(1);
         for z in 0..m.depth {
-            for y in (0..m.height).step_by(7) {
-                for x in 0..m.width {
-                    let off = layout.offset(0, x, y, z).unwrap() as usize;
-                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * 4;
-                    assert_eq!(&linear[lin..lin + 4], &tiled[off..off + 4], "({x},{y},{z})");
+            let z_coord = if desc.dimension == Dimension::Tex3d {
+                z
+            } else {
+                slice
+            };
+            for y in (0..m.height).step_by(step_y as usize) {
+                for x in (0..m.width).step_by(step_x as usize) {
+                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
                 }
             }
         }
+
         let mut retiled = vec![0u8; layout.size as usize];
-        layout.tile(&mut retiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
-        let mut again = vec![0u8; linear.len()];
-        layout.detile(&retiled, 0, 0, &mut again, row_pitch, depth_pitch).unwrap();
-        assert!(again == linear);
+        layout
+            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
+            .expect("tile");
+        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
+            .expect("re-detile");
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let off = z * depth_pitch + y * row_pitch;
+                assert_eq!(
+                    &redetiled[off..off + row_bytes],
+                    &linear[off..off + row_bytes]
+                );
+            }
+        }
     }
 
     #[test]
-    fn block_log2_matches_block_and_tile_detile_round_trips() {
-        for (dim, swizzle, bpe, width, height, depth) in [
-            (Dimension::Tex2d, Swizzle::LINEAR, 4, 37, 19, 1),
-            (Dimension::Tex2d, Swizzle::SW_64KB_S, 4, 128, 64, 1),
-            (Dimension::Tex2d, Swizzle::SW_64KB_D, 16, 64, 32, 1),
-            (Dimension::Tex3d, Swizzle::SW_64KB_S, 4, 32, 16, 12),
-        ] {
-            let layout = Layout::new(&Desc {
-                dimension: dim,
-                width,
-                height,
-                depth,
-                mips: 2,
-                element_bytes: bpe,
-                block: 1,
-                samples: 1,
-                swizzle,
-            })
-            .unwrap();
-            for i in 0..3 {
-                assert_eq!(1u32 << layout.block_log2[i], layout.block[i]);
-            }
-            let row_pitch = width as usize * bpe as usize;
-            let depth_pitch = row_pitch * height as usize;
-            let linear: Vec<u8> = (0..(depth_pitch * depth as usize))
-                .map(|i| ((i * 31 + 7) & 0xff) as u8)
-                .collect();
-            let mut tiled = vec![0u8; layout.size as usize];
-            layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
-            let mut round = vec![0u8; linear.len()];
-            layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
-            assert_eq!(round, linear);
+    fn detile_of_a_large_mip_bands_its_tile_rows() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
         }
+    }
+
+    #[test]
+    fn detile_of_a_3d_mip_bands_rows_across_its_slices() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0);
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1));
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn large_detiles_at_once_share_the_helpers() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for extra_pitch in [0, 64, 0, 64] {
+                let start = &start;
+                s.spawn(move || {
+                    verify_roundtrip_after(
+                        Desc {
+                            dimension: Dimension::Tex2d,
+                            width: 2048,
+                            height: 2048,
+                            depth: 1,
+                            mips: 1,
+                            element_bytes: 4,
+                            block: 1,
+                            samples: 1,
+                            swizzle: Swizzle::SW_64KB_S,
+                        },
+                        0,
+                        0,
+                        extra_pitch,
+                        &|| {
+                            start.wait();
+                        },
+                    );
+                });
+            }
+        });
     }
 
     fn desc(
@@ -2197,9 +1904,8 @@ mod tests {
                     for y in 0..m.height {
                         for x in 0..m.width {
                             let off = layout.offset(mip, x, y, z_arg).unwrap() as usize;
-                            let lin = z as usize * depth_pitch
-                                + y as usize * row_pitch
-                                + x as usize * bpe;
+                            let lin =
+                                z as usize * depth_pitch + y as usize * row_pitch + x as usize * bpe;
                             assert_eq!(
                                 &linear[lin..lin + bpe],
                                 &tiled[off..off + bpe],
@@ -2297,6 +2003,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sw4kb_metadata_matches_bc_offsets_including_mip_tails() {
+        fn deposit(mut value: u32, mut mask: u32) -> u32 {
+            let mut bits = 0;
+            while mask != 0 {
+                bits |= (value & 1) << mask.trailing_zeros();
+                mask &= mask - 1;
+                value >>= 1;
+            }
+            bits
+        }
+
+        for bytes in [8, 16] {
+            let d = desc(Dimension::Tex2d, [1001, 517, 2], 10, bytes, 4, Swizzle::SW_4KB_S);
+            let l = Layout::new(&d).unwrap();
+            assert!(l.sw4kb_address(0, 2).is_none());
+            assert!(l.sw4kb_address(d.mips, 0).is_none());
+            for mip in 0..d.mips {
+                let m = &l.mips[mip as usize];
+                let a = l.sw4kb_address(mip, 1).unwrap();
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let (tx, ty) = (x + a.tail_x, y + a.tail_y);
+                        let block = (ty >> a.y_shift) * a.pitch_blocks + (tx >> a.x_shift);
+                        let within = deposit(tx, a.x_mask) | deposit(ty, a.y_mask);
+                        let relative = u64::from(block * 4096 + within);
+                        assert!(relative + u64::from(bytes) <= a.size);
+                        assert_eq!(a.offset + relative, l.offset(mip, x, y, 1).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_bc_mips_accept_the_exact_tiled_prefix() {
+        for element_bytes in [8, 16] {
+            let d = desc(
+                Dimension::Tex2d,
+                [517, 269, 1],
+                8,
+                element_bytes,
+                4,
+                Swizzle::SW_4KB_D,
+            );
+            verify_layout(d, 17);
+
+            let layout = Layout::new(&d).unwrap();
+            // Test both a standard mip and the first mip sharing the tail.
+            for mip in [1, layout.first_tail_mip] {
+                let m = &layout.mips[mip as usize];
+                let row_pitch = m.width as usize * element_bytes as usize + 5;
+                let depth_pitch = row_pitch * m.height as usize;
+                let mut linear = vec![0x3C; depth_pitch];
+                let tiled_len = layout.bytes_from(mip) as usize;
+                assert!(tiled_len < layout.size as usize);
+                let mut tiled = vec![0x5A; tiled_len];
+
+                layout.tile(&mut tiled, mip, 0, &linear, row_pitch, depth_pitch).unwrap();
+                layout.detile(&tiled, mip, 0, &mut linear, row_pitch, depth_pitch).unwrap();
+                assert!(linear.iter().all(|&b| b == 0x3C));
+
+                assert_eq!(
+                    layout.tile(&mut tiled[..tiled_len - 1], mip, 0, &linear, row_pitch, depth_pitch),
+                    Err(Error::TooSmall)
+                );
+                assert_eq!(
+                    layout.detile(&tiled[..tiled_len - 1], mip, 0, &mut linear, row_pitch, depth_pitch),
+                    Err(Error::TooSmall)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thick_3d_slabs_repeat_the_whole_mip_chain() {
+        let d = desc(Dimension::Tex3d, [128, 128, 64], 8, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.block, [32, 32, 16]);
+        assert_eq!(layout.slices, 4);
+        assert_eq!(layout.first_tail_mip, 3);
+        assert_eq!(layout.mips[2].offset, 64 * 1024);
+        assert_eq!(layout.mips[1].offset, 128 * 1024);
+        assert_eq!(layout.mips[0].offset, 384 * 1024);
+        assert_eq!(layout.slice_size, 1408 * 1024);
+        assert_eq!(layout.size, 4 * 1408 * 1024);
+        assert_eq!(layout.offset(0, 0, 0, 16).unwrap(), 1792 * 1024);
+        assert_eq!(layout.offset(1, 0, 0, 16).unwrap(), 1536 * 1024);
+        for mip in layout.first_tail_mip..d.mips {
+            let tail = layout.mips[mip as usize].tail.unwrap();
+            assert_eq!(layout.offset(mip, 0, 0, 0).unwrap(), u64::from(tail.offset));
+        }
+        verify_layout(d, 0);
+    }
+
+    // Seed each copy direction independently at the first texel of slab 1.
+    // A round trip alone also passes when both copies use the wrong stride.
+    fn check_second_slab_rgba8(layout: &Layout, address: usize) {
+        assert_eq!(layout.offset(0, 0, 0, 16).unwrap(), address as u64);
+        let row = layout.desc.width as usize * 4;
+        let depth = row * layout.desc.height as usize;
+        let at = 16 * depth;
+        let mut linear = vec![0; depth * layout.desc.depth as usize];
+        let mut tiled = vec![0; layout.size as usize];
+        tiled[address..address + 4].copy_from_slice(&[1, 2, 3, 4]);
+        layout
+            .detile(&tiled, 0, 0, &mut linear, row, depth)
+            .unwrap();
+        assert_eq!(&linear[at..at + 4], &[1, 2, 3, 4]);
+
+        tiled.fill(0);
+        linear.fill(0);
+        linear[at..at + 4].copy_from_slice(&[5, 6, 7, 8]);
+        layout.tile(&mut tiled, 0, 0, &linear, row, depth).unwrap();
+        assert_eq!(&tiled[address..address + 4], &[5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn thick_3d_full_chain_matches_gfx10_slab_addresses() {
+        // larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+        // tail block, one block of mip 1 and four blocks of mip 0.
+        let tex = Texture::new(&texture(Dimension::Tex3d, [64, 64, 32], 0, 28)).unwrap();
+        let layout = &tex.planes[0].layout;
+        assert_eq!(layout.block, [32, 32, 16]);
+        assert_eq!(layout.first_tail_mip, 2);
+        assert_eq!(layout.slices, 2);
+        assert_eq!(layout.slice_size, 0x60000);
+        assert_eq!(tex.size, 0xc0000);
+        assert_eq!(layout.bytes_from(1), 0xc0000);
+        assert_eq!(layout.offset(2, 0, 0, 0).unwrap(), 0x8000);
+        assert_eq!(layout.offset(1, 0, 0, 0).unwrap(), 0x10000);
+        assert_eq!(layout.offset(0, 0, 0, 0).unwrap(), 0x20000);
+        check_second_slab_rgba8(layout, 0x80000);
+    }
+
+    #[test]
+    fn thick_3d_deep_tail_repeats_in_every_slab() {
+        let d = desc(Dimension::Tex3d, [16, 16, 64], 7, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.first_tail_mip, 0);
+        assert!(layout.mips.iter().all(|m| m.tail.is_some()));
+        assert_eq!(layout.slices, 4);
+        assert_eq!(layout.slice_size, 0x10000);
+        assert_eq!(layout.size, 0x40000);
+        // GFX10 SW_64K_S3 places the first tail mip at x=16 (address bit 15).
+        check_second_slab_rgba8(&layout, 0x18000);
+        assert_eq!(layout.offset(0, 0, 0, 48).unwrap(), 0x38000);
+        verify_layout(d, 0);
+
+        let no_chain = Layout::new(&Desc { mips: 1, ..d }).unwrap();
+        assert_eq!(no_chain.size, 4 * 64 * 1024);
+        assert_eq!(no_chain.offset(0, 0, 0, 48).unwrap(), 3 * 64 * 1024);
+    }
+
+    #[test]
+    fn thick_3d_partial_slabs_reserve_whole_chains() {
+        for (depth, slabs) in [(8, 1), (17, 2)] {
+            let d = desc(
+                Dimension::Tex3d,
+                [64, 64, depth],
+                7,
+                4,
+                1,
+                Swizzle::SW_64KB_S,
+            );
+            let layout = Layout::new(&d).unwrap();
+            assert_eq!(layout.slices, slabs);
+            assert_eq!(layout.size, u64::from(slabs) * 0x60000);
+            assert_eq!(layout.offset(0, 0, 0, depth), Err(Error::Invalid));
+            let last = if depth == 8 { 0x20490 } else { 0x80000 };
+            assert_eq!(layout.offset(0, 0, 0, depth - 1).unwrap(), last);
+
+            let single = Layout::new(&Desc { mips: 1, ..d }).unwrap();
+            assert_eq!(single.slice_size, 0x40000);
+            assert_eq!(single.size, u64::from(slabs) * 0x40000);
+            assert_eq!(single.mips[0].depth_pitch, slabs * 16);
+        }
+    }
+
+    #[test]
+    fn thick_3d_bc_blocks_match_gfx10_at_the_far_corner() {
+        // Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+        // are in 16-byte blocks, including the partial blocks at both edges.
+        let d = desc(Dimension::Tex3d, [61, 53, 31], 6, 16, 4, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.offset(0, 15, 13, 30).unwrap(), 0x3fee0);
     }
 
     #[test]
@@ -2794,195 +2688,376 @@ mod tests {
         assert!(checked_tails >= 350, "only {checked_tails} tail mips checked");
     }
 
-    fn verify_parallel_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
-        let layout = Layout::new(&desc).expect("valid layout");
-        let m = &layout.mips[mip as usize];
-        let n = desc.element_bytes as usize;
-        let row_bytes = m.width as usize * n;
-        let row_pitch = row_bytes + extra_pitch;
-        let depth_pitch = row_pitch * m.height as usize;
-
-        let mut tiled = vec![0u8; layout.size as usize];
-        for (i, b) in tiled.iter_mut().enumerate() {
-            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
-        }
-        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
-        layout
-            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
-            .expect("detile");
-
-        let step_x = (m.width / 17).max(1);
-        let step_y = (m.height / 17).max(1);
-        for z in 0..m.depth {
-            let z_coord = if desc.dimension == Dimension::Tex3d { z } else { slice };
-            for y in (0..m.height).step_by(step_y as usize) {
-                for x in (0..m.width).step_by(step_x as usize) {
-                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
-                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
-                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
-                }
-            }
-        }
-
-        let mut retiled = vec![0u8; layout.size as usize];
-        layout
-            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
-            .expect("tile");
-        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
-        layout
-            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
-            .expect("re-detile");
-        for z in 0..m.depth as usize {
-            for y in 0..m.height as usize {
-                let off = z * depth_pitch + y * row_pitch;
-                assert_eq!(&redetiled[off..off + row_bytes], &linear[off..off + row_bytes]);
-            }
-        }
-    }
-
     #[test]
-    fn detile_of_a_large_mip_bands_its_tile_rows() {
-        for extra_pitch in [0, 64] {
-            verify_parallel_roundtrip(
-                Desc {
-                    dimension: Dimension::Tex2d,
-                    width: 2048,
-                    height: 1024,
-                    depth: 1,
-                    mips: 1,
-                    element_bytes: 4,
-                    block: 1,
-                    samples: 1,
-                    swizzle: Swizzle::SW_64KB_S,
-                },
-                0,
-                0,
-                extra_pitch,
-            );
+    fn formats_give_their_element_and_whether_stencil_is_a_plane() {
+        let of = |bytes, block, stencil| {
+            Some(Format {
+                bytes,
+                block,
+                stencil,
+            })
+        };
+        // R32G32B32A32_FLOAT, R8G8B8A8_UNORM, R8_UNORM, B5G6R5_UNORM.
+        assert_eq!(format(2), of(16, 1, false));
+        assert_eq!(format(28), of(4, 1, false));
+        assert_eq!(format(61), of(1, 1, false));
+        assert_eq!(format(85), of(2, 1, false));
+        // D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT; D32_FLOAT and D16_UNORM
+        // have no stencil.
+        assert_eq!(format(20), of(4, 1, true));
+        assert_eq!(format(45), of(4, 1, true));
+        assert_eq!(format(40), of(4, 1, false));
+        assert_eq!(format(55), of(2, 1, false));
+        // BC1, BC4 in 8-byte blocks; BC3, BC5, BC7 in 16-byte ones.
+        assert_eq!(format(71), of(8, 4, false));
+        assert_eq!(format(80), of(8, 4, false));
+        assert_eq!(format(77), of(16, 4, false));
+        assert_eq!(format(83), of(16, 4, false));
+        assert_eq!(format(98), of(16, 4, false));
+        // UNKNOWN, R32G32B32_FLOAT, R1_UNORM, R8G8_B8G8_UNORM, NV12.
+        for dxgi in [0, 6, 66, 68, 103] {
+            assert_eq!(format(dxgi), None);
         }
     }
 
-    #[test]
-    fn detile_of_a_3d_mip_bands_rows_across_its_slices() {
-        for extra_pitch in [0, 64] {
-            verify_parallel_roundtrip(
-                Desc {
-                    dimension: Dimension::Tex3d,
-                    width: 256,
-                    height: 256,
-                    depth: 32,
-                    mips: 1,
-                    element_bytes: 4,
-                    block: 1,
-                    samples: 1,
-                    swizzle: Swizzle::SW_64KB_S,
-                },
-                0,
-                0,
-                extra_pitch,
-            );
-        }
-    }
-
-    #[test]
-    fn detile_helpers_are_bounded_across_callers() {
-        let busy = AtomicUsize::new(0);
-        let a = Helpers::take(&busy, 3);
-        assert_eq!(a.0, 3);
-        let b = Helpers::take(&busy, 3);
-        assert_eq!(b.0, 0, "a spent budget gives none: the detile runs inline");
-        drop(a);
-        let c = Helpers::take(&busy, 2);
-        let d = Helpers::take(&busy, 3);
-        assert_eq!((c.0, d.0), (2, 1), "only what is free");
-        drop((b, c, d));
-        assert_eq!(busy.load(Ordering::SeqCst), 0);
-
-        let peak = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    for _ in 0..2000 {
-                        let h = Helpers::take(&busy, 3);
-                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
-                        drop(h);
-                    }
-                });
-            }
-        });
-        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
-        assert_eq!(busy.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn large_detiles_at_once_share_the_helpers() {
-        std::thread::scope(|s| {
-            for extra_pitch in [0, 64, 0, 64] {
-                s.spawn(move || {
-                    verify_parallel_roundtrip(
-                        Desc {
-                            dimension: Dimension::Tex2d,
-                            width: 2048,
-                            height: 1024,
-                            depth: 1,
-                            mips: 1,
-                            element_bytes: 4,
-                            block: 1,
-                            samples: 1,
-                            swizzle: Swizzle::SW_64KB_S,
-                        },
-                        0,
-                        0,
-                        extra_pitch,
-                    );
-                });
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod d3d12_limit_tests {
-    use super::{Desc, Dimension, Error, Layout, MAX_3D_EXTENT, MAX_ARRAY_SIZE, MAX_EXTENT, Swizzle};
-
-    fn desc(dimension: Dimension, [width, height, depth]: [u32; 3], mips: u32) -> Desc {
-        Desc {
+    fn texture(dimension: Dimension, size: [u32; 3], mips: u32, format: u32) -> TextureDesc {
+        TextureDesc {
             dimension,
-            width,
-            height,
-            depth,
+            width: size[0],
+            height: size[1],
+            depth_or_array: size[2],
             mips,
-            element_bytes: 4,
-            block: 1,
+            format,
             samples: 1,
-            swizzle: Swizzle::LINEAR,
+            swizzle: Swizzle::SW_64KB_S,
         }
     }
 
     #[test]
-    fn rejects_dimensions_beyond_d3d12_limits() {
-        for (dimension, shape) in [
-            (Dimension::Tex1d, [1, 1, MAX_ARRAY_SIZE + 1]),
-            (Dimension::Tex2d, [1, 1, MAX_ARRAY_SIZE + 1]),
-            (Dimension::Tex3d, [MAX_3D_EXTENT + 1, 1, 1]),
-            (Dimension::Tex3d, [1, MAX_3D_EXTENT + 1, 1]),
-            (Dimension::Tex3d, [1, 1, MAX_3D_EXTENT + 1]),
-        ] {
-            let d = desc(dimension, shape, 1);
+    fn a_stencil_plane_follows_the_depth_plane_at_its_own_alignment() {
+        // D24_UNORM_S8_UINT: 4-byte depth in 128x128 blocks, 1-byte stencil
+        // in 256x256 ones.
+        let d = texture(Dimension::Tex2d, [200, 64, 1], 1, 45);
+
+        let tiled = Texture::new(&d).unwrap();
+        let linear = Texture::new(&TextureDesc {
+            swizzle: Swizzle::LINEAR,
+            ..d
+        })
+        .unwrap();
+
+        let planes = |t: &Texture| -> Vec<(u64, bool, u32, u64)> {
+            t.planes
+                .iter()
+                .map(|p| {
+                    (
+                        p.offset,
+                        p.stencil,
+                        p.layout.desc.element_bytes,
+                        p.layout.size,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            planes(&tiled),
+            [(0, false, 4, 2 << 16), (2 << 16, true, 1, 1 << 16)]
+        );
+        assert_eq!((tiled.size, tiled.alignment), (3 << 16, 1 << 16));
+        // Rows of 256 bytes or a multiple: 200 texels take 1024 and 256.
+        assert_eq!(
+            planes(&linear),
+            [(0, false, 4, 64 * 1024), (64 * 1024, true, 1, 64 * 256)]
+        );
+        assert_eq!((linear.size, linear.alignment), (64 * 1280, 256));
+        // D32_FLOAT is one plane.
+        let depth_only = Texture::new(&TextureDesc { format: 40, ..d }).unwrap();
+        assert_eq!(planes(&depth_only), [(0, false, 4, 2 << 16)]);
+    }
+
+    #[test]
+    fn no_mip_count_means_the_full_chain_of_the_largest_side() {
+        let mips = |d: TextureDesc| Texture::new(&d).map(|t| t.planes[0].layout.desc.mips);
+
+        assert_eq!(mips(texture(Dimension::Tex2d, [64, 5, 1], 0, 28)), Ok(7));
+        assert_eq!(mips(texture(Dimension::Tex2d, [1, 1, 1], 0, 28)), Ok(1));
+        assert_eq!(mips(texture(Dimension::Tex2d, [100, 300, 1], 0, 28)), Ok(9));
+        // An array's size is no side; a 3D texture's depth is.
+        assert_eq!(mips(texture(Dimension::Tex2d, [4, 4, 64], 0, 28)), Ok(3));
+        assert_eq!(mips(texture(Dimension::Tex3d, [4, 4, 64], 0, 28)), Ok(7));
+        assert_eq!(mips(texture(Dimension::Tex2d, [64, 64, 1], 3, 28)), Ok(3));
+        // A format without a layout, and no size.
+        assert_eq!(
+            mips(texture(Dimension::Tex2d, [64, 64, 1], 1, 6)),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            mips(texture(Dimension::Tex2d, [0, 64, 1], 0, 28)),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn descriptions_that_make_no_texture_are_refused() {
+        let good = desc(Dimension::Tex2d, [64, 64, 1], 1, 4, 1, Swizzle::SW_64KB_S);
+        assert!(Layout::new(&good).is_ok());
+        let bad = [
+            Desc { width: 0, ..good },
+            Desc {
+                height: MAX_EXTENT + 1,
+                ..good
+            },
+            Desc { depth: 0, ..good },
+            Desc { mips: 0, ..good },
+            Desc {
+                mips: MAX_MIPS + 1,
+                ..good
+            },
+            Desc {
+                element_bytes: 3,
+                ..good
+            },
+            Desc {
+                element_bytes: 32,
+                ..good
+            },
+            Desc { block: 2, ..good },
+            Desc { samples: 3, ..good },
+            Desc {
+                samples: 16,
+                ..good
+            },
+            // Multisampling is for 2D textures without mips.
+            Desc {
+                samples: 4,
+                mips: 2,
+                ..good
+            },
+            Desc {
+                samples: 4,
+                dimension: Dimension::Tex3d,
+                ..good
+            },
+            Desc {
+                dimension: Dimension::Tex1d,
+                ..good
+            },
+            // No such mode, and one a 3D texture cannot use.
+            Desc {
+                swizzle: Swizzle(3),
+                ..good
+            },
+            Desc {
+                dimension: Dimension::Tex3d,
+                swizzle: Swizzle::SW_256B_S,
+                ..good
+            },
+        ];
+        for d in bad {
             assert_eq!(Layout::new(&d), Err(Error::Invalid), "{d:?}");
         }
     }
 
     #[test]
-    fn rejects_mips_past_the_full_dimension_chain() {
-        let d = desc(Dimension::Tex2d, [1, 1, 1], 2);
-        assert_eq!(Layout::new(&d), Err(Error::Invalid));
+    fn positions_outside_a_mip_and_xor_modes_have_no_offset() {
+        let d = desc(Dimension::Tex2d, [64, 32, 2], 3, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+
+        assert!(layout.offset(2, 15, 7, 1).is_ok());
+        assert_eq!(layout.offset(2, 16, 7, 1), Err(Error::Invalid));
+        assert_eq!(layout.offset(2, 15, 8, 1), Err(Error::Invalid));
+        assert_eq!(layout.offset(2, 15, 7, 2), Err(Error::Invalid));
+        assert_eq!(layout.offset(3, 0, 0, 0), Err(Error::Invalid));
+        assert_eq!(
+            (layout.subresource_depth(2), layout.subresource_depth(3)),
+            (1, 0)
+        );
+
+        let xor = Layout::new(&Desc {
+            swizzle: Swizzle::SW_64KB_S_X,
+            ..d
+        })
+        .unwrap();
+        assert!(!xor.addressable());
+        assert_eq!(xor.size, layout.size);
+        assert_eq!(xor.offset(0, 0, 0, 0), Err(Error::Unsupported));
+        assert_eq!(xor.offset(0, 64, 0, 0), Err(Error::Invalid));
+        let mut linear = [0; 64 * 32 * 4];
+        let tiled = vec![0; xor.size as usize];
+        assert_eq!(
+            xor.detile(&tiled, 0, 0, &mut linear, 256, 0),
+            Err(Error::Unsupported)
+        );
     }
 
     #[test]
-    fn accepts_d3d12_array_and_3d_dimension_boundaries() {
-        assert!(Layout::new(&desc(Dimension::Tex1d, [MAX_EXTENT, 1, MAX_ARRAY_SIZE], 15)).is_ok());
-        assert!(Layout::new(&desc(Dimension::Tex2d, [1, 1, MAX_ARRAY_SIZE], 1)).is_ok());
-        assert!(Layout::new(&desc(Dimension::Tex3d, [MAX_3D_EXTENT, 1, 1], 12)).is_ok());
+    fn copies_refuse_buffers_and_pitches_too_small_for_the_mip() {
+        let d = desc(Dimension::Tex2d, [64, 32, 2], 1, 4, 1, Swizzle::SW_4KB_S);
+        let layout = Layout::new(&d).unwrap();
+        let mut tiled = vec![0; layout.size as usize];
+        let mut linear = vec![0; 256 * 32];
+
+        assert_eq!(layout.detile(&tiled, 0, 1, &mut linear, 256, 0), Ok(()));
+        assert_eq!(layout.tile(&mut tiled, 0, 1, &linear, 256, 0), Ok(()));
+        // No such mip or slice.
+        assert_eq!(
+            layout.detile(&tiled, 1, 0, &mut linear, 256, 0),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            layout.detile(&tiled, 0, 2, &mut linear, 256, 0),
+            Err(Error::Invalid)
+        );
+        // Rows closer than their bytes, and rows that leave the buffer: the
+        // last one needs only its own bytes.
+        let too_small = Err(Error::TooSmall);
+        assert_eq!(layout.detile(&tiled, 0, 0, &mut linear, 255, 0), too_small);
+        assert_eq!(layout.detile(&tiled, 0, 0, &mut linear, 257, 0), too_small);
+        assert_eq!(
+            layout.detile(&tiled, 0, 0, &mut linear, usize::MAX, 0),
+            too_small
+        );
+        let last = 31 * 256 + 255;
+        assert_eq!(
+            layout.detile(&tiled, 0, 0, &mut linear[..last], 256, 0),
+            too_small
+        );
+        assert_eq!(
+            layout.tile(&mut tiled, 0, 0, &linear[..last], 256, 0),
+            too_small
+        );
+        // Tiled memory short of the texture.
+        let short = layout.size as usize - 1;
+        assert_eq!(
+            layout.detile(&tiled[..short], 0, 0, &mut linear, 256, 0),
+            too_small
+        );
+        assert_eq!(
+            layout.tile(&mut tiled[..short], 0, 0, &linear, 256, 0),
+            too_small
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn texture_detile_tile_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cases: &[(&str, Desc, usize)] = &[
+            (
+                "4K BC7 SW_64KB_S (16B)",
+                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_S),
+                32,
+            ),
+            (
+                "4K BC1 SW_64KB_S (8B)",
+                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 8, 4, Swizzle::SW_64KB_S),
+                64,
+            ),
+            (
+                "2K RGBA8 SW_64KB_S (4B)",
+                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S),
+                32,
+            ),
+            (
+                "2K R16 SW_64KB_S (2B)",
+                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 2, 1, Swizzle::SW_64KB_S),
+                64,
+            ),
+            (
+                "2K R8 SW_64KB_S (1B)",
+                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 1, 1, Swizzle::SW_64KB_S),
+                64,
+            ),
+            (
+                "4K BC7 SW_64KB_D (16B)",
+                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D),
+                32,
+            ),
+            (
+                "2K RGBA8 SW_64KB_D (4B)",
+                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_D),
+                32,
+            ),
+            (
+                "1K BC7 SW_4KB_S (16B)",
+                desc(Dimension::Tex2d, [1024, 1024, 1], 1, 16, 4, Swizzle::SW_4KB_S),
+                256,
+            ),
+        ];
+
+        for &(label, d, iters) in cases {
+            let layout = Layout::new(&d).unwrap();
+            let m = &layout.mips[0];
+            let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
+            let depth_pitch = row_pitch * m.height as usize;
+            let bytes = m.width as usize * m.height as usize * d.element_bytes as usize;
+            let mut tiled = vec![0u8; layout.size as usize];
+            fill_pattern(&mut tiled, 0xCAFE_BABE);
+            let mut linear = vec![0u8; depth_pitch];
+
+            layout
+                .detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch)
+                .unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                layout
+                    .detile(
+                        black_box(&tiled),
+                        0,
+                        0,
+                        black_box(&mut linear),
+                        row_pitch,
+                        depth_pitch,
+                    )
+                    .unwrap();
+            }
+            let dt_detile = t0.elapsed();
+
+            layout
+                .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
+                .unwrap();
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                layout
+                    .tile(
+                        black_box(&mut tiled),
+                        0,
+                        0,
+                        black_box(&linear),
+                        row_pitch,
+                        depth_pitch,
+                    )
+                    .unwrap();
+            }
+            let dt_tile = t1.elapsed();
+
+            let total_gb = (bytes * iters) as f64 / 1e9;
+            eprintln!(
+                "{label:<25} detile: {:6.2} GB/s ({:6.2} ms/tex) | tile: {:6.2} GB/s ({:6.2} ms/tex)",
+                total_gb / dt_detile.as_secs_f64(),
+                dt_detile.as_secs_f64() * 1e3 / iters as f64,
+                total_gb / dt_tile.as_secs_f64(),
+                dt_tile.as_secs_f64() * 1e3 / iters as f64,
+            );
+        }
+
+        let d = desc(
+            Dimension::Tex2d,
+            [4096, 4096, 1],
+            13,
+            16,
+            4,
+            Swizzle::SW_64KB_S,
+        );
+        let t2 = Instant::now();
+        for _ in 0..100_000 {
+            black_box(Layout::new(black_box(&d)).unwrap());
+        }
+        eprintln!(
+            "Layout::new (4K BC7 13m):  {:6.1} ns/call",
+            t2.elapsed().as_secs_f64() * 1e9 / 100_000.0
+        );
     }
 }

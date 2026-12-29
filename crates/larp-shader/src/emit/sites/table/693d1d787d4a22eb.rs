@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 693d1d787d4a22eb (wave32, 32-bit node tests: the top level
 // walked by the whole wave together, the bottom level per lane), the sun's shadow mask. Six

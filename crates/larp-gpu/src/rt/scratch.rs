@@ -1,10 +1,11 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 //! Per-thread scratch vector reuse for `rt::record_jobs` (`LARP_RT_RECORD_SCRATCH`,
 //! on by default; `0` disables).
 //!
 //! Lifetimes: every vector is cleared (in reverse declaration order, matching local
 //! drop order) before being returned to TLS so no `ID3D12Resource`, `Arc<Holds>`,
 //! `Arc<Range>`, or `Arc<Span>` lives past the call. The TLS slot is only borrowed
-//! during `take()` and `give()`, so re-entrant calls on the same thread cleanly
+//! during `take()` and guard drop, so re-entrant calls on the same thread cleanly
 //! allocate fresh lists without panicking.
 
 use std::cell::RefCell;
@@ -12,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Holds, Range, Span};
+use super::{BuildMemory, InstanceTable, Range, SizeSlot};
 
 /// Whether `LARP_RT_RECORD_SCRATCH` is enabled (on by default; `0`/`off`/`false`/`no` disables).
 pub(super) fn on() -> bool {
@@ -23,73 +24,78 @@ pub(super) fn on() -> bool {
     })
 }
 
-/// An instance table of `record_jobs` (job index, (instances GPU VA, holds, ranges)).
-pub(super) type Table = (usize, (u64, Arc<Holds>, Arc<super::LiveRanges>));
-/// A build of `record_jobs` (description, job index, compacted size qword slot).
-pub(super) type Desc = (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>);
-/// Per-build scratch location, scratch byte size, and result byte size (`BuildBatch`).
-pub(super) type BuildMem = (Result<u64, u64>, u64, u64);
-/// A top level built (dest, buffer, address, span, holds, build_gen).
-pub(super) type Top = (u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>, u64);
+type Desc = (
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    usize,
+    Option<SizeSlot>,
+);
 
-/// `record_jobs`' reusable lists.
 #[derive(Default)]
 pub(super) struct Lists {
     pub(super) written: Vec<ID3D12Resource>,
-    pub(super) tables: Vec<Table>,
-    pub(super) barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    pub(super) tables: Vec<(usize, InstanceTable)>,
     pub(super) descs: Vec<Desc>,
-    pub(super) scratch_at: Vec<BuildMem>,
+    pub(super) build_resources: Vec<ID3D12Resource>,
+    pub(super) build_memory: Vec<BuildMemory>,
     pub(super) writes: Vec<(usize, Arc<Range>)>,
-    pub(super) tops: Vec<Top>,
-    pub(super) rt_ranges: Vec<(u64, u64)>,
+    pub(super) before: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
 thread_local! {
     static KEPT: RefCell<Lists> = RefCell::new(Lists::default());
 }
 
-/// Takes this thread's cached lists from its last call (or fresh ones if off / re-entrant).
-pub(super) fn take() -> Lists {
-    if !on() {
-        return Lists::default();
-    }
-    KEPT.try_with(|k| k.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default())
-        .unwrap_or_default()
+/// Return empty storage on every exit, including rejected batches, OOM, and unwind.
+pub(super) struct Recording(pub(super) Lists);
+
+pub(super) fn take() -> Recording {
+    let lists = if on() {
+        KEPT.try_with(RefCell::take).unwrap_or_default()
+    } else {
+        Lists::default()
+    };
+    Recording(lists)
 }
 
-impl Lists {
-    /// Clears all lists in reverse declaration order so no GPU resources or `Arc`s
-    /// outlive the call, then returns their heap allocations to TLS.
-    #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    pub(super) fn give(
-        mut self,
-        written: Vec<ID3D12Resource>,
-        tables: Vec<Table>,
-        barriers: Vec<D3D12_RESOURCE_BARRIER>,
-        descs: Vec<Desc>,
-        scratch_at: Vec<BuildMem>,
-        writes: Vec<(usize, Arc<Range>)>,
-        tops: Vec<Top>,
-        rt_ranges: Vec<(u64, u64)>,
-    ) {
-        (self.written, self.tables, self.barriers, self.descs) = (written, tables, barriers, descs);
-        (self.scratch_at, self.writes, self.tops, self.rt_ranges) = (scratch_at, writes, tops, rt_ranges);
-        self.rt_ranges.clear();
-        self.tops.clear();
-        self.writes.clear();
-        self.scratch_at.clear();
-        self.descs.clear();
-        self.barriers.clear();
-        self.tables.clear();
-        self.written.clear();
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let lists = &mut self.0;
+        // D3D12 barriers borrow their resources. Drop them first, followed by
+        // all owners in the reverse of their original declaration order.
+        lists.before.clear();
+        lists.writes.clear();
+        lists.build_memory.clear();
+        lists.build_resources.clear();
+        lists.descs.clear();
+        lists.tables.clear();
+        lists.written.clear();
         if on() {
-            let _ = KEPT.try_with(|k| {
-                if let Ok(mut g) = k.try_borrow_mut() {
-                    *g = self;
-                }
-            });
+            let _ = KEPT.try_with(|slot| slot.replace(std::mem::take(lists)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_recordings_return_only_empty_storage() {
+        let mut outer = take();
+        outer.0.before.push(super::super::uav_barrier());
+        let ptr = outer.0.before.as_ptr();
+        {
+            let mut inner = take();
+            assert!(inner.0.before.is_empty());
+            inner.0.before.push(super::super::uav_barrier());
+            assert_ne!(ptr, inner.0.before.as_ptr());
+        }
+        assert_eq!(outer.0.before.len(), 1);
+        drop(outer);
+        let next = take();
+        assert!(next.0.before.is_empty());
+        if on() {
+            assert_eq!(ptr, next.0.before.as_ptr());
         }
     }
 }

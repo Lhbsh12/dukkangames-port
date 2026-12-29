@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // be59cd593738e557 (wave32, 64-bit node tests). Per pixel one reflection ray from the pixel's
 // position moved 1e-4 along the direction, t max from a cascade search (10000 when negative);

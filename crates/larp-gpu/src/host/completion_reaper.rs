@@ -1,12 +1,33 @@
+﻿//! Bounded reaping of what finished submissions held
+//! (`LARP_HOST_BOUNDED_REAP`, default on).
+//!
+//! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/host/completion_reaper.rs`
+//! (GPL-3.0-or-later).
+//!
+//! The lists sent ahead of a submission (`keep_small`, `keep_copy`) hold the
+//! lease of their allocator and the host copies their commands name until
+//! that submission has finished. Those payloads are deferred here at the
+//! submission's number instead, and a fence completion ([`Reaper::complete`],
+//! from `bury`) only advances a watermark: the `larp-completion-reap` thread
+//! takes at most [`BATCH`] payloads under the queue's lock and drops them
+//! after releasing it. The submitter never moves or destroys a batch. A
+//! backlog of completed payloads past [`HIGH_WATER`] items or
+//! [`BYTE_WATERMARK`] bytes slows the next submission before it takes the
+//! submission lock ([`Reaper::wait_for_room`]); payloads of submissions not
+//! yet finished never gate one.
+
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(super) type Payload = Box<dyn Any + Send>;
+/// Payloads the worker takes at once.
 const BATCH: usize = 64;
+/// Completed payloads past which submissions wait for the worker.
 const HIGH_WATER: usize = 4096;
+/// Completed bytes past which submissions wait for the worker.
 const BYTE_WATERMARK: u128 = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -87,6 +108,16 @@ impl Pending {
     }
 }
 
+/// Payloads dropped by the worker, and its batches, since the start.
+static REAPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the report: payloads dropped by the worker and its batches since the
+/// start.
+#[allow(dead_code)]
+pub(super) fn reaped() -> [u64; 2] {
+    REAPED.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
 /// A completed fence advances a watermark. The submitter never moves or
 /// destroys a batch; the worker takes at most 64 objects under the queue lock
 /// and destroys them after releasing it. A partially drained stamp stays
@@ -111,28 +142,48 @@ impl Reaper {
         Some(reaper)
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `item` (about `bytes` bytes) is dropped once submission `at` has
+    /// finished.
     #[inline(never)]
     pub(super) fn defer(&self, at: u64, bytes: usize, item: Payload) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
+        let idle = !pending.ready() && !pending.dropping;
         if pending.defer(at, bytes, item) {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if idle {
+                self.changed.notify_all();
+            }
         }
     }
 
+    /// Submissions up to `at` have finished.
     #[inline(never)]
     pub(super) fn complete(&self, at: u64) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
+        if at <= pending.finished {
+            return;
+        }
+        // The worker rechecks ready work under this lock after every
+        // batch. A burst of completions only needs one wakeup. Pressure
+        // and flush waiters are notified by the worker on the way down.
+        let idle = !pending.ready() && !pending.dropping;
         pending.complete(at);
         if pending.ready() {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if idle {
+                self.changed.notify_all();
+            }
         }
     }
 
+    /// Payloads queued, finished or not.
+    #[allow(dead_code)]
     pub(super) fn waiting(&self) -> usize {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.queued
+        self.lock().queued
     }
 
     /// Called before the global submission lock. A large backlog of completed
@@ -144,21 +195,26 @@ impl Reaper {
             return;
         }
         on_pressure();
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.changed.wait_while(pending, |p| p.under_pressure())
-            .unwrap_or_else(|e| e.into_inner()));
+        let pending = self.lock();
+        drop(self.changed.wait_while(pending, |p| p.under_pressure()).unwrap_or_else(|e| e.into_inner()));
     }
 
+    /// Waits up to `budget` for every completed payload to be dropped:
+    /// whether they all were.
+    #[allow(dead_code)]
     pub(super) fn flush_ready(&self, budget: Duration) -> bool {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (pending, _) = self.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
+        let pending = self.lock();
+        let (pending, _) = self
+            .changed
+            .wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
             .unwrap_or_else(|e| e.into_inner());
         !pending.ready() && !pending.dropping
     }
 
     fn run(&self) {
+        crate::allocators::on_a_reaper();
         let mut batch = Vec::with_capacity(BATCH);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
         loop {
             pending = self.changed.wait_while(pending, |p| !p.ready()).unwrap_or_else(|e| e.into_inner());
             let was_full = pending.under_pressure();
@@ -169,14 +225,17 @@ impl Reaper {
                 self.changed.notify_all();
             }
             drop(pending);
-            let started = super::slow_submit::info_start();
-            for item in batch.drain(..) {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item))).is_err() {
-                    tracing::error!("submit: a completed resource panicked during release");
+            {
+                let _zone = larp_tracy::zone!("submit: completion reaper drops a batch");
+                REAPED[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
+                REAPED[1].fetch_add(1, Ordering::Relaxed);
+                for item in batch.drain(..) {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item))).is_err() {
+                        tracing::error!("submit: a completed resource panicked during release");
+                    }
                 }
             }
-            super::slow_submit::record_worker_reap(started);
-            pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending = self.lock();
             pending.dropping = false;
             if !pending.ready() {
                 self.changed.notify_all();
@@ -299,5 +358,20 @@ mod tests {
         reaper.complete(1);
         assert!(reaper.flush_ready(Duration::from_secs(5)));
         assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn backpressure_releases_a_waiting_submitter_once_drained() {
+        let reaper = Reaper::start().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        for _ in 0..HIGH_WATER + BATCH {
+            reaper.defer(5, 0, Box::new(CountDrop(drops.clone())));
+        }
+        reaper.complete(5);
+        let mut pressed = false;
+        reaper.wait_for_room(|| pressed = true);
+        assert!(reaper.flush_ready(Duration::from_secs(5)));
+        assert_eq!(drops.load(Relaxed), HIGH_WATER + BATCH);
+        let _ = pressed;
     }
 }

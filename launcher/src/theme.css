@@ -1,20 +1,20 @@
 /* ============================================================================
  * Dukkan Games Official Design Token System
  * ----------------------------------------------------------------------------
- * Obsidian Studio surfaces (#050811 / #0a1020 / #10192d / #172440)
- * Hairline specular borders + restrained electric-cobalt (#2563eb / #3b82f6).
+ * Vice City Midnight Blue surfaces (#060916 / #0b1226 / #111a34 / #19264a)
+ * Hairline specular borders + electric cobalt (#2563eb) & neon pink (#f43f8e).
  * ============================================================================ */
 
 :root,
 :root[data-theme="dukkan"] {
   color-scheme: dark;
-  --bg: #050811;
-  --bg-elevated: #0a1020;
-  --surface: #10192d;
-  --surface-glass: rgba(16, 25, 45, 0.80);
-  --surface-hover: #172440;
-  --border: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.28);
+  --bg: #060916;
+  --bg-elevated: #0b1226;
+  --surface: #111a34;
+  --surface-glass: rgba(17, 26, 52, 0.84);
+  --surface-hover: #19264a;
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(244, 63, 142, 0.34);
   --fg: #f4f7fd;
   --fg-muted: #b8c6dc;
   --fg-subtle: #94a8c4;
@@ -23,8 +23,11 @@
   --accent-text: #93c5fd;
   --accent-fg: #ffffff;
   --vice-rose: #f43f8e;
+  --vice-pink: #ec4899;
   --vice-cyan: #38bdf8;
-  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --vice-gradient: linear-gradient(135deg, #2563eb 0%, #6366f1 52%, #ec4899 100%);
+  --vice-edge: linear-gradient(135deg, rgba(56, 189, 248, 0.55), rgba(244, 63, 142, 0.55));
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --ok: #6ee7b7;
   --warn: #fbbf77;
   --danger: #ff6b81;

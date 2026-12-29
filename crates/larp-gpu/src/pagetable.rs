@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later
 //! 3-level 64 KiB page-indexed radix tables covering the full 47-bit Windows
 //! x86-64 user virtual address space (`0..128 TiB`, page indices `0..2^31`).
 //!
@@ -13,11 +15,12 @@
 //! - [`AtomicPageBits`]: lock-free atomic bitset powering `titleviews::shown`
 //!   in `safecopy::read` without taking the `VIEWS` mutex.
 //! - [`PageU64`]: single-writer page-to-`u64` map with a `[u64; 32]` presence
-//!   bitmask per leaf, replacing `BTreeMap<usize, u64>` in `watch::Journal`.
+//!   bitmask per leaf, indexing last-write bounds in `watch::Journal`.
 //!
-//! Any synthetic page index `>= 2^31` falls back transparently to a sparse
-//! `BTreeSet`/`BTreeMap` overflow so all `usize` indices remain valid.
+//! The single-writer tables use sparse overflow storage for indices >= 2^31.
+//! Atomic callers check [`AtomicPageBits::covers`] first.
 
+// Coordinator: watch uses PageBits and PageU64, and titleviews uses AtomicPageBits.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -101,7 +104,9 @@ impl PageBits {
 
     #[inline]
     fn leaf_mut(&mut self, i0: usize, i1: usize) -> &mut BitLeaf {
-        let root = self.root.get_or_insert_with(|| Box::new([const { None }; L0_LEN]));
+        let root = self
+            .root
+            .get_or_insert_with(|| Box::new([const { None }; L0_LEN]));
         let l1 = root[i0].get_or_insert_with(|| Box::new([const { None }; L1_LEN]));
         l1[i1].get_or_insert_with(|| Box::new([0u64; L2_WORDS]))
     }
@@ -184,9 +189,14 @@ impl PageBits {
         }
     }
 
-    /// Removes all pages in `[first, last)`.
     pub(crate) fn remove_range(&mut self, first: usize, last: usize) {
-        if first >= last || self.count == 0 {
+        self.drain(first, last, |_| {});
+    }
+
+    // Single-bit fault removal retains storage to re-arm without allocating.
+    // Remaps also reclaim empty leaves, even if the last bit faulted earlier.
+    pub(crate) fn drain(&mut self, first: usize, last: usize, mut take: impl FnMut(usize)) {
+        if first >= last {
             return;
         }
         let mut p = first;
@@ -214,28 +224,56 @@ impl PageBits {
                     let after = before & !mask;
                     if after != before {
                         leaf[w] = after;
-                        removed += (before ^ after).count_ones() as usize;
+                        let mut hit = before ^ after;
+                        removed += hit.count_ones() as usize;
+                        while hit != 0 {
+                            take((p & !63) + hit.trailing_zeros() as usize);
+                            hit &= hit - 1;
+                        }
                     }
                     p += hi - lo;
+                }
+                if leaf.iter().all(|&word| word == 0) {
+                    l1[i1] = None;
+                    if l1.iter().all(Option::is_none) {
+                        root[i0] = None;
+                    }
                 }
             }
             self.count -= removed;
         } else {
-            p = fast_end;
+            p = first.max(fast_end);
         }
         if p < last && !self.overflow.is_empty() {
             let gone: Vec<usize> = self.overflow.range(p..last).copied().collect();
             for page in gone {
+                take(page);
                 self.overflow.remove(&page);
                 self.count -= 1;
             }
         }
     }
 
+    #[inline]
+    pub(crate) fn all(&self, first: usize, last: usize) -> bool {
+        first >= last || (last - first <= self.count && self.first_missing(first, last) == last)
+    }
+
+    pub(crate) fn any(&self, first: usize, last: usize) -> bool {
+        self.visit(first, last, |_| true)
+    }
+
     /// Calls `f(page)` for every set page in `[first, last)` in ascending order.
     pub(crate) fn for_each_in_range(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        self.visit(first, last, |page| {
+            f(page);
+            false
+        });
+    }
+
+    fn visit(&self, first: usize, last: usize, mut hit: impl FnMut(usize) -> bool) -> bool {
         if first >= last || self.count == 0 {
-            return;
+            return false;
         }
         let mut p = first;
         let fast_end = last.min(MAX_PAGE);
@@ -261,20 +299,25 @@ impl PageBits {
                     let word_base = leaf_base + (w << 6);
                     while bits != 0 {
                         let bit = bits.trailing_zeros() as usize;
-                        f(word_base + bit);
+                        if hit(word_base + bit) {
+                            return true;
+                        }
                         bits &= bits - 1;
                     }
                     p += hi - lo;
                 }
             }
         } else {
-            p = fast_end;
+            p = first.max(fast_end);
         }
         if p < last && !self.overflow.is_empty() {
             for &page in self.overflow.range(p..last) {
-                f(page);
+                if hit(page) {
+                    return true;
+                }
             }
         }
+        false
     }
 
     /// The first page in `[first, last)` NOT present in `self`, or `last` if all are present.
@@ -419,6 +462,10 @@ impl PageBits {
 // AtomicPageBits (lock-free 64 KiB bitset for `titleviews::shown`)
 // ---------------------------------------------------------------------------
 
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #219).
+// Align whole nodes so adjacent allocations cannot share a cache line.
+// The words stay packed and the page lookup remains lock-free.
+#[repr(align(64))]
 struct AtomicBitLeaf {
     words: [AtomicU64; L2_WORDS],
 }
@@ -431,6 +478,7 @@ impl AtomicBitLeaf {
     }
 }
 
+#[repr(align(64))]
 struct AtomicBitL1 {
     leaves: [AtomicPtr<AtomicBitLeaf>; L1_LEN],
 }
@@ -444,9 +492,31 @@ impl AtomicBitL1 {
 }
 
 /// Lock-free 3-level 64 KiB atomic bitset covering `[0, 2^31)` pages (`0..128 TiB`).
-/// L1/L2 slabs are allocated lazily via CAS and live for the process lifetime.
+/// L1/L2 slabs are published once via CAS and live as long as the table.
+#[repr(align(64))]
 pub(crate) struct AtomicPageBits {
     root: [AtomicPtr<AtomicBitL1>; L0_LEN],
+}
+
+impl Drop for AtomicPageBits {
+    fn drop(&mut self) {
+        for dir in &mut self.root {
+            let ptr = *dir.get_mut();
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: Drop has exclusive access. Only a winning CAS transfers
+            // a Box into each slot, and published nodes are never replaced.
+            let mut dir = unsafe { Box::from_raw(ptr) };
+            for leaf in &mut dir.leaves {
+                let ptr = *leaf.get_mut();
+                if !ptr.is_null() {
+                    // SAFETY: each leaf is owned by exactly one directory slot.
+                    unsafe { drop(Box::from_raw(ptr)) };
+                }
+            }
+        }
+    }
 }
 
 impl AtomicPageBits {
@@ -479,7 +549,7 @@ impl AtomicPageBits {
                 }
             }
         }
-        // SAFETY: `l1_ptr` is a valid leaked `Box<AtomicBitL1>`.
+        // SAFETY: the published directory lives for the lifetime of self.
         let l1 = unsafe { &*l1_ptr };
         let mut leaf_ptr = l1.leaves[i1].load(Ordering::Acquire);
         if leaf_ptr.is_null() {
@@ -498,7 +568,7 @@ impl AtomicPageBits {
                 }
             }
         }
-        // SAFETY: `leaf_ptr` is a valid leaked `Box<AtomicBitLeaf>`.
+        // SAFETY: the published leaf lives for the lifetime of self.
         unsafe { &*leaf_ptr }
     }
 
@@ -532,7 +602,7 @@ impl AtomicPageBits {
                 p = ((i0 + 1) << L0_SHIFT).min(end);
                 continue;
             }
-            // SAFETY: valid leaked `Box<AtomicBitL1>`.
+            // SAFETY: the published directory lives for the lifetime of self.
             let l1 = unsafe { &*l1_ptr };
             let i1 = (p >> L1_SHIFT) & (L1_LEN - 1);
             let leaf_ptr = l1.leaves[i1].load(Ordering::Acquire);
@@ -540,7 +610,7 @@ impl AtomicPageBits {
                 p = (((p >> L1_SHIFT) + 1) << L1_SHIFT).min(end);
                 continue;
             }
-            // SAFETY: valid leaked `Box<AtomicBitLeaf>`.
+            // SAFETY: the published leaf lives for the lifetime of self.
             let leaf = unsafe { &*leaf_ptr };
             let leaf_end = (((p >> L1_SHIFT) + 1) << L1_SHIFT).min(end);
             while p < leaf_end {
@@ -568,14 +638,14 @@ impl AtomicPageBits {
             if l1_ptr.is_null() {
                 return false;
             }
-            // SAFETY: valid leaked `Box<AtomicBitL1>`.
+            // SAFETY: the published directory lives for the lifetime of self.
             let l1 = unsafe { &*l1_ptr };
             let i1 = (p >> L1_SHIFT) & (L1_LEN - 1);
             let leaf_ptr = l1.leaves[i1].load(Ordering::Acquire);
             if leaf_ptr.is_null() {
                 return false;
             }
-            // SAFETY: valid leaked `Box<AtomicBitLeaf>`.
+            // SAFETY: the published leaf lives for the lifetime of self.
             let leaf = unsafe { &*leaf_ptr };
             let leaf_end = (((p >> L1_SHIFT) + 1) << L1_SHIFT).min(last);
             while p < leaf_end {
@@ -594,7 +664,7 @@ impl AtomicPageBits {
 }
 
 // ---------------------------------------------------------------------------
-// PageU64 (single-writer 64 KiB page -> u64 map for `watch::Journal::written`)
+// PageU64 (single-writer 64 KiB page -> u64 map for `watch::Journal`)
 // ---------------------------------------------------------------------------
 
 struct U64Leaf {
@@ -619,13 +689,14 @@ impl PageU64 {
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, page: usize, value: u64) {
+    pub(crate) fn entry(&mut self, page: usize) -> &mut u64 {
         if page >= MAX_PAGE {
-            self.overflow.insert(page, value);
-            return;
+            return self.overflow.entry(page).or_default();
         }
         let (i0, i1, w, b) = split(page);
-        let root = self.root.get_or_insert_with(|| Box::new([const { None }; L0_LEN]));
+        let root = self
+            .root
+            .get_or_insert_with(|| Box::new([const { None }; L0_LEN]));
         let l1 = root[i0].get_or_insert_with(|| Box::new([const { None }; L1_LEN]));
         let leaf = l1[i1].get_or_insert_with(|| {
             Box::new(U64Leaf {
@@ -634,7 +705,12 @@ impl PageU64 {
             })
         });
         leaf.present[w] |= 1u64 << b;
-        leaf.values[page & (L2_LEN - 1)] = value;
+        &mut leaf.values[page & (L2_LEN - 1)]
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, page: usize, value: u64) {
+        *self.entry(page) = value;
     }
 
     /// Collects all `(page, value)` pairs in `[first, last)` in ascending page order.
@@ -646,7 +722,12 @@ impl PageU64 {
     }
 
     /// Calls `f(page, value)` for every stored entry in `[first, last)` in ascending order.
-    pub(crate) fn for_each_in_range(&self, first: usize, last: usize, mut f: impl FnMut(usize, u64)) {
+    pub(crate) fn for_each_in_range(
+        &self,
+        first: usize,
+        last: usize,
+        mut f: impl FnMut(usize, u64),
+    ) {
         if first >= last {
             return;
         }
@@ -682,7 +763,7 @@ impl PageU64 {
                 }
             }
         } else {
-            p = fast_end;
+            p = first.max(fast_end);
         }
         if p < last && !self.overflow.is_empty() {
             for (&page, &val) in self.overflow.range(p..last) {
@@ -698,6 +779,167 @@ mod tests {
     use std::hint::black_box;
     use std::sync::Mutex;
     use std::time::Instant;
+
+    const LEAF_PAGES: usize = L2_LEN;
+    const DIR_PAGES: usize = L1_LEN * LEAF_PAGES;
+    const PAGE_LIMIT: usize = 1 << 32;
+
+    #[test]
+    fn page_bits_sparse_addresses_and_boundaries() {
+        let mut bits = PageBits::new();
+        let high = PAGE_LIMIT - 1;
+        let pages = [
+            0,
+            1,
+            63,
+            64,
+            LEAF_PAGES - 1,
+            LEAF_PAGES,
+            DIR_PAGES - 1,
+            DIR_PAGES,
+            high,
+        ];
+        for page in pages {
+            bits.insert(page);
+            bits.insert(page);
+            assert!(bits.contains(page));
+        }
+        assert_eq!(bits.count, pages.len());
+        assert!(!bits.contains(PAGE_LIMIT));
+        assert!(!bits.all(high, PAGE_LIMIT + 1));
+        assert!(!bits.any(PAGE_LIMIT, usize::MAX));
+        let mut got = Vec::new();
+        bits.for_each_in_range(0, PAGE_LIMIT, |b| got.push(b));
+        assert_eq!(got, pages);
+        assert!(bits.remove(high));
+        assert!(!bits.remove(high));
+        assert!(!bits.any(DIR_PAGES + 1, PAGE_LIMIT));
+        assert!(bits.contains(0));
+        bits.remove_range(0, PAGE_LIMIT);
+        assert!(bits.is_empty());
+    }
+
+    #[test]
+    fn page_bits_range_removal_prunes_empty_nodes_after_sparse_churn() {
+        let mut bits = PageBits::new();
+        let node_counts = |bits: &PageBits| {
+            let dirs = bits.root.iter().flat_map(|root| root.iter()).flatten();
+            let leaves = dirs
+                .clone()
+                .map(|dir| dir.iter().flatten().count())
+                .sum::<usize>();
+            (dirs.count(), leaves)
+        };
+        for page in [1, 65, LEAF_PAGES, DIR_PAGES, MAX_PAGE - 1] {
+            bits.insert(page);
+        }
+        assert_eq!(node_counts(&bits), (3, 4));
+        bits.remove_range(1, 2);
+        assert_eq!(node_counts(&bits), (3, 4));
+        assert!(bits.contains(65));
+        bits.remove_range(65, 66);
+        assert_eq!(node_counts(&bits), (3, 3));
+        bits.drain(LEAF_PAGES, DIR_PAGES + 1, |_| {});
+        assert_eq!(node_counts(&bits), (1, 1));
+        // A fault leaves storage for re-arming. A later remap must reclaim
+        // it even when no bits anywhere remain set.
+        assert!(bits.remove(MAX_PAGE - 1));
+        assert!(bits.is_empty());
+        assert_eq!(node_counts(&bits), (1, 1));
+        bits.remove_range(MAX_PAGE - 1, MAX_PAGE);
+        assert_eq!(node_counts(&bits), (0, 0));
+    }
+
+    #[test]
+    fn page_bits_partial_words_overlap_and_drain() {
+        for edge in [64, LEAF_PAGES, DIR_PAGES, MAX_PAGE - 128] {
+            let mut bits = PageBits::new();
+            bits.insert_range(edge - 63, edge + 64);
+            bits.insert_range(edge, edge + 65);
+            assert!(bits.all(edge - 63, edge + 65));
+            assert!(!bits.all(edge - 64, edge + 65));
+            assert!(!bits.any(edge + 65, edge + 66));
+            assert_eq!(bits.count, 128);
+            bits.remove_range(edge - 1, edge + 1);
+            assert!(!bits.any(edge - 1, edge + 1));
+            let mut drained = Vec::new();
+            bits.drain(edge - 3, edge + 64, |b| drained.push(b));
+            assert_eq!(
+                drained,
+                (edge - 3..edge - 1)
+                    .chain(edge + 1..edge + 64)
+                    .collect::<Vec<_>>()
+            );
+            assert!(bits.all(edge - 63, edge - 3));
+            assert!(bits.contains(edge + 64));
+            assert_eq!(bits.count, 61);
+            bits.insert_range(edge, edge);
+            bits.remove_range(edge + 2, edge);
+            assert!(!bits.any(edge, edge));
+            assert!(bits.all(edge, edge));
+            assert_eq!(bits.count, 61);
+        }
+    }
+
+    #[test]
+    fn page_bits_match_ordered_set() {
+        let mut bits = PageBits::new();
+        let mut reference = std::collections::BTreeSet::new();
+        let mut seed = 0x3c79_ac49_2ba7_b653u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let anchors = [0, 64, LEAF_PAGES, DIR_PAGES, 97 * DIR_PAGES, MAX_PAGE - 1];
+        for _ in 0..10_000 {
+            let anchor = anchors[next() % anchors.len()];
+            let lo = anchor.saturating_sub(256) + next() % 257;
+            let hi = (lo + next() % 160).min(PAGE_LIMIT);
+            match next() % 6 {
+                0 => {
+                    bits.insert(lo);
+                    reference.insert(lo);
+                }
+                1 => assert_eq!(bits.remove(lo), reference.remove(&lo)),
+                2 => {
+                    bits.insert_range(lo, hi);
+                    reference.extend(lo..hi);
+                }
+                3 => {
+                    bits.remove_range(lo, hi);
+                    for b in lo..hi {
+                        reference.remove(&b);
+                    }
+                }
+                4 => {
+                    let mut drained = Vec::new();
+                    bits.drain(lo, hi, |b| drained.push(b));
+                    assert_eq!(
+                        drained,
+                        (lo..hi).filter(|b| reference.remove(b)).collect::<Vec<_>>()
+                    );
+                }
+                _ => {
+                    let mut got = Vec::new();
+                    bits.for_each_in_range(lo, hi, |b| got.push(b));
+                    assert_eq!(got, reference.range(lo..hi).copied().collect::<Vec<_>>());
+                }
+            }
+            assert_eq!(bits.count, reference.len());
+            assert_eq!(bits.contains(lo), reference.contains(&lo));
+            assert_eq!(bits.any(lo, hi), reference.range(lo..hi).next().is_some());
+            assert_eq!(
+                bits.all(lo, hi),
+                reference.range(lo..hi).copied().eq(lo..hi)
+            );
+        }
+        let mut drained = Vec::new();
+        bits.drain(0, PAGE_LIMIT, |b| drained.push(b));
+        assert_eq!(drained, reference.into_iter().collect::<Vec<_>>());
+        assert!(bits.is_empty());
+    }
 
     fn ref_first_missing(set: &BTreeSet<usize>, first: usize, last: usize) -> usize {
         let mut expected = first;
@@ -756,7 +998,10 @@ mod tests {
                 (base + 70, base + 135),
                 (base + 64, base + 65),
             ] {
-                assert_eq!(pb.first_missing(lo, hi), ref_first_missing(&ref_set, lo, hi));
+                assert_eq!(
+                    pb.first_missing(lo, hi),
+                    ref_first_missing(&ref_set, lo, hi)
+                );
                 assert_eq!(pb.missing_runs(lo, hi), ref_missing_runs(&ref_set, lo, hi));
                 let mut got = Vec::new();
                 pb.for_each_in_range(lo, hi, |p| got.push(p));
@@ -768,7 +1013,49 @@ mod tests {
     }
 
     #[test]
+    fn overflow_only_ranges_do_not_widen_to_the_radix_boundary() {
+        let mut bits = PageBits::new();
+        let mut stamps = PageU64::new();
+        for page in [MAX_PAGE, MAX_PAGE + 2] {
+            bits.insert(page);
+            stamps.insert(page, 17);
+        }
+        assert!(!bits.any(MAX_PAGE + 1, MAX_PAGE + 2));
+        bits.remove_range(MAX_PAGE + 1, MAX_PAGE + 3);
+        assert!(bits.contains(MAX_PAGE));
+        assert!(!bits.contains(MAX_PAGE + 2));
+        assert_eq!(
+            stamps.collect_range(MAX_PAGE + 1, MAX_PAGE + 3),
+            [(MAX_PAGE + 2, 17)]
+        );
+    }
+
+    #[test]
+    fn atomic_page_nodes_stay_dense_and_publish_once_across_writers() {
+        assert_eq!(align_of::<AtomicBitLeaf>(), 64);
+        assert_eq!(size_of::<AtomicBitLeaf>(), L2_WORDS * size_of::<AtomicU64>());
+        assert_eq!(size_of::<AtomicBitL1>(), L1_LEN * size_of::<usize>());
+        let bits = AtomicPageBits::new();
+        std::thread::scope(|scope| {
+            for bit in 0..8 {
+                let bits = &bits;
+                scope.spawn(move || {
+                    for base in [0, L2_LEN, 1 << L0_SHIFT, MAX_PAGE - L2_LEN] {
+                        bits.set_range(base + bit, base + bit + 1);
+                    }
+                });
+            }
+        });
+        for base in [0, L2_LEN, 1 << L0_SHIFT, MAX_PAGE - L2_LEN] {
+            assert!(bits.all_set(base, base + 8));
+            assert!(!bits.all_set(base, base + 9));
+        }
+    }
+
+    #[test]
     fn atomic_page_bits_set_clear_and_all_set() {
+        assert!(AtomicPageBits::covers(0, MAX_PAGE));
+        assert!(!AtomicPageBits::covers(MAX_PAGE, MAX_PAGE + 1));
         let bits = AtomicPageBits::new();
         let base = 0x7400_0000_0000usize >> 16;
         assert!(!bits.all_set(base, base + 10));
@@ -797,15 +1084,21 @@ mod tests {
 
         assert_eq!(
             pt.collect_range(base, base + 5000),
-            bm.range(base..base + 5000).map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+            bm.range(base..base + 5000)
+                .map(|(&k, &v)| (k, v))
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             pt.collect_range(base + 64, base + 2049),
-            bm.range(base + 64..base + 2049).map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+            bm.range(base + 64..base + 2049)
+                .map(|(&k, &v)| (k, v))
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             pt.collect_range(MAX_PAGE, MAX_PAGE + 10),
-            bm.range(MAX_PAGE..MAX_PAGE + 10).map(|(&k, &v)| (k, v)).collect::<Vec<_>>()
+            bm.range(MAX_PAGE..MAX_PAGE + 10)
+                .map(|(&k, &v)| (k, v))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -920,7 +1213,7 @@ mod tests {
             );
         }
 
-        // 3. watch::Journal::written (65,536 written pages, 50,000 range scans of 32 pages + inserts)
+        // 3. watch::Journal (65,536 written pages, 50,000 range scans of 32 pages + inserts)
         {
             const WRITTEN: usize = 65_536;
             const SCANS: usize = 50_000;

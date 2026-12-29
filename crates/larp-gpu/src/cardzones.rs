@@ -65,8 +65,6 @@
 //! start (`d3d12_command_list_EndQuery`). A stretch runs to the
 //! next mark, so it holds what the title recorded after the work it is
 //! named for (clears, copies, barriers) and the layer's own work there.
-//! The layer's upscaler is the exception: a mark behind it
-//! ([`AFTER_UPSCALER`]) ends its stretch where its work ends.
 //! Marks a full list could not take are counted ([`FULL`]): their work is
 //! in the stretch of the list's last mark. With the sums on, the time
 //! between the end of one list and the start of the next on a queue goes
@@ -85,6 +83,17 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! `LARP_CARD_TIMES=1/n` takes timestamps only in what is recorded during
+//! one frame in `n` ([`EVERY`]), for a session that is played: the marks end
+//! runs of barriers and cost the card about a thirtieth of the frame.
+//!
+//! `LARP_CARD_TIMES_KINDS=<n>` lists the heaviest `n` kinds and not forty
+//! ([`kinds_listed`]), for a program too light to be among those.
+//!
+//! `LARP_CARD_TIMES_SLOW=<ms>` lists single frames and not the mean of many:
+//! each one whose work on the graphics queue took at least that long
+//! ([`slow_frame`]), for what a stutter is made of.
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -104,41 +113,101 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
-/// The mark behind the layer's answer to the title's upscaler dispatch
-/// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
-/// there to its next draw or dispatch (copies, clears, barriers), which
-/// the stretches of the upscaler and of the layer's work with it would
-/// hold otherwise.
-pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
-
-/// Cached `LARP_CARD_TIMES` state: `0` = uninitialized, `1` = off, `2` = on.
-static TIMES_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
+/// set and not 0).
+#[inline(always)]
+pub(crate) fn times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    times_init(&ON)
+}
 
 #[cold]
 #[inline(never)]
-fn init_times() -> bool {
-    let on = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
-    TIMES_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
+fn times_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| {
+        let value = std::env::var("LARP_CARD_TIMES").unwrap_or_default();
+        EVERY.store(one_in(&value), Ordering::Relaxed);
+        !value.is_empty() && value != "0"
+    })
 }
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0). Inlined as a single `Relaxed` byte load so disabled-stats
-/// callers (`tablefill::add`, `descriptor::stage::ways::add`) avoid 700M+
-/// out-of-line `OnceLock` calls per minute.
-#[inline(always)]
-pub(crate) fn times() -> bool {
-    match TIMES_STATE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_times(),
-    }
+/// Of how many frames one takes timestamps (`LARP_CARD_TIMES=1/n`).
+static EVERY: AtomicU64 = AtomicU64::new(1);
+
+/// The `n` of `1/n`, at least 1; 1 for every other value.
+fn one_in(value: &str) -> u64 {
+    value.trim().strip_prefix("1/").and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1)
 }
+
+/// How many kinds of work the report lists (`LARP_CARD_TIMES_KINDS`).
+fn kinds_listed() -> usize {
+    listed(&std::env::var("LARP_CARD_TIMES_KINDS").unwrap_or_default())
+}
+
+/// The number given, 40 for every other value.
+fn listed(value: &str) -> usize {
+    value.trim().parse().unwrap_or(40)
+}
+
+/// `LARP_CARD_TIMES_SLOW`: from how many milliseconds on a frame is listed
+/// by itself; None for what is no such number.
+fn slow_from(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|&ms| ms > 0.0 && ms.is_finite())
+}
+
+/// With `LARP_CARD_TIMES_SLOW`, at every present: what has landed since the
+/// last one, a frame's worth, is reported where the graphics queue needed that
+/// long for it, and forgotten else.
+fn slow_frame() {
+    static FROM: OnceLock<Option<f64>> = OnceLock::new();
+    let Some(from) = *FROM.get_or_init(|| slow_from(&std::env::var("LARP_CARD_TIMES_SLOW").unwrap_or_default())) else {
+        return;
+    };
+    let queue = crate::queues::GRAPHICS;
+    let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz);
+    let ticks: u64 = {
+        let sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        sums.as_ref().map_or(0, |sums| sums.values().map(|s| s.ticks).sum())
+    };
+    if hz != 0 && ticks as f64 * 1e3 / hz as f64 >= from {
+        report();
+        return;
+    }
+    for queue in 0..2 {
+        SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        PHASES[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum::default();
+        between(queue, 0);
+    }
+    FRAMES.store(0, Ordering::Relaxed);
+    TAKEN.store(0, Ordering::Relaxed);
+}
+
+/// The frame being recorded, and whether it takes timestamps.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn taken() -> bool {
+    let every = EVERY.load(Ordering::Relaxed);
+    every == 1 || FRAME.load(Ordering::Relaxed).is_multiple_of(every)
+}
+
+/// [`OnList::key`] of a list that takes no timestamps this time.
+const NOT_TAKEN: u64 = u64::MAX;
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
     larp_tracy::ON || times()
+}
+
+/// Whether the title's render phases are worth naming ([`title_records`]):
+/// the profiler's zones and the sums ([`PHASES`]) are told apart by them.
+pub fn phases_named() -> bool {
+    on()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -160,12 +229,17 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones that took timestamps ([`EVERY`]).
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        TAKEN.fetch_add(u64::from(taken()), Ordering::Relaxed);
+        slow_frame();
+        FRAME.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -278,6 +352,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    crate::hostmem::query_heap(heap.as_ref()?, count);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
@@ -289,9 +364,18 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    let had = list.zones.key.load(Ordering::Relaxed);
+    if had == NOT_TAKEN {
+        return;
+    }
+    if had == 0 && !taken() {
+        list.zones.key.store(NOT_TAKEN, Ordering::Relaxed);
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
+    if had != key {
+        list.flush_pending_barriers();
         marked(&list.list, &list.zones, key, scope, name());
     }
 }
@@ -392,6 +476,9 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Coalesced onto the front of the submission's `ExecuteCommandLists`
+    /// batch (before title list 0's own sync/prelude lists).
+    prepended: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -418,7 +505,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected()) || !taken() {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -431,11 +518,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -460,21 +548,6 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             }
         }
     });
-}
-
-pub(crate) fn layer_unsent(list: &ID3D12GraphicsCommandList) {
-    if !on() {
-        return;
-    }
-    let at = list.as_raw() as usize;
-    let unsent = LAYERS.with(|layers| {
-        let mut layers = layers.borrow_mut();
-        let found = layers.iter().rposition(|x| x.list == at);
-        found.map(|i| layers.remove(i))
-    });
-    if let Some(layer) = unsent {
-        SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
-    }
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
@@ -574,19 +647,46 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     });
 }
 
+/// Places `list` (recorded with `ahead = false`) onto the front of the
+/// submission's batch, ahead of title list 0 and its sync/prelude lists.
+pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.at, layer.queue, layer.prepended) = (Some(0), queue, true);
+        }
+    });
+}
+
+/// Upgrades any currently prepended layers to an immediate ahead-of-submission
+/// batch (used when coalesced sends must flush ahead of `card_before`).
+pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
+    if !on() {
+        return;
+    }
+    let sent = if times() { Sending::now(host, queue) } else { Sending::default() };
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.prepended) {
+            (layer.ahead, layer.prepended, layer.at, layer.queue, layer.sent) = (true, false, None, queue, sent);
+        }
+    });
+}
+
 /// At the end of a submission's preparing on host queue `queue`, with
 /// `runs` title lists: the lists of the layer's own it recorded, those not
 /// placed yet behind every title list, in the order the queues run them
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
-#[inline(never)]
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     if !on() {
         return Vec::new();
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), if l.ahead { 0u8 } else if l.prepended { 1 } else { 2 }));
     layers
 }
 
@@ -725,12 +825,23 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The same stretches by the title's render phase they were recorded under
+/// ([`title_records`]), per host queue.
+static PHASES: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// What [`PHASES`] has the work under that no phase was named for: the
+/// layer's own lists, and what the title records outside its phases.
+const NO_PHASE: &str = "outside the title's phases";
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
+    let mut phases = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let phases = phases.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        phases.entry(mark.scope.unwrap_or(NO_PHASE)).or_default().add(ticks);
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -821,8 +932,10 @@ fn between(queue: usize, late: u64) -> Gaps {
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    // Between the frames that take timestamps are those that take none.
+    let longest = if EVERY.load(Ordering::Relaxed) == 1 { u64::MAX } else { 5 * late };
     for s in landed {
-        if spans.reach != 0 && s.start > spans.reach {
+        if spans.reach != 0 && s.start > spans.reach && s.start - spans.reach < longest {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
@@ -861,21 +974,21 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
-/// heaviest forty kinds of both queues with their milliseconds a frame,
+/// heaviest forty kinds ([`kinds_listed`]) of both queues with their milliseconds a frame,
 /// stretches a frame and longest stretch, the time between lists
 /// ([`between`]) among them but not in the queue's sum (all of it, its
 /// parts, what the lists' read-backs took by those measured, and on the
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
-#[cold]
-#[inline(never)]
+/// heaviest thirty; and on a line of its own the time by the title's render
+/// phase ([`phases_line`]).
 pub(crate) fn report() {
     if !times() {
         return;
     }
-    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let every_frame = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let frames = TAKEN.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -896,6 +1009,10 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            #[cfg(feature = "replay")]
+            if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -948,7 +1065,7 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(kinds_listed()).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -966,9 +1083,12 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
+    if let Some(line) = phases_line(frames) {
+        tracing::info!("the card's time by the title's render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames: {line}");
+    }
+    crate::framewaits::report(every_frame);
+    crate::tablefill::report(every_frame);
+    crate::descriptor::stage::ways::report(every_frame);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -976,6 +1096,38 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The stretches since the last report by the title's render phase
+/// ([`PHASES`]), over `frames` frames: every phase that took a hundredth of
+/// a millisecond a frame, the heaviest first, each queue's apart. None where
+/// the phases are not named.
+fn phases_line(frames: f64) -> Option<String> {
+    let mut queues = Vec::new();
+    for (queue, phases) in PHASES.iter().enumerate() {
+        let Some(phases) = phases.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
+            continue;
+        };
+        if let Some(line) = by_phase(phases, |ticks| ticks as f64 * 1e3 / hz as f64 / frames) {
+            queues.push(format!("{} queue: {line}", ["graphics", "compute"][queue]));
+        }
+    }
+    (!queues.is_empty()).then(|| queues.join(" || "))
+}
+
+/// One queue's phases as text, in the milliseconds `ms` makes of ticks.
+fn by_phase(phases: std::collections::HashMap<&'static str, Sum>, ms: impl Fn(u64) -> f64) -> Option<String> {
+    if phases.keys().all(|&phase| phase == NO_PHASE) {
+        return None;
+    }
+    let mut phases: Vec<(f64, &str)> = phases.into_iter().map(|(phase, s)| (ms(s.ticks), phase)).filter(|p| p.0 >= 0.01).collect();
+    phases.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    let all: f64 = phases.iter().map(|p| p.0).sum();
+    let each: Vec<String> = phases.iter().map(|(ms, phase)| format!("{phase} {ms:.2}")).collect();
+    Some(format!("{all:.2} ms, {}", each.join("; ")))
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1022,33 +1174,40 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 }
 
 #[cfg(test)]
-mod name_tests {
-    use super::{AFTER_UPSCALER, START};
-    use crate::ffx::Library;
+mod tests {
+    use super::*;
 
-    /// The card's time is summed by a mark's name: two kinds of work under
-    /// one name are one row, and a name changed changes the rows a report
-    /// is read by.
     #[test]
-    fn the_upscalers_and_the_work_around_them_have_card_names_of_their_own() {
-        let names = [
-            START,
-            crate::dlss::CARD_UPSCALING,
-            crate::fsr::card_name(Library::Amd),
-            crate::fsr::card_name(Library::Ditto),
-            crate::dlssfg::CARD_INPUTS,
-            AFTER_UPSCALER,
-            crate::hudless::CARD_COPY,
-        ];
-        let wanted = [
-            "list start, before a draw or dispatch",
-            "layer: DLSS upscaling",
-            "layer: FSR upscaling",
-            "layer: DittoSR upscaling",
-            "layer: frame generation's copies of depth and motion vectors",
-            "the title's work behind its upscaler dispatch",
-            "layer: frame generation's copy of the colour without the interface",
-        ];
-        assert_eq!(names, wanted);
+    fn one_frame_in_so_many() {
+        for (value, n) in [("", 1), ("1", 1), ("1/16", 16), (" 1/ 8 ", 8), ("1/0", 1), ("1/x", 1), ("2/3", 1)] {
+            assert_eq!(one_in(value), n, "{value}");
+        }
+    }
+
+    #[test]
+    fn phases_are_listed_heaviest_first_and_not_without_a_name() {
+        let sum = |ticks| Sum { stretches: 1, ticks, longest: ticks };
+        let ms = |ticks| ticks as f64 / 1000.0;
+        let named = [("phase 1: lighting", sum(5000)), (NO_PHASE, sum(7250)), ("phase 2: radar", sum(9))];
+        assert_eq!(
+            by_phase(named.into_iter().collect(), ms).as_deref(),
+            Some("12.25 ms, outside the title's phases 7.25; phase 1: lighting 5.00")
+        );
+        assert_eq!(by_phase([(NO_PHASE, sum(7250))].into_iter().collect(), ms), None);
+        assert_eq!(by_phase(Default::default(), ms), None);
+    }
+
+    #[test]
+    fn single_frames_are_listed_from_a_number_of_milliseconds_on() {
+        for (value, from) in [("", None), ("0", None), ("-3", None), ("nan", None), ("40", Some(40.0)), (" 33.5 ", Some(33.5))] {
+            assert_eq!(slow_from(value), from, "{value}");
+        }
+    }
+
+    #[test]
+    fn forty_kinds_unless_a_number_is_given() {
+        for (value, n) in [("", 40), ("400", 400), (" 60 ", 60), ("all", 40)] {
+            assert_eq!(listed(value), n, "{value}");
+        }
     }
 }

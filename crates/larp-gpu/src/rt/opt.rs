@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 rt/opt.rs, GPL-3.0-or-later.
 //! Ray-tracing CPU and VRAM optimizations (on by default; each individually
 //! disableable via `LARP_OPT_RT_*=0`):
 //!
@@ -13,15 +14,13 @@
 //! - `LARP_OPT_RT_ONE_READ`: reads the 24-byte RT header and 56-byte geometry desc
 //!   from title memory in a single contiguous read instead of per-field reads.
 //! - `LARP_OPT_RT_SAID_LOCAL`: per-thread cache ahead of `walks_bound` / `walks_unbuilt`
-//!   so repeated binds skip even the shared `RwLock`.
+//!   so repeated binds skip the shared log lock.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
+use crate::optimization as enabled;
 
 struct Switches {
     memo: bool,
@@ -35,9 +34,21 @@ struct Switches {
 
 static SWITCHES: OnceLock<Switches> = OnceLock::new();
 
-fn enabled(name: &str) -> bool {
-    !std::env::var(name)
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+// In Tequila the replacement loader treats "0" as a folder name.
+// It can also be pointed at an empty directory. Check the immutable pack
+// identity for these candidates, so a real pack named "0" always wins.
+fn replacements_off() -> bool {
+    let Some(path) = std::env::var_os("LARP_SHADER_REPLACE") else {
+        return false;
+    };
+    let explicit = path == "0" || path.to_str().is_some_and(|v| v.eq_ignore_ascii_case("off"));
+    if !explicit && !std::fs::read_dir(&path).is_ok_and(|mut files| files.next().is_none()) {
+        return false;
+    }
+    let active = crate::shader_replace::identity();
+    // Replacements::identity starts with the selected file count (u64).
+    active == *blake3::hash(&0u64.to_le_bytes()).as_bytes()
+        || (explicit && active == *blake3::hash(b"no shader replacements").as_bytes())
 }
 
 fn switches() -> &'static Switches {
@@ -49,7 +60,7 @@ fn switches() -> &'static Switches {
             no_positions: enabled("LARP_OPT_RT_NO_POSITIONS"),
             one_read: enabled("LARP_OPT_RT_ONE_READ"),
             said_local: enabled("LARP_OPT_RT_SAID_LOCAL"),
-            replace_off: crate::shader_replace::switched_off(),
+            replace_off: replacements_off(),
         };
         tracing::info!(
             prebuild_memo = s.memo,
@@ -64,290 +75,46 @@ fn switches() -> &'static Switches {
     })
 }
 
-// ---- PREBUILD_MEMO ----
-
-// Prebuild info depends on shape and address presence. No GPU virtual
-// addresses enter this cache, so a BLAS move preserves compatible entries.
-fn key_into(
-    k: &mut Vec<u64>,
-    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
-) -> bool {
-    k.clear();
-    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
-        return false;
-    }
-    let present = |a: u64| u64::from(a != 0);
-    let head = (u64::from(inputs.Type.0 as u32) << 32) | u64::from(inputs.Flags.0 as u32);
-    if inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
-        // SAFETY: top-level inputs use `InstanceDescs`.
-        let instances = unsafe { inputs.Anonymous.InstanceDescs };
-        k.extend([head, (u64::from(inputs.NumDescs) << 1) | present(instances)]);
-        return true;
-    }
-    if geometries.len() != inputs.NumDescs as usize {
-        return false;
-    }
-    k.reserve(2 + 4 * geometries.len());
-    k.push(head);
-    k.push(u64::from(inputs.NumDescs) << 1);
-    for g in geometries {
-        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
-            k.clear();
-            return false;
-        }
-        // SAFETY: checked `Type == TRIANGLES`.
-        let t = unsafe { g.Anonymous.Triangles };
-        k.push(
-            (u64::from(g.Flags.0 as u32) << 32)
-                | (present(t.Transform3x4) << 2)
-                | (present(t.IndexBuffer) << 1)
-                | present(t.VertexBuffer.StartAddress),
-        );
-        k.push((u64::from(t.IndexFormat.0 as u32) << 32) | u64::from(t.VertexFormat.0 as u32));
-        k.push((u64::from(t.IndexCount) << 32) | u64::from(t.VertexCount));
-        k.push(t.VertexBuffer.StrideInBytes);
-    }
-    true
+/// `LARP_OPT_RT_PREBUILD_MEMO` (default on): `super::prebuild` keeps the
+/// driver's prebuild sizes by input shape.
+pub(super) fn memo() -> bool {
+    switches().memo
 }
 
+// Reuse only a published, exact-size title allocation. Pending writers,
+// compacted slab leases and changed sizes take the normal placement path.
+pub(super) fn kept_place(dest: u64, need: u64, top: bool) -> Option<super::Placement> {
+    if !switches().kept || need == 0 {
+        return None;
+    }
+    let map = super::map_read();
+    let versions = map.as_ref()?.get(&dest)?;
+    let s = versions.standing()?;
+    if s.gpu != dest || s.top != top || s.lease.is_some() || s.size != need {
+        return None;
+    }
+    Some(super::Placement::Block {
+        resource: s.resource.clone(),
+        span: s.span.clone(),
+        capacity: need,
+    })
+}
+
+// Scoped tables still resolve pending generations per recording list.
+// Adjacent BLASes frequently share a slab, so skip even the set lookup.
 #[derive(Default)]
-struct Words(u64);
-
-impl Hasher for Words {
-    fn write(&mut self, bytes: &[u8]) {
-        for c in bytes.chunks(8) {
-            let mut w = [0u8; 8];
-            w[..c.len()].copy_from_slice(c);
-            self.write_u64(u64::from_le_bytes(w));
-        }
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
+pub(super) struct LiveBuffers {
+    last: Option<usize>,
+    seen: crate::host::FastSet<usize>,
 }
 
-struct Slot {
-    key: Arc<[u64]>,
-    answer: [u64; 3],
-    asked: bool,
-}
-
-struct Memo {
-    index: HashMap<Arc<[u64]>, usize, BuildHasherDefault<Words>>,
-    slots: Vec<Slot>,
-    hand: usize,
-    most: usize,
-}
-
-const MEMO_MOST: usize = 1 << 17;
-
-impl Memo {
-    fn new(most: usize) -> Memo {
-        Memo { index: HashMap::default(), slots: Vec::new(), hand: 0, most: most.max(1) }
-    }
-
-    fn get(&mut self, key: &[u64]) -> Option<[u64; 3]> {
-        let &i = self.index.get(key)?;
-        let slot = &mut self.slots[i];
-        slot.asked = true;
-        Some(slot.answer)
-    }
-
-    fn put(&mut self, key: &[u64], answer: [u64; 3]) -> bool {
-        if let Some(&i) = self.index.get(key) {
-            self.slots[i].answer = answer;
+impl LiveBuffers {
+    pub(super) fn first(&mut self, raw: usize) -> bool {
+        if switches().lean && self.last.replace(raw) == Some(raw) {
             return false;
         }
-        let key: Arc<[u64]> = Arc::from(key);
-        if self.slots.len() < self.most {
-            self.index.insert(key.clone(), self.slots.len());
-            self.slots.push(Slot { key, answer, asked: false });
-            return false;
-        }
-        while self.slots[self.hand].asked {
-            self.slots[self.hand].asked = false;
-            self.hand = (self.hand + 1) % self.slots.len();
-        }
-        let i = self.hand;
-        self.hand = (i + 1) % self.slots.len();
-        let old = std::mem::replace(&mut self.slots[i], Slot { key: key.clone(), answer, asked: false });
-        self.index.remove(&old.key);
-        self.index.insert(key, i);
-        true
+        self.seen.insert(raw)
     }
-}
-
-static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
-static MEMO_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-pub(super) fn memo_counts() -> [u64; 3] {
-    MEMO_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
-}
-
-#[derive(Clone, Copy)]
-enum Pending {
-    Nothing,
-    Keep,
-}
-
-thread_local! {
-    static KEY: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    static PENDING: std::cell::Cell<Pending> = const { std::cell::Cell::new(Pending::Nothing) };
-}
-
-fn info_words(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) -> [u64; 3] {
-    [
-        info.ResultDataMaxSizeInBytes,
-        info.ScratchDataSizeInBytes,
-        info.UpdateScratchDataSizeInBytes,
-    ]
-}
-
-fn words_info(w: [u64; 3]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
-        ResultDataMaxSizeInBytes: w[0],
-        ScratchDataSizeInBytes: w[1],
-        UpdateScratchDataSizeInBytes: w[2],
-    }
-}
-
-pub(super) fn prebuild_known(
-    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
-    info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-) -> bool {
-    if !switches().memo {
-        return false;
-    }
-    let (known, pending) = KEY.with(|k| {
-        let mut k = k.borrow_mut();
-        if !key_into(&mut k, inputs, geometries) {
-            return (None, Pending::Nothing);
-        }
-        match MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get(&k)) {
-            Some(known) => (Some(known), Pending::Nothing),
-            None => (None, Pending::Keep),
-        }
-    });
-    PENDING.with(|p| p.set(pending));
-    let Some(known) = known else {
-        return false;
-    };
-    MEMO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    *info = words_info(known);
-    true
-}
-
-pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
-    if !switches().memo {
-        return;
-    }
-    if !matches!(PENDING.with(|p| p.replace(Pending::Nothing)), Pending::Keep) {
-        return;
-    }
-    let misses = MEMO_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-    let evicted = KEY.with(|k| {
-        MEMO.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| Memo::new(MEMO_MOST))
-            .put(&k.borrow(), info_words(info))
-    });
-    if evicted && MEMO_COUNTS[2].fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::info!(
-            shapes = MEMO_MOST,
-            answered = MEMO_COUNTS[0].load(Ordering::Relaxed),
-            asked = misses,
-            "RT prebuild memo full; evicting shapes not asked for since the CLOCK hand last passed"
-        );
-    }
-}
-
-// ---- KEPT_PLACE ----
-
-pub(super) fn kept_place(dest: u64, need: u64) -> Option<(ID3D12Resource, Option<Arc<super::Span>>)> {
-    if !switches().kept {
-        return None;
-    }
-    // Read the current MAP under its lock. Slab leases, including compacted
-    // ones, are validated by record_jobs against the current generation.
-    super::map_read()
-        .as_ref()
-        .and_then(|m| m.get(&dest))
-        .filter(|r| r.lease.is_none() && r.size == need)
-        .map(|r| (r.resource.clone(), r.span.clone()))
-}
-
-// ---- LIVE_LEAN ----
-
-pub(super) fn live_lean() -> Option<Arc<super::Live>> {
-    if !switches().lean {
-        return None;
-    }
-    let mut kept = super::LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let m = super::map_read();
-    // Check the generation under the MAP read lock so a compacted address
-    // and its generation are always sampled from the same publication.
-    let at = super::BOTTOMS.load(Ordering::Acquire);
-    if let Some((made_at, live)) = kept.as_ref()
-        && *made_at == at
-    {
-        return Some(live.clone());
-    }
-    let n = kept.as_ref().map_or(0, |k| k.1.entries as usize + 64);
-    let mut table = Vec::with_capacity(2 * n);
-    let mut offsets = Vec::with_capacity(n);
-    let mut ranges = Vec::with_capacity(n);
-    let mut leases = Vec::new();
-    let mut spans = Vec::with_capacity(n);
-    let mut buffers: Vec<ID3D12Resource> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut last = 0usize;
-    for (&name, r) in m.iter().flat_map(|m| m.iter()).filter(|(_, r)| !r.top) {
-        table.push(name);
-        table.push(r.gpu);
-        offsets.push(r.range.as_ref().map_or(super::NONE, |x| x.at as u32));
-        if let Some(x) = &r.range {
-            ranges.push(x.arc());
-        }
-        if let Some(x) = &r.lease {
-            leases.push(x.clone());
-        }
-        if let Some(x) = &r.span {
-            spans.push(x.clone());
-        }
-        let raw = r.resource.as_raw() as usize;
-        if raw != last && seen.insert(raw) {
-            buffers.push(r.resource.clone());
-        }
-        last = raw;
-    }
-    drop(m);
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    let entries = (table.len() / 2) as u32;
-    let upload = super::upload_live(&table, &offsets);
-    let live = Arc::new(super::Live {
-        table,
-        offsets,
-        entries,
-        upload,
-        holds: Arc::new(super::Holds { buffers, leases, spans, chunk_holds: Vec::new() }),
-        ranges: Arc::new(super::LiveRanges::Flat(ranges)),
-    });
-    super::TABLES.fetch_add(1, Ordering::Relaxed);
-    let old = kept.replace((at, live.clone()));
-    drop(kept);
-    drop(old);
-    Some(live)
 }
 
 // ---- NO_POSITIONS ----
@@ -356,7 +123,16 @@ static POOL_WANTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn copied_triangles(triangles: u64) -> u64 {
     let s = switches();
-    if s.no_positions && s.replace_off && !POOL_WANTED.load(Ordering::Relaxed) {
+    copy_count(
+        triangles,
+        s.no_positions,
+        s.replace_off,
+        POOL_WANTED.load(Ordering::Acquire),
+    )
+}
+
+fn copy_count(triangles: u64, skip: bool, replace_off: bool, wanted: bool) -> u64 {
+    if skip && replace_off && !wanted {
         0
     } else {
         triangles
@@ -365,71 +141,54 @@ pub(super) fn copied_triangles(triangles: u64) -> u64 {
 
 pub(super) fn pool_asked() {
     let s = switches();
-    if !(s.no_positions && s.replace_off) || POOL_WANTED.swap(true, Ordering::Relaxed) {
+    if !(s.no_positions && s.replace_off) || POOL_WANTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    tracing::warn!("RT positions pool requested while LARP_SHADER_REPLACE=0; re-enabling BLAS position copies");
+    tracing::warn!(
+        "RT positions pool requested without active shader replacements; re-enabling BLAS position copies"
+    );
 }
 
-// ---- ONE_READ ----
-
-const WINDOW_MOST: usize = 64;
-
-#[derive(Clone, Copy)]
-struct Window {
+// A local window cannot leak into a nested header or outlive a call.
+// A failed contiguous probe falls back to the original guarded field reads.
+pub(super) struct Window<const N: usize> {
     at: u64,
-    len: usize,
-    bytes: [u8; WINDOW_MOST],
+    bytes: Option<[u8; N]>,
 }
 
-thread_local! {
-    static WINDOW: std::cell::Cell<Option<Window>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) struct Opened {
-    restore: Option<Option<Window>>,
-}
-
-impl Drop for Opened {
-    fn drop(&mut self) {
-        if let Some(before) = self.restore {
-            WINDOW.with(|w| w.set(before));
-        }
+impl<const N: usize> Window<N> {
+    pub(super) fn new(at: u64) -> Self {
+        let bytes = (switches().one_read && at >= 0x1_0000 && at.checked_add(N as u64).is_some())
+            .then(|| {
+                let mut bytes = [0; N];
+                (crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), N)
+                    || crate::host::read_into(at as *const u8, &mut bytes))
+                .then_some(bytes)
+            })
+            .flatten();
+        Self { at, bytes }
     }
-}
 
-pub(super) fn window(at: u64, len: usize) -> Opened {
-    if !switches().one_read || at < 0x1_0000 || len > WINDOW_MOST {
-        return Opened { restore: None };
+    fn field<const M: usize>(&self, at: u64) -> Option<[u8; M]> {
+        let off = usize::try_from(at.checked_sub(self.at)?).ok()?;
+        self.bytes
+            .as_ref()?
+            .get(off..off.checked_add(M)?)?
+            .try_into()
+            .ok()
     }
-    let before = WINDOW.with(|w| w.get());
-    let mut bytes = [0u8; WINDOW_MOST];
-    let ok = crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), len)
-        || crate::host::read_into(at as *const u8, &mut bytes[..len]);
-    let now = ok.then_some(Window { at, len, bytes });
-    WINDOW.with(|w| w.set(now));
-    Opened { restore: Some(before) }
-}
 
-#[inline]
-pub(super) fn windowed<T: Copy + Default>(at: u64) -> Option<T> {
-    if !switches().one_read {
-        return None;
+    pub(super) fn word(&self, at: u64) -> Option<u32> {
+        self.field(at)
+            .map(u32::from_le_bytes)
+            .or_else(|| super::read(at))
     }
-    let w = WINDOW.with(|w| w.get())?;
-    from_window(&w, at)
-}
 
-fn from_window<T: Copy + Default>(w: &Window, at: u64) -> Option<T> {
-    let off = usize::try_from(at.checked_sub(w.at)?).ok()?;
-    let n = size_of::<T>();
-    if off.checked_add(n)? > w.len {
-        return None;
+    pub(super) fn long(&self, at: u64) -> Option<u64> {
+        self.field(at)
+            .map(u64::from_le_bytes)
+            .or_else(|| super::read(at))
     }
-    let mut v = T::default();
-    // SAFETY: `v` is `Copy` plain data of `n` bytes, and `off + n <= w.len <= WINDOW_MOST`.
-    unsafe { std::ptr::copy_nonoverlapping(w.bytes.as_ptr().add(off), (&raw mut v).cast::<u8>(), n) };
-    Some(v)
 }
 
 // ---- SAID_LOCAL ----
@@ -461,84 +220,33 @@ pub(super) fn said_here(which: usize, hash: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn triangles(vb: u64, ib: u64, tf: u64, vertices: u32, indices: u32) -> D3D12_RAYTRACING_GEOMETRY_DESC {
-        D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: tf,
-                    IndexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT,
-                    VertexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: indices,
-                    VertexCount: vertices,
-                    IndexBuffer: ib,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: 12 },
-                },
-            },
-        }
-    }
-
-    fn bottom(g: &[D3D12_RAYTRACING_GEOMETRY_DESC], flags: i32) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
-            NumDescs: g.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: g.as_ptr() },
-        }
+    #[test]
+    fn window_rejects_partial_and_wrapped_fields() {
+        let w = Window {
+            at: 0x10000,
+            bytes: Some(0xdead_beef_cafe_babe_u64.to_le_bytes()),
+        };
+        assert_eq!(w.long(w.at), Some(0xdead_beef_cafe_babe));
+        assert_eq!(w.word(w.at + 4), Some(0xdead_beef));
+        assert!(w.field::<8>(w.at + 1).is_none());
+        assert!(w.field::<4>(w.at - 1).is_none());
+        assert!(w.field::<4>(u64::MAX).is_none());
     }
 
     #[test]
-    fn prebuild_memo_key_ignores_nonzero_addresses_and_respects_shape() {
-        let mut ka = Vec::new();
-        let mut kb = Vec::new();
-        let mut kc = Vec::new();
-        let a = [triangles(0x1000, 0x2000, 0, 30, 90)];
-        let b = [triangles(0x9000_0000, 0x7000, 0, 30, 90)];
-        let c = [triangles(0x1000, 0, 0, 30, 90)];
-        assert!(key_into(&mut ka, &bottom(&a, 2), &a));
-        assert!(key_into(&mut kb, &bottom(&b, 2), &b));
-        assert!(key_into(&mut kc, &bottom(&c, 2), &c));
-        assert_eq!(ka, kb);
-        assert_ne!(ka, kc);
+    fn only_an_unbound_pool_without_replacements_can_skip_copies() {
+        assert_eq!(copy_count(12, true, true, false), 0);
+        assert_eq!(copy_count(12, false, true, false), 12);
+        assert_eq!(copy_count(12, true, false, false), 12);
+        assert_eq!(copy_count(12, true, true, true), 12);
     }
 
     #[test]
-    fn prebuild_memo_evicts_unasked_shapes_first_and_keeps_its_index_whole() {
-        let mut m = Memo::new(3);
-        assert!(!m.put(&[1], [10, 11, 12]));
-        assert!(!m.put(&[2], [20, 21, 22]));
-        assert!(!m.put(&[3], [30, 31, 32]));
-        assert!(!m.put(&[2], [25, 26, 27]));
-        assert_eq!(m.get(&[2]), Some([25, 26, 27]));
-        assert_eq!(m.get(&[1]), Some([10, 11, 12]));
-        assert!(m.put(&[4], [40, 41, 42]));
-        assert_eq!(m.get(&[3]), None);
-        assert_eq!(m.get(&[1]), Some([10, 11, 12]));
-        assert_eq!(m.get(&[2]), Some([25, 26, 27]));
-        assert_eq!(m.get(&[4]), Some([40, 41, 42]));
-        for n in 5..200u64 {
-            m.put(&[n, n], [n; 3]);
-            assert_eq!(m.get(&[n, n]), Some([n; 3]));
-            assert_eq!(m.slots.len(), 3);
-            assert_eq!(m.index.len(), 3);
-            for (i, slot) in m.slots.iter().enumerate() {
-                assert_eq!(m.index.get(&slot.key[..]), Some(&i));
-            }
-        }
-        assert_eq!(MEMO_MOST, 131_072);
-    }
-
-    #[test]
-    fn window_reads_exact_slices_and_rejects_out_of_bounds() {
-        let mut bytes = [0u8; WINDOW_MOST];
-        bytes[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        bytes[16..24].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
-        let w = Window { at: 0x10_0000, len: 24, bytes };
-        assert_eq!(from_window::<u32>(&w, 0x10_0000), Some(0x1234_5678));
-        assert_eq!(from_window::<u64>(&w, 0x10_0010), Some(0xdead_beef_cafe_babe));
-        assert_eq!(from_window::<u32>(&w, 0x10_0016), None);
-        assert_eq!(from_window::<u32>(&w, 0x0f_fffc), None);
+    fn repeated_and_interleaved_slabs_are_retained_once() {
+        let mut buffers = LiveBuffers::default();
+        assert_eq!(
+            [1, 1, 2, 1, 3].map(|p| buffers.first(p)),
+            [true, false, true, false, true]
+        );
     }
 }

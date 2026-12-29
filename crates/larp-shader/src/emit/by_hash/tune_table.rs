@@ -1,3 +1,5 @@
+// The entries of `by_hash::tune_table`: per-shader pass-vector tuning table.
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! Per-shader Blackwell `sm_120` pass-vector tuning table (`Cache: PARTIAL`).
 //!
 //! Each entry in [`ShaderTuneVec`] overrides a subset of the compiler pass knobs for a single
@@ -6,10 +8,11 @@
 //! `shader_tune_table.json` next to `larp.exe` or `LARP_SHADER_TUNE_JSON=<path>`. Passing
 //! `LARP_SHADER_TUNE_JSON=0`/`off`/`false`/`no` disables all tuning, including [`STATIC_TUNE_TABLE`].
 //!
-//! Changing or adding an entry for hash `H` ONLY updates `by_hash::rules_for(c)` for `H`,
-//! leaving every other shader's cache key bit-identical (`Cache: PARTIAL`).
+//! The rule digest includes only the vector resolved for this hash. Changes to an
+//! exact entry leave unrelated shaders bit-identical. A prefix can match several
+//! shaders. Tequila's existing profile and guarded shadow policies remain separate.
 
-use crate::det::HashMap;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -316,7 +319,7 @@ impl ShaderTuneVec {
 
     /// Canonical digest encoding into `by_hash::rules_for` (`Cache: PARTIAL`).
     pub(super) fn feed(&self, f: &mut Feed) {
-        f.u64(12);
+        f.u64(u64::from_le_bytes(*b"tune_vec")); // Tequila reserves tag 12 for OptProfile.
         f.u64(self.wave_mode.map_or(0, WaveMode::tag));
         f.u64(self.mesh_fold.map_or(0, MeshFoldMode::tag));
         f.u64(self.licm_mode.map_or(0, LicmMode::tag));
@@ -329,7 +332,8 @@ impl ShaderTuneVec {
         f.u64(self.promo_cap.map_or(u64::MAX, u64::from));
         if let Some(regs) = self.sm120_latency_gprs {
             f.u64(0x12000 + u64::from(regs));
-            f.u64(u64::from(crate::emit::w4_cliff()));
+            // Tequila has no Blackwell cliff pass. Keep the inactive flag in the encoding.
+            f.bool(false);
         }
         if let Some(ph) = self.pressure_hoist {
             f.u64(0x5048_0000 + u64::from(ph));
@@ -471,6 +475,320 @@ const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
     (0xff2a_fa5e_9a46_0ff0, TUNE_MESH_BYTE_EARLY),
 ];
 
+// Measured NVIDIA Wave32 + native f16 (profile, tune vector) pairs validated
+// by dxil.dll and dxc -dumpbin -WX against shaders.rpf.
+fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
+    use super::OptProfile;
+    match hash {
+        // Tiled lighting: 5017/151 -> 5009/149 (loop 2401 -> 2400).
+        0x1cd9_bc63_4417_a981 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // 48e74d16 (1.076 ms DTVC): 4263/154 -> 4260/153 (loop 2399 -> 2398, peak_all 194 -> 193, same 79/152/48 reads).
+        0x48e7_4d16_cbfa_45e3 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // 9808/157 -> 9499/153, loop reads 209 -> 192. Wave D, + sink_lca Off and loads kept
+        // apart: 9642/138 -> 9519/136, raw loads 369 -> 359, loop 2565 -> 2442, loop reads 202 -> 192.
+        0x3989_71d1_222d_8f95 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::GuaranteedReads),
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(0),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Foliage: 8506/185 -> 8421/182, loop reads 135 -> 132.
+        0xadc5_c689_b055_2cc2 => Some((OptProfile::NoFixedRemat, TUNE_MESH_BYTE_EARLY)),
+        // Pixel (translation only; its HLSL stays retired; was PROFILES Standard): 1172/57 -> 1141/50,
+        // raw loads 44 -> 40, loop 462 -> 423, loop reads 28 -> 23.
+        0x6539_386a_badf_88c7 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { licm_mode: Some(LicmMode::PureOnly), load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Mesh: 8953/177 -> 8934/175, loop reads 142 -> 136.
+        0xfe66_0f2d_6d57_de76 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::GuaranteedReads),
+                load_vec_span: Some(32),
+                ..TUNE_MESH_BYTE_EARLY
+            },
+        )),
+        // Pixel shaders without loops: 2322/94 -> 2214/91, 3695/120 -> 3631/113, 1035/59 -> 1032/57.
+        0x659f_d970_66be_a4fc | 0x8429_a5ab_281a_f82a | 0x43e2_4028_d4a1_faef => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // 1574/65 -> 1573/63, loop instructions 422 -> 416.
+        0x47ec_4323_5084_505f => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Profile-only measured pairs (empty vector prevents lower-priority fallback conflict).
+        0x1442_4944_0a4b_420e => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )), // 1746/70 -> 1746/69, same reads (59).
+        0xea86_89d4_263d_085e => Some((OptProfile::BalancedSinkRemat, ShaderTuneVec::EMPTY)),
+        // Compute: 2480/134 -> 2476/128, reads 68 -> 62.
+        0x8cb2_7ccf_2d50_c606 => Some((
+            OptProfile::NoHoistRemat,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: 9916/183 -> 9884/182, loop instructions 8509 -> 8477.
+        0x5cf0_0dc3_9042_edaf => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel: share one descriptor across both arms. 1626/65 -> 1622/65.
+        0xb0e2_93b1_b8fa_5a77 => Some((
+            OptProfile::Auto,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Mesh: merge repeated vertex output guards. 3368/111 -> 3340/110.
+        0x093c_6454_6c55_554e => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: each 4656/246 -> 4557/246. Loop reads 228 -> 199, instructions 3660 -> 3566.
+        0x915e_d81e_a580_a276 | 0x87df_9971_1607_dd60 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { licm_mode: Some(LicmMode::PureOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Temporal resolve: 2766/114 -> 2765/96. Loop instructions 668 -> 657.
+        0x7188_3e40_620a_567a => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { licm_mode: Some(LicmMode::PureOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: 998/86 -> 998/66. Loop peak 77 -> 58.
+        0xcb6a_dcc6_da26_13ff => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // Compute: remove an add inside the loop. 3547/226 -> 3546/226.
+        0x9598_8cc1_e16f_1d89 => Some((OptProfile::Standard, ShaderTuneVec::EMPTY)),
+        // DepthProcessingHBO / DepthProcessing: avoid severe sink_lca live-range blowup.
+        // Under LDS_SCAN=1: 2f03 2127/295 -> 2051/182 (loop 211/82 -> 178/75, reads 37 -> 30);
+        // 6298 1847/222 -> 1676/158 (with SUN_TILE_PACK; loop 209 -> 177, reads 31 -> 23).
+        // Under LDS_SCAN=0: 2f03 1424/84 -> 1422/73 (loop 209/84 -> 181/73); 6298 1049/62 -> 1049/61 (PP=1: 1058/62 -> 1057/61).
+        0x2f03_a2df_1050_3cef | 0x6298_cb5b_feb3_8e94 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute (vs PROFILES AggressiveRemat): 2072/69 -> 2011/67, loop 1281 -> 1141, reads 94 -> 87, loop reads 75 -> 61.
+        0x6bb4_93a3_9685_ddcc => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel: 7442/151 -> 7400/149, loop 226 -> 224, same reads (378, loop 15).
+        0x02ff_1207_8399_abd9 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Pixel (no loops): 1842/73 -> 1830/66, same reads (100).
+        0x3ec6_2eca_bb36_f1d2 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // CS_AlphTransmissionPrefilterMip (no loops): 1020/40 -> 1019/39, same reads (15) & barriers (12).
+        0x2da4_beb3_8650_9b77 => Some((OptProfile::Balanced, ShaderTuneVec::EMPTY)),
+        // Hot translated-only programs of the open-world capture (Wave C, insts/peak live SSA,
+        // raw loads). Each wins on both counts against its shipped form and passes dxil.dll.
+        // Foliage mesh, 15 draws a frame: 9195/161 -> 8981/159, raw loads 467 -> 447.
+        0x89a6_2261_7919_c92a => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(32),
+                ..TUNE_MESH_BYTE_EARLY
+            },
+        )),
+        // Mesh (was Auto): 4727/142 -> 4674/129, raw loads 213 -> 211.
+        0x4d13_d75c_51c8_ffca => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(0),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Foliage G-buffer pixel (was Auto): 1182/52 -> 1132/51, raw loads 44 -> 40.
+        0x64ea_0f34_28db_6a24 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute (was Auto): 1169/53 -> 1169/51, same reads (6).
+        0xb2b1_ea29_bc39_87db => Some((
+            OptProfile::Balanced,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (translation only; its HLSL stays retired): 6456/163 -> 6446/161, same reads (132).
+        0x5630_e9f8_8a7b_f24d => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..TUNE_NO_PRESSURE_HOIST },
+        )),
+        // Downtown Vice City unreplaced programs (NVIDIA Wave32 + native f16, dxil.dll validated).
+        // Vehicle livery pixels: block-local CSE lets 27 scalar i32 loads coalesce into 6x Load4 + 1x Load3.
+        // 2af15279 (1.250 ms): 8453/136 -> 8462/133 (peak_all 145 -> 142, raw 256 -> 236, reads 303 -> 283, -8 hnd/ann, -384 B).
+        0x2af1_5279_e972_b948 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // 3b8e20bf (up to 1.250 ms Drive): 8551/145 -> 8611/133 (peak_all 154 -> 142, raw 261 -> 245, reads 311 -> 295).
+        0x3b8e_20bf_bc47_af72 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // b3d05023 (0.323 ms): 8415/131 -> 8419/128 (peak_all 140 -> 137, raw 258 -> 239, reads 302 -> 283, -8 hnd/ann, -472 B).
+        // 19acd330 (0.516 ms P1): 7930/138 -> 7941/136 (peak_all 147 -> 144, raw 236 -> 216, reads 275 -> 255, -6 hnd/ann, -336 B).
+        0xb3d0_5023_ed08_e15e | 0x19ac_d330_dacc_8f32 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Paired meshes for 3b8e20bf (0.837 ms / 0.412 ms), 19acd330, 345dcf88, 2af15279, b3d05023, and d4f7cbbb
+        // (combined with `code.rs` mesh_counts_128 + mesh_bounds):
+        // 674e860f: 2967/155 -> 2891/153 (-2.56%), raw loads 125 -> 122, all reads 149 -> 146.
+        // dbbc6ccc: 3409/155 -> 3333/153 (-2.23%), raw loads 148 -> 145, all reads 172 -> 169.
+        // 0a2ea81c: 1968/95 -> 1885/90 (-4.22%), raw loads 111 -> 106, all reads 116 -> 111.
+        // fd08d25a (0.771 ms): 2021/82 -> 1951/82 (-3.46%), raw loads 109 -> 106, all reads 114 -> 111.
+        // b6837618: 2373/117 -> 2317/114 (-2.36%, peak_all 150 -> 148), raw loads 108 -> 107, all reads 113 -> 112.
+        0x674e_860f_9713_b8ce
+        | 0xdbbc_6ccc_5696_3935
+        | 0x0a2e_a81c_a59d_6510
+        | 0xfd08_d25a_8c75_5b78
+        | 0xb683_7618_1e9c_8b2f => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // 18bbb989 mesh (0.479 ms, combined with `code.rs`): 2476/105 -> 2406/104 (-2.83%, peak_all 126 -> 129), raw 132 -> 129, all reads 137 -> 134.
+        0x18bb_b989_c875_c8fb => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // 99daf52a mesh (combined with `code.rs`): 2384/130 -> 2327/129 (-2.39%), raw 108 -> 107, all reads 113 -> 112.
+        0x99da_f52a_34e3_b6a4 => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // da22b2ad mesh (combined with `code.rs`): 1113/64 -> 1113/63 (peak_all 105), same reads (46/51).
+        // ba8d52f4 mesh (pair b3756505, `code.rs`): 1002/45 -> 1002/43 (peak_all 65 -> 60), same reads (48/56).
+        0xda22_b2ad_fd4f_76d3 | 0xba8d_52f4_ea1a_1bac => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // 3c067b19 mesh (pair 3ec62eca, `code.rs`): 1159/56 -> 1158/55 (peak_all 112 -> 111), same reads (51/58).
+        0x3c06_7b19_9b10_fea2 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::CbvOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // bad29c92 mesh (pair 26319e68, `code.rs` checked mesh_counts + mesh_bounds): 1390/67 -> 1386/64 (peak_all 130 -> 125), same reads (48/55).
+        0xbad2_9c92_addf_a881 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..TUNE_MESH_BYTE_EARLY },
+        )),
+        // Compute (0.560 ms, max 2.313 ms): 4233/193 -> 4151/189, loop 3246 -> 3172, reads 281 -> 259 (loop 211 -> 189).
+        0xdf3a_ef23_e6df_0b24 => Some((OptProfile::NoHoistRemat, ShaderTuneVec::EMPTY)),
+        // Compute (0.300 ms): 4901/184 -> 4772/180 (-2.63%), loop 3880 -> 3757, peak_all 249 -> 241, raw 73 -> 70, reads 325 -> 297 (loop 256 -> 228).
+        0x90f6_6a7c_e8cd_6085 => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // Compute (0.513 ms): 9049/168 -> 8918/165, loop 8705 -> 8555, raw 158 -> 146, reads 301 -> 287 (loop 277 -> 263); load_vec_span 32: 8909 -> 8908.
+        0xb461_7349_31c9_23ed => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { load_vec_span: Some(32), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.366 ms): 7270/99 -> 7247/99, loop 226, peak_all 146, same reads (168/377/15).
+        0xd4f7_cbbb_f181_e452 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.467 ms P1): 4961/174 -> 4951/172, loop 2812 -> 2802, peak_all 216, same reads (86/162/49).
+        0xd36c_1d9b_2c71_eb0e => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.246 ms): 1876/66 -> 1837/61 (-2.08%, peak_all 97 -> 87), raw 48 -> 46, reads 112 -> 110.
+        0x2631_9e68_357c_ef57 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(32),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Pixel (0.262 ms): 6386/158 -> 6216/158, loop 3238 -> 3184, raw 112 -> 99, reads 187 -> 174 (loop 52 -> 50).
+        0x7e39_ed4b_9938_3eeb => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Glass pixel (0.236 ms): leaves `pressure_hoist` unset (forcing false under BalancedRemat
+        // raises peak live SSA 165 -> 172 and peak_all 192 -> 199); STATIC_TUNE_TABLE keeps its
+        // v0.6.3 fallback when native f16 is off.
+        // 7572/167 -> 7484/165 (-1.16%), loop 3695 -> 3562, peak_all 193 -> 192, raw 162 -> 156, loop reads 102 -> 96.
+        0xb375_6505_5f2f_7d3b => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                load_vec_span: Some(0),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Compute (0.128 ms): 22710/185 -> 22311/183, loop 7138 -> 6953, peak_all 255 -> 242, raw 646 -> 617, loop reads 300 -> 289.
+        0x2302_56e2_0bfd_61ab => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::GuaranteedReads),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// Select both halves of a measured pair or neither, gated strictly to NVIDIA
+/// Wave32 with native 16-bit float enabled, yielding to explicit env/override rules.
+pub(super) fn measured_default(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
+    let pair = measured_pair(hash)?;
+    if !super::tuned_host()
+        || !crate::emit::host_native_16bit()
+        || !crate::emit::native_f16_requested()
+        || !crate::emit::e3_native_f16_ext_enabled()
+    {
+        return None;
+    }
+    let profiles = super::env_profiles();
+    if profiles.wildcard.is_some() || profiles.map.contains_key(&hash) || override_for(hash).is_some() {
+        return None;
+    }
+    loaded_table().allows_measured_default(hash).then_some(pair)
+}
+
 #[derive(Default)]
 struct LoadedTable {
     exact: HashMap<u64, ShaderTuneVec>,
@@ -479,6 +797,11 @@ struct LoadedTable {
 }
 
 impl LoadedTable {
+    fn allows_measured_default(&self, hash: u64) -> bool {
+        !self.static_fallback.is_empty()
+            && !self.exact.contains_key(&hash)
+            && !self.prefix32.contains_key(&((hash >> 32) as u32))
+    }
     fn yielding_to(mut self, explicitly_off: impl Fn(&str) -> bool) -> Self {
         for tv in self.exact.values_mut().chain(self.prefix32.values_mut()) {
             *tv = tv.yielding_to(&explicitly_off);
@@ -543,10 +866,7 @@ fn turned_off(raw: Option<&str>) -> bool {
 }
 
 fn env_explicitly_off(var: &str) -> bool {
-    match var {
-        "LARP_SHADER_SINK_LCA" => !crate::emit::sink_lca(),
-        _ => turned_off(std::env::var(var).ok().as_deref()),
-    }
+    turned_off(std::env::var(var).ok().as_deref())
 }
 
 fn table_from(json: &TuneJson, text: &str, explicitly_off: impl Fn(&str) -> bool) -> Result<LoadedTable, String> {
@@ -593,12 +913,16 @@ fn loaded_table() -> &'static LoadedTable {
     })
 }
 
-/// Look up the tuning vector for `hash` (exact 16-hex match, then 8-hex prefix, then static table).
+/// Look up the tuning vector for `hash` (override pack, measured NVIDIA Wave32
+/// default, exact JSON, exact static, then JSON prefix).
+/// `None` off NVIDIA Wave32: the vectors were measured there (see `by_hash::tuned_host`).
 pub(crate) fn tune_for(hash: u64) -> Option<ShaderTuneVec> {
-    if hash == 0 {
+    if hash == 0 || !super::tuned_host() {
         return None;
     }
-    override_for(hash).or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
+    override_for(hash)
+        .or_else(|| measured_default(hash).map(|(_, tv)| tv))
+        .or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
 }
 
 const OVERRIDES_NEXT_TO_EXE: &str = "shader_overrides";
@@ -626,6 +950,9 @@ fn overrides_in(dir: &Path, explicitly_off: impl Fn(&str) -> bool) -> Vec<(u64, 
 
 fn overrides() -> &'static [(u64, ShaderTuneVec)] {
     OVERRIDES.get_or_init(|| {
+        if tune_json_disabled(std::env::var_os("LARP_SHADER_TUNE_JSON").as_deref()) {
+            return Vec::new();
+        }
         std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join(OVERRIDES_NEXT_TO_EXE)))
@@ -639,7 +966,10 @@ pub(crate) fn override_for(hash: u64) -> Option<ShaderTuneVec> {
     table.binary_search_by_key(&hash, |e| e.0).ok().map(|i| table[i].1)
 }
 
-/// Look up the tuning vector for the shader currently being translated on this thread.
+/// Look up the tuning vector for the shader currently being translated on this thread: read by
+/// the bitcode passes (`sink_lca`, `demand_sink`, `pressure_hoist`), `native_f16`, the root CBV
+/// planner (`promo_cap`), `Shader::finish` (`mesh_fold`, `load_vec_span`) and the W4 switches
+/// (`byte_loop`, `early_counts`).
 pub(crate) fn current_tune() -> Option<ShaderTuneVec> {
     tune_for(super::current_hash())
 }
@@ -993,16 +1323,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tune_for_is_none_off_nvidia_wave32() {
+        use super::super::TEST_TUNED_HOST;
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_TUNED_HOST.set(self.0);
+            }
+        }
+        let _restore = Restore(TEST_TUNED_HOST.replace(Some(true)));
+        let tuned: Vec<u64> = STATIC_TUNE_TABLE.iter().map(|e| e.0).filter(|&h| tune_for(h).is_some()).collect();
+        TEST_TUNED_HOST.set(Some(false));
+        for h in tuned {
+            assert_eq!(tune_for(h), None, "{h:016x}");
+        }
+        assert_eq!(current_tune(), None);
+    }
+
+    #[test]
+    fn measured_defaults_require_nvidia_wave32_and_native_f16() {
+        use super::super::{TEST_TUNED_HOST, opt_profile_of};
+        struct Restore(Option<bool>, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_TUNED_HOST.set(self.0);
+                crate::emit::set_host_native_16bit(self.1);
+            }
+        }
+        let _restore = Restore(
+            TEST_TUNED_HOST.replace(Some(true)),
+            crate::emit::host_native_16bit(),
+        );
+        let sample = 0x915e_d81e_a580_a276;
+        // Off native f16: inactive.
+        crate::emit::set_host_native_16bit(false);
+        assert_eq!(measured_default(sample), None);
+        // On NVIDIA Wave32 + native f16: active.
+        crate::emit::set_host_native_16bit(true);
+        let (prof, tv) = measured_pair(sample).unwrap();
+        assert_eq!(opt_profile_of(sample), prof);
+        assert_eq!(tune_for(sample), Some(tv));
+        // Off NVIDIA Wave32 (AMD / Intel Arc): inactive even with native f16.
+        TEST_TUNED_HOST.set(Some(false));
+        assert_eq!(measured_default(sample), None);
+        assert_eq!(opt_profile_of(sample), super::super::OptProfile::Auto);
+        assert_eq!(tune_for(sample), None);
+        // Verify newly added / updated measured pairs follow the exact same host & native-f16 gate.
+        for h in [
+            0x2f03_a2df_1050_3cef,
+            0x6298_cb5b_feb3_8e94,
+            0x6bb4_93a3_9685_ddcc,
+            0x02ff_1207_8399_abd9,
+            0x3ec6_2eca_bb36_f1d2,
+            0x2da4_beb3_8650_9b77,
+            0x1cd9_bc63_4417_a981,
+            0x48e7_4d16_cbfa_45e3,
+            0x1442_4944_0a4b_420e,
+            0x89a6_2261_7919_c92a,
+            0x4d13_d75c_51c8_ffca,
+            0x64ea_0f34_28db_6a24,
+            0xb2b1_ea29_bc39_87db,
+            0x5630_e9f8_8a7b_f24d,
+            0x3989_71d1_222d_8f95,
+            0xadc5_c689_b055_2cc2,
+            0x6539_386a_badf_88c7,
+            0x3b8e_20bf_bc47_af72,
+            0x674e_860f_9713_b8ce,
+            0xdbbc_6ccc_5696_3935,
+            0x0a2e_a81c_a59d_6510,
+            0x99da_f52a_34e3_b6a4,
+            0xda22_b2ad_fd4f_76d3,
+            0xdf3a_ef23_e6df_0b24,
+            0xb461_7349_31c9_23ed,
+            0x7e39_ed4b_9938_3eeb,
+            0xb375_6505_5f2f_7d3b,
+            0x2302_56e2_0bfd_61ab,
+            0x2af1_5279_e972_b948,
+            0xfd08_d25a_8c75_5b78,
+            0x18bb_b989_c875_c8fb,
+            0xd4f7_cbbb_f181_e452,
+            0xb3d0_5023_ed08_e15e,
+            0xb683_7618_1e9c_8b2f,
+            0x90f6_6a7c_e8cd_6085,
+            0xba8d_52f4_ea1a_1bac,
+            0x3c06_7b19_9b10_fea2,
+            0x2631_9e68_357c_ef57,
+            0xbad2_9c92_addf_a881,
+            0x19ac_d330_dacc_8f32,
+            0xd36c_1d9b_2c71_eb0e,
+        ] {
+            TEST_TUNED_HOST.set(Some(true));
+            crate::emit::set_host_native_16bit(false);
+            assert_eq!(measured_default(h), None, "{h:016x}");
+            if h == 0xb375_6505_5f2f_7d3b {
+                assert_eq!(tune_for(h), Some(TUNE_NO_PRESSURE_HOIST), "{h:016x}");
+            }
+            crate::emit::set_host_native_16bit(true);
+            let (p, tv) = measured_pair(h).unwrap();
+            assert_eq!(opt_profile_of(h), p, "{h:016x}");
+            assert_eq!(tune_for(h), Some(tv), "{h:016x}");
+            TEST_TUNED_HOST.set(Some(false));
+            assert_eq!(measured_default(h), None, "{h:016x}");
+            // 89a6 and 5630 also have the same profile in `opt_profile_of`'s NVIDIA
+            // Wave32 block, which reads the process-wide host flags other tests set.
+            if !matches!(h, 0x89a6_2261_7919_c92a | 0x5630_e9f8_8a7b_f24d) {
+                assert_eq!(opt_profile_of(h), super::super::OptProfile::Auto, "{h:016x}");
+            }
+            assert_eq!(tune_for(h), None, "{h:016x}");
+        }
+        // Glass shader leaves pressure_hoist unset under BalancedRemat (falls back to
+        // STATIC_TUNE_TABLE's TUNE_NO_PRESSURE_HOIST above when native f16 is off).
+        assert_eq!(measured_pair(0xb375_6505_5f2f_7d3b).unwrap().1.pressure_hoist, None);
+    }
+
+    #[test]
     fn override_packs_merge_by_file_order_and_skip_what_does_not_parse() {
-        let dir = std::env::temp_dir().join(format!("larp-overrides-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = FreshDir::new();
+        let dir = &scratch.0;
         std::fs::write(dir.join("a.json"), r#"{"1111111122222222":{"wave_mode":"LanePairs"},"3333333344444444":{"licm_mode":"PureOnly"}}"#).unwrap();
         std::fs::write(dir.join("b.json"), r#"{"1111111122222222":{"wave_mode":"WaveWide"},"55555555":{"licm_mode":"PureOnly"}}"#).unwrap();
         std::fs::write(dir.join("c.json"), "{not json").unwrap();
         std::fs::write(dir.join("d.txt"), r#"{"6666666677777777":{"licm_mode":"PureOnly"}}"#).unwrap();
-        let got = overrides_in(&dir, |_| false);
-        let _ = std::fs::remove_dir_all(&dir);
+        let got = overrides_in(dir, |_| false);
         let hashes: Vec<u64> = got.iter().map(|e| e.0).collect();
         assert_eq!(hashes, [0x1111111122222222, 0x3333333344444444]);
         assert_eq!(got[0].1.wave_mode, Some(WaveMode::WaveWide));
@@ -1033,9 +1475,105 @@ mod tests {
         assert!(parse_tune_json(&sample.replace("134", "256")).unwrap().lookup(key).is_none());
     }
 
+    // Exact entries from v0.6.3 packaging/shader_tune_table.json, compacted for this test.
+    const PACKAGED: &str = r#"{
+        "5e197ce95da2d6ad": {"licm_mode":"Off","d2_deschoist":"Off","sink_lca":"Off","f16_narrow":"ShortExact","load_vec_span":0},
+        "6697dff15287e544": {"licm_mode":"Off","d2_deschoist":"Off","sink_lca":"Off","f16_narrow":"ShortExact","load_vec_span":0},
+        "9938c251a313fe28": {"licm_mode":"GuaranteedReads","demand_sink":"ExitLoadsOnly","load_vec_span":192},
+        "8bbcbda6008eaa37": {"pressure_hoist":false},
+        "b37565055f2f7d3b": {"pressure_hoist":false},
+        "4cde906781d9b043": {"pressure_hoist":false},
+        "c5d4ff74b695d1f2": {"pressure_hoist":false},
+        "5277115a95efdb8d": {"pressure_hoist":false},
+        "5392b01466c6d1cf": {"pressure_hoist":false},
+        "11bf217ad13edd7c": {"pressure_hoist":false},
+        "cc6def9058a4bc0a": {"pressure_hoist":false},
+        "5630e9f88a7bf24d": {"pressure_hoist":false},
+        "a29ef015ff98409c": {"pressure_hoist":false},
+        "922e1d0ee1e19a85": {"wave_mode":"Default"},
+        "090efc0cef5eb988": {"byte_loop":true,"early_counts":true},
+        "0b15057954f1321e": {"byte_loop":true,"early_counts":true},
+        "0f50af1be3633c5d": {"byte_loop":true,"early_counts":true},
+        "14c00e888b4df658": {"byte_loop":true,"early_counts":true},
+        "16451b587a429a6b": {"byte_loop":true,"early_counts":true},
+        "1c0f661c9c0eea75": {"byte_loop":true,"early_counts":true},
+        "1da5c48360826443": {"byte_loop":true,"early_counts":true},
+        "1fa93fcea4869fa8": {"byte_loop":true,"early_counts":true},
+        "21bd00836e1dfae5": {"byte_loop":true,"early_counts":true},
+        "26d1667415d4754b": {"byte_loop":true,"early_counts":true},
+        "2acecda8040b3e85": {"byte_loop":true,"early_counts":true},
+        "2ee026ab4e20bbd5": {"byte_loop":true,"early_counts":true},
+        "2f1e044d7a49d13f": {"byte_loop":true,"early_counts":true},
+        "38d7a05a71b688dd": {"byte_loop":true,"early_counts":true},
+        "3a087a87f2a2ad3c": {"byte_loop":true,"early_counts":true},
+        "3ce15f2bd17b699c": {"byte_loop":true,"early_counts":true},
+        "41746154e1045330": {"byte_loop":true,"early_counts":true},
+        "45f081396c2c59ba": {"byte_loop":true,"early_counts":true},
+        "55157e536826fe12": {"byte_loop":true,"early_counts":true},
+        "5611868d96681884": {"byte_loop":true,"early_counts":true},
+        "5f768f033823d36b": {"byte_loop":true,"early_counts":true},
+        "656fdcac1e85f2ea": {"byte_loop":true,"early_counts":true},
+        "66516eaaae261850": {"byte_loop":true,"early_counts":true},
+        "684173d6c107fe4f": {"byte_loop":true,"early_counts":true},
+        "69f80c990358862a": {"byte_loop":true,"early_counts":true},
+        "6b21ace6e559fae0": {"byte_loop":true,"early_counts":true},
+        "719b0891b4123ed6": {"byte_loop":true,"early_counts":true},
+        "736b337d48bc0c57": {"byte_loop":true,"early_counts":true},
+        "7df93cf73545c643": {"byte_loop":true,"early_counts":true},
+        "7f7b42a21c8e68e3": {"byte_loop":true,"early_counts":true},
+        "8228bad3c320157c": {"byte_loop":true,"early_counts":true},
+        "82585ef9bcdc4f9f": {"byte_loop":true,"early_counts":true},
+        "8973627490ffe1a2": {"byte_loop":true,"early_counts":true},
+        "89771a8c9b01b095": {"byte_loop":true,"early_counts":true},
+        "899bc578934bc5be": {"byte_loop":true,"early_counts":true},
+        "89a622617919c92a": {"byte_loop":true,"early_counts":true},
+        "8c0c0024c3c557dc": {"byte_loop":true,"early_counts":true},
+        "8ded0d53f8c51e1f": {"byte_loop":true,"early_counts":true},
+        "8f690b0f5dbbce02": {"byte_loop":true,"early_counts":true},
+        "903776ba469c8bac": {"byte_loop":true,"early_counts":true},
+        "9214ed391b7f8483": {"byte_loop":true,"early_counts":true},
+        "93b71ecaee341239": {"byte_loop":true,"early_counts":true},
+        "98f80c44e029ee25": {"byte_loop":true,"early_counts":true},
+        "9aff566ca0fa7c98": {"byte_loop":true,"early_counts":true},
+        "9b330a4c15bc3e97": {"byte_loop":true,"early_counts":true},
+        "9bfc2a16c35cb95b": {"byte_loop":true,"early_counts":true},
+        "9dba67126e051d99": {"byte_loop":true,"early_counts":true},
+        "9e3584abcc819e6c": {"byte_loop":true,"early_counts":true},
+        "9face3284b0813a6": {"byte_loop":true,"early_counts":true},
+        "a6a6702e5c2a8ba9": {"byte_loop":true,"early_counts":true},
+        "a8e5e4f020801f78": {"byte_loop":true,"early_counts":true},
+        "aa017fca6b1feb21": {"byte_loop":true,"early_counts":true},
+        "ab56a3caa428829c": {"byte_loop":true,"early_counts":true},
+        "ab86c58dfc0172fa": {"byte_loop":true,"early_counts":true},
+        "adc5c689b0552cc2": {"byte_loop":true,"early_counts":true},
+        "bad29c92addfa881": {"byte_loop":true,"early_counts":true},
+        "c0f0db84d228f441": {"byte_loop":true,"early_counts":true},
+        "c18cd31064bf3032": {"byte_loop":true,"early_counts":true},
+        "c5ffa556ab926155": {"byte_loop":true,"early_counts":true},
+        "c82b7a0b51f8f8a9": {"byte_loop":true,"early_counts":true},
+        "c881e543ae1cb529": {"byte_loop":true,"early_counts":true},
+        "c89489afd89ee7f0": {"byte_loop":true,"early_counts":true},
+        "cbb0b60fb1cb40a9": {"byte_loop":true,"early_counts":true},
+        "d62bc405f614313a": {"byte_loop":true,"early_counts":true},
+        "d70d71e101ff8672": {"byte_loop":true,"early_counts":true},
+        "d9b6b0349db3f236": {"byte_loop":true,"early_counts":true},
+        "db4835a364449a45": {"byte_loop":true,"early_counts":true},
+        "df4b2c7798c14c90": {"byte_loop":true,"early_counts":true},
+        "e8acddeb40f14cdf": {"byte_loop":true,"early_counts":true},
+        "eea21ef295437d8e": {"byte_loop":true,"early_counts":true},
+        "f2d1a68dd8578797": {"byte_loop":true,"early_counts":true},
+        "f34f65673310ac88": {"byte_loop":true,"early_counts":true},
+        "f5804c93b00ea73e": {"byte_loop":true,"early_counts":true},
+        "f607be37ee4fba77": {"byte_loop":true,"early_counts":true},
+        "f9c79a2d484bd75a": {"byte_loop":true,"early_counts":true},
+        "f9fd1dbc92f328cf": {"byte_loop":true,"early_counts":true},
+        "fe660f2d6d57de76": {"byte_loop":true,"early_counts":true},
+        "ff2afa5e9a460ff0": {"byte_loop":true,"early_counts":true}
+    }"#;
+
     #[test]
-    fn clean_101_table_loads_all_exact_overrides() {
-        let table = parse_tune_json(include_str!("../../../shader_tune_table_w4.json")).unwrap();
+    fn packaged_table_loads_all_exact_overrides() {
+        let table = parse_tune_json(PACKAGED).unwrap();
         assert!(table.prefix32.is_empty());
         assert_eq!(table.exact.len(), 92);
         let meshes = table.exact.values().filter(|t| t.byte_loop == Some(true) && t.early_counts == Some(true));
@@ -1135,7 +1673,7 @@ mod tests {
         let json = TuneJson { path: PathBuf::from(TUNE_JSON_NEXT_TO_EXE), next_to_exe: true };
         let table = table_from(&json, EVERY_SWITCHED_KNOB_ON, env_explicitly_off).unwrap();
         let from_table = table.lookup(EXACT).unwrap().sink_lca;
-        assert_eq!(from_table.is_none(), !crate::emit::sink_lca(), "{:?}", std::env::var("LARP_SHADER_SINK_LCA"));
+        assert_eq!(from_table.is_none(), turned_off(std::env::var("LARP_SHADER_SINK_LCA").ok().as_deref()), "{:?}", std::env::var("LARP_SHADER_SINK_LCA"));
     }
 
     #[test]
@@ -1208,6 +1746,58 @@ mod tests {
     impl Drop for FreshDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn named_table_rekeys_only_its_shader_and_tracks_nested_hash_scopes() {
+        use super::super::{NO_RULES, current_tune, enter_hash, hash, rules_for, rule};
+        use crate::dxbc::Container;
+
+        let container = |id| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(b"DXBC");
+            bytes[4] = id;
+            bytes[24] = 32;
+            bytes
+        };
+        let (a, b) = (container(1), container(2));
+        let first = Container::parse(&a).unwrap();
+        let (h, other) = (hash(&first), hash(&Container::parse(&b).unwrap()));
+        if let Ok(mode) = std::env::var("LARP_TEST_JSON_RULES") {
+            assert_eq!(current_tune(), None);
+            assert_eq!(rules_for(&b), NO_RULES);
+            if mode == "off" {
+                assert_eq!(rules_for(&a), NO_RULES);
+                return;
+            }
+            let _scope = enter_hash(h);
+            let tv = current_tune().unwrap();
+            assert_eq!(tv.wave_mode, Some(WaveMode::LanePairs));
+            assert_eq!(rule(&first), Some(Rule::LanePairs));
+            assert_ne!(rules_for(&a), NO_RULES);
+            let changed = ShaderTuneVec { promo_cap: Some(2), ..tv };
+            assert_ne!(rules_for(&a), super::super::rules_for_tune(&first, h, Some(changed)));
+            {
+                let _nested = enter_hash(other);
+                assert_eq!(current_tune(), None);
+            }
+            assert_eq!(current_tune(), Some(tv));
+            return;
+        }
+        let scratch = FreshDir::new();
+        let file = scratch.0.join("tune.json");
+        std::fs::write(&file, format!(r#"{{"{h:016x}":{{"wave_mode":"LanePairs"}}}}"#)).unwrap();
+        let (_, here) = module_path!().split_once("::").unwrap();
+        for mode in ["on", "off"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{here}::named_table_rekeys_only_its_shader_and_tracks_nested_hash_scopes")])
+                .env("LARP_TEST_JSON_RULES", mode)
+                .env_remove("LARP_SHADER_PROFILES")
+                .env("LARP_SHADER_TUNE_JSON", if mode == "on" { file.as_os_str() } else { OsStr::new("off") })
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
         }
     }
 
@@ -1340,16 +1930,14 @@ mod tests {
 
     #[test]
     fn static_tune_table_matches_packaging_json_1_to_1() {
-        let packaging_raw = include_str!("../../../../../packaging/shader_tune_table.json");
-        let crate_raw = include_str!("../../../shader_tune_table_w4.json");
-        assert_eq!(packaging_raw, crate_raw, "packaging and crate tune tables must stay identical");
+        let packaging_raw = PACKAGED;
 
         let parsed = parse_tune_json(packaging_raw).expect("packaging shader_tune_table.json must parse");
         assert!(parsed.prefix32.is_empty());
         assert_eq!(STATIC_TUNE_TABLE.len(), 92);
         assert_eq!(parsed.exact.len(), STATIC_TUNE_TABLE.len());
 
-        let mut seen = HashMap::default();
+        let mut seen = HashMap::new();
         for &(hash, tv) in STATIC_TUNE_TABLE {
             assert!(
                 seen.insert(hash, tv).is_none(),
@@ -1505,7 +2093,7 @@ mod tests {
         let exe = scratch.0.join("larp.exe");
         std::fs::write(
             scratch.0.join(TUNE_JSON_NEXT_TO_EXE),
-            include_str!("../../../../../packaging/shader_tune_table.json"),
+            PACKAGED,
         )
         .unwrap();
 
@@ -1576,6 +2164,92 @@ mod tests {
                 out.status.success() && stdout.contains("1 passed"),
                 "mode={mode} tune_env={tune_env:?} demand_sink_env={demand_sink_env:?}: stdout={stdout} stderr={stderr}"
             );
+        }
+    }
+}
+
+/// Wave 5 audit (larp-more-better v0.6.3, GPL-3.0-or-later): the static table against the
+/// Wave 4 open-world profile, and the knobs this translator reads.
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    fn entry(hash: u64) -> Option<ShaderTuneVec> {
+        STATIC_TUNE_TABLE.iter().find(|e| e.0 == hash).map(|e| e.1)
+    }
+
+    #[test]
+    fn the_top_unreplaced_open_world_program_keeps_its_hoist_off() {
+        // 8bbcbda6008eaa37: Wave 4's most expensive unreplaced program (0.938 ms, 1.553 ms max).
+        assert_eq!(entry(0x8bbc_bda6_008e_aa37), Some(TUNE_NO_PRESSURE_HOIST));
+        assert_eq!(TUNE_NO_PRESSURE_HOIST.pressure_hoist, Some(false));
+        // The rest of Wave 4's top list has no v0.6.3 entry (their profiles are `by_hash::PROFILES`).
+        for hash in [0xdf11_dcd0_12cd_7382, 0x5cf0_0dc3_9042_edaf, 0x6318_f669_e4f1_7d65, 0x48e7_4d16_cbfa_45e3] {
+            assert_eq!(entry(hash), None, "{hash:016x}");
+        }
+    }
+
+    #[test]
+    fn the_knobs_this_translator_reads_have_entries_or_none() {
+        // promo_cap (`lower::plan_promoted_cbvs`) and mesh_fold (`Shader::finish`) are read
+        // now; v0.6.3's packaged table sets neither, so no program's translation moves.
+        assert!(STATIC_TUNE_TABLE.iter().all(|e| e.1.promo_cap.is_none() && e.1.mesh_fold.is_none()));
+        // load_vec_span 0 keeps `LARP_W4_TABLE_SPAN` off for its two programs.
+        let spanless: Vec<u64> =
+            STATIC_TUNE_TABLE.iter().filter(|e| e.1.load_vec_span == Some(0)).map(|e| e.0).collect();
+        assert_eq!(spanless, [0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544]);
+    }
+
+    #[test]
+    fn the_mesh_entries_ask_for_both_w4_experiments() {
+        let mesh: Vec<_> = STATIC_TUNE_TABLE.iter().filter(|e| e.1 == TUNE_MESH_BYTE_EARLY).collect();
+        assert!(!mesh.is_empty());
+        assert_eq!(TUNE_MESH_BYTE_EARLY.byte_loop, Some(true));
+        assert_eq!(TUNE_MESH_BYTE_EARLY.early_counts, Some(true));
+    }
+}
+
+/// Wave 6B offline sweep (every `OptProfile` x tune knob, translated for an NVIDIA wave32 host
+/// and measured on the emitted DXIL): what it settled for the top unreplaced open-world programs.
+#[cfg(test)]
+mod wave6b_tests {
+    use super::super::{OptProfile, opt_profile_of};
+    use super::*;
+
+    #[test]
+    fn gather_classified_keeps_auto_and_its_v063_entry() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return; // an explicit override wins over the table
+        }
+        // 8bbcbda6008eaa37 resolves Auto -> Balanced (4135 insts, peak live SSA 242, 188 CBV
+        // reads). Its inner march reloads 29 constant-row CBVs per iteration; hoisting them
+        // (Standard / NoFixed / LoopOnlyDesc) takes the peak to 527. No tune knob lowers it:
+        // pressure_hoist true, false or all tuning off emit byte-identical DXIL (the budget only
+        // restrains mega loops or a register cliff), and licm_mode GuaranteedReads raises it to
+        // 268. The v0.6.3 entry stays for parity with the packaged table.
+        assert_eq!(opt_profile_of(0x8bbc_bda6_008e_aa37), OptProfile::Auto);
+        assert_eq!(
+            STATIC_TUNE_TABLE.iter().find(|e| e.0 == 0x8bbc_bda6_008e_aa37).map(|e| e.1),
+            Some(TUNE_NO_PRESSURE_HOIST)
+        );
+        // Its twin (the same program but for one stride, 18 instead of 2) keeps the 4080 winner.
+        assert_eq!(opt_profile_of(0x776d_835d_a5ff_a646), OptProfile::NoHoist);
+    }
+
+    #[test]
+    fn the_measured_winners_add_only_sinking_and_remat() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return;
+        }
+        // Each keeps its measured base's CSE, LICM and descriptor placement and adds the
+        // sinking/remat phases, which emitted no more loads and a lower peak.
+        for (hash, profile) in [
+            (0xdf11_dcd0_12cd_7382, OptProfile::AggressiveSinkRemat), // was AggressiveRemat
+            (0x6318_f669_e4f1_7d65, OptProfile::RematOnly),           // was Standard
+            (0x982f_3ccc_d5c0_4294, OptProfile::RematOnly),           // was Standard
+        ] {
+            assert_eq!(opt_profile_of(hash), profile, "{hash:016x}");
+            assert!(STATIC_TUNE_TABLE.iter().all(|e| e.0 != hash), "{hash:016x}");
         }
     }
 }

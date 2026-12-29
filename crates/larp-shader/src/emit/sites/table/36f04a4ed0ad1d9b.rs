@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 36f04a4ed0ad1d9b (wave32, 64-bit node tests). Per thread a ray from a cell
 // of the view's grid along one of 16 directions, t max a constant (10000 when negative).

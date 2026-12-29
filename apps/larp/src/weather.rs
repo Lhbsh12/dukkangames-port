@@ -1,16 +1,28 @@
 //! Dynamic weather progression and seasonal schedule fixes, installed before
 //! the title runs (`larp_game::hooks::Weather`).
 //!
-//! Community weather-transition fix (GPL-3.0-or-later); the
+//! Ported from the community fix by sov87
+//! (<https://github.com/sov87/larp-weather-fix>, commit 4a675df,
+//! GPL-3.0-or-later), whose own patch targets `larp-dilih` `rel/1.2.2`, with
+//! the scripted-weather, mission/preset and weather-mutex follow-ups of
+//! larp-more-better v0.7.0 (GPL-3.0-or-later); the
 //! hooks here are rebased onto this tree's build table.
 //!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
-//! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
-//! are not installed, and no state of theirs is armed, otherwise.
+//! On by default: the fixes are installed unless `LARP_WEATHER_FIX` is `0`,
+//! `off`, `false` or `no`, and only when this build has a weather hook table
+//! (`larp_game::hooks::Hooks::weather`). They are not installed, and no state
+//! of theirs is armed, otherwise.
+//!
+//! What a script leaves behind (a lock, an override, a blend that no longer
+//! moves) ends after some free roam, whatever type it holds, unless a script
+//! sets it again at once. `LARP_WEATHER_LOCK_LIMIT=0` keeps those outside the
+//! seasons' schedules for ever, as up to 0.5.2. The log names each change of
+//! the weather and what made it, and tells what holds the weather when it
+//! stands still.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +36,20 @@ const MAX_SUBSEASONS: usize = 8;
 const POST_MISSION_GRACE_SEC: f32 = 15.0;
 const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
+/// A hold the seasons do not know: a lock on one of the base types scripts name (sunny, clouds,
+/// rain), or an override or a blend that has not moved.
+const IDLE_SCRIPT_SEC: f32 = 600.0;
+/// Weather only the story brings (a hurricane). The story may want it in free roam, so it gets
+/// much longer: 48 minutes, and less if it was there before the last mission ended (counted anew
+/// from the end of each mission).
+const STORY_SEC: f32 = 2880.0;
+const STORY_AFTER_MISSION_SEC: f32 = 600.0;
+/// A hold that is back this soon after its release belongs to a script that still runs.
+const SET_AGAIN_WINDOW: Duration = Duration::from_secs(10);
+/// A new type counts as a change of the weather once it has stayed this long.
+const SETTLED_SEC: f32 = 3.0;
+/// When the log first tells why the weather stands still; the next times after twice as long.
+const STANDS_STILL_SEC: f32 = 1200.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
 
@@ -33,6 +59,10 @@ struct At {
 }
 
 static AT: OnceLock<At> = OnceLock::new();
+
+pub fn installed() -> bool {
+    AT.get().is_some()
+}
 
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
@@ -85,6 +115,139 @@ static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
 /// `CLEAR_WEATHER_TYPE_PERSIST` mid-transition, or `-1` when none was cleared.
 static EXPLICIT_OVER_CLEAR: AtomicI32 = AtomicI32::new(-1);
 
+/// What a script holds the weather with. The blend carries how far it is (bits of the f32), so
+/// that one a running script moves is never the same twice.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Hold {
+    force: i32,
+    frozen: u8,
+    override_type: i32,
+    blend: Option<(i32, i32, u32)>,
+}
+
+impl Hold {
+    const NONE: Self = Self { force: -1, frozen: 0, override_type: -1, blend: None };
+}
+
+/// For how long the same hold has stood in free roam.
+struct HoldWatch {
+    hold: Hold,
+    began: Option<Instant>,
+    sec: f32,
+    released: Option<(Hold, Instant)>,
+    /// A hold that was set again right after its release, and when it was last there.
+    kept: Option<(Hold, Instant)>,
+}
+
+impl Default for HoldWatch {
+    fn default() -> Self {
+        Self { hold: Hold::NONE, began: None, sec: 0.0, released: None, kept: None }
+    }
+}
+
+impl HoldWatch {
+    /// Notes this tick's hold, wanted or not, so that its age is known when a mission ends.
+    fn see(&mut self, hold: Hold, now: Instant) {
+        if hold != self.hold {
+            self.hold = hold;
+            self.began = Some(now);
+            self.sec = 0.0;
+        }
+        if let Some((old, at)) = self.released {
+            let soon = now.saturating_duration_since(at) < SET_AGAIN_WINDOW;
+            if soon && hold == old {
+                self.kept = Some((old, now));
+                tracing::info!("weather: a running script set {hold:?} again after its release; left alone");
+            }
+            if !soon || hold == old {
+                self.released = None;
+            }
+        }
+        if let Some((old, last)) = &mut self.kept {
+            if *old == hold {
+                *last = now;
+            } else if now.saturating_duration_since(*last) >= SET_AGAIN_WINDOW {
+                self.kept = None;
+            }
+        }
+    }
+
+    /// Whether the hold was there already at that time.
+    fn there_at(&self, at: Option<Instant>) -> bool {
+        matches!((self.began, at), (Some(began), Some(at)) if began <= at)
+    }
+
+    /// Counts this tick; true once the hold has stood for `limit` (`None`: it has an owner).
+    fn outlasted(&mut self, limit: Option<f32>, clock_running: bool, dt: f32) -> bool {
+        let Some(limit) = limit.filter(|_| self.kept.is_none()) else {
+            self.sec = 0.0;
+            return false;
+        };
+        if !clock_running {
+            return false;
+        }
+        self.sec += dt;
+        if self.sec < limit {
+            return false;
+        }
+        self.sec = 0.0;
+        true
+    }
+
+    /// This tick's hold is released and gone.
+    fn let_go(&mut self, now: Instant) {
+        self.released = Some((self.hold, now));
+    }
+}
+
+/// The weather on screen, followed for the log.
+#[derive(Default)]
+struct WeatherLog {
+    /// The type the log named last; none after a start or a load.
+    shown: Option<i32>,
+    coming: i32,
+    settled: f32,
+    /// How long it has been on screen, and how much of that in free roam with a running clock.
+    stood: f32,
+    roamed: f32,
+    noted: f32,
+}
+
+#[derive(PartialEq, Debug)]
+enum Note {
+    Changed { from: Option<i32>, stood: f32 },
+    StandsStill { stood: f32, roamed: f32 },
+}
+
+impl WeatherLog {
+    fn step(&mut self, on_screen: i32, free_roam: bool, dt: f32) -> Option<Note> {
+        self.stood += dt;
+        if free_roam {
+            self.roamed += dt;
+        }
+        if self.shown == Some(on_screen) {
+            self.settled = 0.0;
+            let due = if self.noted == 0.0 { STANDS_STILL_SEC } else { self.noted * 2.0 };
+            if self.stood < due {
+                return None;
+            }
+            self.noted = due;
+            return Some(Note::StandsStill { stood: self.stood, roamed: self.roamed });
+        }
+        if self.coming != on_screen {
+            self.coming = on_screen;
+            self.settled = 0.0;
+        }
+        self.settled += dt;
+        if self.settled < SETTLED_SEC {
+            return None;
+        }
+        let note = Note::Changed { from: self.shown, stood: self.stood };
+        *self = Self { shown: Some(on_screen), ..Self::default() };
+        Some(note)
+    }
+}
+
 struct WatchdogState {
     last_story_rank: i32,
     prev_on_mission: u8,
@@ -94,9 +257,8 @@ struct WatchdogState {
     last_clock_sec_key: i32,
     last_clock_adv_at: Option<Instant>,
     last_tick_at: Option<Instant>,
-    lock_accum_sec: f32,
-    tracked_lock_type: i32,
-    tracked_frozen: u8,
+    hold: HoldWatch,
+    log: WeatherLog,
 }
 
 impl Default for WatchdogState {
@@ -110,10 +272,23 @@ impl Default for WatchdogState {
             last_clock_sec_key: -1,
             last_clock_adv_at: None,
             last_tick_at: None,
-            lock_accum_sec: 0.0,
-            tracked_lock_type: -2,
-            tracked_frozen: 0,
+            hold: HoldWatch::default(),
+            log: WeatherLog::default(),
         }
+    }
+}
+
+impl WatchdogState {
+    /// Notes the game clock's second of the day; true while it has moved within
+    /// `CLOCK_RUNNING_WINDOW`. Only its movement tells: the title's byte at 0x7F0_28B3 is
+    /// `bCheatHasBeenActivated`, which stays set for the session, and not a paused clock (#108).
+    fn see_clock(&mut self, sec_key: i32, now: Instant) -> bool {
+        if sec_key != self.last_clock_sec_key {
+            self.last_clock_sec_key = sec_key;
+            self.last_clock_adv_at = Some(now);
+        }
+        self.last_clock_adv_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
     }
 }
 
@@ -464,11 +639,94 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
     })
 }
 
+/// Whether only a script brings this type. No schedule has the base types (sunny, clouds, rain)
+/// that scripts name either: those are ordinary weather, and a lock on one is as much left over
+/// as a lock on a seasonal type.
 unsafe fn is_scripted_only_weather(t: &At, type_idx: i32) -> bool {
+    unsafe {
+        is_outside_schedules(t, type_idx)
+            && !(lock_limits() && type_kind(t, type_idx).is_some_and(is_everyday))
+    }
+}
+
+unsafe fn is_outside_schedules(t: &At, type_idx: i32) -> bool {
     if type_idx < 0 || !unsafe { weather_tables_ready(t) } {
         return false;
     }
     unsafe { ensure_season_map(t) }.is_scripted_only_weather(type_idx)
+}
+
+/// Kinds of weather by name hash: a word for the log, and whether only the story (or a trainer)
+/// brings it.
+const KINDS: [(u32, &str, bool); 23] = [
+    (0xF5A8_7B65, "high pressure", false),
+    (0x614A_1F91, "sunny", false),
+    (0x36A8_3D84, "clear", false),
+    (0x5974_E8E5, "misty", false),
+    (0xD61B_DE01, "fog", false),
+    (0x30FD_AF5C, "clouds", false),
+    (0xBB89_8D2D, "overcast", false),
+    (0x19D4_F1D9, "dark overcast", false),
+    // Two base types go by a name of their own: #6 (`dark_overcast`) and #16 (`am_overcast_light`);
+    // both names are from larp-more-better v0.8.0.
+    (0x27C5_E0D7, "dark overcast", false),
+    (0xCD48_9A71, "light overcast", false),
+    (0x995C_7F44, "drizzle", false),
+    (0xE726_79D5, "shower", false),
+    (0x031E_5073, "showers", false),
+    (0xE7CB_5783, "heavy shower", false),
+    (0x54A6_9840, "rain", false),
+    (0x7D71_0BF6, "heavy rain", false),
+    (0xB677_829F, "thunder", false),
+    (0x606D_FA69, "thunder and lightning", false),
+    (0x7C1C_4A13, "thunderstorm", false),
+    (0x75A9_E268, "hail", true),
+    (0xB17F_6111, "sandstorm", true),
+    (0x6515_D1FA, "tropical storm", true),
+    (0x320D_0951, "hurricane", true),
+];
+
+/// A kind not listed counts as the story's, so that nothing unknown is cut short.
+fn is_everyday(kind: u32) -> bool {
+    KINDS.iter().any(|&(hash, _, story)| hash == kind && !story)
+}
+
+/// The kind of a type (its name hash), from the type's record in the title's table; a base type
+/// is its own kind. `rain.rs` has the layout.
+unsafe fn type_kind(t: &At, type_idx: i32) -> Option<u32> {
+    const STRIDE: usize = 0x38;
+    const BASE_TYPES: i32 = 17;
+    let g = &t.w.globals;
+    let count = unsafe { get::<u32>(t.g(g.type_count)) };
+    let table = unsafe { get::<usize>(t.g(g.types_ptr)) };
+    if table == 0 || count > 512 || !u32::try_from(type_idx).is_ok_and(|i| i < count) {
+        return None;
+    }
+    record_kind(table + type_idx as usize * STRIDE, type_idx < BASE_TYPES)
+}
+
+/// `None` for a record that is not filled in yet. A load may rebuild the table, so Windows checks
+/// each address: a stale one must not end the game.
+fn record_kind(record: usize, base_type: bool) -> Option<u32> {
+    const KIND: usize = 0x30;
+    fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        crate::poolfix::image::read(address, &mut bytes).then_some(bytes)
+    }
+    let name = match usize::from_le_bytes(read(record + KIND)?) {
+        0 if base_type => record,
+        kind => kind,
+    };
+    read(name).map(u32::from_le_bytes)
+}
+
+/// A type as the log names it: `rain (#8)`.
+unsafe fn type_name(t: &At, type_idx: i32) -> String {
+    let kind = unsafe { type_kind(t, type_idx) }.unwrap_or(0);
+    match KINDS.iter().find(|k| k.0 == kind) {
+        Some((_, name, _)) => format!("{name} (#{type_idx})"),
+        None => format!("kind {kind:#010x} (#{type_idx})"),
+    }
 }
 
 #[inline]
@@ -556,11 +814,22 @@ fn should_sync_season(
         && !script_trans_active
 }
 
+/// The types a hold keeps on screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HeldType {
+    /// In one of the four seasons' schedules (or a freeze of whatever was there).
+    Seasonal,
+    /// In no schedule, but ordinary weather: the base types that scripts name.
+    Everyday,
+    /// Weather only a script brings (`is_scripted_only_weather`).
+    Story,
+}
+
 /// Free-roam orphaned-lock watchdog policy (Fix 7). Returns `Some((grace_sec, reason))`
-/// when the watchdog should accumulate time toward releasing a stuck lock, or `None`
+/// when the watchdog should accumulate time toward releasing a stuck hold, or `None`
 /// when the current weather state is legitimately owned (mission, preset, special
-/// cycle `cur_ci >= 4`, release/transition in flight, or scripted-only non-seasonal
-/// weather without a recent mission/preset end).
+/// cycle `cur_ci >= 4`, release/transition in flight). Without `limits`, a lock on a type
+/// outside the seasons is owned as well unless a mission/preset ended just now.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn watchdog_policy(
@@ -568,32 +837,108 @@ fn watchdog_policy(
     on_mission: u8,
     active_presets: u32,
     release_in_flight: bool,
-    script_trans_active: bool,
-    force_type: i32,
-    frozen: u8,
-    is_scripted_only_lock: bool,
+    hold: &Hold,
+    held: HeldType,
     recent_mission: bool,
+    there_at_mission_end: bool,
     recent_save: bool,
+    limits: bool,
 ) -> Option<(f32, &'static str)> {
-    let has_lock = force_type >= 0 || frozen != 0;
-    if !has_lock
+    // A storm that the story brings after the mission is not left over from it. Ordinary weather
+    // is, also when a change that the mission started ends shortly after it.
+    let left_by_mission = match held {
+        HeldType::Story if limits => there_at_mission_end,
+        _ => recent_mission || (limits && there_at_mission_end),
+    };
+    if *hold == Hold::NONE
         || cur_ci >= 4
         || is_mission_or_preset_active(on_mission, active_presets)
         || release_in_flight
-        || script_trans_active
+        || (!limits && held != HeldType::Seasonal && !left_by_mission)
     {
         return None;
     }
-    if is_scripted_only_lock && !recent_mission {
-        return None;
+    let (sec, why) = match held {
+        HeldType::Story if limits && left_by_mission => {
+            (STORY_AFTER_MISSION_SEC, "story weather left by a mission")
+        }
+        HeldType::Story if limits => (STORY_SEC, "story weather that nothing ended"),
+        _ if left_by_mission => (POST_MISSION_GRACE_SEC, "post-mission grace elapsed"),
+        HeldType::Everyday => (IDLE_SCRIPT_SEC, "a script's lock left in free roam"),
+        _ if recent_save => (POST_SAVE_GRACE_SEC, "post-save grace elapsed"),
+        _ => (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"),
+    };
+    if (hold.override_type >= 0 || hold.blend.is_some()) && sec < IDLE_SCRIPT_SEC {
+        return Some((IDLE_SCRIPT_SEC, "a script's override or blend stood still"));
     }
-    if recent_mission {
-        Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed"))
-    } else if recent_save {
-        Some((POST_SAVE_GRACE_SEC, "post-save grace elapsed"))
-    } else {
-        Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"))
+    Some((sec, why))
+}
+
+/// What decides the weather now, for the log.
+fn held_by(hold: &Hold, over_type: i32, release_pending: u8, waits: bool) -> String {
+    let mut by = Vec::new();
+    if hold.force >= 0 {
+        by.push(format!("a script's lock on #{}", hold.force));
     }
+    if hold.frozen != 0 {
+        by.push("a script's freeze".to_owned());
+    }
+    if hold.override_type >= 0 {
+        by.push(format!("a script's override with #{}", hold.override_type));
+    }
+    if let Some((prev, next, _)) = hold.blend {
+        by.push(format!("a script's blend of #{prev} and #{next}"));
+    }
+    if over_type != -1 {
+        let what = if release_pending != 0 { "the way back to the schedule over" } else { "a timed change to" };
+        by.push(format!("{what} #{over_type}"));
+    }
+    if waits {
+        by.push("a wait for the schedule to catch up".to_owned());
+    }
+    if by.is_empty() { "the schedule".to_owned() } else { by.join(", ") }
+}
+
+/// Where the schedule is (`winter 1, day 12 of 54`), and that day's types with their times.
+/// Call with the tables ready and a valid clock.
+unsafe fn schedule_today(t: &At, clk: &DateTime) -> (String, String) {
+    let g = &t.w.globals;
+    unsafe {
+        let ci = get::<u32>(t.g(g.active_cycle_idx)) as usize;
+        let si = get::<u32>(t.g(g.active_season_idx)) as usize;
+        let cyc = *(*get::<*const SetEntry>(t.g(g.weather_sets_ptr)).add(ci)).cycles.add(si);
+        let mut shifted = *clk;
+        t.add_days(&mut shifted, get::<i32>(t.g(g.day_offset)));
+        t.add_seconds(&mut shifted, (get::<f32>(t.g(g.time_offset)) * 86_400.0) as i32);
+        let day = t.days_since_year(&shifted, 1970).max(0) as usize % usize::from(cyc.count);
+        let season = match ["winter", "spring", "summer", "autumn"].get(ci) {
+            Some(name) => format!("{name} {}, day {} of {}", si + 1, day + 1, cyc.count),
+            None => format!("special set {ci}/{si}, day {} of {}", day + 1, cyc.count),
+        };
+        let pattern = *cyc.days.add(day) as usize;
+        if pattern >= usize::from(get::<u16>(t.g(g.day_patterns_count))) {
+            return (season, String::new());
+        }
+        let pat = *get::<*const DayPattern>(t.g(g.day_patterns_ptr)).add(pattern);
+        let (types, count) = if pat.arr_b.is_null() || pat.count_b == 0 {
+            (pat.arr_a, pat.count_a)
+        } else {
+            (pat.arr_b, pat.count_b)
+        };
+        if types.is_null() || pat.cum_times.is_null() {
+            return (season, String::new());
+        }
+        let day: Vec<String> = (0..usize::from(count.min(pat.count_t)))
+            .map(|j| format!("{} {}", hhmm(*pat.cum_times.add(j)), type_name(t, *types.add(j) as i32)))
+            .collect();
+        (season, day.join(", "))
+    }
+}
+
+/// A fraction of a day as a time: `0.5` is `12:00`.
+fn hhmm(frac: f32) -> String {
+    let min = (frac.clamp(0.0, 1.0) * 1440.0).round() as u32;
+    format!("{:02}:{:02}", min / 60, min % 60)
 }
 
 /// Scans the active subseason's generic `arr_a` slots directly for `type_idx`.
@@ -1099,21 +1444,29 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
-        wd.lock_accum_sec = 0.0;
+        wd.hold = HoldWatch::default();
+        wd.log = WeatherLog::default();
         wd.mission_ended_at = None;
     }
     ret
 }
 
-unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
+/// Returns whether the title let go of the lock at once.
+unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) -> bool {
     unsafe {
         t.lock_mutex();
         let g = &t.w.globals;
         let old_force = get::<i32>(t.g(g.force_type_idx));
         let old_freeze = get::<u8>(t.g(g.freeze_weather));
+        let old_override = get::<i32>(t.g(g.override_type_idx));
+        let old_blend = (get::<i32>(t.g(g.script_trans_prev)), get::<i32>(t.g(g.script_trans_next)));
 
         put::<u8>(t.g(g.freeze_weather), 0);
         put::<i32>(t.g(g.override_type_idx), -1);
+        if lock_limits() {
+            put::<i32>(t.g(g.script_trans_prev), -1);
+            put::<i32>(t.g(g.script_trans_next), -1);
+        }
         put::<u8>(t.g(g.release_pending), 0);
         if get::<i32>(t.g(g.over_type_idx)) != -1 && get::<u8>(t.g(g.persist_after_over)) == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
@@ -1125,7 +1478,11 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
             }
         }
         t.unlock_mutex();
-        tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason}");
+        tracing::info!(
+            "weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}, override=#{old_override}, \
+             blend={old_blend:?}) — {reason}"
+        );
+        get::<i32>(t.g(g.force_type_idx)) < 0
     }
 }
 
@@ -1190,7 +1547,7 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
-    // SAFETY: still on the title weather thread, immediately after its dynamic update.
+    // SAFETY: still on the title thread, immediately after its dynamic update.
     unsafe { crate::rain::tick() };
 
     unsafe {
@@ -1209,7 +1566,6 @@ extern "system" fn hook_update_dynamic() {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -1222,13 +1578,37 @@ extern "system" fn hook_update_dynamic() {
         let cur_si = get::<u32>(t.g(g.active_season_idx));
         let cur_rank = (cur_ci * 2 + cur_si) as i32;
         let story_min_rank = query_story_min_rank(t);
-        let is_scripted_only_lock = force_type >= 0 && is_scripted_only_weather(t, force_type);
 
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
 
+        // The weather on screen: one type, or the way from one to the next.
+        let prev_type = get::<i32>(t.g(g.prev_type_idx));
+        let next_type = get::<i32>(t.g(g.next_type_idx));
+        let interp = get::<f32>(t.g(g.type_interp));
+        let on_screen = if next_type >= 0 && interp >= 0.5 { next_type } else { prev_type };
+
+        let limits = lock_limits();
+        let every_hold = Hold {
+            force: force_type,
+            frozen,
+            override_type,
+            blend: script_trans_active.then_some((script_prev, script_next, interp.to_bits())),
+        };
+        let hold = if limits { every_hold } else { Hold { override_type: -1, blend: None, ..every_hold } };
+        let (blend_prev, blend_next, _) = hold.blend.unwrap_or((-1, -1, 0));
+        let types = [hold.force, hold.override_type, blend_prev, blend_next];
+        let held = if types.iter().any(|&i| is_scripted_only_weather(t, i)) {
+            HeldType::Story
+        } else if types.iter().any(|&i| is_outside_schedules(t, i)) {
+            HeldType::Everyday
+        } else {
+            HeldType::Seasonal
+        };
+
         let mut release_reason: Option<&'static str> = None;
         let mut sync_target: Option<i32> = None;
+        let mut note = None;
 
         if let Ok(mut wd) = watchdog().lock() {
             let elapsed_sec = wd
@@ -1237,21 +1617,13 @@ extern "system" fn hook_update_dynamic() {
                 .unwrap_or(0.0);
             wd.last_tick_at = Some(now);
 
-            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let clock_running = wd.see_clock(clk.hour * 3600 + clk.minute * 60 + clk.second, now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
             {
                 wd.mission_ended_at = Some(now);
-                wd.lock_accum_sec = 0.0;
+                wd.hold.sec = 0.0;
             }
             wd.prev_on_mission = on_mission;
             wd.prev_active_presets = active_presets;
@@ -1290,45 +1662,65 @@ extern "system" fn hook_update_dynamic() {
             let recent_save = wd
                 .last_save_at
                 .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-            if let Some((target_sec, why)) = watchdog_policy(
+            wd.hold.see(hold, now);
+            let limit = watchdog_policy(
                 cur_ci,
                 on_mission,
                 active_presets,
-                release_in_flight,
-                script_trans_active,
-                force_type,
-                frozen,
-                is_scripted_only_lock,
+                release_in_flight || (!limits && script_trans_active),
+                &hold,
+                held,
                 recent_mission,
+                wd.hold.there_at(wd.mission_ended_at),
                 recent_save,
-            ) {
-                if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
-                    wd.tracked_lock_type = force_type;
-                    wd.tracked_frozen = frozen;
-                    wd.lock_accum_sec = 0.0;
+                limits,
+            );
+            if wd.hold.outlasted(limit.map(|l| l.0), clock_running, elapsed_sec) {
+                wd.mission_ended_at = None;
+                release_reason = limit.map(|l| l.1);
+            }
+
+            let free_roam = clock_running && !is_mission_or_preset_active(on_mission, active_presets);
+            if on_screen >= 0 {
+                note = wd.log.step(on_screen, free_roam, elapsed_sec).map(|n| (n, clock_running));
+            }
+        }
+
+        if let Some((note, clock_running)) = note {
+            let (season, today) = schedule_today(t, &clk);
+            let by = held_by(&every_hold, over_type, rel_pending, get::<i32>(t.g(g.hold_until_epoch_sec)) > 0);
+            let (h, m, name) = (clk.hour, clk.minute, type_name(t, on_screen));
+            match note {
+                Note::Changed { from: None, .. } => {
+                    tracing::info!("weather: {h:02}:{m:02} starts with {name}, by {by}; {season}");
                 }
-                if clock_running {
-                    wd.lock_accum_sec += elapsed_sec;
-                    if wd.lock_accum_sec >= target_sec {
-                        wd.lock_accum_sec = 0.0;
-                        wd.tracked_lock_type = -2;
-                        wd.tracked_frozen = 0;
-                        wd.mission_ended_at = None;
-                        release_reason = Some(why);
-                    }
+                Note::Changed { from: Some(from), stood } => {
+                    let from = type_name(t, from);
+                    tracing::info!(
+                        "weather: {h:02}:{m:02} {from} -> {name} after {:.0} min, by {by}; {season}",
+                        stood / 60.0
+                    );
                 }
-            } else {
-                wd.lock_accum_sec = 0.0;
-                wd.tracked_lock_type = -2;
-                wd.tracked_frozen = 0;
+                Note::StandsStill { stood, roamed } => {
+                    tracing::info!(
+                        "weather: {h:02}:{m:02} still {name} after {:.0} min ({:.0} of them free roam with a running \
+                         clock), by {by}; {season}: {today}; mission={on_mission} presets={active_presets} \
+                         clock_running={clock_running} story_rank={story_min_rank}",
+                        stood / 60.0,
+                        roamed / 60.0
+                    );
+                }
             }
         }
 
         if let Some(target_rank) = sync_target {
             sync_season_on_game_thread(t, target_rank);
         }
-        if let Some(why) = release_reason {
-            release_weather_lock_on_game_thread(t, why);
+        if let Some(why) = release_reason
+            && release_weather_lock_on_game_thread(t, why)
+            && let Ok(mut wd) = watchdog().lock()
+        {
+            wd.hold.let_go(now);
         }
     }
 }
@@ -1337,8 +1729,8 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `LARP_WEATHER_FIX` (or `LARP_WEATHER`) enables the seasonal dynamic weather fix.
-/// Enabled by default; `0`, `off`, or `false` disables it.
+/// Whether `LARP_WEATHER_FIX` asks for the fixes: on by default (unset or
+/// empty), and off only for `0`, `off`, `false` or `no` (any case).
 fn parse_enabled(value: Option<&str>) -> bool {
     match value.map(str::trim) {
         None | Some("") => true,
@@ -1348,17 +1740,20 @@ fn parse_enabled(value: Option<&str>) -> bool {
 
 fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let legacy = std::env::var("LARP_WEATHER").ok();
-        let fix = std::env::var("LARP_WEATHER_FIX").ok();
-        parse_enabled(fix.as_deref()) && parse_enabled(legacy.as_deref())
-    })
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
+}
+
+/// Whether a hold on a type outside the seasons, an override and a blend end some time as well
+/// (`LARP_WEATHER_LOCK_LIMIT`).
+fn lock_limits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_LOCK_LIMIT").ok().as_deref()))
 }
 
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
-/// upstream PR #3715).
+/// LarpCity PR #3715).
 fn install_all_atomic<FPatch, FDetour, FRestore>(
     w: Weather,
     base: usize,
@@ -1407,17 +1802,12 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
-/// Whether the dynamic weather hooks are installed on this run.
-pub fn installed() -> bool {
-    AT.get().is_some()
-}
-
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !env_enabled() {
-        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0 / LARP_WEATHER=off)");
+        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0)");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
@@ -1544,11 +1934,12 @@ pub fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AT, AtomicUsize, FREEROAM_TIMEOUT_SEC, MAX_SUBSEASONS, MAX_WEATHER_TYPES, Ordering,
-        POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap, install_all_atomic,
-        overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
-        should_preserve_overtime_as_persist, should_reset_overrides_run, should_sync_season,
-        watchdog_policy,
+        AT, AtomicUsize, CLOCK_RUNNING_WINDOW, Duration, FREEROAM_TIMEOUT_SEC, HeldType, Hold, HoldWatch, IDLE_SCRIPT_SEC, Instant, KINDS,
+        MAX_SUBSEASONS, MAX_WEATHER_TYPES, Note, Ordering, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC,
+        RuntimeSeasonMap, SET_AGAIN_WINDOW, STANDS_STILL_SEC, STORY_AFTER_MISSION_SEC, STORY_SEC, WatchdogState, WeatherLog, held_by,
+        hhmm, install_all_atomic, is_everyday, overtime_will_complete, parse_enabled, record_kind,
+        should_fallback_unmapped_handoff, should_preserve_overtime_as_persist, should_reset_overrides_run,
+        should_sync_season, watchdog_policy,
     };
 
     /// Weather fixes default ON when unset; explicit 0/off/false/no disables them.
@@ -1690,31 +2081,263 @@ mod tests {
         assert!(!should_sync_season(1, -1, 0, 0, -1, 0, -1, true));
     }
 
-    /// Watchdog (Fix 7) protects hurricane/scripted-only weather and special cycles,
-    /// while still releasing orphaned seasonal locks or post-mission leftovers.
+    fn lock(force: i32) -> Hold {
+        Hold { force, ..Hold::NONE }
+    }
+
+    /// The limit for a lock on a type of this sort in free roam, by how long ago a mission ended
+    /// (and whether the lock was there then) and whether the game was saved just now.
+    fn limit(held: HeldType, recent_mission: bool, there: bool, recent_save: bool, limits: bool) -> Option<f32> {
+        watchdog_policy(1, 0, 0, false, &lock(42), held, recent_mission, there, recent_save, limits).map(|l| l.0)
+    }
+
+    /// Watchdog (Fix 7) never touches a hold that has an owner, or no hold at all.
     #[test]
-    fn watchdog_protects_scripted_hurricane_but_releases_orphans() {
-        // Active mission, preset, or special cycle >= 4: never release.
-        assert_eq!(watchdog_policy(1, 1, 0, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(1, 0, 1, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(4, 0, 0, false, false, 42, 0, true, true, false), None);
-        // Scripted-only hurricane in free roam without a recent mission end: protected.
-        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, true), None);
-        // Scripted-only lock left behind right after a mission/preset ended: 15 s grace.
+    fn watchdog_leaves_owned_weather_alone() {
+        for limits in [false, true] {
+            let policy = |ci, mission, presets, in_flight, hold: &Hold| {
+                watchdog_policy(ci, mission, presets, in_flight, hold, HeldType::Seasonal, true, true, true, limits)
+            };
+            assert!(policy(1, 0, 0, false, &lock(5)).is_some());
+            assert_eq!(policy(1, 1, 0, false, &lock(5)), None);
+            assert_eq!(policy(1, 0, 1, false, &lock(5)), None);
+            assert_eq!(policy(4, 0, 0, false, &lock(5)), None);
+            assert_eq!(policy(1, 0, 0, true, &lock(5)), None);
+            assert_eq!(policy(1, 0, 0, false, &Hold::NONE), None);
+        }
+    }
+
+    /// Seasonal locks keep the short timers; no other lock lasts for ever any more.
+    #[test]
+    fn every_lock_ends_some_time_in_free_roam() {
+        use HeldType::{Everyday, Seasonal, Story};
+        for limits in [false, true] {
+            assert_eq!(limit(Seasonal, true, false, false, limits), Some(POST_MISSION_GRACE_SEC));
+            assert_eq!(limit(Seasonal, false, false, true, limits), Some(POST_SAVE_GRACE_SEC));
+            assert_eq!(limit(Seasonal, false, false, false, limits), Some(FREEROAM_TIMEOUT_SEC));
+            // A change that the mission started and that ended after it locks its type as well.
+            assert_eq!(limit(Everyday, true, false, false, limits), Some(POST_MISSION_GRACE_SEC));
+        }
+        assert_eq!(limit(Everyday, false, false, false, true), Some(IDLE_SCRIPT_SEC));
+        assert_eq!(limit(Everyday, false, false, true, true), Some(IDLE_SCRIPT_SEC));
+        // Left by a mission however long ago (the game was paused in between).
+        assert_eq!(limit(Everyday, false, true, false, true), Some(POST_MISSION_GRACE_SEC));
+        // The story's storm is not cut after 15 seconds, and does not stay for ever either.
+        assert_eq!(limit(Story, true, true, false, true), Some(STORY_AFTER_MISSION_SEC));
+        assert_eq!(limit(Story, false, true, false, true), Some(STORY_AFTER_MISSION_SEC));
+        assert_eq!(limit(Story, true, false, false, true), Some(STORY_SEC));
+        assert_eq!(limit(Story, false, false, false, true), Some(STORY_SEC));
+        // As up to 0.5.2.
+        assert_eq!(limit(Everyday, false, true, true, false), None);
+        assert_eq!(limit(Story, false, true, false, false), None);
+        assert_eq!(limit(Story, true, false, false, false), Some(POST_MISSION_GRACE_SEC));
+    }
+
+    #[test]
+    fn overrides_and_blends_get_the_longer_limit() {
+        let policy = |hold: Hold, held, recent_mission| {
+            watchdog_policy(1, 0, 0, false, &hold, held, recent_mission, false, false, true).map(|l| l.0)
+        };
+        let over = Hold { override_type: 3, ..Hold::NONE };
+        let blend = Hold { blend: Some((3, 4, 0)), ..lock(5) };
+        assert_eq!(policy(over, HeldType::Seasonal, true), Some(IDLE_SCRIPT_SEC));
+        assert_eq!(policy(blend, HeldType::Seasonal, false), Some(IDLE_SCRIPT_SEC));
+        assert_eq!(policy(over, HeldType::Story, false), Some(STORY_SEC));
+    }
+
+    #[test]
+    fn a_hold_counts_only_while_it_stands_and_the_clock_runs() {
+        let now = Instant::now();
+        let mut watch = HoldWatch::default();
+        let tick = |watch: &mut HoldWatch, hold: Hold, limit, running| {
+            watch.see(hold, now);
+            watch.outlasted(limit, running, 1.0)
+        };
+        for _ in 0..9 {
+            assert!(!tick(&mut watch, lock(5), Some(10.0), true));
+        }
+        assert!(!tick(&mut watch, lock(5), Some(10.0), false), "a stopped clock does not count");
+        assert!(!tick(&mut watch, lock(6), Some(10.0), true), "another type starts anew");
+        for _ in 0..8 {
+            assert!(!tick(&mut watch, lock(6), Some(10.0), true));
+        }
+        assert!(!tick(&mut watch, lock(6), None, true), "an owner starts it anew");
+        for _ in 0..9 {
+            assert!(!tick(&mut watch, lock(6), Some(10.0), true));
+        }
+        assert!(tick(&mut watch, lock(6), Some(10.0), true));
+        // A blend that a script moves never stands.
+        for i in 0..50 {
+            let hold = Hold { blend: Some((3, 4, i)), ..Hold::NONE };
+            assert!(!tick(&mut watch, hold, Some(2.0), true));
+        }
+    }
+
+    /// #108: a session in which a cheat was used has a clock that moves like any other, and that
+    /// is all the watchdog goes by: the lock is released on time.
+    #[test]
+    fn a_moving_clock_ends_a_lock_also_after_a_cheat() {
+        let start = Instant::now();
+        let mut wd = WatchdogState::default();
+        let mut released_at = None;
+        for sec in 0..=FREEROAM_TIMEOUT_SEC as i32 {
+            let now = start + Duration::from_secs(sec as u64);
+            // Over midnight, where the second of the day goes back to 0.
+            let running = wd.see_clock((86_390 + sec) % 86_400, now);
+            assert!(running, "the clock moved at {sec} s");
+            wd.hold.see(lock(5), now);
+            if wd.hold.outlasted(Some(FREEROAM_TIMEOUT_SEC), running, 1.0) {
+                released_at = Some(sec + 1);
+                break;
+            }
+        }
+        assert_eq!(released_at, Some(FREEROAM_TIMEOUT_SEC as i32));
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_is_paused_until_it_moves() {
+        let start = Instant::now();
+        let mut wd = WatchdogState::default();
+        assert!(wd.see_clock(100, start));
+        assert!(wd.see_clock(100, start + CLOCK_RUNNING_WINDOW - Duration::from_millis(1)));
+        wd.hold.see(lock(5), start);
+        for sec in 0..600 {
+            let running = wd.see_clock(100, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(sec));
+            assert!(!running);
+            assert!(!wd.hold.outlasted(Some(1.0), running, 1.0), "a paused clock does not count");
+        }
+        let running = wd.see_clock(101, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(600));
+        assert!(running && wd.hold.outlasted(Some(1.0), running, 1.0));
+    }
+
+    #[test]
+    fn a_running_script_keeps_its_weather() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut watch = HoldWatch::default();
+        watch.see(lock(5), at(0));
+        assert!(watch.outlasted(Some(1.0), true, 1.0));
+        // Not gone: no script set it again, and it counts anew.
+        watch.see(lock(5), at(1));
+        assert!(watch.kept.is_none() && watch.outlasted(Some(1.0), true, 1.0));
+        watch.let_go(at(1));
+        // Set again a second later: it has an owner after all.
+        watch.see(Hold::NONE, at(1));
+        watch.see(lock(5), at(2));
+        assert!(watch.kept.is_some());
+        for sec in 2..60 {
+            watch.see(lock(5), at(sec));
+            assert!(!watch.outlasted(Some(1.0), true, 1.0));
+        }
+        // The script has ended: the next lock of the same type counts again.
+        let gone = 60 + SET_AGAIN_WINDOW.as_secs();
+        watch.see(Hold::NONE, at(gone));
+        assert!(watch.kept.is_none());
+        watch.see(lock(5), at(gone + 1));
+        assert!(watch.outlasted(Some(1.0), true, 1.0));
+        watch.let_go(at(gone + 1));
+        // One that comes much later is a new one.
+        watch.see(Hold::NONE, at(gone + 2));
+        watch.see(lock(5), at(gone + 1) + SET_AGAIN_WINDOW);
+        assert!(watch.kept.is_none());
+    }
+
+    #[test]
+    fn a_hold_set_after_the_mission_is_not_left_by_it() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(5);
+        let mut watch = HoldWatch::default();
+        assert!(!watch.there_at(Some(end)), "nothing holds the weather");
+        watch.see(lock(11), start);
+        assert!(watch.there_at(Some(end)) && !watch.there_at(None));
+        watch.see(lock(11), end + Duration::from_secs(1));
+        assert!(watch.there_at(Some(end)), "it was there before");
+        watch.see(lock(12), end + Duration::from_secs(1));
+        assert!(!watch.there_at(Some(end)));
+    }
+
+    #[test]
+    fn ordinary_weather_is_known_and_the_rest_is_the_storys() {
+        fn joaat(name: &str) -> u32 {
+            let mut h = name.bytes().fold(0u32, |h, b| {
+                let h = h.wrapping_add(u32::from(b));
+                let h = h.wrapping_add(h << 10);
+                h ^ (h >> 6)
+            });
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        }
+        // The title's 17 base types in their order, by name.
+        let base = [
+            "highpressure", "sunny", "misty", "fog", "clouds", "overcast", "dark_overcast", "drizzle", "rain",
+            "thunder", "thunderstorm", "hurricane", "shower", "hail", "sandstorm", "clear", "am_overcast_light",
+        ];
+        for name in base {
+            let story = matches!(name, "hurricane" | "hail" | "sandstorm");
+            assert!(KINDS.iter().any(|k| k.0 == joaat(name)), "{name} is not known");
+            assert_eq!(is_everyday(joaat(name)), !story, "{name}");
+        }
+        for kind in [0x320D_0951, 0x6515_D1FA, 0, 0xDEAD_BEEF] {
+            assert!(!is_everyday(kind), "{kind:#x}");
+        }
+        for (i, a) in KINDS.iter().enumerate() {
+            assert!(KINDS[..i].iter().all(|b| a.0 != b.0), "{} twice", a.1);
+        }
+    }
+
+    #[test]
+    fn a_types_kind_is_read_without_trusting_the_table() {
+        let sunny = 0x614A_1F91_u32;
+        let mut record = [0u64; 7];
+        record[0] = 0x0123_4567;
+        let at = |r: &[u64; 7]| r.as_ptr() as usize;
+        assert_eq!(record_kind(at(&record), true), Some(0x0123_4567), "a base type is its own kind");
+        assert_eq!(record_kind(at(&record), false), None, "not filled in yet");
+        record[6] = &raw const sunny as u64;
+        assert_eq!(record_kind(at(&record), true), Some(sunny));
+        assert_eq!(record_kind(at(&record), false), Some(sunny));
+        // Pointers that lead nowhere: the first page, and above the user's half.
+        for stale in [0x10, 0xFFFF_8000_0000_0000] {
+            record[6] = stale;
+            assert_eq!(record_kind(at(&record), true), None);
+        }
+        assert_eq!(record_kind(0x1000, true), None, "the table itself is gone");
+    }
+
+    #[test]
+    fn the_log_names_changes_and_long_standstills() {
+        let mut log = WeatherLog::default();
+        assert_eq!(log.step(7, true, 1.0), None);
+        assert_eq!(log.step(7, true, 1.0), None);
+        assert_eq!(log.step(7, true, 1.0), Some(Note::Changed { from: None, stood: 3.0 }));
+        // A flicker is no change.
+        assert_eq!(log.step(8, true, 2.0), None);
+        assert_eq!(log.step(7, true, 1.0), None);
+        assert_eq!(log.step(8, true, 2.0), None);
+        assert_eq!(log.step(8, false, 1.0), Some(Note::Changed { from: Some(7), stood: 6.0 }));
+        // Then at 20, 40, 80 minutes.
+        let mut noted = Vec::new();
+        for min in 1..=100 {
+            if let Some(note) = log.step(8, min > 15, 60.0) {
+                noted.push(note);
+            }
+        }
+        let still = |stood, roamed| Note::StandsStill { stood, roamed };
+        assert_eq!(noted, [still(STANDS_STILL_SEC, 300.0), still(2400.0, 1500.0), still(4800.0, 3900.0)]);
+    }
+
+    #[test]
+    fn the_log_says_what_holds_the_weather() {
+        assert_eq!(held_by(&Hold::NONE, -1, 0, false), "the schedule");
+        let hold = Hold { force: 1, frozen: 1, override_type: 3, blend: Some((4, 5, 0)) };
         assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 42, 0, true, true, false),
-            Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed"))
+            held_by(&hold, 8, 0, true),
+            "a script's lock on #1, a script's freeze, a script's override with #3, a script's blend of #4 and #5, \
+             a timed change to #8, a wait for the schedule to catch up"
         );
-        // Seasonal orphaned lock in free roam / after save: normal timers apply.
-        assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, true),
-            Some((POST_SAVE_GRACE_SEC, "post-save grace elapsed"))
-        );
-        assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, false),
-            Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"))
-        );
+        assert_eq!(held_by(&Hold::NONE, 8, 1, false), "the way back to the schedule over #8");
+        assert_eq!([hhmm(0.0), hhmm(0.5), hhmm(0.77), hhmm(1.0)], ["00:00", "12:00", "18:29", "24:00"]);
     }
 
     #[test]

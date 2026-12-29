@@ -65,6 +65,35 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
+/// `LARP_OBJECT_DIRECT` (on by default, `0|off|false|no` turns it off;
+/// LarpCity #5707): an object's copy in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at first use and a write
+/// lock's close where safe (`crate::shadow::objdirect`). Read once.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DIRECT"))
+}
+
+/// `LARP_OBJECT_SLAB` (on by default, `0|off|false|no` turns it off): the
+/// mapped copy of a small object is a slice of a shared buffer
+/// (`crate::directslab`), not a buffer of its own. Read once.
+pub(crate) fn slab_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_SLAB"))
+}
+
+/// `LARP_OBJECT_ONCE` (off by default, `1|on|true|yes` turns it on): an
+/// object used under an open write lock is not read again for a submission
+/// that an earlier submission's read of it covers ([`send_at_submission`]).
+/// Read once.
+fn once_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::abtest::pick(
+        "LARP_OBJECT_ONCE",
+        crate::perf_flags::env_bool_default_off(&ON, "LARP_OBJECT_ONCE", "locked buffer objects read once for the submissions queued by then"),
+    )
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -148,6 +177,9 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// When a submission last began to read the bytes it sent up. Used
+    /// under the submission lock only.
+    read_at: std::sync::Mutex<crate::submitahead::Moment>,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -189,6 +221,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            read_at: Default::default(),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -588,16 +621,69 @@ pub(crate) fn lock_event(object: &Object) {
     object.events.fetch_add(1, Relaxed);
 }
 
-/// An object's bytes went up at the submission of a list that used it
-/// under an open write lock (counted).
-pub(crate) fn sent_at_submission(bytes: u64) {
-    add(AT_SUBMIT, 1);
-    add(AT_SUBMIT_BYTES, bytes);
+/// `object` was used by a submission's lists while a write lock on it was
+/// open: its bytes as they are now go up ahead of them.
+///
+/// But for bytes an earlier submission read when these lists, of the title's
+/// call `call` (`crate::submitahead::sending`), had been queued already: what
+/// they read was written by then. Those went up ahead of that submission, and
+/// every later one, on either host queue, goes behind them.
+pub(crate) fn send_at_submission(object: &Arc<Object>, call: u64) {
+    let mut read_at = object.read_at.lock().unwrap_or_else(|e| e.into_inner());
+    // Counted with the switch off too, as if the read were left out.
+    let covered = read_at.covers(call);
+    let count = &SUBMITTED[usize::from(covered)];
+    count[0].fetch_add(1, Relaxed);
+    count[1].fetch_add(object.len as u64, Relaxed);
+    if covered && once_wanted() {
+        return;
+    }
+    lock_event(object);
+    // Before the read begins.
+    let now = crate::submitahead::Moment::now();
+    let failed = EVER[NO_UPLOAD].load(Relaxed);
+    if matches!(crate::shadow::object_written(object), Closed::Sent) {
+        add(AT_SUBMIT, 1);
+        add(AT_SUBMIT_BYTES, object.len as u64);
+        // Not if they found no upload memory.
+        if !covered && EVER[NO_UPLOAD].load(Relaxed) == failed {
+            *read_at = now;
+        }
+    }
 }
 
-/// An upload of an object's bytes found no upload memory (counted).
-pub(crate) fn no_upload() {
-    add(NO_UPLOAD, 1);
+/// Since the last line, uses of objects under an open write lock at
+/// submissions: not covered by an earlier submission's read, and covered
+/// (count, bytes).
+static SUBMITTED: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// [`SUBMITTED`]'s line with the frame line, if there were any.
+pub(crate) fn line(frames: f64) {
+    let [[own, own_bytes], [covered, covered_bytes]] =
+        SUBMITTED.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
+    if own + covered > 0.0 {
+        tracing::info!(
+            "buffer objects under an open write lock, at submissions per frame: {own:.1} ({:.2} MB) read; \
+             {covered:.1} ({:.2} MB) covered by an earlier submission's read, {} (LARP_OBJECT_ONCE)",
+            own_bytes / 1e6,
+            covered_bytes / 1e6,
+            if once_wanted() { "left out" } else { "read again" },
+        );
+    }
+}
+
+/// An upload of the bytes of the object at `[start, start + len)` found no
+/// upload memory (counted; said at 1, 2, 4, 8 ...). At a lock's close its
+/// copy keeps the old bytes until the next close; a first use asks again.
+pub(crate) fn no_upload(start: u64, len: u64) {
+    if let Some(n) = crate::nth_said(&EVER[NO_UPLOAD]) {
+        tracing::warn!(
+            n,
+            start = format_args!("{start:#x}"),
+            len,
+            "buffer object: its bytes could not go up to its copy, no upload buffer (said at 1, 2, 4, 8 ...)"
+        );
+    }
 }
 
 /// An upload arena was made (`crate::shadow`'s upload memory), or an

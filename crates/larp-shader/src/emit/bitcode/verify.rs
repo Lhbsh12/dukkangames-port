@@ -1,5 +1,25 @@
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! A structural and type verifier for [`Module`]: what the DXIL writer and
+//! `dxil.dll` would reject, checked between passes so a bad rewrite is named
+//! by the pass that made it ([`super::pass::Pipeline`], `LARP_VERIFY=1`, and
+//! always in unit tests).
+//!
+//! Adapted from larp-more-better v0.6.3, GPL-3.0-or-later
+//! (`crates/larp-shader/src/emit/bitcode/verify.rs`), to Tequila's IR:
+//! two-operand [`Op::Bin`] (fast-math flags are the writer's, not the IR's),
+//! no `half` type and no `fpext`/`fptrunc` casts, the float-only
+//! `ExactAdd`/`ExactMul` forms, and Tequila's own side tables
+//! (`class_products`, `class_inputs`, `whole_quad`) instead of LMB's
+//! legacy-multiply site lists.
+//!
+//! Tequila's passes may leave unreached blocks behind (the writer omits
+//! them; DCE empties them but can leave their edges): their instructions are
+//! not checked, and a phi only has to name its reached predecessors. As in
+//! LMB, a phi nobody reads is only type-checked, since DCE drops it.
+
 use super::{Bin, Cast, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
 
+/// Why [`Module::verify`] rejected a module: the rule, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fault {
     pub(crate) block: Option<usize>,
@@ -27,30 +47,48 @@ fn fault(block: Option<usize>, inst: Option<u32>, rule: &'static str) -> Fault {
 }
 
 impl Module {
+    /// Checks the module (see the module doc): ranges, placement, phis,
+    /// dominance of every read, operand and result types, terminators and
+    /// the side tables the passes index by instruction or block.
     pub(crate) fn verify(&self) -> Checked {
         self.verify_ranges()?;
-        let (rpo, preds, idom) = self.analyze();
-        let place = self.verify_placement()?;
-        let read = self.live();
-        let reachable = {
-            let mut r = vec![false; self.blocks.len()];
-            rpo.iter().for_each(|&b| r[b] = true);
-            r
-        };
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut reachable = vec![false; n];
+        for &b in &tree.order {
+            reachable[b] = true;
+        }
+        let place = self.verify_placement(&reachable)?;
+        // Reached predecessors of each block, once each.
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !preds[s].contains(&b) {
+                    preds[s].push(b);
+                }
             }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
+        }
+        // The values some reached instruction or branch reads.
+        let mut read = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v {
+                        read[x as usize] = true;
+                    }
+                });
             }
-            b = idom[b];
-        };
+            if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term {
+                read[x as usize] = true;
+            }
+        }
+        let dominates = |a: usize, b: usize| tree.dominates(a, b);
         let available_at_end = |v: V, b: usize| match v {
             V::Inst(x) => place[x as usize].is_some_and(|(d, _)| reachable[d] && dominates(d, b)),
             _ => true,
         };
-        for &b in &rpo {
+        for &b in &tree.order {
             let blk = &self.blocks[b];
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 let at = |rule| fault(Some(b), Some(i), rule);
@@ -59,24 +97,28 @@ impl Module {
                 if is_phi != (k < blk.phis.len()) {
                     return Err(at("phi placement"));
                 }
-                if let Op::Phi(inc) = &inst.op
-                    && read[i as usize]
-                {
-                    if preds[b].is_empty() {
-                        return Err(at("live phi in a block without predecessors"));
+                if let Op::Phi(inc) = &inst.op {
+                    if read[i as usize] {
+                        if preds[b].is_empty() {
+                            return Err(at("live phi in a block without predecessors"));
+                        }
+                        let mut from: Vec<usize> =
+                            inc.iter().map(|x| x.1).filter(|&q| reachable[q]).collect();
+                        let mut want = preds[b].clone();
+                        from.sort_unstable();
+                        from.dedup();
+                        want.sort_unstable();
+                        if from != want {
+                            return Err(at("phi incoming blocks differ from predecessors"));
+                        }
+                        if !inc
+                            .iter()
+                            .all(|&(v, q)| !reachable[q] || available_at_end(v, q))
+                        {
+                            return Err(at("phi incoming value not available at predecessor end"));
+                        }
                     }
-                    let mut from: Vec<usize> = inc.iter().map(|x| x.1).collect();
-                    let mut want = preds[b].clone();
-                    from.sort_unstable();
-                    want.sort_unstable();
-                    want.dedup();
-                    if from != want {
-                        return Err(at("phi incoming blocks differ from predecessors"));
-                    }
-                    if !inc.iter().all(|&(v, q)| available_at_end(v, q)) {
-                        return Err(at("phi incoming value not available at predecessor end"));
-                    }
-                } else if !is_phi {
+                } else {
                     let mut dominated = true;
                     for_each_operand(&inst.op, |v| {
                         dominated &= match v {
@@ -98,7 +140,11 @@ impl Module {
                 None => return Err(fault(Some(b), None, "missing terminator")),
                 Some(Term::CondBr(c, ..)) => {
                     if !available_at_end(c, b) {
-                        return Err(fault(Some(b), None, "branch condition does not dominate branch"));
+                        return Err(fault(
+                            Some(b),
+                            None,
+                            "branch condition does not dominate branch",
+                        ));
                     }
                     if !self.ty_is_int(self.type_of(c), 1) {
                         return Err(fault(Some(b), None, "branch condition is not i1"));
@@ -107,7 +153,48 @@ impl Module {
                 _ => {}
             }
         }
-        self.verify_side_tables(&place, &reachable)
+        self.verify_side_tables()
+    }
+
+    /// The faulting instruction of `fault` as text: its result type, its
+    /// operation, each operand's type and, for a call, the callee's type
+    /// (what a verification panic prints beside the rule).
+    pub(crate) fn describe_fault(&self, fault: &Fault) -> String {
+        let Some(inst) = fault.inst.and_then(|i| self.insts.get(i as usize)) else {
+            return String::new();
+        };
+        let ty_text = |t: Ty| {
+            self.types
+                .get(t.0 as usize)
+                .map_or_else(|| format!("t{}", t.0), |d| format!("{d:?}"))
+        };
+        let mut operands = Vec::new();
+        for_each_operand(&inst.op, |v| {
+            let ty = match v {
+                V::Global(i) => self.globals.get(i as usize).map(|g| g.ptr),
+                V::Const(i) => self.consts.get(i as usize).map(|c| c.0),
+                V::Inst(i) => self.insts.get(i as usize).map(|x| x.ty),
+                V::Func(_) => None,
+            };
+            operands.push(format!(
+                "{v:?}: {}",
+                ty.map_or_else(|| "?".to_owned(), ty_text)
+            ));
+        });
+        let callee = match &inst.op {
+            Op::Call(f, _) => self
+                .funcs
+                .get(*f as usize)
+                .map(|f| format!(" callee {} : {}", f.name, ty_text(f.ty)))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        format!(
+            "{} = {:?} [{}]{callee}",
+            ty_text(inst.ty),
+            inst.op,
+            operands.join(", ")
+        )
     }
 
     fn verify_ranges(&self) -> Checked {
@@ -159,13 +246,31 @@ impl Module {
         Ok(())
     }
 
-    fn verify_placement(&self) -> Result<Vec<Option<(usize, usize)>>, Fault> {
+    /// Where each instruction stands: once in the reached blocks (the writer
+    /// writes those); an unreached block's copy is only recorded if it is the
+    /// only one, so a reached read of it is caught as not dominated.
+    fn verify_placement(&self, reachable: &[bool]) -> Result<Vec<Option<(usize, usize)>>, Fault> {
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
-        for (b, blk) in self.blocks.iter().enumerate() {
+        for (b, blk) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| reachable[b])
+        {
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 if place[i as usize].replace((b, k)).is_some() {
                     return Err(fault(Some(b), Some(i), "instruction placed twice"));
                 }
+            }
+        }
+        for (b, blk) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| !reachable[b])
+        {
+            for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
+                place[i as usize].get_or_insert((b, k));
             }
         }
         Ok(place)
@@ -188,7 +293,6 @@ impl Module {
 
     fn ty_float_bits(&self, t: Ty) -> Option<u32> {
         match self.ty_def(t) {
-            TypeDef::Half => Some(16),
             TypeDef::Float => Some(32),
             TypeDef::Double => Some(64),
             _ => None,
@@ -210,16 +314,29 @@ impl Module {
         let of = |v: V| self.type_of(v);
         let need = |ok: bool, rule: &'static str| if ok { Ok(()) } else { Err(rule) };
         match op {
-            Op::Bin(bin, a, b, flags) => {
-                need(of(*a) == ty && of(*b) == ty, "binary operand types differ from result")?;
+            Op::Bin(bin, a, b) => {
+                need(
+                    of(*a) == ty && of(*b) == ty,
+                    "binary operand types differ from result",
+                )?;
                 if self.ty_float_bits(ty).is_some() {
                     need(
-                        matches!(bin, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv),
+                        matches!(
+                            bin,
+                            Bin::Add
+                                | Bin::Sub
+                                | Bin::Mul
+                                | Bin::SDiv
+                                | Bin::ExactAdd
+                                | Bin::ExactMul
+                        ),
                         "binary opcode has no float form",
                     )
                 } else {
-                    need(self.ty_int_bits(ty).is_some(), "binary result is not a scalar")?;
-                    need(*flags & !(super::bin_flags::OBO_NUW | super::bin_flags::OBO_NSW) == 0, "integer binary carries float flags")
+                    need(
+                        self.ty_int_bits(ty).is_some(),
+                        "binary result is not a scalar",
+                    )
                 }
             }
             Op::Cast(cast, v) => self.verify_cast(*cast, of(*v), ty),
@@ -227,15 +344,27 @@ impl Module {
                 need(of(*a) == of(*b), "compare operand types differ")?;
                 need(self.ty_is_int(ty, 1), "compare result is not i1")?;
                 if self.ty_float_bits(of(*a)).is_some() {
-                    need((pred::FALSE..=pred::TRUE).contains(p), "integer predicate on floats")
+                    need(
+                        (pred::FALSE..=pred::TRUE).contains(p),
+                        "integer predicate on floats",
+                    )
                 } else {
-                    need(self.ty_int_bits(of(*a)).is_some(), "compare of a non-scalar")?;
-                    need((pred::EQ..=pred::SLE).contains(p), "float predicate on integers")
+                    need(
+                        self.ty_int_bits(of(*a)).is_some(),
+                        "compare of a non-scalar",
+                    )?;
+                    need(
+                        (pred::EQ..=pred::SLE).contains(p),
+                        "float predicate on integers",
+                    )
                 }
             }
             Op::Select(c, t, f) => {
                 need(self.ty_is_int(of(*c), 1), "select condition is not i1")?;
-                need(of(*t) == ty && of(*f) == ty, "select arm types differ from result")
+                need(
+                    of(*t) == ty && of(*f) == ty,
+                    "select arm types differ from result",
+                )
             }
             Op::Extract(a, idx) => {
                 let field = match self.ty_def(of(*a)) {
@@ -250,31 +379,61 @@ impl Module {
                     return Err("callee is not a function");
                 };
                 need(*ret == ty, "call result type differs from callee return")?;
-                need(params.len() == args.len(), "call argument count differs from callee")?;
-                need(params.iter().zip(args).all(|(&p, &a)| of(a) == p), "call argument type differs from callee")
+                need(
+                    params.len() == args.len(),
+                    "call argument count differs from callee",
+                )?;
+                need(
+                    params.iter().zip(args).all(|(&p, &a)| of(a) == p),
+                    "call argument type differs from callee",
+                )
             }
-            Op::Phi(inc) => need(inc.iter().all(|&(v, _)| of(v) == ty), "phi incoming type differs from result"),
+            Op::Phi(inc) => need(
+                inc.iter().all(|&(v, _)| of(v) == ty),
+                "phi incoming type differs from result",
+            ),
             Op::Gep(t, p, idx) => {
-                need(self.ty_pointee(of(*p)) == Some(*t), "gep source pointee differs")?;
+                need(
+                    self.ty_pointee(of(*p)) == Some(*t),
+                    "gep source pointee differs",
+                )?;
                 need(self.ty_pointee(ty).is_some(), "gep result is not a pointer")?;
-                need(idx.iter().all(|&i| self.ty_int_bits(of(i)).is_some()), "gep index is not an integer")?;
+                need(
+                    idx.iter().all(|&i| self.ty_int_bits(of(i)).is_some()),
+                    "gep index is not an integer",
+                )?;
                 let TypeDef::Ptr(_, space) = *self.ty_def(of(*p)) else {
                     return Err("gep source is not a pointer");
                 };
                 let indexed = self.gep_indexed(*t, idx.get(1..).unwrap_or_default())?;
-                need(*self.ty_def(ty) == TypeDef::Ptr(indexed, space), "gep result differs from the indexed pointer")
+                need(
+                    *self.ty_def(ty) == TypeDef::Ptr(indexed, space),
+                    "gep result differs from the indexed pointer",
+                )
             }
-            Op::Load(p) => need(self.ty_pointee(of(*p)) == Some(ty), "load type differs from pointee"),
+            Op::Load(p) => need(
+                self.ty_pointee(of(*p)) == Some(ty),
+                "load type differs from pointee",
+            ),
             Op::Store(p, v) => {
-                need(self.ty_pointee(of(*p)) == Some(of(*v)), "store value differs from pointee")?;
-                need(self.is_void(ty), "store has a result")
+                need(
+                    self.ty_pointee(of(*p)) == Some(of(*v)),
+                    "store value differs from pointee",
+                )?;
+                need(*self.ty_def(ty) == TypeDef::Void, "store has a result")
             }
             Op::AtomicRmw(_, p, v) => {
-                need(self.ty_pointee(of(*p)) == Some(of(*v)), "atomic value differs from pointee")?;
+                need(
+                    self.ty_pointee(of(*p)) == Some(of(*v)),
+                    "atomic value differs from pointee",
+                )?;
                 need(of(*v) == ty, "atomic result differs from value")
             }
             Op::CmpXchg(p, e, n) => {
-                need(self.ty_pointee(of(*p)) == Some(of(*n)) && of(*e) == of(*n), "cmpxchg operand types differ")?;
+                need(
+                    self.ty_pointee(of(*p)) == Some(of(*n)) && of(*e) == of(*n),
+                    "cmpxchg operand types differ",
+                )?;
                 let pair_ok = matches!(self.ty_def(ty), TypeDef::Struct(None, f) if f.len() == 2 && f[0] == of(*n) && self.ty_is_int(f[1], 1));
                 need(pair_ok, "cmpxchg result is not {value, i1}")
             }
@@ -284,10 +443,12 @@ impl Module {
     fn gep_indexed(&self, mut t: Ty, steps: &[V]) -> Result<Ty, &'static str> {
         for &step in steps {
             t = match self.ty_def(t) {
-                TypeDef::Array(_, elem) => *elem,
+                TypeDef::Array(_, elem) | TypeDef::Vector(_, elem) => *elem,
                 TypeDef::Struct(_, fields) => {
                     let field = self.int_k(step).and_then(|(_, k)| usize::try_from(k).ok());
-                    *field.and_then(|k| fields.get(k)).ok_or("gep struct index is not a constant field")?
+                    *field
+                        .and_then(|k| fields.get(k))
+                        .ok_or("gep struct index is not a constant field")?
                 }
                 _ => return Err("gep indexes into a scalar"),
             };
@@ -303,61 +464,42 @@ impl Module {
             Cast::ZExt | Cast::SExt => matches!((fi, ti), (Some(a), Some(b)) if a < b),
             Cast::FpToUi | Cast::FpToSi => ff.is_some() && ti.is_some(),
             Cast::UiToFp | Cast::SiToFp => fi.is_some() && tf.is_some(),
-            Cast::FpTrunc => matches!((ff, tf), (Some(a), Some(b)) if a > b),
-            Cast::FpExt => matches!((ff, tf), (Some(a), Some(b)) if a < b),
             Cast::Bitcast => match (self.ty_scalar_bits(from), self.ty_scalar_bits(to)) {
                 (Some(a), Some(b)) => a == b,
                 _ => self.ty_pointee(from).is_some() && self.ty_pointee(to).is_some(),
             },
         };
-        if ok { Ok(()) } else { Err("cast between incompatible types") }
+        if ok {
+            Ok(())
+        } else {
+            Err("cast between incompatible types")
+        }
     }
 
-    fn verify_side_tables(&self, place: &[Option<(usize, usize)>], reachable: &[bool]) -> Checked {
-        let live = |i: u32| place.get(i as usize).copied().flatten().is_some_and(|(b, _)| reachable[b]);
-        let op_of = |i: u32| &self.insts[i as usize].op;
-        let entry = |i: u32, table: &'static str, kind: fn(&Op) -> bool| {
-            if i as usize >= self.insts.len() {
-                return Err(fault(None, Some(i), table));
-            }
-            if live(i) && !kind(op_of(i)) {
-                return Err(fault(place[i as usize].map(|p| p.0), Some(i), table));
-            }
-            Ok(())
-        };
-        let is_select = |op: &Op| matches!(op, Op::Select(..));
-        let is_add = |op: &Op| matches!(op, Op::Bin(Bin::Add, ..));
-        let is_product = |op: &Op| matches!(op, Op::Bin(Bin::Mul, ..));
-        let is_cmp = |op: &Op| matches!(op, Op::Cmp(..));
-        let mut sites: Vec<u32> = self.legacy_mul_sites.iter().copied().collect();
-        sites.sort_unstable();
-        for i in sites {
-            entry(i, "stale legacy_mul_sites entry", is_select)?;
-        }
-        for &i in &self.legacy_mul_guards {
-            entry(i, "stale legacy_mul_guards entry", is_select)?;
-        }
-        for &(add, prod) in &self.legacy_mad_sites {
-            entry(add, "stale legacy_mad_sites add", is_add)?;
-            entry(prod, "stale legacy_mad_sites product", is_product)?;
-        }
-        for &i in &self.fmad_candidates {
-            entry(i, "stale fmad_candidates entry", is_add)?;
-        }
-        for &i in &self.loop_limit_guards {
-            entry(i, "stale loop_limit_guards entry", is_cmp)?;
-        }
+    /// The side tables a pass indexes without a check of its own:
+    /// `relax_class_products` reads `insts[i]` of each `class_products`
+    /// entry, the strict-cone walk each `class_inputs` value, and the quad
+    /// passes each `whole_quad` block.
+    fn verify_side_tables(&self) -> Checked {
         let n = self.blocks.len();
+        if let Some(&i) = self
+            .class_products
+            .iter()
+            .find(|&&i| i as usize >= self.insts.len())
+        {
+            return Err(fault(None, Some(i), "class_products entry out of range"));
+        }
+        if let Some(&V::Inst(i)) = self
+            .class_inputs
+            .iter()
+            .find(|v| matches!(v, V::Inst(i) if *i as usize >= self.insts.len()))
+        {
+            return Err(fault(None, Some(i), "class_inputs entry out of range"));
+        }
         let mut quads: Vec<usize> = self.whole_quad.iter().copied().collect();
         quads.sort_unstable();
         if let Some(&b) = quads.iter().find(|&&b| b >= n) {
             return Err(fault(Some(b), None, "whole_quad block out of range"));
-        }
-        for &(b, base, _, word) in &self.table_words {
-            let in_range = |v: V| !matches!(v, V::Inst(i) if i as usize >= self.insts.len());
-            if b >= n || !in_range(base) || !in_range(word) {
-                return Err(fault(Some(b), None, "table_words entry out of range"));
-            }
         }
         Ok(())
     }
@@ -398,11 +540,15 @@ mod tests {
     }
 
     fn rule(m: &Module) -> &'static str {
-        m.verify().expect_err("verify accepted a malformed module").rule
+        m.verify()
+            .expect_err("verify accepted a malformed module")
+            .rule
     }
 
     fn inst(v: V) -> u32 {
-        let V::Inst(i) = v else { panic!("not an instruction") };
+        let V::Inst(i) = v else {
+            panic!("not an instruction")
+        };
         i
     }
 
@@ -461,6 +607,20 @@ mod tests {
     }
 
     #[test]
+    fn verify_tolerates_a_live_phi_naming_an_unreached_predecessor() {
+        // DCE can leave an emptied unreached block's edge to a live phi;
+        // the writer omits the block.
+        let (mut m, [_, left, right, join], l, phi) = diamond();
+        let dead = m.new_block();
+        m.terminate(dead, Term::Br(join));
+        let zero = m.i32(0);
+        m.set_phi(phi, vec![(l, left), (zero, right), (zero, dead)]);
+        assert_eq!(m.verify(), Ok(()));
+        m.set_phi(phi, vec![(l, left), (zero, right)]);
+        assert_eq!(m.verify(), Ok(()));
+    }
+
+    #[test]
     fn verify_rejects_unread_phi_with_wrong_type() {
         let (mut m, [_, left, right, join], _, phi) = diamond();
         let f = m.f32(0);
@@ -474,7 +634,10 @@ mod tests {
         let (mut m, [_, left, right, _], l, phi) = diamond();
         let zero = m.i32(0);
         m.set_phi(phi, vec![(zero, left), (l, right)]);
-        assert_eq!(rule(&m), "phi incoming value not available at predecessor end");
+        assert_eq!(
+            rule(&m),
+            "phi incoming value not available at predecessor end"
+        );
     }
 
     #[test]
@@ -508,6 +671,15 @@ mod tests {
         let f = m.f32(0x3f80_0000);
         m.bin(left, Bin::Shl, f, f);
         assert_eq!(rule(&m), "binary opcode has no float form");
+    }
+
+    #[test]
+    fn verify_accepts_exact_float_forms() {
+        let (mut m, [_, left, ..], ..) = diamond();
+        let f = m.f32(0x3f80_0000);
+        let p = m.bin(left, Bin::ExactMul, f, f);
+        m.bin(left, Bin::ExactAdd, p, f);
+        assert_eq!(m.verify(), Ok(()));
     }
 
     #[test]
@@ -554,33 +726,26 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_stale_side_table_kind() {
-        let (mut m, _, l, _) = diamond();
-        m.mark_legacy_mul_guard(l);
-        assert_eq!(rule(&m), "stale legacy_mul_guards entry");
+    fn verify_rejects_class_product_out_of_range() {
+        let (mut m, ..) = diamond();
+        m.note_class_product(V::Inst(10_000));
+        assert_eq!(rule(&m), "class_products entry out of range");
     }
 
     #[test]
-    fn verify_accepts_side_table_entry_whose_instruction_was_removed() {
+    fn verify_accepts_class_product_whose_select_was_removed() {
         let (mut m, [_, left, right, _], l, phi) = diamond();
         let zero = m.i32(0);
         m.set_phi(phi, vec![(zero, left), (zero, right)]);
         m.blocks[left].body.clear();
-        m.mark_legacy_mul_guard(l);
+        m.note_class_product(l);
         assert_eq!(m.verify(), Ok(()));
-    }
-
-    #[test]
-    fn verify_rejects_side_table_id_out_of_range() {
-        let (mut m, ..) = diamond();
-        m.loop_limit_guards.push(10_000);
-        assert_eq!(rule(&m), "stale loop_limit_guards entry");
     }
 
     #[test]
     fn verify_rejects_whole_quad_block_out_of_range() {
         let (mut m, ..) = diamond();
-        m.mark_whole_quad(42);
+        m.whole_quad.insert(42);
         assert_eq!(rule(&m), "whole_quad block out of range");
     }
 

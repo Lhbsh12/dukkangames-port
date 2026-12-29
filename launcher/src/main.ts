@@ -20,6 +20,7 @@ import {
   gameTabPathKeys,
   graphicsTabFields,
   hdrSliderFields,
+  hdrTabFields,
   icons,
   isBinarySwitchDef,
   allowsNative,
@@ -36,25 +37,32 @@ import {
   settingsTabs,
   sprintModeOptions,
   upscalingTabFields,
+  walkScaleControl,
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { presetAdvice, type ConfigFit } from './budget'
 import {
-  clearFitTrimUndo,
-  computeTrimPlan,
-  currentFit,
-  dismissFitWarning,
-  formatFitReason,
-  getLastFitTrim,
-  renderCompactFitMeter,
-  renderFitBar,
-  renderFitHint,
-  renderHomeFitPill,
-  setLastFitTrim,
-} from './vram-fit'
+  ALLOW_STAGE2_PLAY_NOW,
+  cancelNativePrep,
+  cleanNativeFiles,
+  fetchNativeState,
+  renderNativePrepDock,
+  resolveNativeStage,
+  updateNativePrepLive,
+} from './nativePrep'
+import {
+  createSaveProfile,
+  deleteSaveProfile,
+  listSaveProfiles,
+  renderSavePickerStrip,
+  renderSaveProfileDialog,
+  renameSaveProfile,
+  switchSaveProfile,
+  type SaveDialogMode,
+} from './savePicker'
 import { applyThemeToDocument } from './palette'
 import dukkanMarkUrl from './assets/dukkan-mark.png'
+import gtaQuickPlayUrl from './assets/gta6-quick-play.webp'
 import themeHypeUrl from './assets/theme-hype.mp3'
 import type {
   ActivationStatus,
@@ -68,16 +76,23 @@ import type {
   BindingsPayload,
   Bootstrap,
   ChannelReleaseInfo,
-  ClassicRollbackStatus,
+  ClassicPrepDone,
+  ClassicPrepProgress,
   Config,
   Definition,
+  DualEngineStatus,
   GameUpdateStatus,
   Hardware,
   HardwareProfile,
+  LaunchMode,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
   LogLine,
+  MfgStatus,
+  NativeProgress,
+  NativeRebarStatus,
+  NativeState,
   Package,
   PathCheckState,
   Paths,
@@ -87,28 +102,34 @@ import type {
   ProcessKind,
   ProcessStatus,
   PromptStyle,
+  RebootStatus,
   RuntimeProgress,
+  SaveProfileInfo,
   SaveSource,
   SetupCheck,
   SettingsTab,
-  ShaderPrepStatus,
-  ShaderStats,
+  ShaderDiskPreflight,
+  SingleUacOutcome,
   SpacePreflight,
   SprintMode,
   StoredLogLine,
   Tab,
+  TuneCardId,
   TuneMode,
   TunePresetId,
   UpdateInfo,
   UpdateProgress,
   Values,
+  VramTierStyle,
 } from './types'
 import './theme.css'
 import './style.css'
 import './shell.css'
 import './dukkan.css'
+import './picker/picker.css'
 import { getLang, setLang, t, trExact } from './i18n'
 import { isEnvModsOff, mountModsView, type ModsViewController } from './mods'
+import { initPicker } from './picker/picker'
 import { doesConfigMatchPreset, NON_TUNE_SETTING_KEYS, hasSettingsOverrides, shouldAutoTuneOnStartup } from './startupGuard'
 
 const TABS: { id: Tab; icon: string }[] = [
@@ -180,7 +201,6 @@ let autoRuntimeError = ''
 let autoRuntimeAttempted = false
 let settingsLoaded = false
 let hardwarePending = true
-let activeSettingsFit: ConfigFit | undefined
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -190,36 +210,53 @@ let stopping = false
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
-let shaderPrep: ShaderPrepStatus = {
-  verified: false,
-  reason: 'never_prepared',
-  cacheHasEntries: false,
-  completedAtUnix: null,
-  spaceOk: true,
-}
-let shaderPrepChecked = false
-let shaderPrepChecking = false
-let shaderPrepRequest = 0
-let shaderAutoAttempted = false
-let shaderUserCanceled = false
+let runtimeInstallPromise: Promise<boolean> | null = null
 let scrollStepperFrame = 0
 let lastRenderedGateReason: PlayGateReason | null = null
 let updateInfo: UpdateInfo | undefined
 let updateChecking = false
+let updateCheckError = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
-let classicRollbackStatus: ClassicRollbackStatus | undefined
-let classicModalOpen = false
-let classicModalError = ''
-let classicRollbackBusy = false
 let previousUpdateStatus: PreviousUpdateStatus | undefined
 let previousRollbackBusy = false
+let v084ModalOpen = false
+let rebarModalOpen = false
+let rebarAutoEnabling = false
+let rebarStatus: NativeRebarStatus | null = null
+let rebootStatus: RebootStatus | null = null
+let rebootModalOpen = false
+let pendingPlayAfterReboot: (() => Promise<void>) | null = null
+let singleUacBusy = false
+let restorePagefileBusy = false
+const CASE3_TIP_DISMISS_KEY = 'dukkanPort.dismissedCase3Tip'
 let releaseNotesModalOpen = false
 let updateSpaceCheck: SpacePreflight | null = null
 let checkingUpdateSpace = false
 let gameUpdateInfo: GameUpdateStatus | undefined
 let gameUpdateDismissed = false
+let quickPlayMode = false
+let nativeState: NativeState | undefined
+let nativeProgress: NativeProgress | null = null
+let nativeCanceling = false
+let nativeStateRefreshing = false
+let nativeAsked = false
+let nativeCleanResult = ''
+let mfgStatus: MfgStatus | undefined
+let mfgRequest = 0
+let dualEngineStatus: DualEngineStatus | null = null
+let dualEngineRequest = 0
+let classicPrepBusy = false
+let classicPrepProgress: ClassicPrepProgress | null = null
+let classicPrepCanceling = false
+let classicPrepAutoLaunch = false
+let freeingCacheTarget: string | null = null
+let saveProfiles: SaveProfileInfo[] = []
+let saveProfilesLoading = false
+let saveProfilesBusy = false
+let saveDialogMode: SaveDialogMode | null = null
+let saveProfilesRequest = 0
 let audioMuted = false
 let hypeAudio: HTMLAudioElement | undefined
 let hypePlayed = false
@@ -274,6 +311,7 @@ let logFilter: LogFilter = 'all'
 let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
+let controlsSubTab: 'keyboard' | 'controller' = 'keyboard'
 let untestedOpen = false
 let copyFeedbackTimer: number | undefined
 let bindingsState: Bindings | undefined
@@ -285,6 +323,7 @@ let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 let quickModalOpen = false
+let lastQuickVramCard: TuneCardId | null = null
 
 let experimentalUnlocked = false
 let experimentalUnlockClicks = 0
@@ -295,8 +334,6 @@ let experimentalChannelBusy = false
 let experimentalChannelError = ''
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
-let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null, pipelinesTotal: null }
-let shaderPipelineSum = 0
 
 /* ============================================================================
  * Utilities
@@ -367,18 +404,19 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
-function frameGenerationOptions(): SegmentedOption[] {
+function canUseMultiFrameGen(): boolean {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  const rtx2030 = Boolean(hardwareProfile?.isRtx && !hardwareProfile?.supportsMfgSelector)
-  if (!xessNonIntel && !fsrOnly2x && !rtx2030) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? t('play.fgFsrOnlyTip')
-    : t('play.fgXessOnlyTip')
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
-  )
+  return Boolean(config.launch.useMfgUnlocker && isNvidiaGpu() && (gen === 'default' || gen === 'dlss'))
+}
+
+function frameGenerationOptions(): SegmentedOption[] {
+  const allowMfg = canUseMultiFrameGen()
+  return segmentedTitleControls.frame_generation.map(opt => {
+    if ((opt.value === '3x' || opt.value === '4x') && !allowMfg) {
+      return { ...opt, disabled: true, title: t('settings.mfgDlssOnlyHint') }
+    }
+    return opt
+  })
 }
 
 function larpRootDir(): string {
@@ -386,7 +424,7 @@ function larpRootDir(): string {
 }
 
 function isBusyProcess(): boolean {
-  return starting || !!process?.active
+  return starting || classicPrepBusy || !!process?.active
 }
 
 function settingValue(key: string): string {
@@ -437,13 +475,32 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('settings.upscalerEnabledHint') }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'rr_mode' || key === 'rr_preset' || key === 'dlssInt8') {
+  if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'fsr' || up === 'xess' || up === 'dittosr') {
+      return { disabled: true, offHint: t('settings.dlssSharpenerHint') }
+    }
+    if (settingValue('upscaler_sharpening') === 'off') {
+      return { disabled: true, offHint: t('settings.sharpeningFirstHint') }
+    }
+  }
+  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'rr_preset' || key === 'dlssInt8') {
+    if (up === 'off' || up === 'fsr' || up === 'xess' || up === 'dittosr') {
+      return { disabled: true, offHint: t('settings.dlssOnlyHint') }
+    }
+  }
+  if (
+    (key === 'nr_color_tone' || key === 'neural_rendering_scale' || key === 'nr_passes') &&
+    settingValue('neural_rendering') !== 'on'
+  ) {
+    return { disabled: true, offHint: t('settings.nrEnabledHint') }
+  }
+  if (key === 'beer_rr') {
+    if (!isNvidiaGpu()) return { disabled: true, offHint: t('settings.dlssOnlyHint') }
+    if (settingValue('ray_reconstruction') !== 'on') {
       return { disabled: true, offHint: t('settings.dlssOnlyHint') }
     }
   }
@@ -452,12 +509,222 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('settings.mfgFgFirstHint') }
-    if (gen !== 'default' && gen !== 'dlss') return { disabled: true, offHint: t('settings.mfgDlssOnlyHint') }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('settings.hdrEnabledHint') }
   }
+  if (key === 'dsTriggerStrength' && !config.launch.dsTriggers) {
+    return { disabled: true, offHint: t('settings.triggersEnabledHint') }
+  }
+  if (key === 'dsHapticsGainDb' && !config.launch.dsHaptics) {
+    return { disabled: true, offHint: t('settings.hapticsEnabledHint') }
+  }
+  if ((key === 'dsSpeakerGainDb' || key === 'dsPoliceRadio') && !config.launch.dsSpeaker) {
+    return { disabled: true, offHint: t('settings.speakerEnabledHint') }
+  }
+  if (dualEngineStatus?.activeEngine === 'classic') {
+    if (
+      (key === 'beer_rr' && !dualEngineStatus.capabilities.beerRr) ||
+      (key === 'rr_preset' && !dualEngineStatus.capabilities.rrPreset) ||
+      (key === 'nvapiCvv' && !dualEngineStatus.capabilities.nvapiCvv) ||
+      (key === 'steady_indirect_light' && !dualEngineStatus.capabilities.steadyIndirectLight) ||
+      (key === 'rt_far_objects' && !dualEngineStatus.capabilities.farRtReflections) ||
+      key === 'dsPoliceRadio' ||
+      key === 'dsPs5Feel' ||
+      key === 'xboxLed'
+    ) {
+      return { disabled: true, offHint: t('dualEngine.badgeNative') }
+    }
+  }
   return { disabled: false }
+}
+
+type EngineModeOption = 'auto' | 'classic' | 'native'
+
+function configuredEngineMode(): EngineModeOption {
+  const raw = config.launch.engine
+  return raw === 'classic' || raw === 'native' ? raw : 'auto'
+}
+
+function setConfiguredEngineMode(mode: EngineModeOption): void {
+  config.launch.engine = mode
+}
+
+function activePresetEngine(): 'native' | 'classic' {
+  if (dualEngineStatus?.activeEngine === 'classic' || dualEngineStatus?.activeEngine === 'native') {
+    return dualEngineStatus.activeEngine
+  }
+  return configuredEngineMode() === 'classic' ? 'classic' : 'native'
+}
+
+function formatCacheBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB'
+  const gb = bytes / 1073741824
+  if (gb >= 1) return `${gb.toFixed(2)} GB`
+  const mb = Math.round(bytes / 1048576)
+  return mb > 0 ? `${mb} MB` : '< 1 MB'
+}
+
+function renderDualEngineBadgeHtml(): string {
+  if (!dualEngineStatus) return ''
+  const isNative = dualEngineStatus.activeEngine === 'native'
+  const label = isNative ? t('dualEngine.badgeNative') : t('dualEngine.badgeClassic')
+  return `<span class="dual-engine-badge${isNative ? ' is-native' : ' is-classic'}" id="hero-engine-badge">${esc(label)}</span>`
+}
+
+function isCase3TipDismissed(): boolean {
+  try {
+    return localStorage.getItem(CASE3_TIP_DISMISS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function renderDualEngineBannersHtml(): string {
+  let html = ''
+  if (rebootStatus?.required) {
+    html += `
+      <div class="dual-engine-banner is-warning" id="home-reboot-banner" role="alert">
+        <div class="dual-engine-banner-copy">
+          <strong>${esc(t('reboot.bannerTitle'))}</strong>
+          <span>${esc(t('reboot.bannerBody'))}</span>
+        </div>
+        <button type="button" class="btn sm primary" data-action="restart-pc-now">${esc(t('reboot.restartNow'))}</button>
+      </div>`
+  }
+  if (!dualEngineStatus) return html
+  if (
+    dualEngineStatus.probe?.showOptionalRebarTip &&
+    !dualEngineStatus.probe?.isLaptop &&
+    !isCase3TipDismissed()
+  ) {
+    html += `
+      <div class="dual-engine-banner is-info" id="case3-rebar-tip" role="region" aria-label="${esc(t('dualEngine.case3TipTitle'))}">
+        <div class="dual-engine-banner-copy">
+          <strong>${esc(t('dualEngine.case3TipTitle'))}</strong>
+          <span>${esc(t('dualEngine.case3TipBody'))}</span>
+        </div>
+        <button type="button" class="btn sm ghost" data-action="dismiss-case3-tip">${esc(t('dualEngine.case3Dismiss'))}</button>
+      </div>`
+  }
+  if (dualEngineStatus.probe?.showWin11Note) {
+    html += `
+      <div class="dual-engine-banner is-info" id="case4-win11-note" role="status">
+        <span class="dual-engine-banner-copy">${esc(t('dualEngine.case4Win11Note'))}</span>
+      </div>`
+  }
+  if (dualEngineStatus.transientProbeFailure) {
+    html += `
+      <div class="dual-engine-banner is-warning" id="dual-engine-transient-banner" role="status">
+        <span class="dual-engine-banner-copy">${esc(t('dualEngine.transientFallbackNotice'))}</span>
+      </div>`
+  }
+  if (dualEngineStatus.canUpgradeToNative) {
+    html += `
+      <div class="dual-engine-banner is-upgrade" id="dual-engine-upgrade-banner" role="region" aria-label="${esc(t('dualEngine.upgradeBannerTitle'))}">
+        <div class="dual-engine-banner-copy">
+          <strong>${esc(t('dualEngine.upgradeBannerTitle'))}</strong>
+          <span>${esc(t('dualEngine.upgradeBannerBody'))}</span>
+        </div>
+        <button type="button" class="btn sm primary" data-action="prepare-direct-native">${esc(t('dualEngine.upgradeBannerAction'))}</button>
+      </div>`
+  }
+  html += renderDriver621FgWarningHtml()
+  return html
+}
+
+function renderDriver621FgWarningHtml(): string {
+  if (!dualEngineStatus?.driver621FgWarning) return ''
+  const fg = settingValue('frame_generation')
+  const fgEnabled = (fg !== 'default' && fg !== 'off') || Boolean(config.launch.useMfgUnlocker)
+  if (!fgEnabled) return ''
+  return `
+    <div class="dual-engine-banner is-warning" id="driver-621-fg-warning" role="alert">
+      <div class="dual-engine-banner-copy">
+        <strong>${esc(t('dualEngine.driver621FgTitle'))}</strong>
+        <span>${esc(t('dualEngine.driver621FgBody'))}</span>
+      </div>
+    </div>`
+}
+
+function renderDualEngineAdvancedSection(): string {
+  const mode = configuredEngineMode()
+  const nativeUnlocked = Boolean(
+    dualEngineStatus?.probe?.status === 'ready' && !dualEngineStatus?.transientProbeFailure,
+  )
+  const activeEngine = dualEngineStatus?.activeEngine ?? 'classic'
+  const caches: { target: 'native' | 'classic' | 'legacy'; label: string; bytes: number; active: boolean }[] = [
+    {
+      target: 'native',
+      label: t('dualEngine.cacheNativeLabel'),
+      bytes: dualEngineStatus?.nativeCacheBytes ?? 0,
+      active: activeEngine === 'native',
+    },
+    {
+      target: 'classic',
+      label: t('dualEngine.cacheClassicLabel'),
+      bytes: dualEngineStatus?.classicCacheBytes ?? 0,
+      active: activeEngine === 'classic',
+    },
+    {
+      target: 'legacy',
+      label: t('dualEngine.cacheLegacyLabel'),
+      bytes: dualEngineStatus?.legacyCacheBytes ?? 0,
+      active: false,
+    },
+  ]
+
+  return `
+    <div class="adv-section" id="adv-dual-engine">
+      <div class="flat-rows">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <label class="setting-label" for="option-engine-mode">${esc(t('dualEngine.engineModeLabel'))}</label>
+            </div>
+            ${!nativeUnlocked ? `<p class="setting-desc">${esc(t('dualEngine.engineModeNativeLocked'))}</p>` : ''}
+          </div>
+          <div class="setting-control-cell wide">
+            <div class="select-wrap">
+              <select id="option-engine-mode" class="select-native" data-engine-mode="1">
+                <option value="auto"${mode === 'auto' ? ' selected' : ''}>${esc(t('dualEngine.engineModeAuto'))}</option>
+                <option value="classic"${mode === 'classic' ? ' selected' : ''}>${esc(t('dualEngine.engineModeClassic'))}</option>
+                <option value="native"${mode === 'native' ? ' selected' : ''}${nativeUnlocked ? '' : ' disabled'}>${esc(t('dualEngine.engineModeNative'))}</option>
+              </select>
+              <span class="select-chevron">${icons.chevron}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="dual-engine-cache-card" id="adv-unused-caches">
+        <div class="dual-engine-cache-head">
+          <strong>${esc(t('dualEngine.unusedCachesTitle'))}</strong>
+          <span>${esc(t('dualEngine.unusedCachesHint'))}</span>
+        </div>
+        <div class="dual-engine-cache-list">
+          ${caches
+            .map(c => {
+              const canFree = c.bytes > 0 && !c.active && freeingCacheTarget !== c.target
+              return `
+                <div class="dual-engine-cache-row">
+                  <div class="dual-engine-cache-meta">
+                    <span class="dual-engine-cache-name">${esc(c.label)}</span>
+                    ${c.active ? `<span class="dual-engine-active-tag">${esc(t('dualEngine.cacheActiveTag'))}</span>` : ''}
+                  </div>
+                  <div class="dual-engine-cache-actions">
+                    <span class="dual-engine-cache-size" dir="ltr">${esc(formatCacheBytes(c.bytes))}</span>
+                    ${
+                      c.bytes > 0 && !c.active
+                        ? `<button type="button" class="btn sm" data-action="free-unused-cache" data-cache-target="${c.target}"${canFree ? '' : ' disabled'}>${esc(t('dualEngine.freeCacheBtn'))}</button>`
+                        : ''
+                    }
+                  </div>
+                </div>`
+            })
+            .join('')}
+        </div>
+      </div>
+    </div>`
 }
 
 /* ============================================================================
@@ -565,7 +832,6 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
   if (isAccessViolation) {
     actions.push({ label: t('actions.openLogs'), action: 'open-logs' })
     if (/hang watchdog/i.test(raw)) return { text: t('errors.watchdogTimeout0005'), actions }
-    if (/shader preparation crashed/i.test(raw)) return { text: t('errors.shaderPrepCrashed0005'), actions }
     if (/amd shader compiler|amdxc64/i.test(raw)) return { text: t('errors.amdShaderCrash0005'), actions }
     if (/frame gen|mfgunlocker|nvwgf2umx|sl\.interposer/i.test(raw)) return { text: t('errors.nvidiaFgCrash0005'), actions }
     if (/inside game code|larp-image/i.test(raw)) return { text: t('errors.gameCodeCrash0005'), actions }
@@ -701,29 +967,54 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
   let configDirty = false
-  if (!NON_TUNE_SETTING_KEYS.has(key) && config.autoTuneMode !== 'custom') {
+  const editOverrideSlot =
+    quickModalOpen && !NON_TUNE_SETTING_KEYS.has(key) && key !== 'vrs_enabled'
+      ? tierOverrideKey(activeQuickVramCard(), vramTierStyleFor(activeQuickVramCard()))
+      : null
+  if (editOverrideSlot) {
+    recordQuickTierOverride(editOverrideSlot, key, nextValue)
+    const activeCard = activeQuickVramCard()
+    if (config.autoTuneMode !== activeCard) {
+      config.autoTuneMode = activeCard
+      config.v10TuneMode = activeCard
+    }
+    configDirty = true
+  } else if (!NON_TUNE_SETTING_KEYS.has(key) && config.autoTuneMode !== 'custom') {
     config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
     configDirty = true
   }
 
-  // Clamp 3x/4x down to 2x and keep MFG-Unlocker enabled only for RTX 40 3x/4x.
-  if (key === 'frame_generator' || key === 'frame_generation') {
-    if (key === 'frame_generator' && (nextValue === 'fsr' || nextValue === 'ditto' || (nextValue === 'xess' && !isIntelGpu()))) {
-      const fg = settingValue('frame_generation')
-      if (fg === '3x' || fg === '4x') {
-        values.frame_generation = '2x'
-        pendingSettingWrites.frame_generation = '2x'
-      }
+  // Beer RR runs on DLSS Ray Reconstruction: enforce ray_reconstruction != "on" => beer_rr = "off".
+  if (key === 'beer_rr' && nextValue === 'on') {
+    const up = settingValue('upscaler')
+    if (up !== 'default' && up !== 'dlss') {
+      values.upscaler = pendingSettingWrites.upscaler = 'dlss'
+      if (editOverrideSlot) recordQuickTierOverride(editOverrideSlot, 'upscaler', 'dlss')
     }
+    values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
+    if (editOverrideSlot) recordQuickTierOverride(editOverrideSlot, 'ray_reconstruction', 'on')
+  } else if (
+    settingValue('beer_rr') === 'on' &&
+    ((key === 'ray_reconstruction' && nextValue !== 'on') ||
+      (key === 'upscaler' && nextValue !== 'default' && nextValue !== 'dlss'))
+  ) {
+    values.beer_rr = pendingSettingWrites.beer_rr = 'off'
+    if (editOverrideSlot) recordQuickTierOverride(editOverrideSlot, 'beer_rr', 'off')
+  }
+
+  // Gate 3x/4x strictly behind Built-in MFG-Unlocker ON AND DLSS/Auto on NVIDIA; clamp to 2x otherwise.
+  if (key === 'frame_generator' || key === 'frame_generation') {
     const effectiveGen = key === 'frame_generator' ? nextValue : settingValue('frame_generator')
     const effectiveFg = key === 'frame_generation' ? nextValue : settingValue('frame_generation')
-    const wantsUnlocker =
-      (effectiveFg === '3x' || effectiveFg === '4x') &&
-      hardwareProfile?.tier === 'rtx40' &&
+    const mfgAllowed =
+      Boolean(config.launch.useMfgUnlocker) &&
+      isNvidiaGpu() &&
       (effectiveGen === 'default' || effectiveGen === 'dlss')
-    if (Boolean(config.launch.useMfgUnlocker) !== wantsUnlocker) {
-      config.launch.useMfgUnlocker = wantsUnlocker
-      configDirty = true
+    if ((effectiveFg === '3x' || effectiveFg === '4x') && !mfgAllowed) {
+      nextValue = key === 'frame_generation' ? '2x' : nextValue
+      values.frame_generation = pendingSettingWrites.frame_generation = '2x'
+      if (editOverrideSlot) recordQuickTierOverride(editOverrideSlot, 'frame_generation', '2x')
     }
   }
 
@@ -752,12 +1043,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
  * Live Process Log Parsing (FPS & Shader Prep Counters)
  * ============================================================================ */
 
-function resetLiveMetrics(kind: ProcessKind): void {
+function resetLiveMetrics(_kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
-  if (kind === 'shaders') {
-    shaderStats = { translated: null, total: null, cached: null, pipelines: null, pipelinesTotal: null }
-    shaderPipelineSum = 0
-  }
 }
 
 function ingestLogMetrics(line: LogLine): void {
@@ -775,63 +1062,6 @@ function ingestLogMetrics(line: LogLine): void {
       updateTopbarLiveChip()
     }
   }
-
-  if (process?.active && process.kind === 'shaders') {
-    let changed = false
-    const prog = text.match(/PROGRESS\s+(\d+)\/(\d+)/i)
-    if (prog) {
-      shaderStats.translated = Number.parseInt(prog[1], 10)
-      shaderStats.total = Number.parseInt(prog[2], 10)
-      changed = true
-    }
-    const progs = text.match(/programs\s+(\d+)\s+translated\s+of\s+(\d+)/i)
-    if (progs) {
-      shaderStats.translated = Number.parseInt(progs[1], 10)
-      shaderStats.total = Number.parseInt(progs[2], 10)
-      changed = true
-    }
-    const cachedKv = text.match(/(?:cached|cache\s*hits?)[=:\s]+(\d+)/i)
-    if (cachedKv) {
-      shaderStats.cached = Number.parseInt(cachedKv[1], 10)
-      changed = true
-    } else {
-      const dups = text.match(/containers\s+\d+\s+\((\d+)\s+duplicates?\s+skipped\)/i)
-      if (dups) {
-        shaderStats.cached = Number.parseInt(dups[1], 10)
-        changed = true
-      }
-    }
-    const pipeKv = text.match(/pipelines[=:\s]+(\d+)/i)
-    if (pipeKv) {
-      shaderStats.pipelines = Number.parseInt(pipeKv[1], 10)
-      changed = true
-    } else {
-      const precompileProg = text.match(/precompile:\s*(\d+)\/(\d+)\s+compiled\b/i)
-      if (precompileProg) {
-        shaderStats.pipelines = Number.parseInt(precompileProg[1], 10)
-        shaderStats.pipelinesTotal = Number.parseInt(precompileProg[2], 10)
-        changed = true
-      } else {
-        const precompilePlan = text.match(/precompile:\s*\d+\s+recipes listed,\s*\d+\s+chosen,\s*\d+\s+already compiled,\s*(\d+)\s+to compile\b/i)
-        if (precompilePlan) {
-          const toCompile = Number.parseInt(precompilePlan[1], 10)
-          if (toCompile > 0) {
-            shaderStats.pipelines = 0
-            shaderStats.pipelinesTotal = toCompile
-            changed = true
-          }
-        } else {
-          const dxilPipe = text.match(/(\d+)\s+pipelines\b/i)
-          if (dxilPipe) {
-            shaderPipelineSum += Number.parseInt(dxilPipe[1], 10)
-            shaderStats.pipelines = shaderPipelineSum
-            changed = true
-          }
-        }
-      }
-    }
-    if (changed) updateHeroShaderDock()
-  }
 }
 
 /* ============================================================================
@@ -842,7 +1072,6 @@ function getPageTitleHtml(): string {
   if (tab === 'Setup') return t('titles.setup')
   if (tab !== 'Play') return esc(t('nav.' + tab))
   if (process?.active && process.kind === 'play') return t('titles.playing')
-  if (process?.active && process.kind === 'shaders') return t('titles.shaders')
   if (!ready) return t('titles.firstRun')
   return t('titles.readyTitle')
 }
@@ -898,27 +1127,6 @@ function localizeProcessMessage(status: ProcessStatus): string {
   return status.message ? trExact(status.message) : ''
 }
 
-function shaderReasonSummary(reason: ShaderPrepStatus['reason']): string {
-  switch (reason) {
-    case 'gpu_changed':
-      return t('play.shaderReasonGpu')
-    case 'driver_changed':
-      return t('play.shaderReasonDriver')
-    case 'engine_updated':
-      return t('play.shaderReasonEngine')
-    case 'shader_replace_changed':
-      return t('play.shaderReasonPacks')
-    case 'game_changed':
-      return t('play.shaderReasonGame')
-    case 'cache_empty':
-      return t('play.shaderReasonEmpty')
-    case 'cache_dir_changed':
-      return t('play.shaderReasonCacheDir')
-    default:
-      return t('play.shaderReasonNever')
-  }
-}
-
 function getPlayGateState(): {
   canLaunchPlay: boolean
   canStopActive: boolean
@@ -933,6 +1141,25 @@ function getPlayGateState(): {
   const isRunning = !!process?.active
   const runtimesReady = areRuntimesReady()
   if (isRunning && process?.kind === 'play') {
+    if (nativeProgress) {
+      const stage = resolveNativeStage(nativeState, nativeProgress)
+      const isStage2 = stage === 'stage2'
+      return {
+        canLaunchPlay: false,
+        canStopActive: !nativeCanceling && !stopping && !nativeProgress.begins,
+        activeKind: 'play',
+        reason: isStage2 ? 'shaders_compiling' : 'shaders_compiling',
+        statusText: nativeCanceling || stopping
+          ? t('actions.canceling')
+          : isStage2
+            ? t('nativePrep.stage2Status', { pct: nativeProgress.indeterminate ? '…' : `${Math.round(nativeProgress.percent)}%` })
+            : t('nativePrep.stage1Status', { pct: nativeProgress.indeterminate ? '…' : `${Math.round(nativeProgress.percent)}%` }),
+        buttonLabel: nativeCanceling || stopping ? t('actions.canceling') : t('nativePrep.preparingBtn'),
+        heroTitle: isStage2 ? t('nativePrep.stage2Title') : t('nativePrep.stage1Title'),
+        heroSub: t('nativePrep.unlocksAfterBuild'),
+        dotClass: nativeCanceling || stopping ? 'warn' : 'live',
+      }
+    }
     const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
     return {
       canLaunchPlay: false,
@@ -943,19 +1170,6 @@ function getPlayGateState(): {
       buttonLabel: stopping ? t('actions.stopping') : t('actions.stop'),
       heroTitle: t('play.heroRunningTitle'),
       heroSub: t('play.heroRunningSub'),
-      dotClass: stopping ? 'warn' : 'live',
-    }
-  }
-  if (isRunning && process?.kind === 'shaders') {
-    return {
-      canLaunchPlay: false,
-      canStopActive: !stopping,
-      activeKind: 'shaders',
-      reason: 'shaders_compiling',
-      statusText: stopping ? t('actions.canceling') : t('status.shaders', { pct: '' }),
-      buttonLabel: stopping ? t('actions.canceling') : t('play.shaderBlockedBtn'),
-      heroTitle: t('play.heroShadersTitle'),
-      heroSub: t('play.heroShadersSub'),
       dotClass: stopping ? 'warn' : 'live',
     }
   }
@@ -982,19 +1196,6 @@ function getPlayGateState(): {
       buttonLabel: t('actions.starting'),
       heroTitle: t('play.heroTitle'),
       heroSub: t('play.heroSub'),
-      dotClass: 'live',
-    }
-  }
-  if (starting && launchingKind === 'shaders') {
-    return {
-      canLaunchPlay: false,
-      canStopActive: false,
-      activeKind: null,
-      reason: 'shaders_compiling',
-      statusText: t('actions.starting'),
-      buttonLabel: t('play.shaderBlockedBtn'),
-      heroTitle: t('play.heroShadersTitle'),
-      heroSub: t('play.heroShadersSub'),
       dotClass: 'live',
     }
   }
@@ -1064,100 +1265,127 @@ function getPlayGateState(): {
       dotClass: 'live',
     }
   }
-  if (!shaderPrepChecked) {
+  if (classicPrepBusy) {
+    const pct = classicPrepProgress?.percent != null ? `${Math.round(classicPrepProgress.percent)}%` : ''
     return {
       canLaunchPlay: false,
-      canStopActive: false,
-      activeKind: null,
-      reason: 'shaders_checking',
-      statusText: t('actions.checking'),
-      buttonLabel: t('play.prepLockedBtn'),
-      heroTitle: t('play.heroLockedShadersTitle'),
-      heroSub: t('play.heroLockedShadersSub'),
+      canStopActive: !classicPrepCanceling && !stopping,
+      activeKind: 'shaders',
+      reason: 'shaders_compiling',
+      statusText: classicPrepCanceling
+        ? t('actions.canceling')
+        : pct
+          ? `${t('dualEngine.classicPrepStart')} ${pct}`
+          : t('dualEngine.classicPrepStart'),
+      buttonLabel: classicPrepCanceling ? t('actions.canceling') : t('nativePrep.preparingBtn'),
+      heroTitle: t('dualEngine.classicPrepStart'),
+      heroSub: classicPrepProgress?.message || t('dualEngine.classicPrepDesc'),
       dotClass: 'live',
     }
   }
-  if (!shaderPrep.verified) {
-    if (shaderPrep.spaceOk === false) {
-      const drive = shaderPrep.spaceDrive ?? 'C:'
-      const free = formatGbShort(shaderPrep.spaceFreeBytes ?? 0)
-      const required = formatGbShort(shaderPrep.spaceRequiredBytes ?? 0)
-      const shortage = formatGbShort(shaderPrep.spaceShortageBytes ?? 0)
+  const classicActive = dualEngineStatus?.activeEngine === 'classic'
+  if (classicActive && !dualEngineStatus?.classicReady) {
+    if (dualEngineStatus && !dualEngineStatus.classicDiskHeadroomOk) {
       return {
         canLaunchPlay: false,
         canStopActive: false,
         activeKind: null,
         reason: 'shaders_low_space',
-        statusText: t('play.shaderGateLowSpaceTitle'),
-        buttonLabel: t('play.shaderCheckSpaceBtn'),
-        heroTitle: t('play.shaderGateLowSpaceTitle'),
-        heroSub: t('play.shaderGateLowSpaceDesc', { drive, free, required, shortage }),
+        statusText: t('dualEngine.classicLowDiskTitle'),
+        buttonLabel: t('actions.play'),
+        heroTitle: t('dualEngine.classicLowDiskTitle'),
+        heroSub: t('dualEngine.classicLowDiskBody'),
         dotClass: 'danger',
       }
     }
-    const failedShaderRun =
-      !!process &&
-      !process.active &&
-      process.kind === 'shaders' &&
-      (process.failed ||
-        process.code === 'shaders_empty_cache' ||
-        process.code === 'shaders_compat_finished' ||
-        process.code === 'shaders_receipt_failed')
-    const reason: PlayGateReason = shaderUserCanceled
-      ? 'shaders_canceled'
-      : failedShaderRun
-        ? 'shaders_failed'
-        : 'shaders_needed'
+    return {
+      canLaunchPlay: !updateInstalling,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'ready',
+      statusText: process?.failed ? t('status.lastRunFailed') : t('nativePrep.readyToBuildStatus'),
+      buttonLabel: t('actions.play'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('dualEngine.classicPrepIdleDesc'),
+      dotClass: process?.failed ? 'danger' : 'warn',
+    }
+  }
+  if (classicActive && dualEngineStatus?.classicReady) {
+    return {
+      canLaunchPlay: !updateInstalling,
+      canStopActive: false,
+      activeKind: null,
+      reason: 'ready',
+      statusText: process?.failed ? t('status.lastRunFailed') : t('status.ready'),
+      buttonLabel: t('actions.play'),
+      heroTitle: t('play.heroTitle'),
+      heroSub: t('play.heroSub'),
+      dotClass: process?.failed ? 'danger' : 'ok',
+    }
+  }
+  if (nativeState?.lacksRoom) {
     return {
       canLaunchPlay: false,
       canStopActive: false,
       activeKind: null,
-      reason,
-      statusText: reason === 'shaders_failed' ? t('status.lastRunFailed') : t('play.heroLockedShadersTitle'),
-      buttonLabel: t('play.shaderBlockedResumeBtn'),
-      heroTitle: t('play.heroLockedShadersTitle'),
-      heroSub: t('play.heroLockedShadersSub'),
-      dotClass: reason === 'shaders_failed' ? 'danger' : 'warn',
+      reason: 'shaders_low_space',
+      statusText: t('nativePrep.lowSpaceTitle'),
+      buttonLabel: t('actions.play'),
+      heroTitle: t('nativePrep.lowSpaceTitle'),
+      heroSub: t('nativePrep.unlocksAfterBuild'),
+      dotClass: 'danger',
     }
   }
+  const stage = resolveNativeStage(nativeState, nativeProgress)
+  const needsOneTimeBuild = stage === 'idle' || stage === 'stage1' || stage === 'stage2'
   return {
     canLaunchPlay: !updateInstalling,
     canStopActive: false,
     activeKind: null,
     reason: 'ready',
-    statusText: process?.failed ? t('status.lastRunFailed') : t('status.ready'),
+    statusText: process?.failed
+      ? t('status.lastRunFailed')
+      : needsOneTimeBuild
+        ? t('nativePrep.readyToBuildStatus')
+        : t('status.ready'),
     buttonLabel: t('actions.play'),
     heroTitle: t('play.heroTitle'),
-    heroSub: t('play.heroSub'),
-    dotClass: process?.failed ? 'danger' : 'ok',
+    heroSub: needsOneTimeBuild ? t('nativePrep.idleDesc') : t('play.heroSub'),
+    dotClass: process?.failed ? 'danger' : needsOneTimeBuild ? 'warn' : 'ok',
   }
 }
 
 function updateTitlebarRollbackUi(): void {
   const btn = el<HTMLButtonElement>('titlebar-rollback-btn')
   if (!btn) return
-  if (!previousUpdateStatus?.available) {
-    btn.hidden = true
-    btn.disabled = true
-    btn.classList.remove('is-busy')
-    return
-  }
-  const version = previousUpdateStatus.previousVersion
-  const label = previousRollbackBusy
-    ? t('updates.titlebarRollbackBusy', { version })
-    : t('updates.titlebarRollbackBtn', { version })
-  const tip = t('updates.titlebarRollbackTip', { version })
-  const stateKey = `${previousRollbackBusy ? '1' : '0'}|${version}|${label}`
+  const isOffline = Boolean(
+    previousUpdateStatus?.available && previousUpdateStatus.switchMode === 'offline_rollback',
+  )
+  const version = (isOffline ? previousUpdateStatus?.previousVersion : '') || '0.8.4'
+  const label = isOffline
+    ? previousRollbackBusy
+      ? t('updates.titlebarRollbackBusy', { version })
+      : t('updates.titlebarRollbackBtn', { version })
+    : previousRollbackBusy
+      ? t('updates.v084Switching')
+      : t('updates.titlebarSwitchV084Btn')
+  const tip = isOffline
+    ? t('updates.titlebarRollbackTip', { version })
+    : t('updates.titlebarSwitchV084Tip')
+  const stateKey = `${isOffline ? 'offline' : 'online'}|${previousRollbackBusy ? '1' : '0'}|${version}|${label}`
   if (btn.dataset.stateKey !== stateKey) {
     btn.dataset.stateKey = stateKey
     btn.innerHTML = `${icons.revert}<span>${esc(label)}</span>`
   }
   btn.hidden = false
+  btn.dataset.action = 'open-v084-modal'
   btn.title = tip
   btn.setAttribute('aria-label', tip)
+  btn.classList.toggle('is-rollback-offline', isOffline)
+  btn.classList.toggle('is-switch-online', !isOffline)
   btn.classList.toggle('is-busy', previousRollbackBusy)
   btn.disabled =
-    previousRollbackBusy || isBusyProcess() || runtimeBusy || updateInstalling || classicRollbackBusy
+    previousRollbackBusy || isBusyProcess() || runtimeBusy || updateInstalling
 }
 
 function updateAudioButtonUi(): void {
@@ -1270,17 +1498,14 @@ function updateTopbarLiveChip(): void {
     const label = el('topbar-live-label')
     if (label) {
       if (process.kind === 'play') {
-        const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        label.textContent = `${t('status.running', { elapsed })}${fpsPart}`
-      } else if (process.kind === 'shaders') {
-        const { pct, inPipelines, inFinalizing } = resolveShaderDockProgress()
-        const pctPart = pct != null ? ` ${pct}%` : ''
-        label.textContent = inFinalizing
-          ? t('status.pipelinesFinalizing')
-          : inPipelines
-            ? t('status.pipelines', { pct: pctPart })
-            : t('status.shaders', { pct: pctPart })
+        if (nativeProgress) {
+          const pctPart = nativeProgress.indeterminate ? '…' : `${Math.round(nativeProgress.percent)}%`
+          label.textContent = `${trExact(nativeProgress.title || t('nativePrep.stage1Title'))} · ${pctPart}`
+        } else {
+          const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+          const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
+          label.textContent = `${t('status.running', { elapsed })}${fpsPart}`
+        }
       } else {
         label.textContent = t('status.nvProfile')
       }
@@ -1291,6 +1516,31 @@ function updateTopbarLiveChip(): void {
     if (label) label.textContent = runtimeProgress?.message ? `${t('status.installing')} · ${trExact(runtimeProgress.message)}` : t('status.installing')
   } else {
     chip.hidden = true
+  }
+}
+
+function updateSavePickerLockState(): void {
+  const locked = saveProfilesBusy || saveProfilesLoading || isBusyProcess() || Boolean(nativeProgress)
+  const card = el('save-picker-card')
+  const select = el<HTMLSelectElement>('save-profile-select')
+  if (select) {
+    select.disabled = locked || saveProfiles.length === 0
+  }
+  const active = saveProfiles.find(p => p.active) ?? saveProfiles[0]
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-save-action]')) {
+    const act = btn.dataset.saveAction
+    if (act === 'open-create') {
+      btn.disabled = locked
+    } else if (act === 'open-rename') {
+      btn.disabled = locked || !active
+    } else if (act === 'open-delete') {
+      btn.disabled = locked || !active || saveProfiles.length <= 1
+    } else {
+      btn.disabled = locked
+    }
+  }
+  if (card) {
+    card.classList.toggle('is-locked', locked)
   }
 }
 
@@ -1320,22 +1570,22 @@ function updateChrome(): void {
   const statusText = el('rail-status-text')
   if (statusDot && statusText) {
     statusDot.className = 'dot'
-    if (stopping) {
+    if (stopping || nativeCanceling) {
       statusDot.classList.add('warn')
-      statusText.textContent = t('actions.stopping')
+      statusText.textContent = nativeCanceling ? t('actions.canceling') : t('actions.stopping')
     } else if (process?.active) {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
-        const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        statusText.textContent = t('status.running', { elapsed })
-      } else if (process.kind === 'shaders') {
-        const { pct, inPipelines, inFinalizing } = resolveShaderDockProgress()
-        const pctPart = pct != null ? ` · ${pct}%` : ''
-        statusText.textContent = inFinalizing
-          ? t('status.pipelinesFinalizing')
-          : inPipelines
-            ? t('status.pipelines', { pct: pctPart })
-            : t('status.shaders', { pct: pctPart })
+        if (nativeProgress) {
+          const pctPart = nativeProgress.indeterminate ? '…' : `${Math.round(nativeProgress.percent)}%`
+          statusText.textContent =
+            nativeProgress.phase === 'waiting'
+              ? t('nativePrep.stage2Status', { pct: pctPart })
+              : t('nativePrep.stage1Status', { pct: pctPart })
+        } else {
+          const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+          statusText.textContent = t('status.running', { elapsed })
+        }
       } else {
         statusText.textContent = t('status.nvProfile')
       }
@@ -1373,7 +1623,7 @@ function updateChrome(): void {
   const gate = getPlayGateState()
   const quickLaunch = el<HTMLButtonElement>('topbar-launch')
   if (quickLaunch) {
-    const isPlaying = !!process?.active && process.kind === 'play'
+    const isPlaying = !!process?.active && process.kind === 'play' && !nativeProgress
     const icon = isPlaying ? icons.stop : icons.play
     const stateKey = `${isPlaying ? '1' : '0'}|${gate.buttonLabel}`
     if (quickLaunch.dataset.stateKey !== stateKey) {
@@ -1388,13 +1638,11 @@ function updateChrome(): void {
 
   updateHeroButtons()
   updateHeroShaderDock()
+  updateSavePickerLockState()
   updateSyncPill()
   updateSetupBadge()
   updateTitlebarRollbackUi()
   drawUpdateUi()
-
-  const footShaders = document.querySelector<HTMLButtonElement>('.actionbar [data-process="shaders"]')
-  if (footShaders) footShaders.hidden = config.simpleMode || (tab === 'Play' && ready)
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process
@@ -1403,7 +1651,6 @@ function updateChrome(): void {
       runtimeBusy ||
       updateInstalling ||
       !config.paths.larpExe ||
-      (kind === 'shaders' && !ready) ||
       (kind === 'profile' && !isNvidiaGpu())
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
@@ -1453,14 +1700,27 @@ function formatSliderReadout(
   }
   if (hdrSliderFields.includes(key)) {
     const def = definitions.get(key)
-    const nits = key === 'hdr_peak_brightness' || key === 'hdr_paper_white'
-    const format = (choice: string) => (nits ? t('settings.nitsValue', { value: choice }) : choice)
+    const format = (choice: string) => {
+      if (key === 'hdr_peak_brightness' || key === 'hdr_paper_white') {
+        return t('settings.nitsValue', { value: choice })
+      }
+      if (key === 'hdr_peak_nits') {
+        return /^\d+$/.test(choice) ? t('settings.nitsValue', { value: choice }) : trExact(choice)
+      }
+      return trExact(choice)
+    }
+    const defaultLabel = def?.defaultDetail ? `${t('settings.auto')} (${format(def.defaultDetail)})` : t('settings.auto')
+    return fovSlider(def?.choices ?? [], val, defaultLabel, format)
+  }
+  if (key === 'color_temperature' || key === 'nr_color_tone') {
+    const def = definitions.get(key)
+    const format = (choice: string) => trExact(choice)
     const defaultLabel = def?.defaultDetail ? `${t('settings.auto')} (${format(def.defaultDetail)})` : t('settings.auto')
     return fovSlider(def?.choices ?? [], val, defaultLabel, format)
   }
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: `${t('settings.auto')} (0.2)`, isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
+    if (val === 'default') return { text: `${t('settings.auto')} (0.3)`, isDefault: true, index: 3, min: 0, max: 10, pct: 30 }
     if (val === 'off') return { text: t('settings.off'), isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
     const idx = Math.max(0, steps.indexOf(val))
     const numeric = Number.parseFloat(val)
@@ -1489,36 +1749,48 @@ function formatSliderReadout(
   }
 }
 
-function renderResolutionSelectHtml(id: string): string {
-  const resDef = definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
+const BASIC_RESOLUTIONS: readonly string[] = ['1280x720', '1920x1080', '2560x1440', '3840x2160']
+
+const RESOLUTION_BADGES: Record<string, string> = {
+  '1280x720': '720p',
+  '1920x1080': '1080p',
+  '2560x1440': '2K',
+  '3840x2160': '4K',
+}
+
+function formatResolutionLabel(res: string): string {
+  const base = formatChoiceLabel(res)
+  const badge = RESOLUTION_BADGES[res]
+  return badge ? `${base} (${badge})` : base
+}
+
+function resolutionArea(res: string): number {
+  const match = /^(\d+)x(\d+)$/.exec(res)
+  return match ? Number(match[1]) * Number(match[2]) : Number.MAX_SAFE_INTEGER
+}
+
+function renderResolutionSelectHtml(id: string, disabled = false): string {
   const current = config.launch.resolution
-  const maxW = hardware?.monitorMaxWidth ?? 0
-  const maxH = hardware?.monitorMaxHeight ?? 0
-  const hasLimit = maxW > 0 && maxH > 0
-  const alwaysAllowed: Record<string, true> = {
-    default: true,
-    '1280x720': true,
-    '1600x900': true,
-    '1920x1080': true,
+  const list = [...BASIC_RESOLUTIONS]
+  const monW = hardware?.displayWidth ?? hardware?.monitorMaxWidth ?? 0
+  const monH = hardware?.displayHeight ?? hardware?.monitorMaxHeight ?? 0
+  if (monW > 0 && monH > 0) {
+    const native = `${monW}x${monH}`
+    if (!list.includes(native)) {
+      list.push(native)
+    }
   }
-  const isAboveMonitor = (res: string): boolean => {
-    if (!hasLimit || alwaysAllowed[res]) return false
-    const match = /^(\d+)x(\d+)$/.exec(res)
-    if (!match) return false
-    return Number(match[1]) > maxW || Number(match[2]) > maxH
-  }
-  const filtered = choices.filter(c => c === current || !isAboveMonitor(c))
-  if (current && current !== 'default' && !filtered.includes(current)) {
-    filtered.push(current)
+  list.sort((a, b) => resolutionArea(a) - resolutionArea(b))
+  if (current && current !== 'default' && !list.includes(current)) {
+    list.push(current)
   }
   const opts: [string, string][] = [
     ['default', t('settings.autoDesktop')],
-    ...filtered.map(c => [c, formatChoiceLabel(c)] as [string, string]),
+    ...list.map(c => [c, formatResolutionLabel(c)] as [string, string]),
   ]
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" data-option="resolution">
+      <select id="${id}" class="select-native" dir="ltr" data-option="resolution"${disabled ? ' disabled' : ''}>
         ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
@@ -1579,26 +1851,29 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 
 function updateHeroButtons(): void {
   const gate = getPlayGateState()
-  const isPlaying = !!process?.active && process.kind === 'play'
-  const heroLaunch = el<HTMLButtonElement>('hero-launch')
-  if (heroLaunch) {
+  const isPlaying = !!process?.active && process.kind === 'play' && !nativeProgress
+  for (const id of ['hero-launch', 'quick-play-launch']) {
+    const btn = el<HTMLButtonElement>(id)
+    if (!btn) continue
     const icon = isPlaying ? icons.stop : icons.play
     const stateKey = `${isPlaying ? '1' : '0'}|${gate.buttonLabel}`
-    if (heroLaunch.dataset.stateKey !== stateKey) {
-      heroLaunch.dataset.stateKey = stateKey
-      heroLaunch.innerHTML = `${icon}<span>${esc(gate.buttonLabel)}</span>`
+    if (btn.dataset.stateKey !== stateKey) {
+      btn.dataset.stateKey = stateKey
+      btn.innerHTML = `${icon}<span>${esc(gate.buttonLabel)}</span>`
     }
-    heroLaunch.classList.toggle('is-running', isPlaying)
-    heroLaunch.disabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
+    btn.classList.toggle('is-running', isPlaying)
+    btn.disabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
   }
 
-  const pill = el('hero-status-pill')
-  if (pill) {
-    pill.innerHTML = `<span class="dot ${gate.dotClass}"></span><span>${esc(gate.statusText)}</span>`
+  for (const id of ['hero-status-pill', 'quick-play-status']) {
+    const pill = el(id)
+    if (pill) {
+      pill.innerHTML = `<span class="dot ${gate.dotClass}"></span><span>${esc(gate.statusText)}</span>`
+    }
   }
 
   const title = el('hero-title')
-  const sub = el('hero-sub')
+  const sub = el('hero-sub') ?? el('quick-play-sub')
   if (title) title.textContent = gate.heroTitle
   if (sub) sub.textContent = gate.heroSub
 
@@ -1608,7 +1883,7 @@ function updateHeroButtons(): void {
 function updateHeroLiveReadout(): void {
   const box = el('hero-telemetry')
   if (!box) return
-  const show = !!process?.active && process.kind === 'play'
+  const show = !!process?.active && process.kind === 'play' && !nativeProgress
   box.hidden = !show
   if (!show) return
 
@@ -1626,8 +1901,9 @@ function updateHeroLiveReadout(): void {
   }
 }
 
-function renderHeroShaderArea(gate = getPlayGateState()): string {
+function renderHeroShaderArea(gate = getPlayGateState(), compact = false): string {
   if (!ready) return ''
+  if (gate.reason === 'rebar_blocked') return ''
   if (gate.reason === 'activation_required' || gate.reason === 'activation_pc_mismatch') {
     const supportAction = activationWhatsappPrefix ? 'dukkan-whatsapp-reset' : 'dukkan-support'
     const supportLabel = activationWhatsappPrefix ? t('play.activationResetWhatsappBtn') : t('play.activationSupportBtn')
@@ -1661,207 +1937,173 @@ function renderHeroShaderArea(gate = getPlayGateState()): string {
   }
   if (!areRuntimesReady()) return ''
 
-  if (shaderPrepChecked && shaderPrep.verified && gate.reason !== 'shaders_compiling') {
+  const classicActive = dualEngineStatus?.activeEngine === 'classic'
+  if (classicPrepBusy || (classicActive && !nativeProgress)) {
+    return renderClassicPrepDock(compact)
+  }
+
+  // Enforce ALLOW_STAGE2_PLAY_NOW = false via nativePrep.ts
+  if (ALLOW_STAGE2_PLAY_NOW) return ''
+  if (process?.active && process.kind === 'play' && !nativeProgress && nativeStateRefreshing) {
     return `
       <div class="hero-shader-ready-note" id="hero-shader-ready-note">
         <span class="hero-shader-ready-dot"></span>
-        <span>${esc(t('play.shaderGateReadyLine'))}</span>
+        <span>${esc(t('nativePrep.readyLine'))}</span>
       </div>`
   }
+  return renderNativePrepDock({
+    state: nativeState,
+    progress: nativeProgress,
+    active: Boolean(process?.active && process.kind === 'play' && nativeProgress),
+    canceling: nativeCanceling || stopping,
+    compact,
+  })
+}
 
-  const compiling = gate.reason === 'shaders_compiling'
-  const lowSpace = gate.reason === 'shaders_low_space'
-  const canceled = gate.reason === 'shaders_canceled'
-  const failed = gate.reason === 'shaders_failed'
-  const checking = gate.reason === 'shaders_checking'
-
-  const dockClass = failed || lowSpace ? ' is-bad' : canceled ? ' is-warn' : ''
-  const title = compiling
-    ? t('play.shaderGateRunningTitle')
-    : lowSpace
-      ? t('play.shaderGateLowSpaceTitle')
-      : canceled
-        ? t('play.shaderGateCanceledTitle')
-        : failed
-          ? t('play.shaderGateFailedTitle')
-          : checking
-            ? t('play.shaderGateCheckingTitle')
-            : t('play.shaderGateNeededTitle')
-
-  const {
-    inPipelines,
-    inFinalizing,
-    done,
-    total,
-    hasDeterminate,
-    pct,
-    statusLine,
-    translatedText,
-    pipelinesText,
-  } = resolveShaderDockProgress({ compiling, lowSpace, canceled, failed })
-
-  const actionHtml = compiling
-    ? `<button type="button" class="btn sm" id="hero-shader-pause-btn" data-action="pause-shaders"${stopping || !process?.active ? ' disabled' : ''}>${icons.stop}<span>${esc(t('actions.pauseShaders'))}</span></button>`
-    : lowSpace
-      ? `<button type="button" class="btn sm primary" data-action="recheck-shaders">${icons.refresh}<span>${esc(t('play.shaderCheckSpaceBtn'))}</span></button>`
-      : canceled
-        ? `<button type="button" class="btn sm primary" data-action="resume-shaders">${icons.play}<span>${esc(t('actions.resumeShaders'))}</span></button>`
-        : failed || gate.reason === 'shaders_needed'
-          ? `<button type="button" class="btn sm primary" data-action="retry-shaders">${icons.refresh}<span>${esc(failed ? t('actions.retryShaders') : t('actions.prepareShaders'))}</span></button>`
-          : ''
-
-  const showCounters = compiling || shaderStats.translated != null || shaderStats.cached != null || shaderStats.pipelines != null
-  const fillClasses = ['hero-shader-progress-fill']
-  if (!hasDeterminate && (compiling || checking || inFinalizing)) fillClasses.push('is-indeterminate')
-  else if (compiling && hasDeterminate) fillClasses.push('is-active')
-
+function renderClassicPrepDock(compact = false): string {
+  if (classicPrepBusy) {
+    const pct =
+      classicPrepProgress?.percent != null
+        ? Math.min(100, Math.max(0, Math.round(classicPrepProgress.percent)))
+        : null
+    const counts =
+      classicPrepProgress?.done != null && classicPrepProgress?.total
+        ? `${classicPrepProgress.done} / ${classicPrepProgress.total}`
+        : ''
+    const statusLine =
+      [counts, classicPrepProgress?.line || classicPrepProgress?.message].filter(Boolean).join(' · ') ||
+      t('dualEngine.classicPrepDesc')
+    return `
+      <div class="hero-shader-dock native-prep-dock${compact ? ' is-compact' : ''}" id="classic-prep-dock" role="region" aria-label="${esc(t('dualEngine.classicPrepStart'))}" aria-live="polite">
+        <div class="hero-shader-head">
+          <div class="hero-shader-title-wrap">
+            <div class="native-prep-title-row">
+              <span class="native-prep-stage-pill">${esc(t('dualEngine.badgeClassic'))}</span>
+              <div class="hero-shader-title" id="classic-prep-title">${esc(t('dualEngine.classicPrepStart'))}</div>
+            </div>
+            <div class="hero-shader-status" id="classic-prep-status">${esc(statusLine)}</div>
+          </div>
+          <div class="hero-shader-actions">
+            <span class="shader-pct" id="classic-prep-pct">${pct != null ? `${pct}%` : '…'}</span>
+            <button type="button" class="btn sm" id="classic-prep-cancel" data-action="classic-prep-cancel"${classicPrepCanceling ? ' disabled' : ''}>
+              ${icons.stop}<span>${esc(classicPrepCanceling ? t('actions.canceling') : t('actions.cancel'))}</span>
+            </button>
+          </div>
+        </div>
+        <progress
+          class="native-prep-progress"
+          id="classic-prep-progress"
+          aria-label="${esc(t('dualEngine.classicPrepStart'))}"
+          ${pct != null ? `max="100" value="${pct}"` : ''}
+        ></progress>
+      </div>`
+  }
+  if (dualEngineStatus && !dualEngineStatus.classicDiskHeadroomOk) {
+    return `
+      <div class="hero-shader-dock is-bad" id="classic-prep-dock" role="region" aria-label="${esc(t('dualEngine.classicLowDiskTitle'))}">
+        <div class="hero-shader-head">
+          <div class="hero-shader-title-wrap">
+            <div class="hero-shader-title">${esc(t('dualEngine.classicLowDiskTitle'))}</div>
+            <div class="hero-shader-status">${esc(t('dualEngine.classicLowDiskBody'))}</div>
+          </div>
+          <div class="hero-shader-actions">
+            <button type="button" class="btn sm primary" data-action="recheck-dual-engine">
+              ${icons.refresh}<span>${esc(t('actions.recheck'))}</span>
+            </button>
+          </div>
+        </div>
+      </div>`
+  }
+  if (dualEngineStatus?.classicReady) {
+    return `
+      <div class="hero-shader-ready-note" id="hero-shader-ready-note">
+        <span class="hero-shader-ready-dot"></span>
+        <span>${esc(t('dualEngine.classicPrepDone'))}</span>
+      </div>`
+  }
   return `
-    <div class="hero-shader-dock${dockClass}" id="hero-shader-dock" role="region" aria-label="${esc(t('status.shaderPrepLabel'))}">
+    <div class="hero-shader-dock" id="classic-prep-dock" role="region" aria-label="${esc(t('dualEngine.classicPrepIdleTitle'))}">
       <div class="hero-shader-head">
         <div class="hero-shader-title-wrap">
-          <div class="hero-shader-title">${esc(title)}</div>
-          <div class="hero-shader-status" id="hero-shader-msg">${esc(statusLine)}</div>
-        </div>
-        <div class="hero-shader-actions">
-          <span class="shader-pct" id="hero-shader-pct">${pct != null ? `${pct}%` : compiling ? '…' : ''}</span>
-          ${actionHtml}
-        </div>
-      </div>
-      <div class="hero-shader-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}" aria-label="${esc(t('status.shaderProgressLabel'))}">
-        <div class="${fillClasses.join(' ')}" id="hero-shader-fill" style="width:${pct != null ? `${pct}%` : '0%'}"></div>
-      </div>
-      ${
-        showCounters
-          ? `<div class="hero-shader-stats">
-              <span>${esc(t('play.translated'))}: <strong id="hero-shader-c-translated">${translatedText}</strong></span>
-              <span>${esc(t('play.cached'))}: <strong id="hero-shader-c-cached">${shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'}</strong></span>
-              <span>${esc(t('play.pipelines'))}: <strong id="hero-shader-c-pipelines">${pipelinesText}</strong></span>
-              <span>${esc(t('play.elapsed'))}: <strong id="hero-shader-c-elapsed">${telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'}</strong></span>
-            </div>`
-          : ''
-      }
-      <div class="hero-shader-explain" id="hero-shader-explain" role="note">
-        <span class="hero-shader-explain-icon" aria-hidden="true">${icons.info}</span>
-        <div class="hero-shader-explain-copy">
-          <strong class="hero-shader-explain-title">${esc(t('play.shaderGateExplainTitle'))}</strong>
-          <p class="hero-shader-explain-body">${esc(t('play.shaderGateExplainBody'))}</p>
+          <div class="hero-shader-title">${esc(t('dualEngine.classicPrepIdleTitle'))}</div>
+          <div class="hero-shader-status">${esc(t('dualEngine.classicPrepIdleDesc'))}</div>
         </div>
       </div>
     </div>`
 }
 
-function resolveShaderDockProgress(opts: {
-  compiling?: boolean
-  lowSpace?: boolean
-  canceled?: boolean
-  failed?: boolean
-} = {}) {
-  const code = process?.kind === 'shaders' ? process.code : undefined
-  const inFinalizing = code === 'shaders_finalizing'
-  const inPipelines = code === 'shaders_pipelines_running'
-  const done = inFinalizing
-    ? null
-    : inPipelines
-      ? (process?.done ?? shaderStats.pipelines)
-      : (process?.kind === 'shaders' ? (process.done ?? shaderStats.translated) : shaderStats.translated)
-  const total = inFinalizing
-    ? null
-    : inPipelines
-      ? (process?.total ?? shaderStats.pipelinesTotal)
-      : (process?.kind === 'shaders' ? (process.total ?? shaderStats.total) : shaderStats.total)
-  const hasDeterminate = !inFinalizing && done != null && total != null && total > 0
-  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
-
-  let statusLine = shaderReasonSummary(shaderPrep.reason)
-  if (opts.lowSpace) {
-    statusLine = t('play.shaderGateLowSpaceDesc', {
-      drive: shaderPrep.spaceDrive ?? 'C:',
-      free: formatGbShort(shaderPrep.spaceFreeBytes ?? 0),
-      required: formatGbShort(shaderPrep.spaceRequiredBytes ?? 0),
-      shortage: formatGbShort(shaderPrep.spaceShortageBytes ?? 0),
-    })
-  } else if (opts.compiling) {
-    if (inFinalizing) {
-      statusLine = t('play.finalizingPipelines')
-    } else if (inPipelines) {
-      statusLine = hasDeterminate
-        ? t('play.compilingPipelines', { done: done.toLocaleString(), total: total.toLocaleString() })
-        : t('play.startingPipelines')
-    } else if (hasDeterminate) {
-      statusLine = t('play.translatingShaders', { done: done.toLocaleString(), total: total.toLocaleString() })
-    } else if (code === 'shaders_compat_running') {
-      statusLine = t('process.shaders_compat_running')
-    } else if (!process?.message || /^(?:preparing shaders|starting)/i.test(process.message.trim())) {
-      statusLine = t('play.shaderGateStartingStatus')
+function updateClassicPrepLive(): boolean {
+  const dock = el('classic-prep-dock')
+  if (!dock || !classicPrepBusy) return false
+  const pct =
+    classicPrepProgress?.percent != null
+      ? Math.min(100, Math.max(0, Math.round(classicPrepProgress.percent)))
+      : null
+  const counts =
+    classicPrepProgress?.done != null && classicPrepProgress?.total
+      ? `${classicPrepProgress.done} / ${classicPrepProgress.total}`
+      : ''
+  const statusLine =
+    [counts, classicPrepProgress?.line || classicPrepProgress?.message].filter(Boolean).join(' · ') ||
+    t('dualEngine.classicPrepDesc')
+  const statusEl = el('classic-prep-status')
+  const pctEl = el('classic-prep-pct')
+  const bar = el<HTMLProgressElement>('classic-prep-progress')
+  const cancelBtn = el<HTMLButtonElement>('classic-prep-cancel')
+  if (statusEl) statusEl.textContent = statusLine
+  if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
+  if (bar) {
+    if (pct != null) {
+      bar.max = 100
+      bar.value = pct
     } else {
-      statusLine = trExact(process.message)
+      bar.removeAttribute('value')
     }
-  } else if (opts.canceled) {
-    statusLine = t('process.canceled')
-  } else if (opts.failed && process) {
-    statusLine = localizeProcessMessage(process)
   }
-
-  const sDone = shaderStats.translated
-  const sTotal = shaderStats.total
-  const translatedText = sDone != null && sTotal != null
-    ? `${sDone.toLocaleString()} / ${sTotal.toLocaleString()}`
-    : sDone != null
-      ? sDone.toLocaleString()
-      : !inPipelines && !inFinalizing && done != null && total != null
-        ? `${done.toLocaleString()} / ${total.toLocaleString()}`
-        : '—'
-  const pDone = shaderStats.pipelines ?? (inPipelines ? done : null)
-  const pTotal = shaderStats.pipelinesTotal ?? (inPipelines ? total : null)
-  const pipelinesText = pDone != null && pTotal != null
-    ? `${pDone.toLocaleString()} / ${pTotal.toLocaleString()}`
-    : pDone != null
-      ? pDone.toLocaleString()
-      : '—'
-
-  return { inPipelines, inFinalizing, done, total, hasDeterminate, pct, statusLine, translatedText, pipelinesText }
+  if (cancelBtn) {
+    cancelBtn.disabled = classicPrepCanceling
+    const labelSpan = cancelBtn.querySelector('span')
+    const nextLabel = classicPrepCanceling ? t('actions.canceling') : t('actions.cancel')
+    if (labelSpan) labelSpan.textContent = nextLabel
+    else cancelBtn.textContent = nextLabel
+  }
+  return true
 }
 
 function updateHeroShaderDock(): void {
-  const host = el('hero-shader-area')
+  const host = el('hero-shader-area') ?? el('quick-play-prep-area')
   if (!host) return
+  const compact = host.id === 'quick-play-prep-area'
   const gate = getPlayGateState()
-  const spaceSig = `${shaderPrep.spaceOk === false ? '0' : '1'}:${shaderPrep.spaceFreeBytes ?? ''}`
-  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}|${spaceSig}`
-  if (host.dataset.stateSig !== stateSig || lastRenderedGateReason !== gate.reason) {
-    lastRenderedGateReason = gate.reason
-    host.dataset.stateSig = stateSig
-    host.innerHTML = renderHeroShaderArea(gate)
+  const activePlay = Boolean(process?.active && process.kind === 'play' && nativeProgress)
+  const spaceSig = `${nativeState?.lacksRoom ? '0' : '1'}:${nativeState?.freeBytes ?? ''}:${nativeState?.stage ?? ''}:${nativeState?.made ? '1' : '0'}`
+  const progSig = nativeProgress ? `${nativeProgress.phase}:${nativeProgress.begins ? '1' : '0'}` : 'none'
+  const classicSig = `${dualEngineStatus?.activeEngine ?? ''}:${dualEngineStatus?.classicReady ? '1' : '0'}:${dualEngineStatus?.classicDiskHeadroomOk ? '1' : '0'}:${classicPrepBusy ? '1' : '0'}:${classicPrepCanceling ? '1' : '0'}`
+  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${activePlay ? '1' : '0'}|${nativeCanceling ? '1' : '0'}|${nativeStateRefreshing ? '1' : '0'}|${progSig}|${spaceSig}|${classicSig}`
+
+  if (classicPrepBusy && host.dataset.stateSig === stateSig && updateClassicPrepLive()) {
     return
   }
 
-  const pauseBtn = el<HTMLButtonElement>('hero-shader-pause-btn')
-  if (pauseBtn) pauseBtn.disabled = stopping || !process?.active
-
-  if (gate.reason !== 'shaders_compiling') return
-
-  const { inFinalizing, hasDeterminate, pct, statusLine, translatedText, pipelinesText } = resolveShaderDockProgress({ compiling: true })
-
-  const msgEl = el('hero-shader-msg')
-  if (msgEl) msgEl.textContent = statusLine
-  const pctEl = el('hero-shader-pct')
-  if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
-  const fill = el('hero-shader-fill')
-  if (fill) {
-    fill.classList.toggle('is-indeterminate', !hasDeterminate || inFinalizing)
-    fill.classList.toggle('is-active', hasDeterminate && !inFinalizing)
-    fill.style.width = pct != null ? `${pct}%` : '34%'
+  if (
+    activePlay &&
+    nativeProgress &&
+    host.dataset.stateSig === stateSig &&
+    updateNativePrepLive({
+      state: nativeState,
+      progress: nativeProgress,
+      active: activePlay,
+      canceling: nativeCanceling || stopping,
+      compact,
+    })
+  ) {
+    return
   }
-  const bar = fill?.parentElement
-  if (bar) bar.setAttribute('aria-valuenow', String(pct ?? 0))
-  const cTrans = el('hero-shader-c-translated')
-  if (cTrans) cTrans.textContent = translatedText
-  const cCached = el('hero-shader-c-cached')
-  if (cCached) cCached.textContent = shaderStats.cached != null ? shaderStats.cached.toLocaleString() : '—'
-  const cPipes = el('hero-shader-c-pipelines')
-  if (cPipes) cPipes.textContent = pipelinesText
-  const cElapsed = el('hero-shader-c-elapsed')
-  if (cElapsed) cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+
+  if (host.dataset.stateSig !== stateSig) {
+    host.dataset.stateSig = stateSig
+    host.innerHTML = renderHeroShaderArea(gate, compact)
+  }
 }
 
 function renderFirstRunSetup(): string {
@@ -1954,11 +2196,6 @@ function scheduleScrollStepperUpdate(): void {
 function updateQuickGraphics(): void {
   const pill = el('tune-summary-pill')
   if (pill) pill.innerHTML = tuneSummaryLabelHtml()
-  const fit = getCurrentFit()
-  const homeMeter = el('home-vram-meter')
-  if (homeMeter) homeMeter.innerHTML = renderCompactFitMeter(fit)
-  const quickMeter = el('quick-modal-vram-meter')
-  if (quickMeter) quickMeter.innerHTML = renderCompactFitMeter(fit)
   updateFactsBar()
   updateChrome()
   scheduleScrollStepperUpdate()
@@ -1968,24 +2205,10 @@ function getCombinedValues(): Values {
   return { ...values, ...pendingSettingWrites }
 }
 
-function getCurrentFit(): ConfigFit {
-  return currentFit(hardware, hardwarePending, settingsLoaded, config, getCombinedValues())
-}
-
 function renderRowFitBadges(key: string): string {
-  const fit = activeSettingsFit ?? getCurrentFit()
-  const flagged = fit.flagged_controls.includes(key)
   return fitBadges(key, config.launch)
-    .map(badge => `<span class="fit-badge${flagged ? ' flagged' : ''}">${esc(trExact(badge))}</span>`)
+    .map(badge => `<span class="fit-badge">${esc(trExact(badge))}</span>`)
     .join('')
-}
-
-function renderRowFitAdvice(key: string): string {
-  if (key !== 'dlssPreset' && key !== 'dlssInt8') return ''
-  const fit = activeSettingsFit ?? getCurrentFit()
-  if (!fit.flagged_controls.includes(key)) return ''
-  const advice = fit.reasons.find(reason => reason.key === presetAdvice)
-  return advice ? `<p class="setting-desc fit-advice">${esc(formatFitReason(advice))}</p>` : ''
 }
 
 function renderFactsBarInner(): string {
@@ -2017,7 +2240,10 @@ function renderFactsBarInner(): string {
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
     </button>
-    ${renderHomeFitPill(getCurrentFit())}`
+    <span class="fact-item">
+      <span class="dot ok"></span>
+      <span>${esc(t('brand.engineBadge'))}</span>
+    </span>`
 }
 
 function updateFactsBar(): void {
@@ -2055,6 +2281,150 @@ function updateAutoPrepBannerLive(): void {
       : t('play.prepSub', { verified: verifiedCount, total: totalCount })
   }
   if (tag) tag.textContent = t('play.prepProgress', { pct, verified: verifiedCount, total: totalCount })
+  const qpBarText = el('quick-play-runtime-text')
+  if (qpBarText) {
+    qpBarText.textContent = t('play.prepProgress', { pct, verified: verifiedCount, total: totalCount })
+  }
+}
+
+function isRebarDevModeNeeded(st: NativeRebarStatus | null | undefined): boolean {
+  return Boolean(st && (st.status === 'dev_mode_needed' || st.status === 'dev_mode_off'))
+}
+
+function isRebarBlocked(): boolean {
+  return false
+}
+
+function rebarShortStatusLabel(st: NativeRebarStatus): string {
+  if (st.status === 'ready') return t('rebar.ready')
+  if (isRebarDevModeNeeded(st)) return t('rebar.devModeNeeded')
+  return t('rebar.compatOnly')
+}
+
+function renderRebarStatusPill(st: NativeRebarStatus | null): string {
+  if (!st) return ''
+  let cls = 'is-compat'
+  const label = rebarShortStatusLabel(st)
+  if (st.status === 'ready') {
+    cls = 'is-ready'
+  } else if (isRebarDevModeNeeded(st)) {
+    cls = 'is-warn'
+  }
+  return `<span class="rebar-status-pill ${cls}" title="${esc(label)}">${esc(label)}</span>`
+}
+
+function renderRebarEligibilityBox(st: NativeRebarStatus): string {
+  const isDevOff = isRebarDevModeNeeded(st)
+  const why = isDevOff ? t('rebar.gateDevWhy') : t('rebar.gateCompatWhy')
+  return `
+    <div class="rebar-eligibility-box" role="status">
+      <h3 class="rebar-eligibility-title">${esc(isDevOff ? t('rebar.heroTitleDevMode') : t('rebar.heroTitleCompat'))}</h3>
+      <p class="rebar-eligibility-why">${esc(why)}</p>
+    </div>`
+}
+
+function renderRebootGuardModal(): string {
+  return `
+    <div class="quick-modal-backdrop" id="reboot-guard-modal">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="reboot-modal-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="reboot-modal-title">${esc(t('reboot.modalTitle'))}</h2>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="reboot-modal-close" data-action="close-reboot-modal" aria-label="${esc(t('reboot.cancel'))}">
+            ${icons.close}
+          </button>
+        </header>
+        <p class="setting-desc">${esc(t('reboot.modalBody'))}</p>
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="close-reboot-modal">${esc(t('reboot.cancel'))}</button>
+          <button type="button" class="btn sm ghost reboot-play-anyway-btn" data-action="play-anyway-reboot">${esc(t('reboot.playAnyway'))}</button>
+          <button type="button" class="btn primary" id="reboot-modal-restart-btn" data-action="restart-pc-now">${esc(t('reboot.restartNow'))}</button>
+        </div>
+      </section>
+    </div>`
+}
+
+function renderRebarEligibilityModal(): string {
+  if (!rebarStatus || rebarStatus.status === 'ready') return ''
+  const isDevOff = isRebarDevModeNeeded(rebarStatus)
+  return `
+    <div class="quick-modal-backdrop" id="rebar-eligibility-modal">
+      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="rebar-modal-title">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="rebar-modal-title">${esc(t('rebar.gateTitle'))}</h2>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="rebar-modal-close" data-action="close-rebar-modal" aria-label="${esc(t('rebar.closeBtn'))}">
+            ${icons.close}
+          </button>
+        </header>
+        ${renderRebarEligibilityBox(rebarStatus)}
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="close-rebar-modal"${rebarAutoEnabling ? ' disabled' : ''}>${esc(t('rebar.closeBtn'))}</button>
+          ${
+            isDevOff
+              ? `<button type="button" class="btn" data-action="recheck-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
+                 <button type="button" class="btn primary" data-action="auto-enable-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('rebar.autoEnableBusy') : t('rebar.autoEnableBtn'))}</button>
+                 <button type="button" class="btn" data-action="open-v084-modal"${rebarAutoEnabling ? ' disabled' : ''}>${esc(t('rebar.switchCompatBtn'))}</button>`
+              : `<button type="button" class="btn primary" data-action="open-v084-modal">${esc(t('rebar.switchCompatBtn'))}</button>`
+          }
+        </div>
+      </section>
+    </div>`
+}
+
+function renderHomeV084Section(): string {
+  if (rebarStatus && isRebarDevModeNeeded(rebarStatus)) {
+    return `
+      <section id="home-v084-banner" aria-live="polite">
+        <div class="home-fix-row">
+          <div class="tune-title-wrap">
+            ${renderRebarStatusPill(rebarStatus)}
+            <span>${esc(t('rebar.devBannerText'))}</span>
+          </div>
+          <div class="update-banner-actions">
+            <button type="button" class="btn sm primary" data-action="auto-enable-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('rebar.autoEnableBusy') : t('rebar.autoEnableBtn'))}</button>
+            <button type="button" class="btn sm ghost" data-action="recheck-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
+          </div>
+        </div>
+      </section>`
+  }
+  return ''
+}
+
+function renderQuickPlayRuntimeBar(): string {
+  if (!config.paths.larpExe) return ''
+  const core = corePackages()
+  const totalCount = core.length || 9
+  const verifiedCount = core.filter(p => p.status === 'Verified').length
+  if (runtimeBusy) {
+    const pct = autoPrepPct()
+    return `
+      <div id="quick-play-runtime-bar" aria-live="polite">
+        <span id="quick-play-runtime-text">${esc(t('play.prepProgress', { pct, verified: verifiedCount, total: totalCount }))}</span>
+      </div>`
+  }
+  if (runtimesChecked && core.length > 0 && verifiedCount < totalCount) {
+    return `
+      <div id="quick-play-runtime-bar" aria-live="polite">
+        <span id="quick-play-runtime-text">${esc(t('runtimes.quickPlayBar'))}</span>
+        <button type="button" class="btn sm primary" data-action="retry-auto-runtimes">${esc(t('actions.retry'))}</button>
+      </div>`
+  }
+  return ''
+}
+
+function renderQuickPlayV084Bar(): string {
+  if (!rebarStatus || !isRebarDevModeNeeded(rebarStatus)) return ''
+  return `
+    <div id="quick-play-v084-bar" aria-live="polite">
+      ${renderRebarStatusPill(rebarStatus)}
+      <div class="update-banner-actions">
+        <button type="button" class="btn sm primary" data-action="auto-enable-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('rebar.autoEnableBusy') : t('rebar.autoEnableBtn'))}</button>
+        <button type="button" class="btn sm ghost" data-action="recheck-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
+      </div>
+    </div>`
 }
 
 function renderAutoPrepBanner(): string {
@@ -2385,6 +2755,52 @@ function tuneSummaryLabelHtml(): string {
 
 function normalizeTuneMode(raw?: string): TuneMode {
   switch ((raw ?? '').trim().toLowerCase()) {
+    case '6gb':
+    case '6gb-vram':
+    case '6gb_vram':
+    case 'dukkan-enhanced-visuals':
+    case 'dukkan_enhanced_visuals':
+    case 'dukkan-enhanced-3':
+    case 'dukkan_enhanced_3':
+    case 'enhanced-3':
+    case 'enhanced3':
+    case 'dukkan enhanced visuals':
+    case 'dukkan enhanced 3':
+    case 'low-pc':
+    case 'low_pc':
+    case 'low-end':
+    case 'low':
+      return '6gb-vram'
+    case '8gb':
+    case '8gb-vram':
+    case '8gb_vram':
+    case 'dukkan-enhanced-2':
+    case 'dukkan_enhanced_2':
+    case 'dukkan-enhanced-performance':
+    case 'dukkan_enhanced_performance':
+    case 'dukkan enhanced 2':
+    case 'dukkan enhanced performance':
+    case 'enhanced-2':
+    case 'enhanced2':
+      return '8gb-vram'
+    case '10gb':
+    case '10gb-vram':
+    case '10gb_vram':
+    case '1080p balanced':
+    case '1080p-balanced':
+    case 'balanced':
+    case 'series-s':
+    case 'xss':
+    case 'xbox-s':
+      return '10gb-vram'
+    case '12gb':
+    case '12gb-vram':
+    case '12gb_vram':
+    case 'quality':
+    case 'cinematic':
+    case 'high-end':
+    case 'high_end':
+      return '12gb-vram'
     case 'smooth':
     case 'dukkan-special':
     case 'dukkan_special':
@@ -2398,40 +2814,14 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case 'dukkan enhanced':
     case 'dukkan enhanced 1':
     case 'dukkan classic':
-      return 'dukkan-enhanced'
-    case 'dukkan-enhanced-2':
-    case 'dukkan_enhanced_2':
-    case 'dukkan-enhanced-performance':
-    case 'dukkan_enhanced_performance':
-    case 'dukkan enhanced 2':
-    case 'dukkan enhanced performance':
-    case 'enhanced-2':
-    case 'enhanced2':
-    case 'low-pc':
-    case 'low_pc':
-    case 'low-end':
-    case 'low':
-    case '6gb':
-    case '6gb-vram':
-    case '6gb_vram':
-      return 'dukkan-enhanced-2'
-    case 'dukkan-enhanced-visuals':
-    case 'dukkan_enhanced_visuals':
-    case 'dukkan-enhanced-3':
-    case 'dukkan_enhanced_3':
-    case 'enhanced-3':
-    case 'enhanced3':
-    case 'dukkan enhanced visuals':
-    case 'dukkan enhanced 3':
-    case '1080p balanced':
-    case '1080p-balanced':
-    case 'balanced':
     case 'auto':
-    case 'optimized':
-    case 'series-s':
-    case 'xss':
-    case 'xbox-s':
-      return 'dukkan-enhanced-visuals'
+    case 'optimized': {
+      const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
+      if (gb > 0 && gb < 7.5) return '6gb-vram'
+      if (gb > 0 && gb < 9.5) return '8gb-vram'
+      if (gb > 0 && gb < 11.5) return '10gb-vram'
+      return '12gb-vram'
+    }
     case 'series-x':
     case 'xsx':
     case 'xbox-x':
@@ -2440,121 +2830,314 @@ function normalizeTuneMode(raw?: string): TuneMode {
     case 'ps5_pro':
     case 'ps5pro':
       return 'ps5-pro'
-    case 'quality':
-    case 'cinematic':
-    case 'high-end':
-    case 'high_end':
-      return 'cinematic'
     case 'custom':
       return 'custom'
     default:
-      return 'dukkan-enhanced'
+      return '8gb-vram'
   }
+}
+
+function defaultTuneCardForHardware(): TuneCardId {
+  const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  if (gb <= 0 || gb < 7.6) return '6gb-vram'
+  if (gb < 9.6) return '8gb-vram'
+  if (gb < 11.6) return '10gb-vram'
+  return '12gb-vram'
+}
+
+function isActiveConfigCpuTuned(mode: TuneMode, styleOverride?: VramTierStyle): boolean {
+  if (mode === 'custom') return false
+  const style: VramTierStyle = styleOverride ?? 'balanced'
+  const cardCeiling =
+    mode === '6gb-vram'
+      ? style === 'performance'
+        ? { draw: 40, crowd: 25, traffic: 25 }
+        : style === 'quality'
+          ? { draw: 60, crowd: 50, traffic: 50 }
+          : style === 'ultra'
+            ? { draw: 70, crowd: 50, traffic: 50 }
+            : { draw: 50, crowd: 40, traffic: 40 }
+      : mode === '8gb-vram'
+        ? style === 'performance'
+          ? { draw: 50, crowd: 40, traffic: 40 }
+          : style === 'quality' || style === 'ultra'
+            ? { draw: 80, crowd: 65, traffic: 65 }
+            : { draw: 70, crowd: 50, traffic: 50 }
+        : mode === '10gb-vram'
+          ? style === 'performance'
+            ? { draw: 70, crowd: 50, traffic: 50 }
+            : style === 'quality'
+              ? { draw: 90, crowd: 65, traffic: 65 }
+              : style === 'ultra'
+                ? { draw: 100, crowd: 75, traffic: 75 }
+                : { draw: 80, crowd: 65, traffic: 65 }
+          : mode === '12gb-vram'
+            ? style === 'performance'
+              ? { draw: 80, crowd: 65, traffic: 65 }
+              : style === 'quality' || style === 'ultra'
+                ? { draw: 100, crowd: 100, traffic: 100 }
+                : { draw: 100, crowd: 85, traffic: 85 }
+            : { draw: 100, crowd: 100, traffic: 100 }
+  const cores = hardware?.logicalCores ?? 0
+  const cpuLower = (hardware?.cpu ?? '').toLowerCase()
+  const cpuTier =
+    hardwareProfile?.cpuTier ??
+    (cores >= 20 || cpuLower.includes('x3d') ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid')
+  const cpuCap =
+    cpuTier === 'low'
+      ? { draw: 50, crowd: 40, traffic: 40 }
+      : cpuTier === 'mid'
+        ? { draw: 80, crowd: 65, traffic: 65 }
+        : { draw: 100, crowd: 100, traffic: 100 }
+  if (
+    cpuCap.draw >= cardCeiling.draw &&
+    cpuCap.crowd >= cardCeiling.crowd &&
+    cpuCap.traffic >= cardCeiling.traffic
+  ) {
+    return false
+  }
+  const drawPct = parseDensityPct(settingValue('draw_scale'))
+  const crowdPct = parseDensityPct(settingValue('crowd_density'))
+  const trafficPct = parseDensityPct(settingValue('traffic_density'))
+  return (
+    (cpuCap.draw < cardCeiling.draw && drawPct <= cpuCap.draw) ||
+    (cpuCap.crowd < cardCeiling.crowd && crowdPct <= cpuCap.crowd) ||
+    (cpuCap.traffic < cardCeiling.traffic && trafficPct <= cpuCap.traffic)
+  )
+}
+
+function parseDensityPct(raw: string): number {
+  const n = Number.parseInt(raw, 10)
+  return Number.isFinite(n) ? n : 100
+}
+
+const VRAM_TUNE_CARDS: Record<string, true> = {
+  '6gb-vram': true,
+  '8gb-vram': true,
+  '10gb-vram': true,
+  '12gb-vram': true,
+}
+
+function vramTierStyleFor(mode: string): VramTierStyle {
+  const mapVal = config.vramTierStyles?.[mode as TuneCardId]
+  if (mapVal === 'performance' || mapVal === 'balanced' || mapVal === 'quality' || mapVal === 'ultra') return mapVal
+  if (mode === normalizeTuneMode(config.autoTuneMode)) {
+    const legacy = config.vramTierStyle
+    if (legacy === 'performance' || legacy === 'balanced' || legacy === 'quality' || legacy === 'ultra') return legacy
+  }
+  return 'balanced'
+}
+
+function shouldShow8gbUltraVramWarning(card: string, tier: string): boolean {
+  if (card !== '8gb-vram' || tier !== 'ultra') return false
+  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  return vramGb > 0 && vramGb < 10.5
+}
+
+function render8gbUltraWarnBanner(compact: boolean): string {
+  const msg = compact ? t('play.ultra8gbWarnShort') : t('quickModal.ultra8gbWarn')
+  return `<div class="vram-ultra-warn${compact ? ' is-compact' : ''}" role="alert" id="${compact ? 'home-ultra8gb-warn' : 'quick-modal-ultra8gb-warn'}">
+    <span class="vram-ultra-warn-icon">${icons.info}</span>
+    <span class="vram-ultra-warn-text">${esc(msg)}</span>
+    <button type="button" class="btn sm ghost vram-ultra-warn-btn" data-action="set-vram-variant" data-mode="8gb-vram" data-variant="quality">${esc(t('play.ultra8gbFallbackBtn'))}</button>
+  </div>`
+}
+
+function setVramTierStyle(mode: TuneCardId, variant: VramTierStyle): void {
+  const next: Partial<Record<TuneCardId, VramTierStyle>> = { ...(config.vramTierStyles ?? {}) }
+  for (const k of ['6gb-vram', '8gb-vram', '10gb-vram', '12gb-vram'] as TuneCardId[]) {
+    if (!next[k]) next[k] = vramTierStyleFor(k)
+  }
+  next[mode] = variant
+  config.vramTierStyles = next
+  config.vramTierStyle = null
+}
+
+function activeQuickVramCard(): TuneCardId {
+  if (lastQuickVramCard && VRAM_TUNE_CARDS[lastQuickVramCard]) return lastQuickVramCard
+  const norm = normalizeTuneMode(config.autoTuneMode)
+  if (VRAM_TUNE_CARDS[norm]) return norm as TuneCardId
+  return defaultTuneCardForHardware()
+}
+
+function vramCardShortLabel(card: TuneCardId): string {
+  switch (card) {
+    case '6gb-vram':
+      return t('play.tune6gb')
+    case '8gb-vram':
+      return t('play.tune8gb')
+    case '10gb-vram':
+      return t('play.tune10gb')
+    case '12gb-vram':
+      return t('play.tune12gb')
+    default:
+      return t('play.tune8gb')
+  }
+}
+
+function vramTierLabel(style: VramTierStyle): string {
+  if (style === 'performance') return t('vramModePerf')
+  if (style === 'quality') return t('vramModeQuality')
+  if (style === 'ultra') return t('vramModeUltra')
+  return t('vramModeBalanced')
+}
+
+function tierOverrideKey(card: TuneCardId, tier: VramTierStyle): string {
+  return `${card}:${tier}`
+}
+
+function hasQuickTierOverrides(card: TuneCardId, tier: VramTierStyle): boolean {
+  const slot = config.vramTierOverrides?.[tierOverrideKey(card, tier)]
+  return Boolean(slot && Object.keys(slot).length > 0)
+}
+
+function recordQuickTierOverride(slotKey: string, key: string, value: string): void {
+  const map: Record<string, Values> = { ...(config.vramTierOverrides ?? {}) }
+  const slot: Values = { ...(map[slotKey] ?? {}) }
+  slot[key] = value
+  map[slotKey] = slot
+  config.vramTierOverrides = map
+}
+
+function clearQuickTierOverrides(card: TuneCardId, tier: VramTierStyle): void {
+  if (!config.vramTierOverrides) return
+  const slotKey = tierOverrideKey(card, tier)
+  if (!(slotKey in config.vramTierOverrides)) return
+  const next: Record<string, Values> = { ...config.vramTierOverrides }
+  delete next[slotKey]
+  config.vramTierOverrides = next
+}
+
+function renderQuickCardSwitch(activeCard: TuneCardId): string {
+  const cards: TuneCardId[] = ['6gb-vram', '8gb-vram', '10gb-vram', '12gb-vram']
+  const label = t('quickModal.cardSelectorLabel')
+  return `<div class="vram-mode-switch quick-modal-card-switch" role="group" aria-label="${esc(label)}">${cards
+    .map(c => {
+      const isActive = c === activeCard
+      const short = c.replace('-vram', '').toUpperCase()
+      return `<button type="button" class="vram-mode-btn${isActive ? ' is-active' : ''}" aria-pressed="${isActive}" data-action="quick-select-card" data-card="${c}" dir="ltr">${esc(short)}</button>`
+    })
+    .join('')}</div>`
+}
+
+function renderVramModeSwitch(id: TuneCardId): string {
+  const activeVariant = vramTierStyleFor(id)
+  const groupLabel = `${t('quickModal.tierLabel')} — ${vramCardShortLabel(id)}`
+  return `<div class="vram-mode-switch" role="group" aria-label="${esc(groupLabel)}"><button type="button" class="vram-mode-btn${activeVariant === 'performance' ? ' is-active' : ''}" aria-pressed="${activeVariant === 'performance'}" data-action="set-vram-variant" data-mode="${id}" data-variant="performance">${esc(t('vramModePerf'))}</button><button type="button" class="vram-mode-btn${activeVariant === 'balanced' ? ' is-active' : ''}" aria-pressed="${activeVariant === 'balanced'}" data-action="set-vram-variant" data-mode="${id}" data-variant="balanced">${esc(t('vramModeBalanced'))}</button><button type="button" class="vram-mode-btn${activeVariant === 'quality' ? ' is-active' : ''}" aria-pressed="${activeVariant === 'quality'}" data-action="set-vram-variant" data-mode="${id}" data-variant="quality">${esc(t('vramModeQuality'))}</button><button type="button" class="vram-mode-btn${activeVariant === 'ultra' ? ' is-active' : ''}" aria-pressed="${activeVariant === 'ultra'}" data-action="set-vram-variant" data-mode="${id}" data-variant="ultra">${esc(t('vramModeUltra'))}</button></div>`
 }
 
 function renderSmartTuneCard(): string {
   const mode = normalizeTuneMode(config.autoTuneMode)
-  // Dukkan Enhanced Performance & Dukkan Enhanced Visuals strictly use XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
-  const supportsMfg =
-    Boolean(hardwareProfile?.supportsMfgSelector) &&
-    mode !== 'dukkan-enhanced-2' &&
-    mode !== 'dukkan-enhanced-visuals'
-  const activeFg = settingValue('frame_generation')
-  const currentGen = settingValue('frame_generator')
-  const mfgActiveBoost =
-    currentGen === 'dlss' ||
-    (currentGen === 'default' && Boolean(hardwareProfile?.isRtx && hardwareProfile?.supportsMfgSelector))
-      ? activeFg
-      : ''
+  const cpuTuned = isActiveConfigCpuTuned(mode, VRAM_TUNE_CARDS[mode] ? vramTierStyleFor(mode) : undefined)
+  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  const seriesXLowVram = vramGb > 0 && vramGb < 11
+  const show8gbUltraWarn = shouldShow8gbUltraVramWarning(mode, vramTierStyleFor(mode))
 
   return `
-    <section class="tune-card" id="smart-tune-card" aria-label="${esc(t('play.smartTuneTitle'))}">
+    <section class="tune-card${show8gbUltraWarn ? ' has-vram-warn' : ''}" id="smart-tune-card" aria-label="${esc(t('play.smartTuneTitle'))}" title="${esc(t('play.tuneAutoSave'))}">
       <div class="tune-head">
         <div class="tune-title-wrap">
           <h2 class="section-title" style="margin:0;">${esc(t('play.smartTuneTitle'))}</h2>
           <span class="tune-gpu-pill" id="tune-summary-pill" dir="auto">${tuneSummaryLabelHtml()}</span>
+          ${
+            cpuTuned
+              ? `<span class="tune-cpu-chip" id="tune-cpu-chip" title="${esc(t('play.cpuTunedTip'))}">${esc(t('play.cpuTunedBadge'))}</span>`
+              : ''
+          }
         </div>
-      </div>
-      <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
-        <button type="button" class="tune-preset-btn is-enhanced" data-tune-preset="dukkan-enhanced" aria-pressed="${mode === 'dukkan-enhanced'}">
-          <div class="tune-preset-top">
-            <strong>${esc(t('play.tuneEnhanced'))}</strong>
-            <span class="tune-preset-badge">${esc(t('play.tuneEnhancedBadge'))}</span>
-          </div>
-          <span>${esc(t('play.tuneEnhancedDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn is-recommended" data-tune-preset="dukkan-enhanced-2" aria-pressed="${mode === 'dukkan-enhanced-2'}">
-          <div class="tune-preset-top">
-            <strong>${esc(t('play.tuneEnhanced2'))}</strong>
-            <span class="tune-preset-badge is-recommended">${esc(t('play.tuneEnhanced2Badge'))}</span>
-          </div>
-          <span>${esc(t('play.tuneEnhanced2Desc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn is-visuals" data-tune-preset="dukkan-enhanced-visuals" aria-pressed="${mode === 'dukkan-enhanced-visuals'}">
-          <div class="tune-preset-top">
-            <strong>${esc(t('play.tuneEnhancedVisuals'))}</strong>
-            <span class="tune-preset-badge is-visuals">${esc(t('play.tuneEnhancedVisualsBadge'))}</span>
-          </div>
-          <span>${esc(t('play.tuneEnhancedVisualsDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="series-x" aria-pressed="${mode === 'series-x'}">
-          <strong>${esc(t('play.tuneSeriesX'))}</strong>
-          <span>${esc(t('play.tuneSeriesXDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="ps5-pro" aria-pressed="${mode === 'ps5-pro'}">
-          <strong>${esc(t('play.tunePs5Pro'))}</strong>
-          <span>${esc(t('play.tunePs5ProDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn" data-tune-preset="cinematic" aria-pressed="${mode === 'cinematic'}">
-          <strong>${esc(t('play.tuneCinematic'))}</strong>
-          <span>${esc(t('play.tuneCinematicDesc'))}</span>
-        </button>
-        <button type="button" class="tune-preset-btn is-custom" data-tune-preset="custom" aria-pressed="${mode === 'custom'}">
-          <strong>${esc(t('play.tuneCustom'))}</strong>
-          <span>${esc(t('play.tuneCustomDesc'))}</span>
-        </button>
-      </div>
-      <div class="tune-subrow">
-        <p class="setting-desc" style="margin:0;">${esc(t('play.tuneAutoSave'))}</p>
         <div class="tune-subrow-actions">
           <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
             ${icons.revert}<span>${esc(t('play.tuneReset'))}</span>
           </button>
         </div>
       </div>
-      ${
-        supportsMfg
-          ? `<div class="tune-boost-row">
-              <span class="quick-label">${esc(t('play.frameBoostLabel'))}</span>
-              <div class="segmented" dir="ltr" role="group" aria-label="${esc(t('play.frameBoostLabel'))}">
-                ${(['2x', '3x', '4x'] as const)
-                  .map(
-                    b =>
-                      `<button type="button" class="seg-btn" data-frame-boost="${b}" aria-pressed="${mfgActiveBoost === b}">${esc(formatChoiceLabel(b))}</button>`,
-                  )
-                  .join('')}
-              </div>
-            </div>`
-          : ''
-      }
-      <div class="home-vram-slot" id="home-vram-meter">${renderCompactFitMeter(getCurrentFit())}</div>
+      ${show8gbUltraWarn ? render8gbUltraWarnBanner(true) : ''}
+      <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
+        <div class="tune-preset-btn" role="button" tabindex="0" data-tune-preset="6gb-vram" aria-pressed="${mode === '6gb-vram'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tune6gb'))}</strong>
+            <span class="tune-preset-badge is-neutral">${esc(t('play.tune6gbBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tune6gbDesc'))}</span>
+          ${renderVramModeSwitch('6gb-vram')}
+        </div>
+        <div class="tune-preset-btn" role="button" tabindex="0" data-tune-preset="8gb-vram" aria-pressed="${mode === '8gb-vram'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tune8gb'))}</strong>
+            <span class="tune-preset-badge is-recommended">${esc(t('play.tune8gbBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tune8gbDesc'))}</span>
+          ${renderVramModeSwitch('8gb-vram')}
+        </div>
+        <div class="tune-preset-btn" role="button" tabindex="0" data-tune-preset="10gb-vram" aria-pressed="${mode === '10gb-vram'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tune10gb'))}</strong>
+            <span class="tune-preset-badge is-neutral">${esc(t('play.tune10gbBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tune10gbDesc'))}</span>
+          ${renderVramModeSwitch('10gb-vram')}
+        </div>
+        <div class="tune-preset-btn" role="button" tabindex="0" data-tune-preset="12gb-vram" aria-pressed="${mode === '12gb-vram'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tune12gb'))}</strong>
+            <span class="tune-preset-badge is-visuals">${esc(t('play.tune12gbBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tune12gbDesc'))}</span>
+          ${renderVramModeSwitch('12gb-vram')}
+        </div>
+        <button type="button" class="tune-preset-btn" data-tune-preset="series-x" aria-pressed="${mode === 'series-x'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tuneSeriesX'))}</strong>
+            ${seriesXLowVram ? `<span class="tune-preset-badge is-warn">${esc(t('play.tuneSeriesXWarnBadge'))}</span>` : ''}
+          </div>
+          <span>${esc(t('play.tuneSeriesXDesc'))}</span>
+          <span class="tune-preset-spec">${esc(t('play.tuneSeriesXSpec'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn" data-tune-preset="ps5-pro" aria-pressed="${mode === 'ps5-pro'}">
+          <div class="tune-preset-top">
+            <strong>${esc(t('play.tunePs5Pro'))}</strong>
+            <span class="tune-preset-badge is-visuals">${esc(t('play.tunePs5ProBadge'))}</span>
+          </div>
+          <span>${esc(t('play.tunePs5ProDesc'))}</span>
+          <span class="tune-preset-spec">${esc(t('play.tunePs5ProSpec'))}</span>
+        </button>
+        <button type="button" class="tune-preset-btn is-custom" data-tune-preset="custom" aria-pressed="${mode === 'custom'}">
+          <span class="tune-custom-title">${icons.settings}<strong>${esc(t('play.tuneCustom'))}</strong></span>
+          <span>${esc(t('play.tuneCustomDesc'))}</span>
+        </button>
+      </div>
     </section>`
 }
 
-function renderDrawScaleSelectHtml(id: string): string {
-  const def = definitions.get('draw_scale')
-  const choices = def?.choices ?? ['20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%', '100%', '125%', '150%']
-  const current = settingValue('draw_scale')
+function renderChoiceSelectHtml(id: string, key: string, fallbackChoices: string[] = [], disabled = false): string {
+  const def = definitions.get(key)
+  const choices = def?.choices?.length ? def.choices : fallbackChoices
+  const current = settingValue(key)
   const opts: [string, string][] = [
     ['default', t('settings.auto')],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" data-setting="draw_scale">
+      <select id="${id}" class="select-native" data-setting="${esc(key)}"${disabled ? ' disabled' : ''}>
         ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+}
+
+function renderQuickToggleTile(key: string, fallbackLabel: string): string {
+  const dim = getFieldDimState(key).disabled
+  const opts = segmentedTitleControls[key] ?? [
+    { value: 'default', label: t('settings.auto') },
+    { value: 'off', label: t('settings.off') },
+    { value: 'on', label: t('settings.on') },
+  ]
+  const label = trExact(definitions.get(key)?.label ?? fallbackLabel)
+  return `
+    <div class="quick-modal-tile${dim ? ' is-dimmed' : ''}">
+      <span class="quick-tile-label">${esc(label)}</span>
+      ${renderSegmentedHtml('setting', key, settingValue(key), opts, dim)}
     </div>`
 }
 
@@ -2563,7 +3146,25 @@ function renderQuickSettingsModal(): string {
   const fgDim = getFieldDimState('frame_generation').disabled
   const fgGenDim = getFieldDimState('frame_generator').disabled
   const sharpDim = getFieldDimState('upscaler_sharpening').disabled
+  const sharpenerDim = getFieldDimState('upscaler_sharpener').disabled
+  const dlssPresetDim = getFieldDimState('dlssPreset').disabled
+  const dlssInt8Dim = getFieldDimState('dlssInt8').disabled
   const sharpSl = formatSliderReadout('upscaler_sharpening', settingValue('upscaler_sharpening'))
+  const dlssInt8Choices = launchFields.find(f => f.key === 'dlssInt8')?.choices ?? [
+    ['off', 'Off (Stock FP16)'],
+  ]
+  const activeCard = activeQuickVramCard()
+  const activeTier = vramTierStyleFor(activeCard)
+  const cardLabel = vramCardShortLabel(activeCard)
+  const tierLabel = vramTierLabel(activeTier)
+  const qualityChoices = ['low', 'medium', 'high', 'ultra']
+  const isCustomMode = normalizeTuneMode(config.autoTuneMode) === 'custom'
+  const isTierEdited = hasQuickTierOverrides(activeCard, activeTier)
+  const statusBadgeHtml = isTierEdited
+    ? `<span class="quick-modal-edited-badge" id="quick-modal-status-badge">${esc(t('quickModal.presetEditedBadge'))}</span>`
+    : isCustomMode
+      ? `<span class="quick-modal-custom-badge" id="quick-modal-status-badge">${esc(t('play.tuneCustom'))}</span>`
+      : `<span class="quick-modal-default-badge" id="quick-modal-status-badge">${esc(t('quickModal.presetDefaultBadge'))}</span>`
 
   return `
     <div class="quick-modal-backdrop" id="quick-modal-backdrop">
@@ -2577,86 +3178,248 @@ function renderQuickSettingsModal(): string {
             ${icons.close}
           </button>
         </header>
-        <div class="quick-vram-slot" id="quick-modal-vram-meter">${renderCompactFitMeter(getCurrentFit())}</div>
-        <div class="quick-modal-grid">
-          <div class="quick-modal-tile">
-            <span class="quick-tile-label">${esc(trExact('Console Profile'))}</span>
-            ${renderSegmentedHtml('option', 'console', config.launch.console, [
-              { value: 'series-s', label: 'Series S' },
-              { value: 'series-x', label: 'Series X' },
-            ])}
+        <div class="quick-modal-body">
+          <div class="quick-modal-tier-bar" id="quick-modal-tier-bar">
+            <div class="quick-modal-tier-meta">
+              <span class="quick-modal-tier-label">${esc(t('quickModal.tierLabel'))}</span>
+              ${renderQuickCardSwitch(activeCard)}
+              <span class="quick-modal-tier-card" id="quick-modal-tier-card" hidden>${esc(cardLabel)}</span>
+              ${statusBadgeHtml}
+            </div>
+            ${renderVramModeSwitch(activeCard)}
           </div>
-          <div class="quick-modal-tile">
-            <label class="quick-tile-label" for="quick-resolution">${esc(trExact('Resolution'))}</label>
-            ${renderResolutionSelectHtml('quick-resolution')}
-          </div>
-          <div class="quick-modal-tile">
-            <span class="quick-tile-label">${esc(trExact('Upscaler'))}</span>
-            ${renderSegmentedHtml('setting', 'upscaler', settingValue('upscaler'), segmentedTitleControls.upscaler)}
-          </div>
-          <div class="quick-modal-tile${upscalerModeDim ? ' is-dimmed' : ''}">
-            <label class="quick-tile-label" for="quick-upscaler-mode">${esc(trExact('Upscaler mode'))}</label>
-            ${renderUpscalerModeSelectHtml('quick-upscaler-mode', upscalerModeDim)}
-          </div>
-          <div class="quick-modal-tile quick-modal-tile-fg">
-            <span class="quick-tile-label">${esc(trExact('Frame generation'))}</span>
-            <div class="quick-modal-fg-pair">
-              ${renderSegmentedHtml('setting', 'frame_generation', settingValue('frame_generation'), frameGenerationOptions(), fgDim)}
-              ${renderSegmentedHtml('setting', 'frame_generator', settingValue('frame_generator'), segmentedTitleControls.frame_generator, fgGenDim)}
+          ${shouldShow8gbUltraVramWarning(activeCard, activeTier) ? render8gbUltraWarnBanner(false) : ''}
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionDisplay'))}</div>
+            <div class="quick-modal-grid">
+              <div class="quick-modal-tile">
+                <span class="quick-tile-label">${esc(trExact('Console Profile'))}</span>
+                ${renderSegmentedHtml('option', 'console', config.launch.console, [
+                  { value: 'series-s', label: 'Series S' },
+                  { value: 'series-x', label: 'Series X' },
+                ])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-resolution">${esc(trExact('Resolution'))}</label>
+                ${renderResolutionSelectHtml('quick-resolution')}
+              </div>
+              ${renderQuickToggleTile('frame_rate', 'Frame-rate cap')}
+              ${renderQuickToggleTile('reflex', 'NVIDIA Reflex')}
             </div>
           </div>
-          <div class="quick-modal-tile">
-            <label class="quick-tile-label" for="quick-dlss-preset">${esc(trExact('DLSS Render Preset'))}</label>
-            <div class="select-wrap">
-              <select id="quick-dlss-preset" class="select-native" data-option="dlssPreset">
-                ${([
-                  ['default', trExact('Default (K)')],
-                  ['K', 'K'],
-                  ['L', 'L'],
-                  ['M', 'M'],
-                  ['J', 'J'],
-                ] as [string, string][])
-                  .map(([v, l]) => `<option value="${esc(v)}"${config.launch.dlssPreset === v ? ' selected' : ''}>${esc(l)}</option>`)
-                  .join('')}
-              </select>
-              <span class="select-chevron">${icons.chevron}</span>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionUpscaling'))}</div>
+            <div class="quick-modal-grid">
+              <div class="quick-modal-tile">
+                <span class="quick-tile-label">${esc(trExact('Upscaler'))}</span>
+                ${renderSegmentedHtml('setting', 'upscaler', settingValue('upscaler'), segmentedTitleControls.upscaler)}
+              </div>
+              <div class="quick-modal-tile${upscalerModeDim ? ' is-dimmed' : ''}">
+                <label class="quick-tile-label" for="quick-upscaler-mode">${esc(trExact('Upscaler mode'))}</label>
+                ${renderUpscalerModeSelectHtml('quick-upscaler-mode', upscalerModeDim)}
+              </div>
+              <div class="quick-modal-tile${dlssPresetDim ? ' is-dimmed' : ''}">
+                <label class="quick-tile-label" for="quick-dlss-preset">${esc(trExact('DLSS Render Preset'))}</label>
+                <div class="select-wrap">
+                  <select id="quick-dlss-preset" class="select-native" data-option="dlssPreset"${dlssPresetDim ? ' disabled' : ''}>
+                    ${([
+                      ['default', trExact('Default (M · RTX 20/30: K)')],
+                      ['K', 'K'],
+                      ['L', 'L'],
+                      ['M', 'M'],
+                      ['J', 'J'],
+                    ] as [string, string][])
+                      .map(([v, l]) => `<option value="${esc(v)}"${config.launch.dlssPreset === v ? ' selected' : ''}>${esc(l)}</option>`)
+                      .join('')}
+                  </select>
+                  <span class="select-chevron">${icons.chevron}</span>
+                </div>
+              </div>
+              <div class="quick-modal-tile${dlssInt8Dim ? ' is-dimmed' : ''}">
+                <label class="quick-tile-label" for="quick-dlss-int8">${esc(trExact('DLSS INT8 Acceleration (RTX 20/30)'))}</label>
+                <div class="select-wrap">
+                  <select id="quick-dlss-int8" class="select-native" data-option="dlssInt8"${dlssInt8Dim ? ' disabled' : ''}>
+                    ${dlssInt8Choices
+                      .map(([v, l]) => `<option value="${esc(v)}"${config.launch.dlssInt8 === v ? ' selected' : ''}>${esc(trExact(l))}</option>`)
+                      .join('')}
+                  </select>
+                  <span class="select-chevron">${icons.chevron}</span>
+                </div>
+              </div>
+              <div class="quick-modal-tile quick-modal-tile-fg quick-modal-tile-span2">
+                <span class="quick-tile-label">${esc(trExact('Frame generation'))}</span>
+                <div class="quick-modal-fg-pair">
+                  ${renderSegmentedHtml('setting', 'frame_generation', settingValue('frame_generation'), frameGenerationOptions(), fgDim)}
+                  ${renderSegmentedHtml('setting', 'frame_generator', settingValue('frame_generator'), segmentedTitleControls.frame_generator, fgGenDim)}
+                </div>
+              </div>
+              <div class="quick-modal-tile quick-modal-tile-span2 quick-modal-pair">
+                <div class="${sharpenerDim ? 'is-dimmed' : ''}">
+                  <span class="quick-tile-label">${esc(trExact(definitions.get('upscaler_sharpener')?.label ?? 'DLSS sharpener'))}</span>
+                  ${renderSegmentedHtml('setting', 'upscaler_sharpener', settingValue('upscaler_sharpener'), segmentedTitleControls.upscaler_sharpener, sharpenerDim)}
+                </div>
+                <div class="quick-modal-slider-row${sharpDim ? ' is-dimmed' : ''}">
+                  <label class="quick-tile-label" for="quick-sharpening">${esc(trExact('Upscaler sharpening'))}</label>
+                  <div class="slider-control">
+                    <input type="range" id="quick-sharpening" class="slider-input ${sharpSl.isDefault ? 'is-default' : ''}"
+                      data-slider="upscaler_sharpening" min="${sharpSl.min}" max="${sharpSl.max}" step="1" value="${sharpSl.index}"
+                      style="--fill:${sharpSl.pct}%" aria-label="${esc(trExact('Upscaler sharpening'))}"${sharpDim ? ' disabled' : ''}>
+                    <span class="slider-readout ${sharpSl.isDefault ? 'is-default' : ''}" id="slider-readout-upscaler_sharpening">${esc(sharpSl.text)}</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="quick-modal-tile">
-            <label class="quick-tile-label" for="quick-draw-scale">${esc(trExact('Draw distance scale'))}</label>
-            ${renderDrawScaleSelectHtml('quick-draw-scale')}
-          </div>
-          <div class="quick-modal-tile">
-            <span class="quick-tile-label">${esc(trExact('Texture detail'))}</span>
-            ${renderSegmentedHtml('setting', 'texture_detail', settingValue('texture_detail'), segmentedTitleControls.texture_detail)}
-          </div>
-          <div class="quick-modal-tile">
-            <span class="quick-tile-label">${esc(trExact('Motion blur'))}</span>
-            ${renderSegmentedHtml('setting', 'motion_blur', settingValue('motion_blur'), segmentedTitleControls.motion_blur)}
-          </div>
-          <div class="quick-modal-tile${sharpDim ? ' is-dimmed' : ''}">
-            <label class="quick-tile-label" for="quick-sharpening">${esc(trExact('Upscaler sharpening'))}</label>
-            <div class="slider-control">
-              <input type="range" id="quick-sharpening" class="slider-input ${sharpSl.isDefault ? 'is-default' : ''}"
-                data-slider="upscaler_sharpening" min="${sharpSl.min}" max="${sharpSl.max}" step="1" value="${sharpSl.index}"
-                style="--fill:${sharpSl.pct}%" aria-label="${esc(trExact('Upscaler sharpening'))}"${sharpDim ? ' disabled' : ''}>
-              <span class="slider-readout ${sharpSl.isDefault ? 'is-default' : ''}" id="slider-readout-upscaler_sharpening">${esc(sharpSl.text)}</span>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionLighting'))}</div>
+            <div class="quick-modal-grid">
+              ${renderQuickToggleTile('ray_reconstruction', 'Ray Reconstruction')}
+              ${renderQuickToggleTile('beer_rr', 'Max Ray Tracing')}
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-bvh-quality">${esc(trExact(definitions.get('bvh_quality')?.label ?? 'Ray-tracing structure quality'))}</label>
+                ${renderChoiceSelectHtml('quick-bvh-quality', 'bvh_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-vol-lighting">${esc(trExact(definitions.get('volumetrics_lighting_quality')?.label ?? 'Volumetric lighting quality'))}</label>
+                ${renderChoiceSelectHtml('quick-vol-lighting', 'volumetrics_lighting_quality', qualityChoices)}
+              </div>
+            </div>
+            <div class="quick-modal-subhead">${esc(t('quickModal.groupSunShadows'))}</div>
+            <div class="quick-modal-grid">
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-dir-shadow">${esc(trExact(definitions.get('directional_shadow_quality')?.label ?? 'Sun shadow quality'))}</label>
+                ${renderChoiceSelectHtml('quick-dir-shadow', 'directional_shadow_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-soft-shadow">${esc(trExact(definitions.get('shadow_soft_shadows')?.label ?? 'Soft shadows'))}</label>
+                ${renderChoiceSelectHtml('quick-soft-shadow', 'shadow_soft_shadows', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-rt-dir-shadow">${esc(trExact(definitions.get('rt_directional_shadows')?.label ?? 'Ray-traced sun shadows'))}</label>
+                ${renderChoiceSelectHtml('quick-rt-dir-shadow', 'rt_directional_shadows', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-sss-shadow">${esc(trExact(definitions.get('directional_screen_space_shadow_quality')?.label ?? 'Sun screen-space shadows'))}</label>
+                ${renderChoiceSelectHtml('quick-sss-shadow', 'directional_screen_space_shadow_quality', ['0', '1', '2', '3'])}
+              </div>
+            </div>
+            <div class="quick-modal-subhead">${esc(t('quickModal.groupShadowsEffects'))}</div>
+            <div class="quick-modal-grid is-3col">
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-particle-quality">${esc(trExact(definitions.get('particle_quality')?.label ?? 'Particle quality'))}</label>
+                ${renderChoiceSelectHtml('quick-particle-quality', 'particle_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-grass-shadows">${esc(trExact(definitions.get('shadow_grass_shadows')?.label ?? 'Grass shadows'))}</label>
+                ${renderChoiceSelectHtml('quick-grass-shadows', 'shadow_grass_shadows', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-ssro-samples">${esc(trExact(definitions.get('ssro_sample_count')?.label ?? 'Screen-space samples'))}</label>
+                ${renderChoiceSelectHtml('quick-ssro-samples', 'ssro_sample_count', ['1', '2', '4', '8'])}
+              </div>
+            </div>
+            <div class="quick-modal-grid">
+              ${renderQuickToggleTile('shadow_long_shadows', 'Long shadows')}
+              ${renderQuickToggleTile('shadow_particle_shadows', 'Particle shadows')}
             </div>
           </div>
-          <div class="quick-modal-tile quick-modal-tile-row">
-            <div class="quick-tile-copy">
-              <label class="quick-tile-label" for="quick-rain-fix">${esc(trExact('Rain Fix (Experimental)'))}</label>
-              <small class="quick-tile-hint">${esc(t('quickModal.rainFixHint'))}</small>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionTextures'))}</div>
+            <div class="quick-modal-grid is-3col">
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-draw-scale">${esc(trExact('Draw distance scale'))}</label>
+                ${renderChoiceSelectHtml('quick-draw-scale', 'draw_scale', ['20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%', '100%', '125%', '150%'])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-crowd-density">${esc(trExact('Crowd density'))}</label>
+                ${renderChoiceSelectHtml('quick-crowd-density', 'crowd_density', ['0%', '25%', '40%', '50%', '65%', '75%', '100%'])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-traffic-density">${esc(trExact('Traffic density'))}</label>
+                ${renderChoiceSelectHtml('quick-traffic-density', 'traffic_density', ['0%', '25%', '40%', '50%', '65%', '75%', '100%'])}
+              </div>
             </div>
-            <label class="switch">
-              <input id="quick-rain-fix" type="checkbox" data-option="rainFix"${config.launch.rainFix ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
+            <div class="quick-modal-tile">
+              <span class="quick-tile-label">${esc(trExact('Texture detail'))}</span>
+              ${renderSegmentedHtml('setting', 'texture_detail', settingValue('texture_detail'), segmentedTitleControls.texture_detail)}
+            </div>
+            <div class="quick-modal-grid is-3col">
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-tex-streaming">${esc(trExact(definitions.get('texture_streaming_quality')?.label ?? 'Texture streaming quality'))}</label>
+                ${renderChoiceSelectHtml('quick-tex-streaming', 'texture_streaming_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-ped-tex">${esc(trExact(definitions.get('ped_max_texture_quality')?.label ?? 'People texture limit'))}</label>
+                ${renderChoiceSelectHtml('quick-ped-tex', 'ped_max_texture_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-veh-tex">${esc(trExact(definitions.get('vehicle_max_texture_quality')?.label ?? 'Vehicle texture limit'))}</label>
+                ${renderChoiceSelectHtml('quick-veh-tex', 'vehicle_max_texture_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-hair-budget">${esc(trExact(definitions.get('hair_gpu_memory_budget')?.label ?? 'Hair memory budget'))}</label>
+                ${renderChoiceSelectHtml('quick-hair-budget', 'hair_gpu_memory_budget', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-dec-shift">${esc(trExact(definitions.get('decoration_resolution_shift')?.label ?? 'Decoration texture shift'))}</label>
+                ${renderChoiceSelectHtml('quick-dec-shift', 'decoration_resolution_shift', ['0', '1', '2', '3'])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-tex-upgrades">${esc(trExact(definitions.get('max_tex_upgrades_per_frame')?.label ?? 'Texture upgrades a frame'))}</label>
+                ${renderChoiceSelectHtml('quick-tex-upgrades', 'max_tex_upgrades_per_frame', ['1', '2', '5', '10', '20', '40'])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-small-cull">${esc(trExact(definitions.get('small_cull_threshold')?.label ?? 'Small object cull size'))}</label>
+                ${renderChoiceSelectHtml('quick-small-cull', 'small_cull_threshold', ['0', '0.5', '1', '2', '4'])}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-ped-prop-tex">${esc(trExact(definitions.get('ped_prop_max_texture_quality')?.label ?? 'People props texture limit'))}</label>
+                ${renderChoiceSelectHtml('quick-ped-prop-tex', 'ped_prop_max_texture_quality', qualityChoices)}
+              </div>
+              <div class="quick-modal-tile">
+                <label class="quick-tile-label" for="quick-decal-quality">${esc(trExact(definitions.get('decal_quality')?.label ?? 'Decal quality'))}</label>
+                ${renderChoiceSelectHtml('quick-decal-quality', 'decal_quality', qualityChoices)}
+              </div>
+            </div>
+          </div>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionSystem'))}</div>
+            <div class="quick-modal-grid">
+              <div class="quick-modal-tile">
+                <span class="quick-tile-label">${esc(trExact(definitions.get('async_compute_enabled')?.label ?? 'Asynchronous compute'))}</span>
+                ${renderSegmentedHtml('setting', 'async_compute_enabled', settingValue('async_compute_enabled'), [
+                  { value: 'default', label: t('settings.auto') },
+                  { value: 'off', label: t('settings.off') },
+                  { value: 'on', label: t('settings.on') },
+                ])}
+                <span class="quick-tile-hint">${esc(t('quickModal.asyncHint'))}</span>
+              </div>
+              <div class="quick-modal-tile is-dimmed is-engine-held">
+                <span class="quick-tile-label">${esc(trExact(definitions.get('vrs_enabled')?.label ?? 'Variable-rate shading'))}</span>
+                ${renderSegmentedHtml('setting', 'vrs_enabled', 'off', [
+                  { value: 'off', label: t('settings.off') },
+                  { value: 'on', label: t('settings.on') },
+                ], true)}
+                <span class="quick-tile-hint">${esc(t('quickModal.vrsHeldHint'))}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.groupPostfx'))}</div>
+            <div class="quick-modal-grid is-3col">
+              ${postfxFields.map(key => renderQuickToggleTile(key, key)).join('')}
+            </div>
           </div>
         </div>
         <footer class="quick-modal-foot">
-          <button type="button" class="btn sm ghost" data-action="reset-auto-tune">
-            ${icons.revert}<span>${esc(t('quickModal.resetOptimized'))}</span>
+          <button type="button" class="btn sm ghost" id="quick-modal-reset-btn" data-action="reset-quick-tier">
+            ${icons.revert}<span>${esc(t('quickModal.resetToCardTier', { card: cardLabel, tier: tierLabel }))}</span>
           </button>
           <div class="quick-modal-foot-right">
             <button type="button" class="btn sm" data-action="quick-open-advanced">
@@ -2667,41 +3430,6 @@ function renderQuickSettingsModal(): string {
             </button>
           </div>
         </footer>
-      </section>
-    </div>`
-}
-
-function renderClassicUpgradeModal(): string {
-  const classicVersion = classicRollbackStatus?.classicVersion ?? ''
-  const busy = classicRollbackBusy || isBusyProcess() || runtimeBusy
-  return `
-    <div class="quick-modal-backdrop" id="classic-modal-backdrop">
-      <section class="port-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="classic-modal-title">
-        <header class="quick-modal-head">
-          <div class="quick-modal-head-copy">
-            <h2 class="quick-modal-title" id="classic-modal-title">${esc(t('updates.classicTitle'))}</h2>
-            <p class="quick-modal-sub">${esc(t('updates.classicSub'))}</p>
-          </div>
-        </header>
-        <ul class="port-modal-features">
-          <li>${esc(t('updates.classicFeatureEngine'))}</li>
-          <li>${esc(t('updates.classicFeatureUi'))}</li>
-          <li>${esc(t('updates.classicFeatureInput'))}</li>
-          <li>${esc(t('updates.classicFeatureMods'))}</li>
-        </ul>
-        <div class="port-caution-box" role="note">
-          <h3 class="port-caution-title">${esc(t('updates.classicCautionTitle'))}</h3>
-          <p class="port-caution-body">${esc(t('updates.classicCautionBody', { version: classicVersion }))}</p>
-        </div>
-        ${classicModalError ? `<p class="hero-activation-msg is-error" role="alert">${esc(classicModalError)}</p>` : ''}
-        <div class="port-modal-actions">
-          <button type="button" class="btn" data-action="classic-rollback"${busy ? ' disabled' : ''}>
-            ${esc(classicRollbackBusy ? t('updates.classicRollbackBusy', { version: classicVersion }) : t('updates.classicRollbackBtn'))}
-          </button>
-          <button type="button" class="btn primary" id="classic-continue-btn" data-action="classic-continue"${classicRollbackBusy ? ' disabled' : ''}>
-            ${esc(t('updates.classicContinueBtn'))}
-          </button>
-        </div>
       </section>
     </div>`
 }
@@ -2720,8 +3448,11 @@ function renderReleaseNotesModal(): string {
   const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
   const space = activeUpdateSpace()
   const spaceBlocked = Boolean(space && !space.ok)
-  const busy = isBusyProcess() || runtimeBusy || updateInstalling || checkingUpdateSpace || spaceBlocked
+  const rebarBlocked = isRebarBlocked()
+  const isDevOff = isRebarDevModeNeeded(rebarStatus)
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling || checkingUpdateSpace || spaceBlocked || rebarBlocked
   const notesText = updateInfo.notes?.trim() || t('updates.releaseNotesEmpty')
+  const rebarBoxHtml = rebarBlocked && rebarStatus ? renderRebarEligibilityBox(rebarStatus) : ''
   const spaceBoxHtml = space
     ? `<div class="port-space-box${spaceBlocked ? ' is-blocked' : ''}" role="${spaceBlocked ? 'alert' : 'status'}">
         <h3 class="port-space-title">${esc(spaceBlocked ? t('updates.spaceBlockedTitle') : t('updates.spaceReadyTitle'))}</h3>
@@ -2763,11 +3494,20 @@ function renderReleaseNotesModal(): string {
         <div class="port-safe-pill" role="note">
           ${icons.check}<span>${esc(t('updates.savesProtectedPill'))}</span>
         </div>
+        ${rebarBoxHtml}
         ${spaceBoxHtml}
         <div class="port-release-notes-box">${esc(notesText)}</div>
         <div class="port-modal-actions">
           <button type="button" class="btn" data-action="close-release-notes">${esc(t('updates.releaseNotesLater'))}</button>
-          <button type="button" class="btn" data-action="recheck-update-space"${checkingUpdateSpace || updateInstalling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('updates.checkSpaceAgain'))}</span></button>
+          ${
+            rebarBlocked
+              ? isDevOff
+                ? `<button type="button" class="btn primary" data-action="auto-enable-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('rebar.autoEnableBusy') : t('rebar.autoEnableBtn'))}</button>
+                   <button type="button" class="btn" data-action="recheck-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
+                   <button type="button" class="btn" data-action="open-v084-modal"${rebarAutoEnabling ? ' disabled' : ''}>${esc(t('rebar.switchCompatBtn'))}</button>`
+                : `<button type="button" class="btn primary" data-action="open-v084-modal">${esc(t('rebar.switchCompatBtn'))}</button>`
+              : `<button type="button" class="btn" data-action="recheck-update-space"${checkingUpdateSpace || updateInstalling ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('updates.checkSpaceAgain'))}</span></button>`
+          }
           <button type="button" class="btn primary" id="release-notes-proceed-btn" data-action="confirm-install-update"${busy ? ' disabled' : ''}>
             ${esc(t('updates.releaseNotesProceed'))}
           </button>
@@ -2776,14 +3516,98 @@ function renderReleaseNotesModal(): string {
     </div>`
 }
 
+function renderV084SwitchModal(): string {
+  const isOffline = Boolean(
+    previousUpdateStatus?.available && previousUpdateStatus.switchMode === 'offline_rollback',
+  )
+  const body = isOffline
+    ? t('updates.v084ModalBodyOffline')
+    : t('updates.v084ModalBodyOnline')
+  const busy = previousRollbackBusy || isBusyProcess() || runtimeBusy || updateInstalling
+  const p = updateProgress
+  const hasTotal = p?.total != null && p.total > 0
+  const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : 35
+  const progressMsg = p?.message ? trExact(p.message) : t('updates.v084Switching')
+  const progressHtml = previousRollbackBusy
+    ? `<div class="v084-progress-meta">
+         <small>${esc(progressMsg)}${hasTotal ? ` (${pct}%)` : ''}</small>
+       </div>
+       <div class="v084-progress-slot" role="progressbar" aria-valuemin="0" aria-valuemax="100"${hasTotal ? ` aria-valuenow="${pct}"` : ''}>
+         <div style="width:${pct}%"></div>
+       </div>`
+    : ''
+  return `
+    <div id="v084-switch-modal" role="dialog" aria-modal="true" aria-labelledby="v084-modal-title">
+      <div class="v084-modal-card">
+        <header class="quick-modal-head">
+          <div class="quick-modal-head-copy">
+            <h2 class="quick-modal-title" id="v084-modal-title">${esc(t('updates.v084ModalTitle'))}</h2>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" id="v084-modal-close" data-action="close-v084-modal" aria-label="${esc(t('updates.v084ModalCancel'))}"${previousRollbackBusy ? ' disabled' : ''}>
+            ${icons.close}
+          </button>
+        </header>
+        <p class="setting-desc">${esc(body)}</p>
+        <div class="v084-save-callout" role="note">${esc(t('updates.savesProtectedPill'))}</div>
+        ${progressHtml}
+        <div class="port-modal-actions">
+          <button type="button" class="btn" data-action="close-v084-modal"${previousRollbackBusy ? ' disabled' : ''}>${esc(t('updates.v084ModalCancel'))}</button>
+          <button type="button" class="btn primary" id="v084-modal-confirm-btn" data-action="confirm-v084-switch"${busy ? ' disabled' : ''}>
+            ${esc(previousRollbackBusy ? t('updates.v084Switching') : t('updates.v084ModalConfirm'))}
+          </button>
+        </div>
+      </div>
+    </div>`
+}
+
 function syncQuickModal(preserveFocus = false): void {
   const root = el('modal-root')
   if (!root) return
 
-  if (classicModalOpen && classicRollbackStatus?.available && !classicRollbackStatus.confirmedUpgrade) {
+  if (v084ModalOpen) {
     root.hidden = false
-    root.innerHTML = renderClassicUpgradeModal()
-    if (!preserveFocus) el('classic-continue-btn')?.focus({ preventScroll: true })
+    root.innerHTML = renderV084SwitchModal()
+    if (!preserveFocus) el('v084-modal-confirm-btn')?.focus({ preventScroll: true })
+    return
+  }
+
+  if (rebootModalOpen) {
+    root.hidden = false
+    root.innerHTML = renderRebootGuardModal()
+    if (!preserveFocus) el('reboot-modal-restart-btn')?.focus({ preventScroll: true })
+    return
+  }
+
+  if (rebarModalOpen && rebarStatus) {
+    root.hidden = false
+    root.innerHTML = renderRebarEligibilityModal()
+    if (!preserveFocus) el('rebar-modal-close')?.focus({ preventScroll: true })
+    return
+  }
+
+  if (saveDialogMode) {
+    root.hidden = false
+    root.innerHTML = renderSaveProfileDialog(saveDialogMode, saveProfilesBusy)
+    const dialog = root.querySelector<HTMLDialogElement>('#save-profile-dialog')
+    if (dialog && !dialog.open) {
+      dialog.showModal()
+      dialog.addEventListener(
+        'close',
+        () => {
+          const returnValue = dialog.returnValue
+          dialog.returnValue = ''
+          const activeMode = saveDialogMode
+          if (!activeMode) return
+          if (returnValue === 'confirm') {
+            void handleSaveDialogConfirm(activeMode)
+          } else {
+            saveDialogMode = null
+            syncQuickModal()
+          }
+        },
+        { once: true },
+      )
+    }
     return
   }
 
@@ -2806,6 +3630,7 @@ function syncQuickModal(preserveFocus = false): void {
     root.innerHTML = ''
     return
   }
+  const bodyScrollTop = root.querySelector<HTMLElement>('.quick-modal-body')?.scrollTop ?? 0
   const activeEl = preserveFocus ? document.activeElement : null
   const activeId = activeEl instanceof HTMLElement ? activeEl.id : ''
   const activeSegKind = activeEl instanceof HTMLElement ? activeEl.dataset.segKind : undefined
@@ -2814,6 +3639,14 @@ function syncQuickModal(preserveFocus = false): void {
 
   root.hidden = false
   root.innerHTML = renderQuickSettingsModal()
+
+  const nextBody = root.querySelector<HTMLElement>('.quick-modal-body')
+  if (nextBody) {
+    nextBody.scrollTop = bodyScrollTop
+    requestAnimationFrame(() => {
+      if (nextBody.isConnected) nextBody.scrollTop = bodyScrollTop
+    })
+  }
 
   if (preserveFocus) {
     const nextFocus = activeSegKey && activeSegValue !== undefined
@@ -2829,10 +3662,13 @@ function syncQuickModal(preserveFocus = false): void {
 
 function renderHeroPlayCard(): string {
   const gate = getPlayGateState()
-  const isPlaying = !!process?.active && process.kind === 'play'
+  const isPlaying = !!process?.active && process.kind === 'play' && !nativeProgress
   const btnDisabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
   lastRenderedGateReason = gate.reason
-  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${shaderPrepChecked ? '1' : '0'}|${shaderPrep.verified ? '1' : '0'}|${stopping ? '1' : '0'}`
+  const spaceSig = `${nativeState?.lacksRoom ? '0' : '1'}:${nativeState?.freeBytes ?? ''}:${nativeState?.stage ?? ''}:${nativeState?.made ? '1' : '0'}`
+  const progSig = nativeProgress ? `${nativeProgress.phase}:${nativeProgress.begins ? '1' : '0'}` : 'none'
+  const classicSig = `${dualEngineStatus?.activeEngine ?? ''}:${dualEngineStatus?.classicReady ? '1' : '0'}:${dualEngineStatus?.classicDiskHeadroomOk ? '1' : '0'}:${classicPrepBusy ? '1' : '0'}:${classicPrepCanceling ? '1' : '0'}`
+  const stateSig = `${gate.reason}|${ready ? '1' : '0'}|${areRuntimesReady() ? '1' : '0'}|${isPlaying ? '1' : '0'}|${nativeCanceling ? '1' : '0'}|${nativeStateRefreshing ? '1' : '0'}|${progSig}|${spaceSig}|${classicSig}`
 
   return `
     <section class="dukkan-hero-card" aria-label="${esc(t('brand.wordmark'))}">
@@ -2847,6 +3683,7 @@ function renderHeroPlayCard(): string {
               <span class="dot ${gate.dotClass}"></span>
               <span>${esc(gate.statusText)}</span>
             </span>
+            ${renderDualEngineBadgeHtml()}
           </div>
           <h2 class="dukkan-hero-title" id="hero-title">${esc(gate.heroTitle)}</h2>
           <p class="dukkan-hero-sub" id="hero-sub">${esc(gate.heroSub)}</p>
@@ -2864,6 +3701,32 @@ function renderHeroPlayCard(): string {
     </section>`
 }
 
+function renderHomeEditionsStrip(): string {
+  return `
+    <section class="home-editions-strip" id="home-editions-strip" aria-label="${esc(t('play.editionsTitle'))}">
+      <div class="home-edition-card">
+        <div class="home-edition-copy">
+          <label class="home-edition-label" for="home-ultimate-edition">${esc(trExact('Ultimate Edition'))}</label>
+          <span class="home-edition-desc">${esc(t('play.ultimateDesc'))}</span>
+        </div>
+        <label class="switch">
+          <input id="home-ultimate-edition" type="checkbox" data-option="ultimateEdition"${config.launch.ultimateEdition ? ' checked' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+      <div class="home-edition-card">
+        <div class="home-edition-copy">
+          <label class="home-edition-label" for="home-vice-city-pack">${esc(trExact('Vice City Pack'))}</label>
+          <span class="home-edition-desc">${esc(t('play.viceCityDesc'))}</span>
+        </div>
+        <label class="switch">
+          <input id="home-vice-city-pack" type="checkbox" data-option="viceCityPack"${config.launch.viceCityPack ? ' checked' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </section>`
+}
+
 function renderPlay(): string {
   if (!ready) {
     return `
@@ -2873,13 +3736,24 @@ function renderPlay(): string {
       </div>`
   }
 
+  const profileLocked = isBusyProcess() || Boolean(nativeProgress)
+
   return `
     <div class="play-stack">
       ${renderAutoPrepBanner()}
       ${renderGameUpdateBanner()}
+      ${renderDualEngineBannersHtml()}
       ${renderHeroPlayCard()}
+      ${renderHomeV084Section()}
+      ${renderSavePickerStrip({
+        profiles: saveProfiles,
+        loading: saveProfilesLoading,
+        busy: saveProfilesBusy,
+        locked: profileLocked,
+      })}
       <div class="home-fix-slot" id="home-fix-slot">${renderHomePcFixAlert()}</div>
       ${renderHomeQuickStrip()}
+      ${renderHomeEditionsStrip()}
       ${renderSmartTuneCard()}
       <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
@@ -2914,7 +3788,15 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key))) {
+  if (
+    !isRes &&
+    (def.key === 'upscaler_sharpening' ||
+      def.key === 'gamma' ||
+      def.key === 'first_person_fov' ||
+      def.key === 'color_temperature' ||
+      def.key === 'nr_color_tone' ||
+      hdrSliderFields.includes(def.key))
+  ) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -2938,24 +3820,24 @@ function renderTitleSettingRow(def: Definition): string {
       ],
       dim.disabled,
     )
-  } else if (!isRes && def.key === 'upscaler_mode') {
+  } else if (isRes) {
+    cellClass += ' wide'
+    controlHtml = renderResolutionSelectHtml(id, dim.disabled)
+  } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = isRes
-      ? t('settings.autoDesktop')
-      : def.defaultDetail
-        ? `${t('settings.auto')} (${formatChoiceLabel(def.defaultDetail)})`
-        : t('settings.auto')
+    const defaultLabel = def.defaultDetail
+      ? `${t('settings.auto')} (${formatChoiceLabel(def.defaultDetail)})`
+      : t('settings.auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
     ]
-    const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
       <div class="select-wrap">
-        <select id="${id}" class="select-native" ${attr}${dim.disabled ? ' disabled' : ''}>
+        <select id="${id}" class="select-native" data-setting="${esc(def.key)}"${dim.disabled ? ' disabled' : ''}>
           ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
@@ -2973,7 +3855,6 @@ function renderTitleSettingRow(def: Definition): string {
           <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
-        ${renderRowFitAdvice(def.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -3019,7 +3900,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
               <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
             </div>
             <p class="setting-desc">${esc(trExact(desc))}</p>
-            ${renderRowFitAdvice(field.key)}
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
@@ -3087,7 +3967,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <span class="mod-dot" title="${esc(t('status.modifiedTip'))}"></span>
         </div>
         <p class="setting-desc">${esc(trExact(desc))}</p>
-        ${renderRowFitAdvice(field.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -3522,18 +4401,29 @@ function renderAppearanceSection(): string {
             </label>
           </div>
         </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${esc(t('brand.engineBadge'))}</span>
+            </div>
+            <p class="setting-desc">${esc(t('updates.engineV1Desc'))}</p>
+          </div>
+          <div class="setting-control-cell">
+            <span class="tune-gpu-pill">${esc(t('brand.engineBadge'))}</span>
+          </div>
+        </div>
         ${
-          classicRollbackStatus?.available
+          previousUpdateStatus?.available
             ? `<div class="setting-row">
                 <div class="setting-info">
                   <div class="setting-label-row">
-                    <span class="setting-label">${esc(t('updates.classicRollbackSettingsTitle'))}</span>
+                    <span class="setting-label">${esc(t('updates.previousVersionTitle', { version: previousUpdateStatus.previousVersion }))}</span>
                   </div>
-                  <p class="setting-desc">${esc(t('updates.classicRollbackSettingsDesc', { version: classicRollbackStatus.classicVersion }))}</p>
+                  <p class="setting-desc">${esc(t('updates.previousVersionDesc', { version: previousUpdateStatus.previousVersion }))}</p>
                 </div>
                 <div class="setting-control-cell">
-                  <button type="button" class="btn sm" data-action="classic-rollback"${classicRollbackBusy || isBusyProcess() || runtimeBusy ? ' disabled' : ''}>
-                    ${esc(classicRollbackBusy ? t('updates.classicRollbackBusy', { version: classicRollbackStatus.classicVersion }) : t('updates.classicRollbackSettingsBtn'))}
+                  <button type="button" class="btn sm" data-action="previous-update-rollback"${previousRollbackBusy || isBusyProcess() || runtimeBusy ? ' disabled' : ''}>
+                    ${esc(previousRollbackBusy ? t('updates.titlebarRollbackBusy', { version: previousUpdateStatus.previousVersion }) : t('updates.previousVersionBtn', { version: previousUpdateStatus.previousVersion }))}
                   </button>
                 </div>
               </div>`
@@ -3547,14 +4437,172 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+function renderControlsSubTabs(): string {
+  const isKb = controlsSubTab === 'keyboard'
+  return `
+    <div class="controls-subtabs" role="tablist" aria-label="${esc(t('keybinds.tabsAria'))}">
+      <button type="button" id="controls-tab-keyboard" class="controls-subtab" role="tab"
+        data-controls-subtab="keyboard" aria-selected="${isKb}" tabindex="${isKb ? '0' : '-1'}">
+        <span class="controls-subtab-icon" aria-hidden="true">${icons.keyboard}</span>
+        <span>${esc(t('keybinds.tabKeyboardMouse'))}</span>
+      </button>
+      <button type="button" id="controls-tab-controller" class="controls-subtab" role="tab"
+        data-controls-subtab="controller" aria-selected="${!isKb}" tabindex="${!isKb ? '0' : '-1'}">
+        <span class="controls-subtab-icon" aria-hidden="true">${icons.gamepad}</span>
+        <span>${esc(t('keybinds.tabController'))}</span>
+      </button>
+    </div>`
+}
+
+function renderJfNativeControlsCard(): string {
+  const active = Boolean(config.launch.keyboardMouse)
+  const badgeClass = active ? 'jf-status-pill is-active' : 'jf-status-pill is-paused'
+  const badgeText = active ? t('keybinds.jfStatusActive') : t('keybinds.jfStatusPaused')
+  return `
+    <section class="jf-native-hero${active ? '' : ' is-paused'}" id="jf-native-controls-card" aria-label="${esc(t('keybinds.jfCardTitle'))}">
+      <div class="jf-native-head">
+        <div class="jf-native-title-wrap">
+          <strong class="jf-native-title">${esc(t('keybinds.jfCardTitle'))}</strong>
+          <span class="${badgeClass}" id="jf-native-status-pill">
+            <span class="dot ${active ? 'ok' : 'warn'}"></span>
+            <span>${esc(badgeText)}</span>
+          </span>
+        </div>
+        <div class="kb-toolbar-actions">
+          <button type="button" class="btn sm primary" data-action="open-native-controls-dir">
+            ${icons.folder}<span>${esc(t('keybinds.jfOpenFolderBtn'))}</span>
+          </button>
+          <button type="button" class="btn sm" data-action="restore-classic-keybinds" title="${esc(t('keybinds.restoreClassicTip'))}">
+            ${icons.revert}<span>${esc(t('keybinds.restoreClassicBtn'))}</span>
+          </button>
+        </div>
+      </div>
+      <p class="jf-native-desc">${esc(t('keybinds.jfCardDesc'))} ${esc(t('keybinds.jfAlwaysOnHint'))}</p>
+      <div class="jf-native-coexist" aria-label="${esc(t('keybinds.controllerSectionShortcuts'))}">
+        <span class="jf-hotkey-chip"><kbd>F5</kbd> ${esc(t('keybinds.shortcutJfLabel'))}</span>
+        <span class="jf-hotkey-chip"><kbd>F4</kbd> MangoMenu</span>
+        <span class="jf-hotkey-chip"><kbd>Insert</kbd> Vise Menu</span>
+        <span class="jf-hotkey-chip"><kbd>F9</kbd> HUD</span>
+        <span class="jf-hotkey-chip"><kbd>F10</kbd> DukkanGames</span>
+      </div>
+    </section>`
+}
+
+function renderControllerTabPanel(): string {
+  const currentPrompt: PromptStyle = bindingsState?.prompts ?? 'auto'
+  return `
+    <div class="controls-tabpanel" role="tabpanel" id="controls-panel-controller" aria-labelledby="controls-tab-controller">
+      ${renderSectionJumpBar([
+        { target: 'ctrl-sec-general', label: t('keybinds.jumpCtrlGeneral') },
+        { target: 'ctrl-sec-dualsense', label: t('keybinds.jumpCtrlDualSense') },
+        { target: 'ctrl-sec-audio', label: t('keybinds.jumpCtrlAudio') },
+        { target: 'ctrl-sec-other', label: t('keybinds.jumpCtrlOther') },
+      ])}
+
+      <div class="adv-section" id="ctrl-sec-general">
+        <h3 class="adv-section-title">${esc(t('keybinds.controllerSectionGeneral'))}</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.prompts'))}</span></div>
+              <p class="setting-desc">${esc(t('keybinds.promptsDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="segmented" role="group" aria-label="${esc(t('keybinds.prompts'))}">${promptStyleOptions
+                .map(
+                  opt =>
+                    `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${currentPrompt === opt.value}">${esc(trExact(opt.label))}</button>`,
+                )
+                .join('')}</div>
+            </div>
+          </div>
+          ${renderFieldByKey('dsInput')}
+        </div>
+      </div>
+
+      <div class="adv-section" id="ctrl-sec-dualsense">
+        <h3 class="adv-section-title">${esc(t('keybinds.controllerSectionDualSense'))}</h3>
+        <div class="flat-rows">
+          ${(['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsPs5Feel'] as const).map(renderFieldByKey).join('')}
+        </div>
+      </div>
+
+      <div class="adv-section" id="ctrl-sec-audio">
+        <h3 class="adv-section-title">${esc(t('keybinds.controllerSectionAudio'))}</h3>
+        <div class="flat-rows">
+          ${(['dsHaptics', 'dsHapticsGainDb', 'dsSpeaker', 'dsSpeakerGainDb', 'dsPoliceRadio', 'dsHapticsLog'] as const).map(renderFieldByKey).join('')}
+        </div>
+      </div>
+
+      <div class="adv-section" id="ctrl-sec-other">
+        <h3 class="adv-section-title">${esc(t('keybinds.controllerSectionOther'))}</h3>
+        <div class="flat-rows">
+          ${renderFieldByKey('xboxLed')}
+        </div>
+      </div>
+
+      <div class="adv-section" id="ctrl-sec-shortcuts">
+        <h3 class="adv-section-title">${esc(t('keybinds.controllerSectionShortcuts'))}</h3>
+        <p class="ctrl-shortcuts-sub">${esc(t('keybinds.controllerShortcutsDesc'))}</p>
+        <div class="ctrl-shortcuts-grid">
+          <div class="ctrl-shortcut-card">
+            <strong>${esc(t('keybinds.shortcutMangoLabel'))}</strong>
+            <span>${esc(t('keybinds.shortcutMangoCombo'))}</span>
+          </div>
+          <div class="ctrl-shortcut-card">
+            <strong>${esc(t('keybinds.shortcutViseLabel'))}</strong>
+            <span>${esc(t('keybinds.shortcutViseCombo'))}</span>
+          </div>
+          <div class="ctrl-shortcut-card">
+            <strong>${esc(t('keybinds.shortcutJfLabel'))}</strong>
+            <span>${esc(t('keybinds.shortcutJfCombo'))}</span>
+          </div>
+          <div class="ctrl-shortcut-card">
+            <strong>${esc(t('keybinds.shortcutOverlayLabel'))}</strong>
+            <span>${esc(t('keybinds.shortcutOverlayCombo'))}</span>
+          </div>
+        </div>
+      </div>
+    </div>`
+}
+
 function renderKeybindsTab(): string {
+  // Always keep JF PC Native Controls enabled when Keyboard & Mouse is active
+  if (config.launch.keyboardMouse && config.launch.pcControlsMode !== 'jf_native') {
+    config.launch.pcControlsMode = 'jf_native'
+    void saveConfig()
+  }
+
+  const tabsHtml = renderControlsSubTabs()
+  if (controlsSubTab === 'controller') {
+    return `${tabsHtml}${renderControllerTabPanel()}`
+  }
+
+  const kbEnabled = Boolean(config.launch.keyboardMouse)
+  const kbTopHtml = `
+    ${renderJfNativeControlsCard()}
+    <div class="adv-section" id="kb-sec-input">
+      <h3 class="adv-section-title">${esc(t('keybinds.kbInputSection'))}</h3>
+      <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
+    </div>
+    ${
+      kbEnabled
+        ? ''
+        : `<div class="callout" role="note" id="kb-disabled-callout">
+             <div class="callout-body">
+               <span class="callout-icon">${icons.info}</span>
+               <span class="callout-text">${esc(t('keybinds.kbDisabledNote'))}</span>
+             </div>
+           </div>`
+    }`
+
   if (bindingsLoading && !bindingsState) {
-    return `<div class="empty-state">${esc(t('keybinds.loading'))}</div>`
+    return `${tabsHtml}<div class="controls-tabpanel" role="tabpanel" id="controls-panel-keyboard" aria-labelledby="controls-tab-keyboard">${kbTopHtml}<div class="empty-state">${esc(t('keybinds.loading'))}</div></div>`
   }
   if (!bindingsState) {
-    return `<div class="empty-state">${esc(bindingsError || t('keybinds.loadError'))}
+    return `${tabsHtml}<div class="controls-tabpanel" role="tabpanel" id="controls-panel-keyboard" aria-labelledby="controls-tab-keyboard">${kbTopHtml}<div class="empty-state">${esc(bindingsError || t('keybinds.loadError'))}
       <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>${esc(t('actions.retry'))}</span></button></div>
-    </div>`
+    </div></div>`
   }
   const b = bindingsState
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
@@ -3632,206 +4680,205 @@ function renderKeybindsTab(): string {
     .join('')
 
   return `
-    ${renderSectionJumpBar([
-      { target: 'kb-sec-dualsense', label: t('keybinds.sectionDualSense') },
-      { target: 'kb-sec-mouse', label: t('keybinds.sectionMouseAim') },
-      { target: 'kb-sec-actions', label: t('settings.jumpActions') },
-    ])}
-    <div class="kb-toolbar">
-      <div class="kb-toolbar-meta">
-        <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ` ${t('keybinds.willCreate')}`}</span>
-        <span class="kb-toolbar-hint">${esc(t('keybinds.toolbarHint'))}</span>
-      </div>
-      <button type="button" class="btn sm ghost" data-action="reload-bindings" title="${esc(t('actions.reload'))}">
-        ${icons.refresh}<span>${esc(t('actions.reload'))}</span>
-      </button>
-    </div>
-
-    <div class="callout" role="note">
-      <div class="callout-body">
-        <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>${esc(t('keybinds.calloutTitle'))}</strong> ${esc(t('keybinds.calloutBody'))}</span>
-      </div>
-    </div>
-
-    <div class="adv-section" id="kb-sec-dualsense">
-      <h3 class="adv-section-title">${esc(t('keybinds.sectionDualSense'))}</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>
-
-    <div class="adv-section" id="kb-sec-mouse">
-      <h3 class="adv-section-title">${esc(t('keybinds.sectionMouseAim'))}</h3>
-      <div class="flat-rows">
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-native-aim">${esc(t('keybinds.nativeAim'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.nativeAimDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-native-aim" type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
+    ${tabsHtml}
+    <div class="controls-tabpanel" role="tabpanel" id="controls-panel-keyboard" aria-labelledby="controls-tab-keyboard">
+      ${kbTopHtml}
+      ${renderSectionJumpBar([
+        { target: 'kb-sec-mouse', label: t('keybinds.sectionMouseAim') },
+        { target: 'kb-sec-actions', label: t('settings.jumpActions') },
+      ])}
+      <div class="kb-toolbar">
+        <div class="kb-toolbar-meta">
+          <span class="kb-toolbar-path" title="${esc(bindingsPath)}">${esc(bindingsPath || 'bindings.ini')}${bindingsExists ? '' : ` ${t('keybinds.willCreate')}`}</span>
+          <span class="kb-toolbar-hint">${esc(t('keybinds.toolbarHint'))}</span>
         </div>
+        <div class="kb-toolbar-actions">
+          <button type="button" class="btn sm ghost" data-action="reload-bindings" title="${esc(t('actions.reload'))}">
+            ${icons.refresh}<span>${esc(t('actions.reload'))}</span>
+          </button>
+        </div>
+      </div>
 
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-aim-sens">${esc(t('keybinds.aimSens'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.aimSensDesc'))}</p>
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <span class="callout-text"><strong>${esc(t('keybinds.calloutTitle'))}</strong> ${esc(t('keybinds.calloutBody'))}</span>
+        </div>
+      </div>
+
+      <div class="adv-section${kbEnabled ? '' : ' is-dimmed'}" id="kb-sec-mouse">
+        <h3 class="adv-section-title">${esc(t('keybinds.sectionMouseAim'))}</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-walk-scale">${esc(trExact(walkScaleControl.label))}</label></div>
+              <p class="setting-desc">${esc(trExact(walkScaleControl.description))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="kb-sens-control">
+                <input id="kb-walk-scale" type="range" class="slider-input" data-kb-range="walkScale" min="0.05" max="1" step="0.05"
+                  value="${Math.min(1, Math.max(0.05, b.walkScale ?? 0.4))}" style="--fill:${Math.max(0, Math.min(100, (((b.walkScale ?? 0.4) - 0.05) / 0.95) * 100))}%">
+                <input type="number" class="input num" data-kb-num="walkScale" min="0.05" max="1" step="0.05"
+                  aria-label="${esc(trExact(walkScaleControl.label))}" value="${Number((b.walkScale ?? 0.4).toFixed(2))}">
+              </div>
+            </div>
           </div>
-          <div class="setting-control-cell">
-            <div class="kb-sens-control">
-              <input id="kb-aim-sens" type="range" class="slider-input" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
-                value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
-              <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
-                aria-label="${esc(t('keybinds.aimSens'))}" value="${b.aimSensitivity}">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-native-aim">${esc(t('keybinds.nativeAim'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.nativeAimDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-native-aim" type="checkbox" data-kb-bool="nativeAim"${b.nativeAim ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-aim-sens">${esc(t('keybinds.aimSens'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.aimSensDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="kb-sens-control">
+                <input id="kb-aim-sens" type="range" class="slider-input" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
+                  value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
+                <input type="number" class="input num" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
+                  aria-label="${esc(t('keybinds.aimSens'))}" value="${b.aimSensitivity}">
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-stick-sens">${esc(t('keybinds.stickSens'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.stickSensDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="kb-sens-control">
+                <input id="kb-stick-sens" type="range" class="slider-input" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
+                  value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
+                <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
+                  aria-label="${esc(t('keybinds.stickSens'))}" value="${b.sensitivity}">
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-invert-y">${esc(t('keybinds.invertY'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.invertYDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-invert-y" type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-menu-mouse">${esc(t('keybinds.menuMouse'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.menuMouseDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-menu-mouse" type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-native-actions">${esc(t('keybinds.nativeActions'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.nativeActionsDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-native-actions" type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-wheel-weapon">${esc(t('keybinds.wheelWeapon'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.wheelWeaponDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-wheel-weapon" type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-auto-pad-layout">${esc(trExact(autoPadLayoutControl.label))}</label></div>
+              <p class="setting-desc">${esc(trExact(autoPadLayoutControl.description))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-auto-pad-layout" type="checkbox" data-kb-bool="autoPadLayout"${b.autoPadLayout !== false ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><label class="setting-label" for="kb-driving">${esc(t('keybinds.kbDriving'))}</label></div>
+              <p class="setting-desc">${esc(t('keybinds.kbDrivingDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="kb-driving" type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.autoCenter'))}</span></div>
+              <p class="setting-desc">${esc(t('keybinds.autoCenterDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="segmented" role="group" aria-label="${esc(t('keybinds.autoCenter'))}">${autoCenterOptions
+                .map(
+                  opt =>
+                    `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${esc(trExact(opt.label))}</button>`,
+                )
+                .join('')}</div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.sprintMode'))}</span></div>
+              <p class="setting-desc">${esc(t('keybinds.sprintModeDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="segmented" role="group" aria-label="${esc(t('keybinds.sprintMode'))}">${sprintModeOptions
+                .map(
+                  opt =>
+                    `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${esc(trExact(opt.label))}</button>`,
+                )
+                .join('')}</div>
             </div>
           </div>
         </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-stick-sens">${esc(t('keybinds.stickSens'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.stickSensDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <div class="kb-sens-control">
-              <input id="kb-stick-sens" type="range" class="slider-input" data-kb-range="sensitivity" min="0.01" max="0.5" step="0.005"
-                value="${Math.min(0.5, Math.max(0.01, b.sensitivity))}" style="--fill:${stickSliderPct}%">
-              <input type="number" class="input num" data-kb-num="sensitivity" min="0.005" max="5" step="0.005"
-                aria-label="${esc(t('keybinds.stickSens'))}" value="${b.sensitivity}">
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-invert-y">${esc(t('keybinds.invertY'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.invertYDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-invert-y" type="checkbox" data-kb-bool="invertY"${b.invertY ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-menu-mouse">${esc(t('keybinds.menuMouse'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.menuMouseDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-menu-mouse" type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.prompts'))}</span></div>
-            <p class="setting-desc">${esc(t('keybinds.promptsDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <div class="segmented" role="group" aria-label="${esc(t('keybinds.prompts'))}">${promptStyleOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-prompts="${esc(opt.value)}" aria-pressed="${b.prompts === opt.value}">${esc(trExact(opt.label))}</button>`,
-              )
-              .join('')}</div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-native-actions">${esc(t('keybinds.nativeActions'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.nativeActionsDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-native-actions" type="checkbox" data-kb-bool="nativeActions"${b.nativeActions ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-wheel-weapon">${esc(t('keybinds.wheelWeapon'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.wheelWeaponDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-wheel-weapon" type="checkbox" data-kb-bool="wheelWeaponSwitch"${b.wheelWeaponSwitch ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-auto-pad-layout">${esc(trExact(autoPadLayoutControl.label))}</label></div>
-            <p class="setting-desc">${esc(trExact(autoPadLayoutControl.description))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-auto-pad-layout" type="checkbox" data-kb-bool="autoPadLayout"${b.autoPadLayout !== false ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" for="kb-driving">${esc(t('keybinds.kbDriving'))}</label></div>
-            <p class="setting-desc">${esc(t('keybinds.kbDrivingDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <label class="switch">
-              <input id="kb-driving" type="checkbox" data-kb-bool="keyboardDriving"${b.keyboardDriving ? ' checked' : ''}>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.autoCenter'))}</span></div>
-            <p class="setting-desc">${esc(t('keybinds.autoCenterDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <div class="segmented" role="group" aria-label="${esc(t('keybinds.autoCenter'))}">${autoCenterOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-autocenter="${esc(opt.value)}" aria-pressed="${b.vehicleAutoCenter === opt.value}">${esc(trExact(opt.label))}</button>`,
-              )
-              .join('')}</div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${esc(t('keybinds.sprintMode'))}</span></div>
-            <p class="setting-desc">${esc(t('keybinds.sprintModeDesc'))}</p>
-          </div>
-          <div class="setting-control-cell">
-            <div class="segmented" role="group" aria-label="${esc(t('keybinds.sprintMode'))}">${sprintModeOptions
-              .map(
-                opt =>
-                  `<button type="button" class="seg-btn" data-kb-sprint="${esc(opt.value)}" aria-pressed="${b.sprintMode === opt.value}">${esc(trExact(opt.label))}</button>`,
-              )
-              .join('')}</div>
-          </div>
-        </div>
       </div>
-    </div>
 
-    <div class="adv-section" id="kb-sec-actions">
-      ${groupsHtml}
+      <div class="adv-section${kbEnabled ? '' : ' is-dimmed'}" id="kb-sec-actions">
+        ${groupsHtml}
+      </div>
     </div>`
 }
 
@@ -3930,8 +4977,6 @@ function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
 
-  activeSettingsFit = getCurrentFit()
-
   // Update underline tabs active state
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
     const active = btn.dataset.settingsTab === settingsTab
@@ -3946,15 +4991,13 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'graphics') {
-    const fit = activeSettingsFit ?? getCurrentFit()
     host.innerHTML = `
-      ${renderFitBar(fit)}
-      ${renderFitHint(fit)}
       ${renderSectionJumpBar([
         { target: 'gfx-display', label: t('settings.jumpDisplay') },
         { target: 'gfx-postfx', label: t('settings.jumpPostfx') },
         { target: 'gfx-world', label: t('settings.jumpWorld') },
       ])}
+      ${renderDriver621FgWarningHtml()}
       <div class="flat-rows" id="gfx-display">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section" id="gfx-postfx">
         <h3 class="adv-section-title">${esc(t('settings.postfxSection'))}</h3>
@@ -3968,8 +5011,17 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'hdr') {
+    host.innerHTML = `
+      <div class="hdr-tab-callout">${esc(t('settings.hdrSubtitle'))}</div>
+      <div class="flat-rows">${hdrTabFields.map(renderFieldByKey).join('')}</div>`
+    scheduleScrollStepperUpdate()
+    return
+  }
+
   if (settingsTab === 'upscaling') {
     host.innerHTML = `
+      ${renderDriver621FgWarningHtml()}
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
@@ -4009,6 +5061,17 @@ function drawSettingsTabContent(): void {
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${esc(t('settings.nvProfileBtn'))}</span></button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">${esc(t('shortcuts.sectionTitle'))}</span>
+              </div>
+              <p class="setting-desc">${esc(t('shortcuts.sectionDesc'))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="create-desktop-shortcuts">${icons.spark}<span>${esc(t('shortcuts.createBtn'))}</span></button>
             </div>
           </div>
           <div class="setting-row">
@@ -4080,6 +5143,7 @@ function drawSettingsTabContent(): void {
         <button type="button" class="section-jump-pill" data-scroll-target="adv-untested">${esc(t('settings.jumpUntested'))}</button>
       </div>
     </div>
+    ${renderDualEngineAdvancedSection()}
     <div id="adv-results">${renderAdvancedResultsHtml()}</div>`
   scheduleScrollStepperUpdate()
 }
@@ -4135,13 +5199,15 @@ function refreshSettingsViewPreservingFocus(): void {
   if (tab === 'Play') {
     updateQuickGraphics()
     const activeTune = normalizeTuneMode(config.autoTuneMode)
-    for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tune-preset]')) {
+    for (const btn of document.querySelectorAll<HTMLElement>('[data-tune-preset]')) {
       btn.setAttribute('aria-pressed', String(btn.dataset.tunePreset === activeTune))
     }
     if (quickModalOpen) syncQuickModal(true)
     return
   }
   if (tab !== 'Settings') return
+  const canvas = document.getElementById('canvas')
+  const canvasScrollTop = canvas?.scrollTop ?? 0
   const activeEl = document.activeElement
   const activeKey =
     activeEl instanceof HTMLElement
@@ -4149,6 +5215,12 @@ function refreshSettingsViewPreservingFocus(): void {
       : undefined
   const activeSegVal = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
   drawSettingsTabContent()
+  if (canvas) {
+    canvas.scrollTop = canvasScrollTop
+    requestAnimationFrame(() => {
+      if (canvas.isConnected) canvas.scrollTop = canvasScrollTop
+    })
+  }
   if (activeKey) {
     const nextFocus = activeSegVal
       ? document.querySelector<HTMLElement>(
@@ -4470,6 +5542,12 @@ function renderPane(): void {
   const pane = el('pane')
   if (!canvas || !pane) return
 
+  if (quickPlayMode) {
+    pane.innerHTML = renderQuickPlayView()
+    updateChrome()
+    return
+  }
+
   const isHomeView = tab === 'Play' && ready
   canvas.classList.toggle('is-console', tab === 'Console')
   canvas.classList.toggle('is-home', isHomeView)
@@ -4550,7 +5628,7 @@ async function submitActivationCode(rawCode?: string): Promise<void> {
     activationResultMsg = t('play.activationEnterCodePrompt')
     activationResultError = true
     activationWhatsappPrefix = null
-    if (tab === 'Play') renderPane()
+    if (quickPlayMode || tab === 'Play') renderPane()
     else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
     el<HTMLInputElement>('activation-code-input')?.focus()
     el<HTMLInputElement>('settings-activation-code-input')?.focus()
@@ -4561,7 +5639,7 @@ async function submitActivationCode(rawCode?: string): Promise<void> {
   activationResultMsg = ''
   activationResultError = false
   activationWhatsappPrefix = null
-  if (tab === 'Play') renderPane()
+  if (quickPlayMode || tab === 'Play') renderPane()
   else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
 
   try {
@@ -4577,10 +5655,10 @@ async function submitActivationCode(rawCode?: string): Promise<void> {
       activationWhatsappPrefix = null
       activationSubmitting = false
       setNotice(localized || t('status.ready'))
-      if (tab === 'Play') renderPane()
+      if (quickPlayMode || tab === 'Play') renderPane()
       else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
       else updateChrome()
-      void refreshShaderPrepStatus(true)
+      void refreshNativeState()
       return
     }
     activationResultMsg = localized || t('play.activationGenericError')
@@ -4594,7 +5672,7 @@ async function submitActivationCode(rawCode?: string): Promise<void> {
     activationWhatsappPrefix = null
   } finally {
     activationSubmitting = false
-    if (tab === 'Play') renderPane()
+    if (quickPlayMode || tab === 'Play') renderPane()
     else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
@@ -4652,7 +5730,7 @@ async function refreshActivationStatus(notify = false): Promise<void> {
         }
       }
       if (changed) {
-        if (tab === 'Play') renderPane()
+        if (quickPlayMode || tab === 'Play') renderPane()
         else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
         else updateChrome()
       } else if (tab === 'Settings' && settingsTab === 'game') {
@@ -4699,10 +5777,10 @@ async function refreshReady(): Promise<void> {
   })
 
   ready = requiredKeys.every(k => pathStates[k].state === 'ok')
-  if (tab === 'Play' && (wasReady !== ready || !ready)) {
+  if ((quickPlayMode || tab === 'Play') && (wasReady !== ready || !ready)) {
     renderPane()
-  } else if (tab === 'Play') {
-    updateFactsBar()
+  } else if (quickPlayMode || tab === 'Play') {
+    if (!quickPlayMode) updateFactsBar()
     updateChrome()
   } else if (tab === 'Settings' && (settingsTab === 'game' || settingsTab === 'advanced')) {
     drawSettingsTabContent()
@@ -4710,8 +5788,9 @@ async function refreshReady(): Promise<void> {
   } else {
     updateChrome()
   }
-  if (ready && (!shaderPrepChecked || wasReady !== ready)) {
-    void refreshShaderPrepStatus(true)
+  if (ready && wasReady !== ready) {
+    void refreshNativeState()
+    void refreshSaveProfiles()
   }
 }
 
@@ -4748,10 +5827,10 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     await saveConfig(key === 'mfgUnlocker' ? t('settings.customMfgLabel') : trExact(pathFields.find(f => f.key === key)?.label ?? ''))
 
     if (key === 'dataDir') {
-      clearFitTrimUndo()
       settingsRequest++
       values = {}
       await refreshSettings()
+      void refreshSaveProfiles()
       if (previous) {
         setNotice(t('settings.dataDirChanged', { dir: previous }))
       }
@@ -4764,23 +5843,24 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       packages = []
       runtimesChecked = false
       runtimeRequest++
-      void refreshRuntimes(tab === 'Runtimes')
+      void refreshRuntimes(tab === 'Runtimes').then(async () => {
+        if (!autoRuntimeAttempted && corePackages().some(p => p.status !== 'Verified')) {
+          autoRuntimeAttempted = true
+          await ensureAllRuntimesInstalled({ silent: true })
+        }
+      })
       void refreshArabicMod()
+      void refreshMfgStatus()
       if (tab === 'Mods') void modsController?.refresh()
     }
     if (key === 'modsDir') {
       void refreshArabicMod()
       if (tab === 'Mods') void modsController?.refresh()
     }
-    if (key !== 'bindings') {
-      shaderAutoAttempted = false
-      shaderUserCanceled = false
-      shaderPrepChecked = false
-    }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
     if (key !== 'bindings' && ready) {
-      await refreshShaderPrepStatus(true)
+      await refreshNativeState()
     }
   } catch (error) {
     if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
@@ -4809,12 +5889,15 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 const PRESET_MANAGED_KEYS: readonly string[] = [
   'alpha_transmission',
   'async_compute_enabled',
+  'beer_rr',
   'bvh_quality',
+  'color_temperature',
   'crowd_density',
   'damage_models_enabled',
   'decal_quality',
   'decoration_resolution_shift',
   'deepsurface_quality',
+  'depth_of_field',
   'directional_screen_space_shadow_quality',
   'directional_shadow_quality',
   'draw_scale',
@@ -4829,6 +5912,9 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'grass_lod',
   'hair_gpu_memory_budget',
   'hair_simulation_quality',
+  'hdr_brightness_multiplier',
+  'hdr_peak_nits',
+  'heat_haze',
   'imposter_quality',
   'lens_flares_screen_res_div_exponent',
   'lighting_quality',
@@ -4841,13 +5927,17 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'motion_blur',
   'motion_blur_limit',
   'motion_blur_scale',
+  'neural_rendering',
+  'neural_rendering_scale',
+  'nr_color_tone',
+  'nr_passes',
   'particle_quality',
   'ped_max_texture_quality',
   'ped_prop_max_texture_quality',
   'pom_quality',
+  'ray_reconstruction',
   'reflection_quality',
   'reflex',
-  'rr_mode',
   'rr_preset',
   'rt_directional_shadows',
   'rt_dynamic_shadows',
@@ -4879,7 +5969,6 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'tex_lod_scale_slod2',
   'tex_lod_scale_slod3',
   'tex_lod_scale_slod4',
-  'texture_bias',
   'texture_detail',
   'texture_streaming_quality',
   'timecycle_quality',
@@ -4896,7 +5985,6 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'volumetrics_lighting_quality',
   'volumetrics_quality',
   'volumetrics_raymarch_resolution_unclamped',
-  'vram_limit',
   'vrs_enabled',
   'water_lighting_quality',
   'water_quality',
@@ -4910,562 +5998,823 @@ const PRESET_MANAGED_KEYS: readonly string[] = [
   'world_height_shadow_quality',
 ]
 
-const PS5_PRO_GAME_SETTINGS: Values = {
-  sync_interval: 'default',
-  frame_rate: 'unlimited',
-  upscaler: 'dlss-rr',
-  upscaler_mode: 'quality',
-  rr_mode: 'balanced',
-  rr_preset: 'default',
-  upscaler_sharpening: 'off',
-  texture_bias: 'auto',
-  exposure: 'default',
-  frame_generation: '2x',
-  frame_generator: 'dlss',
-  reflex: 'boost',
-  vram_limit: 'off',
-  texture_detail: 'default',
-  first_person: 'off',
-  scaling_mode: '1/1',
-  taa: 'default',
-  motion_blur: 'on',
-  motion_blur_limit: 'default',
-  motion_blur_scale: 'default',
-  gamma: 'default',
-  lighting_quality: 'high',
-  particle_quality: 'high',
-  subsurface_scatter_quality: 'high',
-  tessellation: 'high',
-  volumetrics_quality: 'medium',
-  water_quality: 'high',
-  async_compute_enabled: 'off',
-  alpha_transmission: 'default',
-  damage_models_enabled: 'on',
-  decal_quality: 'high',
-  decoration_resolution_shift: '0',
-  deepsurface_quality: 'high',
-  fur_display_quality: 'high',
-  grass_lod: 'default',
-  hair_gpu_memory_budget: 'high',
-  hair_simulation_quality: 'high',
-  lod_scale: 'default',
-  tex_lod_scale_global: 'default',
-  tex_lod_scale_mat_high: 'default',
-  tex_lod_scale_mat_med: 'default',
-  tex_lod_scale_mat_low: 'default',
-  tex_lod_scale_buildings: 'default',
-  tex_lod_scale_objects: 'default',
-  tex_lod_scale_hd: 'default',
-  tex_lod_scale_orphan_hd: 'default',
-  tex_lod_scale_lod: 'default',
-  tex_lod_scale_slod1: 'default',
-  tex_lod_scale_slod2: 'default',
-  tex_lod_scale_slod3: 'default',
-  tex_lod_scale_slod4: 'default',
-  small_cull_threshold: 'default',
-  max_tex_upgrades_per_frame: 'default',
-  texture_streaming_quality: 'medium',
-  lens_flares_screen_res_div_exponent: 'default',
-  ped_max_texture_quality: 'high',
-  ped_prop_max_texture_quality: 'high',
-  pom_quality: 'high',
-  shadow_alpha_shadow_quality: 'high',
-  shadow_alpha_tinted_shadows: 'on',
-  shadow_grass_shadows: 'high',
-  shadow_long_shadows: 'on',
-  shadow_particle_shadows: 'on',
-  ssro_sample_count: 'default',
-  transfer_queues_enabled: 'default',
-  tree_quality: 'default',
-  tree_tessellation_enabled: 'off',
-  imposter_quality: 'default',
-  vehicle_lod_bias: 'default',
-  vehicle_max_texture_quality: 'ultra',
-  vehicle_hd_count: '2',
-  volumetrics_lighting_quality: 'medium',
-  volumetrics_raymarch_resolution_unclamped: 'on',
-  water_lighting_quality: 'high',
-  water_reflection_res_x: 'default',
-  water_reflection_res_y: 'default',
-  water_reflection_ssr: 'default',
-  water_simulation_quality: 'high',
-  water_surface_wave_sim_quality: 'high',
-  water_tessellation_quality: 'default',
-  weapon_max_texture_quality: 'medium',
-  world_height_shadow_quality: 'default',
-  map_msaa: 'on',
-  vrs_enabled: 'off',
-  timecycle_quality: 'medium',
-  manual_mip_bias: 'default',
-  bvh_quality: 'ultra',
-  rt_directional_shadows: 'low',
-  rt_local_shadows: 'default',
-  rt_lod_light_shadows: 'on',
-  rt_dynamic_shadows: 'on',
-  global_illumination_quality: 'high',
-  reflection_quality: 'high',
-  mirror_quality: 'high',
-  directional_shadow_quality: 'high',
-  local_shadow_quality: 'high',
-  shadow_soft_shadows: 'high',
-  directional_screen_space_shadow_quality: '2',
+const hardwareProfileCache = new Map<string, HardwareProfile>()
+
+function applyClassicFallbackOverrides(
+  profile: HardwareProfile,
+  normalizedMode: TuneCardId,
+  effectiveVariant: VramTierStyle,
+  isRtx: boolean,
+  is40Or50: boolean,
+  isAmd: boolean,
+  isIntel: boolean,
+  vramGb: number,
+  capTexUp: (raw: string) => string,
+): HardwareProfile {
+  const gs: Values = { ...profile.gameSettings }
+  gs.beer_rr = 'off'
+  const fgGen = isRtx && is40Or50 ? 'dlss' : isRtx || isIntel ? 'xess' : isAmd ? 'fsr' : 'default'
+  const fgMult =
+    profile.frameGeneration === 'off' || fgGen === 'default' ? 'off' : '2x'
+  gs.frame_generation = fgMult
+  gs.frame_generator = fgMult === 'off' ? 'default' : fgGen
+
+  let next = {
+    ...profile,
+    useMfgUnlocker: false,
+    dlssInt8: 'off',
+    frameGeneration: fgMult,
+    frameGenerator: fgMult === 'off' ? 'default' : fgGen,
+    gameSettings: gs,
+  }
+
+  if (normalizedMode === '6gb-vram') {
+    gs.max_tex_upgrades_per_frame = '1'
+    gs.texture_streaming_quality = 'low'
+    gs.decoration_resolution_shift = effectiveVariant === 'performance' ? '3' : '2'
+    gs.ssro_sample_count = '1'
+    gs.bvh_quality = 'low'
+    gs.volumetrics_lighting_quality = 'low'
+  } else if (normalizedMode === '8gb-vram') {
+    next = { ...next, console: 'series-s' }
+    gs.max_tex_upgrades_per_frame = capTexUp('2')
+    gs.texture_streaming_quality =
+      effectiveVariant === 'performance' ? 'low' : 'medium'
+    gs.ray_reconstruction = 'off'
+    gs.beer_rr = 'off'
+  } else if (normalizedMode === '10gb-vram') {
+    next = { ...next, console: 'series-s' }
+    gs.max_tex_upgrades_per_frame = capTexUp(
+      effectiveVariant === 'performance' || effectiveVariant === 'balanced' ? '2' : '5',
+    )
+    gs.texture_streaming_quality = 'medium'
+    gs.ray_reconstruction = 'off'
+    gs.beer_rr = 'off'
+  } else if (normalizedMode === '12gb-vram') {
+    next = { ...next, console: 'series-x' }
+    gs.max_tex_upgrades_per_frame = capTexUp('5')
+    gs.texture_streaming_quality = vramGb >= 14 ? 'high' : 'medium'
+  }
+  return next
 }
 
-const CINEMATIC_GAME_SETTINGS: Values = {
-  sync_interval: '2',
-  frame_rate: 'unlimited',
-  upscaler: 'dlss-rr',
-  upscaler_mode: 'balanced',
-  rr_mode: 'balanced',
-  rr_preset: 'default',
-  upscaler_sharpening: '0.2',
-  texture_bias: 'auto',
-  exposure: 'default',
-  frame_generation: '2x',
-  frame_generator: 'dlss',
-  reflex: 'boost',
-  texture_detail: 'default',
-  vram_limit: 'off',
-  first_person: 'off',
-  scaling_mode: '1/1',
-  taa: 'default',
-  motion_blur: 'on',
-  motion_blur_limit: 'default',
-  motion_blur_scale: 'default',
-  gamma: 'default',
-  lighting_quality: 'default',
-  particle_quality: 'ultra',
-  subsurface_scatter_quality: 'ultra',
-  tessellation: 'ultra',
-  volumetrics_quality: 'ultra',
-  water_quality: 'high',
-  async_compute_enabled: 'off',
-  alpha_transmission: 'ultra',
-  damage_models_enabled: 'on',
-  decal_quality: 'ultra',
-  decoration_resolution_shift: 'default',
-  deepsurface_quality: 'ultra',
-  fur_display_quality: 'ultra',
-  grass_lod: 'default',
-  hair_gpu_memory_budget: 'ultra',
-  hair_simulation_quality: 'ultra',
-  lod_scale: 'default',
-  tex_lod_scale_global: '4',
-  tex_lod_scale_mat_high: '1',
-  tex_lod_scale_mat_med: '2',
-  tex_lod_scale_mat_low: '2',
-  tex_lod_scale_buildings: '2',
-  tex_lod_scale_objects: '2',
-  tex_lod_scale_hd: '4',
-  tex_lod_scale_orphan_hd: '4',
-  tex_lod_scale_lod: '8',
-  tex_lod_scale_slod1: '16',
-  tex_lod_scale_slod2: '32',
-  tex_lod_scale_slod3: '64',
-  tex_lod_scale_slod4: '128',
-  small_cull_threshold: '4',
-  max_tex_upgrades_per_frame: '40',
-  texture_streaming_quality: 'ultra',
-  lens_flares_screen_res_div_exponent: 'default',
-  ped_max_texture_quality: 'ultra',
-  ped_prop_max_texture_quality: 'ultra',
-  pom_quality: 'ultra',
-  shadow_alpha_shadow_quality: 'ultra',
-  shadow_alpha_tinted_shadows: 'default',
-  shadow_grass_shadows: 'ultra',
-  shadow_long_shadows: 'on',
-  shadow_particle_shadows: 'on',
-  ssro_sample_count: '8',
-  transfer_queues_enabled: 'default',
-  tree_quality: 'default',
-  tree_tessellation_enabled: 'off',
-  imposter_quality: 'default',
-  vehicle_lod_bias: '-0.5',
-  vehicle_max_texture_quality: 'ultra',
-  vehicle_hd_count: '8',
-  volumetrics_lighting_quality: 'ultra',
-  volumetrics_raymarch_resolution_unclamped: 'on',
-  water_lighting_quality: 'ultra',
-  water_reflection_res_x: 'default',
-  water_reflection_res_y: 'default',
-  water_reflection_ssr: 'default',
-  water_simulation_quality: 'ultra',
-  water_surface_wave_sim_quality: 'ultra',
-  water_tessellation_quality: 'ultra',
-  weapon_max_texture_quality: 'ultra',
-  world_height_shadow_quality: 'default',
-  map_msaa: 'default',
-  vrs_enabled: 'off',
-  timecycle_quality: 'ultra',
-  manual_mip_bias: '0',
-  bvh_quality: 'ultra+',
-  rt_directional_shadows: 'default',
-  rt_local_shadows: 'default',
-  rt_lod_light_shadows: 'default',
-  rt_dynamic_shadows: 'default',
-  global_illumination_quality: 'default',
-  reflection_quality: 'default',
-  mirror_quality: 'default',
-  directional_shadow_quality: 'ultra',
-  local_shadow_quality: 'ultra',
-  shadow_soft_shadows: 'ultra',
-  directional_screen_space_shadow_quality: 'default',
-}
-
-const hardwareProfileCache = new Map<TunePresetId, HardwareProfile>()
-
-function fallbackHardwareProfile(normalizedMode: TunePresetId): HardwareProfile {
+function fallbackHardwareProfile(
+  normalizedMode: TuneCardId,
+  variant?: VramTierStyle,
+  engine: 'native' | 'classic' = activePresetEngine(),
+): HardwareProfile {
+  const nativeProfile = fallbackNativeHardwareProfile(normalizedMode, variant)
+  if (engine !== 'classic') return nativeProfile
   const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
   const cores = hardware?.logicalCores ?? 12
   const cpuLower = (hardware?.cpu ?? '').toLowerCase()
+  const isX3d = cpuLower.includes('x3d')
   const cpuTier: HardwareProfile['cpuTier'] =
-    cores >= 20 || cpuLower.includes('x3d') ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
-  const has12Gb = vramGb >= 11.5
-  const is6Gb = vramGb > 0 && vramGb < 7.5
+    cores >= 20 || isX3d ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
+  const capTexUp = (raw: string) =>
+    cpuTier === 'low' && ['5', '10', '20', '40'].includes(raw) ? '2' : raw
   const gpuLower = (hardware?.gpu ?? '').toLowerCase()
-  const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*[2456]000/i.test(gpuLower)
-  const is40 = !is50 && (/rtx\s*40|\bada\b|\bl40/i.test(gpuLower))
+  const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*(?:6000|5000|4500|4000|2000)/i.test(gpuLower)
+  const is40 = !is50 && /rtx\s*40|\bada\b|\bl40s?\b/i.test(gpuLower)
   const isRtx = is50 || is40 || gpuLower.includes('rtx')
-  const isIntelArc = /intel(?:\s*\(r\))?\s*arc|arc\s*[ab]\d|battlemage|alchemist/i.test(gpuLower)
-  const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
-  const baseUpscaler = isRtx ? 'dlss' : isIntelArc ? 'xess' : 'fsr'
-  const baseFgGen = is50 || is40 ? 'dlss' : isRtx || isIntelArc ? 'xess' : 'fsr'
+  const isAmd = !isRtx && /amd|radeon/i.test(gpuLower)
+  const isIntel = !isRtx && !isAmd && /intel|arc/i.test(gpuLower)
+  const effectiveVariant: VramTierStyle =
+    variant === 'performance' || variant === 'balanced' || variant === 'quality' || variant === 'ultra'
+      ? variant
+      : 'balanced'
+  return applyClassicFallbackOverrides(
+    nativeProfile,
+    normalizedMode,
+    effectiveVariant,
+    isRtx,
+    is40 || is50,
+    isAmd,
+    isIntel,
+    vramGb,
+    capTexUp,
+  )
+}
 
-  if (normalizedMode === 'dukkan-enhanced-2') {
+function fallbackNativeHardwareProfile(
+  normalizedMode: TuneCardId,
+  variant?: VramTierStyle,
+): HardwareProfile {
+  const vramGb = (hardware?.vramBytes ?? 0) / 2 ** 30
+  const cores = hardware?.logicalCores ?? 12
+  const cpuLower = (hardware?.cpu ?? '').toLowerCase()
+  const isX3d = cpuLower.includes('x3d')
+  const cpuTier: HardwareProfile['cpuTier'] =
+    cores >= 20 || isX3d ? 'high' : cores > 0 && cores <= 8 ? 'low' : 'mid'
+  const cpuCapDraw = cpuTier === 'low' ? 50 : cpuTier === 'mid' ? 80 : 100
+  const cpuCapDensity = cpuTier === 'low' ? 40 : cpuTier === 'mid' ? 65 : 100
+  const capPct = (ceiling: number, cap: number) => {
+    const eff = Math.min(ceiling, cap)
+    return eff >= 100 ? 'default' : `${eff}%`
+  }
+  const capTexUp = (raw: string) =>
+    cpuTier === 'low' && ['5', '10', '20', '40'].includes(raw) ? '2' : raw
+  const gpuLower = (hardware?.gpu ?? '').toLowerCase()
+  const is50 = /rtx\s*50|blackwell|rtx\s*pro\s*(?:6000|5000|4500|4000|2000)/i.test(gpuLower)
+  const is40 = !is50 && /rtx\s*40|\bada\b|\bl40s?\b/i.test(gpuLower)
+  const isRtx = is50 || is40 || gpuLower.includes('rtx')
+  const isAmd = !isRtx && /amd|radeon/i.test(gpuLower)
+  const isIntel = !isRtx && !isAmd && /intel|arc/i.test(gpuLower)
+  const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
+  const baseUpscaler = isRtx ? 'dlss' : isAmd ? 'fsr' : isIntel ? 'xess' : 'default'
+  const baseReflex = isRtx ? 'on' : 'off'
+  const baseDlssPreset = isRtx ? (is50 || is40 ? 'L' : 'K') : 'default'
+  const dlssForTier = (isPerfTier: boolean, is12gb: boolean) =>
+    !isRtx ? 'default' : isPerfTier || is12gb ? baseDlssPreset : 'L'
+  const effectiveVariant: VramTierStyle =
+    variant === 'performance' || variant === 'balanced' || variant === 'quality' || variant === 'ultra'
+      ? variant
+      : 'balanced'
+  const resolveVramFg = (mult: string, useDlssFg: boolean): { frameGen: string; frameGenKind: string; dlssInt8: string } => {
+    if (isRtx) {
+      if (useDlssFg && (is40 || is50)) return { frameGen: mult, frameGenKind: 'dlss', dlssInt8: 'off' }
+      return {
+        frameGen: '2x',
+        frameGenKind: 'xess',
+        dlssInt8: !is40 && !is50 ? 'l-int8' : 'off',
+      }
+    }
+    if (isIntel) return { frameGen: '2x', frameGenKind: 'xess', dlssInt8: 'off' }
+    if (isAmd) return { frameGen: '2x', frameGenKind: 'fsr', dlssInt8: 'off' }
+    return { frameGen: 'off', frameGenKind: 'default', dlssInt8: 'off' }
+  }
+
+  const maxW = hardware?.monitorMaxWidth ?? 0
+  const maxH = hardware?.monitorMaxHeight ?? 0
+  const monitorRes = maxW >= 2560 && maxH >= 1440 ? '2560x1440' : '1920x1080'
+
+  if (normalizedMode === '6gb-vram') {
+    const isPerf = effectiveVariant === 'performance'
+    const isQual = effectiveVariant === 'quality'
+    const isUltra = effectiveVariant === 'ultra'
+    const frameRate = isPerf ? '40' : '30'
+    const texture = isPerf || (!isQual && !isUltra) ? '2 levels down' : '1 level down'
+    const upscalerMode = isPerf ? 'performance' : isUltra ? 'quality' : 'balanced'
+    const dCap = isPerf ? 40 : isUltra ? 60 : 50
+    const denCap = isPerf ? 25 : isUltra ? 50 : 40
+    const smallCull = isUltra ? '2' : '4'
+    const maxTexUp = capTexUp(isPerf ? '1' : '2')
+    const decShift = isPerf ? '3' : '2'
+    const pedT = isQual || isUltra ? 'medium' : 'low'
+    const pedPropT = isUltra ? 'medium' : 'low'
+    const vehT = isPerf ? 'low' : isUltra ? 'high' : 'medium'
+    const partQ = isPerf ? 'low' : 'medium'
+    const bvhQ = isUltra ? 'medium' : 'low'
+    const decalQ = isPerf ? 'low' : 'medium'
+    const grassSh = isUltra ? 'medium' : 'low'
+    const sunShadows = isQual || isUltra
+    const ssro = isUltra ? '2' : '1'
+    const texStream = 'low'
+    const dlssPreset = dlssForTier(isPerf, false)
+    const drawScale = capPct(dCap, cpuCapDraw)
+    const density = capPct(denCap, cpuCapDensity)
+    const fgMult = isPerf && (is40 || is50) ? '3x' : isQual ? '2x' : is50 ? '3x' : '2x'
+    const { frameGen, frameGenKind, dlssInt8 } = resolveVramFg(fgMult, is40 || is50)
+    const baseGs: Values = {
+      display_mode: 'borderless',
+      hdr: 'off',
+      frame_rate: frameRate,
+      motion_blur: 'off',
+      depth_of_field: 'off',
+      heat_haze: 'off',
+      vrs_enabled: 'off',
+      ray_reconstruction: 'off',
+      beer_rr: 'off',
+      async_compute_enabled: 'off',
+      draw_scale: drawScale,
+      crowd_density: density,
+      traffic_density: density,
+      texture_detail: texture,
+      reflex: baseReflex,
+      upscaler_sharpener: 'rcas',
+      upscaler_sharpening: '0.3',
+      small_cull_threshold: smallCull,
+      max_tex_upgrades_per_frame: maxTexUp,
+      bvh_quality: bvhQ,
+      decal_quality: decalQ,
+      particle_quality: partQ,
+      decoration_resolution_shift: decShift,
+      hair_gpu_memory_budget: 'low',
+      ped_max_texture_quality: pedT,
+      ped_prop_max_texture_quality: pedPropT,
+      vehicle_max_texture_quality: vehT,
+      volumetrics_lighting_quality: 'low',
+      shadow_grass_shadows: grassSh,
+      shadow_long_shadows: sunShadows ? 'on' : 'off',
+      shadow_particle_shadows: 'off',
+      ssro_sample_count: ssro,
+      texture_streaming_quality: texStream,
+    }
+    if (sunShadows) {
+      baseGs.directional_shadow_quality = 'high'
+      baseGs.shadow_soft_shadows = 'low'
+      baseGs.directional_screen_space_shadow_quality = '3'
+      baseGs.rt_directional_shadows = 'low'
+    }
+    if (baseUpscaler !== 'default') {
+      baseGs.upscaler = baseUpscaler
+      baseGs.upscaler_mode = upscalerMode
+    }
+    if (frameGenKind !== 'default') {
+      baseGs.frame_generation = frameGen
+      baseGs.frame_generator = frameGenKind
+    } else {
+      baseGs.frame_generation = 'off'
+    }
+    if (isRtx) baseGs.dlss_preset = dlssPreset.toLowerCase()
     return {
       tier,
       cpuTier,
+      cpuTuned: cpuCapDraw < dCap || cpuCapDensity < denCap,
       isRtx,
-      // Dukkan Enhanced 2 strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
-      supportsMfgSelector: false,
+      supportsMfgSelector: true,
       console: 'series-s',
       resolution: '1920x1080',
       ultrawide: false,
-      texture: '1 level down',
-      upscaler: 'dlss',
-      upscalerMode: 'performance',
-      dlssPreset: 'default',
-      dlssInt8: 'off',
-      frameGeneration: '2x',
-      frameGenerator: 'xess',
-      useMfgUnlocker: false,
-      reflex: 'on',
-      drawScale: '60%',
-      crowdDensity: '50%',
-      trafficDensity: '50%',
-      smallCullThreshold: '4',
-      frameRate: '30',
+      texture,
+      upscaler: baseUpscaler,
+      upscalerMode: baseUpscaler !== 'default' ? upscalerMode : 'default',
+      dlssPreset,
+      dlssInt8,
+      frameGeneration: frameGen,
+      frameGenerator: frameGenKind,
+      useMfgUnlocker: true,
+      reflex: baseReflex,
+      drawScale,
+      crowdDensity: density,
+      trafficDensity: density,
+      smallCullThreshold: smallCull,
+      frameRate,
       motionBlur: 'off',
       subrenderWorkers: 0,
       asyncCompute: false,
       allowTearing: true,
       vsync: false,
       rainFix: true,
-      upscalerSharpening: '0.2',
-      hdr: 'default',
-      keptMipsMb: 1600,
-      streamBudget: 3000,
-      gameSettings: {
-        // [picture] (13)
-        frame_rate: '30',
-        motion_blur: 'off',
-        draw_scale: '60%',
-        upscaler: 'dlss',
-        upscaler_mode: 'performance',
-        upscaler_sharpening: '0.2',
-        frame_generation: '2x',
-        frame_generator: 'xess',
-        reflex: 'on',
-        crowd_density: '50%',
-        traffic_density: '50%',
-        texture_detail: '1 level down',
-        heat_haze: 'off',
-        // [untested] (16)
-        small_cull_threshold: '4',
-        bvh_quality: 'low',
-        ped_max_texture_quality: 'low',
-        ped_prop_max_texture_quality: 'low',
-        vehicle_max_texture_quality: 'medium',
-        hair_gpu_memory_budget: 'low',
-        decoration_resolution_shift: '2',
-        max_tex_upgrades_per_frame: '2',
-        vrs_enabled: 'on',
-        shadow_grass_shadows: 'low',
-        shadow_particle_shadows: 'off',
-        shadow_long_shadows: 'off',
-        volumetrics_lighting_quality: 'low',
-        ssro_sample_count: '1',
-        decal_quality: 'low',
-        particle_quality: 'medium',
-      },
+      upscalerSharpening: '0.3',
+      hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
+      gameSettings: baseGs,
     }
   }
 
-  if (normalizedMode === 'dukkan-enhanced-visuals') {
+  if (normalizedMode === '8gb-vram') {
+    const isPerf = effectiveVariant === 'performance'
+    const isQual = effectiveVariant === 'quality'
+    const isUltra = effectiveVariant === 'ultra'
+    const consoleMode = isUltra ? 'series-x' : 'series-s'
+    const frameRate = isQual || isUltra ? '30' : '40'
+    const texture = isPerf ? '1 level down' : 'default'
+    const upscalerMode = isUltra ? 'quality' : effectiveVariant
+    const dCap = isPerf ? 50 : isQual ? 80 : isUltra ? 90 : 70
+    const denCap = isPerf ? 40 : isQual || isUltra ? 65 : 50
+    const smallCull = isPerf ? '4' : isUltra ? 'default' : '2'
+    const maxTexUp = capTexUp(isQual || isUltra ? '5' : '2')
+    const decShift = isPerf ? '2' : isQual || isUltra ? '0' : '1'
+    const hairBudget = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const pedT = isPerf ? 'low' : 'high'
+    const pedPropT = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const vehT = isPerf ? 'medium' : 'high'
+    const partQ = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const bvhQ = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const decalQ = isPerf ? 'low' : 'high'
+    const volLQ = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const grassSh = isPerf ? 'low' : isQual || isUltra ? 'high' : 'medium'
+    const longSh = isPerf ? 'off' : 'on'
+    const partSh = isUltra ? 'on' : 'off'
+    const ssro = isPerf ? '1' : isQual || isUltra ? '4' : '2'
+    const texStream = isPerf ? 'low' : 'medium'
+    const dlssPreset = dlssForTier(isPerf, false)
+    const fgMult = isPerf ? (is50 ? '4x' : is40 ? '3x' : '2x') : isQual ? (is50 ? '3x' : '2x') : is40 || is50 ? '3x' : '2x'
+    const drawScale = capPct(dCap, cpuCapDraw)
+    const density = capPct(denCap, cpuCapDensity)
+    const { frameGen, frameGenKind, dlssInt8 } = resolveVramFg(fgMult, is40 || is50)
+    const baseGs: Values = {
+      display_mode: 'borderless',
+      hdr: 'off',
+      frame_rate: frameRate,
+      motion_blur: 'off',
+      depth_of_field: 'off',
+      heat_haze: 'off',
+      vrs_enabled: 'off',
+      ray_reconstruction: 'off',
+      beer_rr: 'off',
+      async_compute_enabled: 'off',
+      draw_scale: drawScale,
+      crowd_density: density,
+      traffic_density: density,
+      texture_detail: texture,
+      reflex: baseReflex,
+      upscaler_sharpener: 'rcas',
+      upscaler_sharpening: '0.3',
+      particle_quality: partQ,
+      bvh_quality: bvhQ,
+      decal_quality: decalQ,
+      decoration_resolution_shift: decShift,
+      hair_gpu_memory_budget: hairBudget,
+      small_cull_threshold: smallCull,
+      max_tex_upgrades_per_frame: maxTexUp,
+      ped_max_texture_quality: pedT,
+      ped_prop_max_texture_quality: pedPropT,
+      vehicle_max_texture_quality: vehT,
+      shadow_grass_shadows: grassSh,
+      shadow_long_shadows: longSh,
+      shadow_particle_shadows: partSh,
+      ssro_sample_count: ssro,
+      volumetrics_lighting_quality: volLQ,
+      texture_streaming_quality: texStream,
+    }
+    if (!isPerf) {
+      baseGs.directional_shadow_quality = 'high'
+      baseGs.shadow_soft_shadows = 'low'
+      baseGs.directional_screen_space_shadow_quality = '3'
+      baseGs.rt_directional_shadows = 'low'
+    }
+    if (baseUpscaler !== 'default') {
+      baseGs.upscaler = baseUpscaler
+      baseGs.upscaler_mode = upscalerMode
+    }
+    if (frameGenKind !== 'default') {
+      baseGs.frame_generation = frameGen
+      baseGs.frame_generator = frameGenKind
+    } else {
+      baseGs.frame_generation = 'off'
+    }
+    if (isRtx) baseGs.dlss_preset = dlssPreset.toLowerCase()
     return {
       tier,
       cpuTier,
+      cpuTuned: cpuCapDraw < dCap || cpuCapDensity < denCap,
       isRtx,
-      // Dukkan Enhanced Visuals strictly uses XeSS 2x FG on ALL GPUs including RTX 40 / RTX 50.
-      supportsMfgSelector: false,
-      console: 'series-s',
+      supportsMfgSelector: true,
+      console: consoleMode,
       resolution: '1920x1080',
       ultrawide: false,
-      texture: 'default',
-      upscaler: 'dlss',
-      upscalerMode: 'balanced',
-      dlssPreset: 'L',
-      dlssInt8: 'off',
-      frameGeneration: '2x',
-      frameGenerator: 'xess',
-      useMfgUnlocker: false,
-      reflex: 'on',
-      drawScale: '60%',
-      crowdDensity: '50%',
-      trafficDensity: '50%',
-      smallCullThreshold: '4',
-      frameRate: '30',
+      texture,
+      upscaler: baseUpscaler,
+      upscalerMode: baseUpscaler !== 'default' ? upscalerMode : 'default',
+      dlssPreset,
+      dlssInt8,
+      frameGeneration: frameGen,
+      frameGenerator: frameGenKind,
+      useMfgUnlocker: true,
+      reflex: baseReflex,
+      drawScale,
+      crowdDensity: density,
+      trafficDensity: density,
+      smallCullThreshold: smallCull,
+      frameRate,
       motionBlur: 'off',
       subrenderWorkers: 0,
       asyncCompute: false,
       allowTearing: true,
       vsync: false,
       rainFix: true,
-      upscalerSharpening: '0.2',
-      hdr: 'default',
-      keptMipsMb: 1600,
-      streamBudget: 3000,
-      gameSettings: {
-        // [picture] (12)
-        frame_rate: '30',
-        motion_blur: 'off',
-        draw_scale: '60%',
-        upscaler: 'dlss',
-        upscaler_mode: 'balanced',
-        upscaler_sharpening: '0.2',
-        frame_generation: '2x',
-        frame_generator: 'xess',
-        reflex: 'on',
-        heat_haze: 'off',
-        crowd_density: '50%',
-        traffic_density: '50%',
-        // [untested] (16)
-        particle_quality: 'medium',
-        bvh_quality: 'low',
-        decal_quality: 'low',
-        decoration_resolution_shift: '2',
-        hair_gpu_memory_budget: 'low',
-        small_cull_threshold: '4',
-        max_tex_upgrades_per_frame: '2',
-        ped_max_texture_quality: 'low',
-        ped_prop_max_texture_quality: 'low',
-        shadow_grass_shadows: 'low',
-        shadow_long_shadows: 'off',
-        shadow_particle_shadows: 'off',
-        ssro_sample_count: '1',
-        vehicle_max_texture_quality: 'medium',
-        volumetrics_lighting_quality: 'low',
-        vrs_enabled: 'on',
-      },
+      upscalerSharpening: '0.3',
+      hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
+      gameSettings: baseGs,
+    }
+  }
+
+  if (normalizedMode === '10gb-vram') {
+    const isPerf = effectiveVariant === 'performance'
+    const isQual = effectiveVariant === 'quality'
+    const isUltra = effectiveVariant === 'ultra'
+    const consoleMode = isQual || isUltra ? 'series-x' : 'series-s'
+    const resolution = isPerf ? '1920x1080' : monitorRes
+    const frameRate = isQual || isUltra ? '30' : '40'
+    const upscalerMode = isUltra ? 'quality' : effectiveVariant
+    const dCap = isPerf ? 70 : isQual ? 90 : isUltra ? 100 : 80
+    const denCap = isPerf ? 50 : isUltra ? 75 : 65
+    const smallCull = isPerf ? '2' : 'default'
+    const maxTexUpgrades = capTexUp(isPerf ? '2' : '5')
+    const decShift = isQual || isUltra ? '0' : '1'
+    const hairBudget = isPerf ? 'medium' : 'high'
+    const pedT = isUltra ? 'ultra' : 'high'
+    const pedPropT = isPerf ? 'medium' : 'high'
+    const vehT = isUltra ? 'ultra' : 'high'
+    const partQ = isPerf ? 'medium' : 'high'
+    const bvhQ = isPerf ? 'medium' : isQual ? 'high' : isUltra ? 'ultra' : 'high'
+    const decalQ = 'high'
+    const volLQ = isQual || isUltra ? 'high' : 'medium'
+    const grassSh = isQual || isUltra ? 'high' : 'medium'
+    const longSh = 'on'
+    const partSh = isUltra ? 'on' : 'off'
+    const ssro = isQual || isUltra ? '4' : '2'
+    const texStream = 'medium'
+    const dlssPreset = dlssForTier(isPerf, false)
+    const fgMult = isPerf && (is40 || is50) ? '4x' : is40 || is50 ? '3x' : '2x'
+    const drawScale = capPct(dCap, cpuCapDraw)
+    const density = capPct(denCap, cpuCapDensity)
+    const { frameGen, frameGenKind, dlssInt8 } = resolveVramFg(fgMult, is40 || is50)
+    const baseGs: Values = {
+      display_mode: 'borderless',
+      hdr: 'off',
+      frame_rate: frameRate,
+      motion_blur: 'off',
+      depth_of_field: 'off',
+      heat_haze: 'off',
+      vrs_enabled: 'off',
+      ray_reconstruction: 'off',
+      beer_rr: 'off',
+      async_compute_enabled: 'off',
+      draw_scale: drawScale,
+      crowd_density: density,
+      traffic_density: density,
+      texture_detail: 'default',
+      reflex: baseReflex,
+      upscaler_sharpener: 'rcas',
+      upscaler_sharpening: '0.3',
+      particle_quality: partQ,
+      bvh_quality: bvhQ,
+      decal_quality: decalQ,
+      volumetrics_lighting_quality: volLQ,
+      hair_gpu_memory_budget: hairBudget,
+      decoration_resolution_shift: decShift,
+      ped_max_texture_quality: pedT,
+      ped_prop_max_texture_quality: pedPropT,
+      vehicle_max_texture_quality: vehT,
+      shadow_grass_shadows: grassSh,
+      shadow_long_shadows: longSh,
+      shadow_particle_shadows: partSh,
+      ssro_sample_count: ssro,
+      max_tex_upgrades_per_frame: maxTexUpgrades,
+      small_cull_threshold: smallCull,
+      texture_streaming_quality: texStream,
+      directional_shadow_quality: 'high',
+      shadow_soft_shadows: 'low',
+      directional_screen_space_shadow_quality: '3',
+      rt_directional_shadows: 'low',
+    }
+    if (baseUpscaler !== 'default') {
+      baseGs.upscaler = baseUpscaler
+      baseGs.upscaler_mode = upscalerMode
+    }
+    if (frameGenKind !== 'default') {
+      baseGs.frame_generation = frameGen
+      baseGs.frame_generator = frameGenKind
+    } else {
+      baseGs.frame_generation = 'off'
+    }
+    if (isRtx) baseGs.dlss_preset = dlssPreset.toLowerCase()
+    return {
+      tier,
+      cpuTier,
+      cpuTuned: cpuCapDraw < dCap || cpuCapDensity < denCap,
+      isRtx,
+      supportsMfgSelector: true,
+      console: consoleMode,
+      resolution,
+      ultrawide: false,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: baseUpscaler !== 'default' ? upscalerMode : 'default',
+      dlssPreset,
+      dlssInt8,
+      frameGeneration: frameGen,
+      frameGenerator: frameGenKind,
+      useMfgUnlocker: true,
+      reflex: baseReflex,
+      drawScale,
+      crowdDensity: density,
+      trafficDensity: density,
+      smallCullThreshold: smallCull,
+      frameRate,
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: false,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.3',
+      hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
+      gameSettings: baseGs,
+    }
+  }
+
+  if (normalizedMode === '12gb-vram') {
+    const isPerf = effectiveVariant === 'performance'
+    const isQual = effectiveVariant === 'quality'
+    const isUltra = effectiveVariant === 'ultra'
+    const upscalerMode = isUltra ? 'quality' : effectiveVariant
+    const dCap = isPerf ? 80 : 100
+    const denCap = isPerf ? 65 : isQual || isUltra ? 100 : 85
+    const smallCull = isPerf ? '1' : 'default'
+    const maxTexUpgrades = capTexUp((isQual || isUltra) && vramGb >= 14 ? '10' : '5')
+    const decShift = isPerf ? '1' : '0'
+    const hairBudget = 'high'
+    const pedT = isQual || isUltra ? 'ultra' : 'high'
+    const pedPropT = isUltra ? 'ultra' : 'high'
+    const vehT = isQual || isUltra ? 'ultra' : 'high'
+    const partQ = 'high'
+    const bvhQ = isPerf ? 'medium' : isUltra ? 'ultra' : 'high'
+    const decalQ = 'high'
+    const volLQ = isPerf ? 'medium' : 'high'
+    const grassSh = isPerf ? 'medium' : 'high'
+    const longSh = 'on'
+    const partSh = isQual || isUltra ? 'on' : 'off'
+    const ssro = isPerf ? '2' : '4'
+    const useRr = isUltra && isRtx
+    const fgMult = isPerf && (is40 || is50) ? '4x' : is40 || is50 ? '3x' : '2x'
+    const drawScale = capPct(dCap, cpuCapDraw)
+    const density = capPct(denCap, cpuCapDensity)
+    const { frameGen, frameGenKind, dlssInt8 } = resolveVramFg(fgMult, is40 || is50)
+    const texStreaming = isPerf ? 'medium' : vramGb >= 14 ? 'high' : 'medium'
+    const baseGs: Values = {
+      display_mode: 'borderless',
+      hdr: 'off',
+      frame_rate: '60',
+      motion_blur: 'off',
+      depth_of_field: 'off',
+      heat_haze: 'off',
+      vrs_enabled: 'off',
+      ray_reconstruction: useRr ? 'on' : 'off',
+      beer_rr: useRr ? 'on' : 'off',
+      async_compute_enabled: 'off',
+      draw_scale: drawScale,
+      crowd_density: density,
+      traffic_density: density,
+      reflex: baseReflex,
+      upscaler_sharpener: 'rcas',
+      upscaler_sharpening: '0.3',
+      small_cull_threshold: smallCull,
+      max_tex_upgrades_per_frame: maxTexUpgrades,
+      decoration_resolution_shift: decShift,
+      hair_gpu_memory_budget: hairBudget,
+      bvh_quality: bvhQ,
+      decal_quality: decalQ,
+      particle_quality: partQ,
+      volumetrics_lighting_quality: volLQ,
+      ped_max_texture_quality: pedT,
+      ped_prop_max_texture_quality: pedPropT,
+      vehicle_max_texture_quality: vehT,
+      shadow_grass_shadows: grassSh,
+      shadow_long_shadows: longSh,
+      shadow_particle_shadows: partSh,
+      ssro_sample_count: ssro,
+      texture_streaming_quality: texStreaming,
+      directional_shadow_quality: isQual || isUltra ? 'ultra' : 'high',
+      shadow_soft_shadows: 'low',
+      directional_screen_space_shadow_quality: '3',
+      rt_directional_shadows: 'low',
+    }
+    if (baseUpscaler !== 'default') {
+      baseGs.upscaler = baseUpscaler
+      baseGs.upscaler_mode = upscalerMode
+    }
+    if (frameGenKind !== 'default') {
+      baseGs.frame_generation = frameGen
+      baseGs.frame_generator = frameGenKind
+    } else {
+      baseGs.frame_generation = 'off'
+    }
+    if (isRtx) baseGs.dlss_preset = baseDlssPreset.toLowerCase()
+    return {
+      tier,
+      cpuTier,
+      cpuTuned: cpuCapDraw < dCap || cpuCapDensity < denCap,
+      isRtx,
+      supportsMfgSelector: true,
+      console: 'series-x',
+      resolution: monitorRes,
+      ultrawide: false,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: baseUpscaler !== 'default' ? upscalerMode : 'default',
+      dlssPreset: baseDlssPreset,
+      dlssInt8,
+      frameGeneration: frameGen,
+      frameGenerator: frameGenKind,
+      useMfgUnlocker: true,
+      reflex: baseReflex,
+      drawScale,
+      crowdDensity: density,
+      trafficDensity: density,
+      smallCullThreshold: smallCull,
+      frameRate: '60',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: false,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.3',
+      hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
+      gameSettings: baseGs,
     }
   }
 
   if (normalizedMode === 'series-x') {
-    return {
-      tier,
-      cpuTier,
-      isRtx,
-      supportsMfgSelector: is50 || is40,
-      console: 'series-x',
-      resolution: '1920x1080',
-      ultrawide: null,
-      texture: 'default',
-      upscaler: baseUpscaler,
-      upscalerMode: 'quality',
-      dlssPreset: isRtx ? 'K' : 'default',
-      dlssInt8: 'off',
-      frameGeneration: '2x',
-      frameGenerator: baseFgGen,
-      useMfgUnlocker: false,
-      reflex: isRtx ? 'boost' : 'off',
-      drawScale: 'default',
-      crowdDensity: 'default',
-      trafficDensity: 'default',
-      smallCullThreshold: 'default',
-      frameRate: 'unlimited',
-      motionBlur: 'off',
-      subrenderWorkers: 0,
-      asyncCompute: true,
-      allowTearing: true,
-      vsync: false,
-      rainFix: true,
-      upscalerSharpening: 'off',
+    const drawScale = capPct(100, cpuCapDraw)
+    const density = capPct(100, cpuCapDensity)
+    const baseGs: Values = {
+      display_mode: 'borderless',
       hdr: 'off',
-      keptMipsMb: null,
-      streamBudget: null,
-      gameSettings: {
-        sync_interval: 'default',
-        frame_rate: 'unlimited',
-        upscaler: baseUpscaler,
-        upscaler_mode: 'quality',
-        upscaler_sharpening: 'off',
-        texture_bias: 'auto',
-        frame_generation: '2x',
-        frame_generator: baseFgGen,
-        reflex: isRtx ? 'boost' : 'off',
-        vram_limit: 'off',
-        texture_detail: 'default',
-        bvh_quality: 'default',
-      },
-    }
-  }
-
-  if (normalizedMode === 'ps5-pro') {
-    const up = isRtx ? 'dlss-rr' : baseUpscaler
-    return {
-      tier,
-      cpuTier,
-      isRtx,
-      supportsMfgSelector: is50 || is40,
-      console: 'series-x',
-      resolution: '1920x1080',
-      ultrawide: null,
-      texture: 'default',
-      upscaler: up,
-      upscalerMode: 'quality',
-      dlssPreset: isRtx ? 'K' : 'default',
-      dlssInt8: 'off',
-      frameGeneration: '2x',
-      frameGenerator: baseFgGen,
-      useMfgUnlocker: false,
-      reflex: isRtx ? 'boost' : 'off',
-      drawScale: 'default',
-      crowdDensity: 'default',
-      trafficDensity: 'default',
-      smallCullThreshold: 'default',
-      frameRate: 'unlimited',
-      motionBlur: 'on',
-      subrenderWorkers: 0,
-      asyncCompute: true,
-      allowTearing: true,
-      vsync: false,
-      rainFix: true,
-      upscalerSharpening: 'off',
-      hdr: 'off',
-      keptMipsMb: null,
-      streamBudget: null,
-      gameSettings: {
-        ...PS5_PRO_GAME_SETTINGS,
-        upscaler: up,
-        frame_generator: baseFgGen,
-        reflex: isRtx ? 'boost' : 'off',
-      },
-    }
-  }
-
-  if (normalizedMode === 'cinematic') {
-    const up = isRtx ? 'dlss-rr' : baseUpscaler
-    return {
-      tier,
-      cpuTier,
-      isRtx,
-      supportsMfgSelector: is50 || is40,
-      console: 'series-x',
-      resolution: '1920x1080',
-      ultrawide: null,
-      texture: 'default',
-      upscaler: up,
-      upscalerMode: 'balanced',
-      dlssPreset: isRtx ? 'M' : 'default',
-      dlssInt8: 'off',
-      frameGeneration: '2x',
-      frameGenerator: baseFgGen,
-      useMfgUnlocker: false,
-      reflex: isRtx ? 'boost' : 'off',
-      drawScale: 'default',
-      crowdDensity: 'default',
-      trafficDensity: 'default',
-      smallCullThreshold: '4',
-      frameRate: 'unlimited',
-      motionBlur: 'on',
-      subrenderWorkers: 0,
-      asyncCompute: true,
-      allowTearing: true,
-      vsync: false,
-      rainFix: true,
-      upscalerSharpening: '0.2',
-      hdr: 'off',
-      keptMipsMb: null,
-      streamBudget: null,
-      gameSettings: {
-        ...CINEMATIC_GAME_SETTINGS,
-        upscaler: up,
-        frame_generator: baseFgGen,
-        reflex: isRtx ? 'boost' : 'off',
-      },
-    }
-  }
-
-  // dukkan-enhanced: CPU/VRAM-scaled anti-stutter tuning
-  const consoleProfile = has12Gb && cpuTier !== 'low' ? 'series-x' : 'series-s'
-  const upscalerMode = is6Gb ? 'performance' : has12Gb ? 'quality' : 'balanced'
-  const drawScale = cpuTier === 'low' ? '70%' : is6Gb ? '80%' : '90%'
-  const density = cpuTier === 'low' ? '65%' : is6Gb ? '75%' : cpuTier === 'high' ? '85%' : '75%'
-  const texture = is6Gb ? '1 level down' : 'default'
-  return {
-    tier,
-    cpuTier,
-    isRtx,
-    supportsMfgSelector: is50 || is40,
-    console: consoleProfile,
-    resolution: '1920x1080',
-    ultrawide: false,
-    texture,
-    upscaler: baseUpscaler,
-    upscalerMode,
-    dlssPreset: 'default',
-    dlssInt8: 'off',
-    frameGeneration: tier === 'rtx50' ? (is6Gb ? '2x' : '3x') : '2x',
-    frameGenerator: baseFgGen,
-    useMfgUnlocker: false,
-    reflex: isRtx ? 'on' : 'off',
-    drawScale,
-    crowdDensity: density,
-    trafficDensity: density,
-    smallCullThreshold: '2',
-    frameRate: '30',
-    motionBlur: 'off',
-    subrenderWorkers: 0,
-    asyncCompute: true,
-    allowTearing: true,
-    vsync: false,
-    rainFix: true,
-    upscalerSharpening: '0.2',
-    hdr: 'off',
-    keptMipsMb: null,
-    streamBudget: null,
-    gameSettings: {
-      upscaler: baseUpscaler,
-      upscaler_mode: upscalerMode,
-      upscaler_sharpening: '0.2',
-      frame_generation: tier === 'rtx50' ? (is6Gb ? '2x' : '3x') : '2x',
-      frame_generator: baseFgGen,
-      reflex: isRtx ? 'on' : 'off',
-      texture_detail: texture,
+      frame_rate: '60',
+      motion_blur: 'off',
+      depth_of_field: 'off',
+      heat_haze: 'off',
+      vrs_enabled: 'off',
+      ray_reconstruction: 'off',
+      beer_rr: 'off',
+      async_compute_enabled: 'off',
       draw_scale: drawScale,
       crowd_density: density,
       traffic_density: density,
-      small_cull_threshold: '2',
-      frame_rate: '30',
-      motion_blur: 'off',
-    },
+      vehicle_max_texture_quality: 'ultra',
+      ped_max_texture_quality: 'ultra',
+      ped_prop_max_texture_quality: 'ultra',
+      decal_quality: 'high',
+      reflex: baseReflex,
+      upscaler_sharpener: 'rcas',
+      upscaler_sharpening: '0.3',
+      frame_generation: 'off',
+    }
+    if (vramGb > 0 && vramGb < 11) {
+      baseGs.texture_streaming_quality = 'medium'
+    }
+    if (baseUpscaler !== 'default') {
+      baseGs.upscaler = baseUpscaler
+      baseGs.upscaler_mode = 'quality'
+    }
+    if (isRtx) {
+      baseGs.dlss_preset = 'default'
+    }
+    return {
+      tier,
+      cpuTier,
+      cpuTuned: cpuCapDraw < 100 || cpuCapDensity < 100,
+      isRtx,
+      supportsMfgSelector: true,
+      console: 'series-x',
+      resolution: monitorRes,
+      ultrawide: false,
+      texture: 'default',
+      upscaler: baseUpscaler,
+      upscalerMode: baseUpscaler !== 'default' ? 'quality' : 'default',
+      dlssPreset: 'default',
+      dlssInt8: 'off',
+      frameGeneration: 'off',
+      frameGenerator: 'default',
+      useMfgUnlocker: true,
+      reflex: baseReflex,
+      drawScale,
+      crowdDensity: density,
+      trafficDensity: density,
+      smallCullThreshold: 'default',
+      frameRate: '60',
+      motionBlur: 'off',
+      subrenderWorkers: 0,
+      asyncCompute: false,
+      allowTearing: true,
+      vsync: false,
+      rainFix: true,
+      upscalerSharpening: '0.3',
+      hdr: 'off',
+      keptMipsMb: null,
+      streamBudget: null,
+      gameSettings: baseGs,
+    }
+  }
+
+  // ps5-pro
+  const drawScale = capPct(100, cpuCapDraw)
+  const density = capPct(100, cpuCapDensity)
+  const canRr = isRtx && vramGb >= 11
+  const texStreaming = vramGb >= 14 ? 'high' : 'medium'
+  const baseGs: Values = {
+    display_mode: 'borderless',
+    hdr: 'off',
+    frame_rate: '60',
+    first_person: 'off',
+    motion_blur: 'off',
+    depth_of_field: 'off',
+    heat_haze: 'off',
+    vrs_enabled: 'off',
+    async_compute_enabled: 'off',
+    ray_reconstruction: canRr ? 'on' : 'off',
+    beer_rr: canRr ? 'on' : 'off',
+    draw_scale: drawScale,
+    crowd_density: density,
+    traffic_density: density,
+    bvh_quality: 'ultra',
+    rt_directional_shadows: 'low',
+    rt_lod_light_shadows: 'on',
+    rt_dynamic_shadows: 'on',
+    global_illumination_quality: 'high',
+    reflection_quality: 'high',
+    mirror_quality: 'high',
+    directional_shadow_quality: 'high',
+    local_shadow_quality: 'high',
+    shadow_soft_shadows: 'high',
+    directional_screen_space_shadow_quality: '0',
+    desired_fps: '60',
+    lighting_quality: 'high',
+    particle_quality: 'high',
+    subsurface_scatter_quality: 'high',
+    tessellation: 'high',
+    volumetrics_quality: 'medium',
+    water_quality: 'high',
+    damage_models_enabled: 'on',
+    decal_quality: 'high',
+    decoration_resolution_shift: '0',
+    deepsurface_quality: 'high',
+    fur_display_quality: 'high',
+    hair_gpu_memory_budget: 'high',
+    hair_simulation_quality: 'high',
+    texture_streaming_quality: texStreaming,
+    ped_max_texture_quality: 'ultra',
+    ped_prop_max_texture_quality: 'ultra',
+    pom_quality: 'high',
+    shadow_alpha_shadow_quality: 'high',
+    shadow_alpha_tinted_shadows: 'on',
+    shadow_grass_shadows: 'high',
+    shadow_long_shadows: 'on',
+    shadow_particle_shadows: 'on',
+    tree_tessellation_enabled: 'off',
+    vehicle_max_texture_quality: 'ultra',
+    vehicle_hd_count: '2',
+    volumetrics_lighting_quality: 'medium',
+    volumetrics_raymarch_resolution_unclamped: 'off',
+    water_lighting_quality: 'high',
+    water_simulation_quality: 'high',
+    water_surface_wave_sim_quality: 'high',
+    weapon_max_texture_quality: 'high',
+    map_msaa: 'on',
+    timecycle_quality: 'medium',
+    reflex: baseReflex,
+    upscaler_sharpener: 'rcas',
+    upscaler_sharpening: '0.3',
+    frame_generation: 'off',
+  }
+  if (baseUpscaler !== 'default') {
+    baseGs.upscaler = baseUpscaler
+    baseGs.upscaler_mode = 'quality'
+  }
+  if (isRtx) {
+    baseGs.dlss_preset = 'default'
+  }
+  return {
+    tier,
+    cpuTier,
+    cpuTuned: cpuCapDraw < 100 || cpuCapDensity < 100,
+    isRtx,
+    supportsMfgSelector: true,
+    console: 'series-x',
+    resolution: monitorRes,
+    ultrawide: false,
+    texture: 'default',
+    upscaler: baseUpscaler,
+    upscalerMode: baseUpscaler !== 'default' ? 'quality' : 'default',
+    dlssPreset: 'default',
+    dlssInt8: 'off',
+    frameGeneration: 'off',
+    frameGenerator: 'default',
+    useMfgUnlocker: true,
+    reflex: baseReflex,
+    drawScale,
+    crowdDensity: density,
+    trafficDensity: density,
+    smallCullThreshold: 'default',
+    frameRate: '60',
+    motionBlur: 'off',
+    subrenderWorkers: 0,
+    asyncCompute: false,
+    allowTearing: true,
+    vsync: false,
+    rainFix: true,
+    upscalerSharpening: '0.3',
+    hdr: 'off',
+    keptMipsMb: null,
+    streamBudget: null,
+    gameSettings: baseGs,
   }
 }
 
-async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise<HardwareProfile> {
+async function resolveHardwareProfile(
+  mode: string = defaultTuneCardForHardware(),
+  variantOverride?: VramTierStyle,
+  engineOverride?: 'native' | 'classic',
+): Promise<HardwareProfile> {
   const normalized = normalizeTuneMode(mode)
-  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
-  const cached = hardwareProfileCache.get(normalizedMode)
+  const normalizedMode: TuneCardId = normalized === 'custom' ? defaultTuneCardForHardware() : normalized
+  const isVramCard = Boolean(VRAM_TUNE_CARDS[normalizedMode])
+  const variant = isVramCard ? (variantOverride ?? vramTierStyleFor(normalizedMode)) : undefined
+  const engine = engineOverride ?? activePresetEngine()
+  const cacheKey = variant ? `${engine}:${normalizedMode}:${variant}` : `${engine}:${normalizedMode}`
+  const cached = hardwareProfileCache.get(cacheKey)
   if (cached) return cached
   try {
     const profile = await invoke<HardwareProfile>('recommend_hardware_profile', {
@@ -5474,22 +6823,18 @@ async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise
       logicalCores: hardware?.logicalCores ?? null,
       cpu: hardware?.cpu ?? null,
       mode: normalizedMode,
+      variant,
+      engine,
     })
-    hardwareProfileCache.set(normalizedMode, profile)
-    if (
-      normalizedMode === 'dukkan-enhanced' ||
-      (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2' && normalizedMode !== 'dukkan-enhanced-visuals')
-    ) {
+    hardwareProfileCache.set(cacheKey, profile)
+    if (!hardwareProfile || normalizeTuneMode(config.autoTuneMode) === normalizedMode) {
       hardwareProfile = profile
     }
     return profile
   } catch {
-    const profile = fallbackHardwareProfile(normalizedMode)
-    hardwareProfileCache.set(normalizedMode, profile)
-    if (
-      normalizedMode === 'dukkan-enhanced' ||
-      (!hardwareProfile && normalizedMode !== 'dukkan-enhanced-2' && normalizedMode !== 'dukkan-enhanced-visuals')
-    ) {
+    const profile = fallbackHardwareProfile(normalizedMode, variant, engine)
+    hardwareProfileCache.set(cacheKey, profile)
+    if (!hardwareProfile || normalizeTuneMode(config.autoTuneMode) === normalizedMode) {
       hardwareProfile = profile
     }
     return profile
@@ -5497,35 +6842,48 @@ async function resolveHardwareProfile(mode: string = 'dukkan-enhanced'): Promise
 }
 
 async function applyHardwareTune(
-  mode: TunePresetId | 'smooth' | 'balanced' | 'quality' | 'auto' | 'dukkan-special',
-  { silent = false, signature }: { silent?: boolean; signature?: string } = {},
+  mode: TunePresetId | string,
+  {
+    silent = false,
+    signature,
+    variant,
+    ignoreOverrides = false,
+  }: { silent?: boolean; signature?: string; variant?: VramTierStyle; ignoreOverrides?: boolean } = {},
 ): Promise<void> {
   const normalized = normalizeTuneMode(mode)
-  const normalizedMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced' : normalized
-  const profile = await resolveHardwareProfile(normalizedMode)
+  const normalizedMode: TuneCardId = normalized === 'custom' ? defaultTuneCardForHardware() : normalized
+  const effectiveVariant: VramTierStyle | undefined = VRAM_TUNE_CARDS[normalizedMode]
+    ? (variant ?? vramTierStyleFor(normalizedMode))
+    : undefined
+  if (VRAM_TUNE_CARDS[normalizedMode]) {
+    lastQuickVramCard = normalizedMode
+  }
+  const profile = await resolveHardwareProfile(normalizedMode, effectiveVariant)
+  hardwareProfile = profile
 
   config.launch.console = profile.console
   config.launch.resolution = profile.resolution
-  if (profile.ultrawide !== null) config.launch.ultrawide = profile.ultrawide
-  else config.launch.ultrawide = boot.defaultLaunch.ultrawide
+  config.launch.ultrawide = profile.ultrawide !== null ? profile.ultrawide : boot.defaultLaunch.ultrawide
   config.launch.dlssPreset = profile.dlssPreset
   config.launch.dlssInt8 = profile.dlssInt8
   config.launch.useMfgUnlocker = profile.useMfgUnlocker
   config.launch.subrenderWorkers = profile.subrenderWorkers
-  config.launch.asyncCompute = profile.asyncCompute
-  config.launch.allowTearing = profile.allowTearing
-  config.launch.vsync = profile.vsync
-  config.launch.rainFix = profile.rainFix
+  config.launch.asyncCompute = false
+  config.launch.allowTearing = true
+  config.launch.vsync = false
+  config.launch.skipIntro = true
+  config.launch.rainFix = true
   config.launch.mipBias = null
   config.launch.streamBudget = profile.streamBudget ?? null
   config.launch.cardBudget = null
   config.launch.keptMipsMb = profile.keptMipsMb ?? null
   config.launch.lazyPipelines = false
   config.launch.weatherFix = false
-  if (normalizedMode === 'dukkan-enhanced') {
-    config.launch.autoMinimize = true
-  }
+  config.launch.frameGenerator = (
+    profile.frameGenerator && profile.frameGenerator !== 'default' ? profile.frameGenerator : 'auto'
+  ) as LaunchOptions['frameGenerator']
   config.autoTuneMode = normalizedMode
+  config.v10TuneMode = normalizedMode
   if (signature) config.autoTunedSignature = signature
   dropNativeOnSeriesS()
 
@@ -5535,7 +6893,6 @@ async function applyHardwareTune(
     pendingSettingWrites[k] = v
   }
 
-  // Strictly restore every preset-managed key back to 'default' first so switching down leaves zero stale ultra flags.
   for (const key of PRESET_MANAGED_KEYS) {
     if (definitions.get(key)?.launchOnly) continue
     applyVal(key, 'default')
@@ -5545,18 +6902,23 @@ async function applyHardwareTune(
       applyVal(def.key, 'default')
     }
   }
-  // Reset any stale non-preset [picture], [hdr], and [fx] overrides cleanly.
   for (const resetKey of [
-    'hdr_tonemap',
     'hdr_peak_brightness',
     'hdr_black_level',
     'hdr_brightness',
     'hdr_paper_white',
+    'hdr_brightness_multiplier',
+    'hdr_peak_nits',
+    'color_temperature',
     'ray_reconstruction',
-    'rr_mode',
+    'beer_rr',
     'rr_preset',
-    'vram_limit',
-    'texture_bias',
+    'dlss_preset',
+    'neural_rendering',
+    'neural_rendering_scale',
+    'nr_passes',
+    'nr_color_tone',
+    'upscaler_sharpener',
     'nvapi_cvv',
     'frame_warp',
     'frame_warp_reach',
@@ -5572,26 +6934,11 @@ async function applyHardwareTune(
     'gamma',
     'sync_interval',
     'rain_fix',
+    'display_mode',
   ]) {
     applyVal(resetKey, 'default')
   }
 
-  if (normalizedMode === 'dukkan-enhanced-2' || normalizedMode === 'dukkan-enhanced-visuals') {
-    config.launch.rt = 'hardware'
-    config.launch.memoryMode = 'auto'
-    config.launch.cpuCoresPolicy = 'fast'
-    config.launch.shaderReplaceMode = 'auto'
-    config.launch.useMfgUnlocker = false
-    config.launch.streamBudget = 3000
-    config.launch.asyncCompute = false
-    config.launch.cardBudget = null
-    if (normalizedMode === 'dukkan-enhanced-visuals') {
-      config.launch.skipIntro = true
-      config.launch.dlssPreset = 'L'
-    }
-  }
-  config.launch.frameGenerator =
-    normalizedMode === 'dukkan-enhanced-2' || normalizedMode === 'dukkan-enhanced-visuals' ? 'xess' : 'auto'
   applyVal('hdr', profile.hdr)
   applyVal('upscaler', profile.upscaler)
   applyVal('upscaler_mode', profile.upscalerMode)
@@ -5605,11 +6952,35 @@ async function applyHardwareTune(
   applyVal('small_cull_threshold', profile.smallCullThreshold)
   applyVal('frame_rate', profile.frameRate)
   applyVal('motion_blur', profile.motionBlur)
+  applyVal('upscaler_sharpener', 'rcas')
   applyVal('upscaler_sharpening', profile.upscalerSharpening)
   if (profile.gameSettings) {
     for (const [k, v] of Object.entries(profile.gameSettings)) {
       if (k === 'texture_quality' || definitions.get(k)?.launchOnly) continue
       applyVal(k, v)
+    }
+  }
+  if ((values.ray_reconstruction ?? pendingSettingWrites.ray_reconstruction) !== 'on') {
+    applyVal('beer_rr', 'off')
+  }
+
+  // Layer any user-saved Custom Quick Settings overrides for this exact (card, tier) slot.
+  if (!ignoreOverrides && VRAM_TUNE_CARDS[normalizedMode] && effectiveVariant) {
+    const slot = config.vramTierOverrides?.[tierOverrideKey(normalizedMode, effectiveVariant)]
+    if (slot) {
+      for (const [k, v] of Object.entries(slot)) {
+        if (k.startsWith('launch:')) {
+          const lKey = k.slice('launch:'.length)
+          if (lKey === 'console' || lKey === 'resolution' || lKey === 'dlssPreset' || lKey === 'dlssInt8') {
+            Object.assign(config.launch, { [lKey]: v })
+          }
+        } else if (k !== 'texture_quality' && !definitions.get(k)?.launchOnly) {
+          applyVal(k, v)
+        }
+      }
+      if ((values.ray_reconstruction ?? pendingSettingWrites.ray_reconstruction) !== 'on') {
+        applyVal('beer_rr', 'off')
+      }
     }
   }
 
@@ -5625,125 +6996,271 @@ async function applyHardwareTune(
   void refreshSetup()
 }
 
-async function setFrameBoost(boost: '2x' | '3x' | '4x'): Promise<void> {
-  const activeMode = normalizeTuneMode(config.autoTuneMode)
-  if (activeMode === 'dukkan-enhanced-2' || activeMode === 'dukkan-enhanced-visuals') return
-  const profile = await resolveHardwareProfile()
-  if (!profile.supportsMfgSelector) return
-  config.launch.useMfgUnlocker = (boost === '3x' || boost === '4x') && profile.tier === 'rtx40'
-  config.autoTuneMode = 'custom'
-  values.frame_generator = 'dlss'
-  values.frame_generation = boost
-  pendingSettingWrites.frame_generator = 'dlss'
-  pendingSettingWrites.frame_generation = boost
-  await saveConfig()
-  await flushSettingWrites(`${t('play.frameGeneration')}: ${formatChoiceLabel(boost)}`)
-  if (tab === 'Play') renderPane()
-}
-
 async function ensureAllRuntimesInstalled({ silent = false }: { silent?: boolean } = {}): Promise<boolean> {
+  if (runtimeInstallPromise) return runtimeInstallPromise
   if (!config.paths.larpExe || runtimeBusy || isBusyProcess()) return false
-  if (!runtimesChecked) {
-    await refreshRuntimes(false)
-  }
-  const missing = corePackages().filter(p => p.status !== 'Verified')
-  if (!missing.length) {
-    autoRuntimeError = ''
-    return true
-  }
-
-  runtimeBusy = true
-  runtimeRequest++
-  autoRuntimeError = ''
-  runtimeProgress = { id: '', message: t('actions.initializing'), bytes: 0, total: null }
-  if (tab === 'Play') renderPane()
-  else updateChrome()
-
-  try {
-    packages = await invoke<Package[]>('install_runtimes', { larpExe: config.paths.larpExe, id: null })
-    runtimesChecked = true
-    autoRuntimeError = ''
-    const allOk = corePackages().every(p => p.status === 'Verified')
-    if (allOk && ready) {
-      void refreshShaderPrepStatus(true)
+  runtimeInstallPromise = (async () => {
+    if (!runtimesChecked) {
+      await refreshRuntimes(false)
     }
-    return allOk
-  } catch (error) {
-    autoRuntimeError = String(error)
-    await refreshRuntimes(false)
-    if (!silent) {
-      setNotice(error, true)
+    const missing = corePackages().filter(p => p.status !== 'Verified')
+    if (!missing.length) {
+      autoRuntimeError = ''
+      return true
     }
-    return false
-  } finally {
-    runtimeBusy = false
-    runtimeProgress = undefined
-    if (tab === 'Play') renderPane()
+
+    runtimeBusy = true
+    runtimeRequest++
+    autoRuntimeError = ''
+    runtimeProgress = { id: '', message: t('actions.initializing'), bytes: 0, total: null }
+    if (quickPlayMode || tab === 'Play') renderPane()
     else updateChrome()
-  }
-}
 
-async function refreshShaderPrepStatus(triggerAutoStart = false): Promise<ShaderPrepStatus> {
-  if (!ready || !config.paths.larpExe || !config.paths.gameDir || !config.paths.cacheDir) {
-    shaderPrep = {
-      verified: false,
-      reason: 'missing_paths',
-      cacheHasEntries: false,
-      completedAtUnix: null,
+    try {
+      packages = await invoke<Package[]>('install_runtimes', { larpExe: config.paths.larpExe, id: null })
+      runtimesChecked = true
+      autoRuntimeError = ''
+      const allOk = corePackages().every(p => p.status === 'Verified')
+      if (allOk && ready) {
+        void refreshNativeState()
+      }
+      return allOk
+    } catch (error) {
+      autoRuntimeError = String(error)
+      await refreshRuntimes(false)
+      if (!silent) {
+        setNotice(error, true)
+      }
+      return false
+    } finally {
+      runtimeBusy = false
+      runtimeProgress = undefined
+      if (quickPlayMode || tab === 'Play') renderPane()
+      else updateChrome()
     }
-    shaderPrepChecked = true
-    updateChrome()
-    return shaderPrep
-  }
-  const request = ++shaderPrepRequest
-  shaderPrepChecking = true
+  })()
   try {
-    const next = await invoke<ShaderPrepStatus>('shader_prep_status', { config })
-    if (request !== shaderPrepRequest) return shaderPrep
-    shaderPrep = next
-    shaderPrepChecked = true
-    if (tab === 'Play') updateHeroShaderDock()
-    updateChrome()
-    if (triggerAutoStart && !shaderPrep.verified) {
-      void maybeAutoStartShaderPrep()
-    }
-    return next
-  } catch {
-    if (request === shaderPrepRequest) {
-      shaderPrepChecked = true
-      updateChrome()
-    }
-    return shaderPrep
+    return await runtimeInstallPromise
   } finally {
-    if (request === shaderPrepRequest) shaderPrepChecking = false
+    runtimeInstallPromise = null
   }
 }
 
-async function maybeAutoStartShaderPrep(): Promise<void> {
+async function refreshDualEngineStatus(): Promise<DualEngineStatus | null> {
+  const req = ++dualEngineRequest
+  const prevEngine = dualEngineStatus?.activeEngine ?? null
+  try {
+    const next = await invoke<DualEngineStatus>('get_dual_engine_status')
+    if (req !== dualEngineRequest) return dualEngineStatus
+    dualEngineStatus = next
+  } catch {
+    if (req !== dualEngineRequest) return dualEngineStatus
+    dualEngineStatus = null
+  }
+  const nextEngine = dualEngineStatus?.activeEngine ?? null
   if (
-    !ready ||
-    !areRuntimesReady() ||
-    !shaderPrepChecked ||
-    shaderPrep.verified ||
-    shaderPrep.spaceOk === false ||
-    classicModalOpen ||
-    (classicRollbackStatus?.available && !classicRollbackStatus.confirmedUpgrade) ||
-    shaderAutoAttempted ||
-    shaderUserCanceled ||
-    isBusyProcess() ||
-    runtimeBusy ||
-    arabicBusy ||
-    updateInstalling
+    prevEngine !== null &&
+    nextEngine !== null &&
+    prevEngine !== nextEngine &&
+    hardware &&
+    settingsLoaded
   ) {
+    hardwareProfileCache.clear()
+    const normalized = normalizeTuneMode(config.v10TuneMode ?? config.autoTuneMode)
+    if (VRAM_TUNE_CARDS[normalized]) {
+      const sig = `v7|${nextEngine}|${hardware.gpu ?? ''}|${hardware.vramBytes ?? 0}|${hardware.logicalCores ?? 0}|${hardware.cpu ?? ''}`
+      await applyHardwareTune(normalized, { silent: true, signature: sig })
+    }
+  }
+  if (quickPlayMode || (tab === 'Play' && ready)) {
+    renderPane()
+  } else if (tab === 'Settings' && (settingsTab === 'advanced' || settingsTab === 'graphics' || settingsTab === 'upscaling')) {
+    drawSettingsTabContent()
+  }
+  return dualEngineStatus
+}
+
+async function refreshRebootStatus(): Promise<RebootStatus | null> {
+  const prevRequired = Boolean(rebootStatus?.required)
+  try {
+    rebootStatus = await invoke<RebootStatus>('get_reboot_status')
+  } catch {
+    rebootStatus = null
+  }
+  const nextRequired = Boolean(rebootStatus?.required)
+  if (prevRequired !== nextRequired && (quickPlayMode || tab === 'Play' || tab === 'Setup')) {
+    renderPane()
+  }
+  return rebootStatus
+}
+
+async function preflightBeforeShaderPrep(targetEngine: 'native' | 'classic'): Promise<boolean> {
+  const core = corePackages()
+  const missingAny = !runtimesChecked || core.length === 0 || core.some(p => p.status !== 'Verified')
+  if (missingAny) {
+    setNotice(t('play.prepStartingNow'))
+    const ok = await ensureAllRuntimesInstalled({ silent: true })
+    if (!ok) {
+      setNotice(t('play.prepNeedInternet'), true)
+      return false
+    }
+    setNotice()
+  }
+  const disk = await invoke<ShaderDiskPreflight>('check_shader_disk_space', { targetEngine }).catch(() => null)
+  if (disk && !disk.ok) {
+    setNotice(
+      t('dualEngine.diskLowBody', {
+        drive: disk.drive,
+        gb: (disk.shortageBytes / 1e9).toFixed(1),
+      }),
+      true,
+    )
+    return false
+  }
+  return true
+}
+
+async function prepareClassicShaders(autoLaunchAfter = false): Promise<void> {
+  if (classicPrepBusy) return
+  if (!(await preflightBeforeShaderPrep('classic'))) return
+  classicPrepBusy = true
+  classicPrepCanceling = false
+  classicPrepAutoLaunch = autoLaunchAfter
+  classicPrepProgress = { percent: 0, message: t('dualEngine.classicPrepStart') }
+  setNotice(t('dualEngine.classicPrepStart'))
+  updateHeroShaderDock()
+  updateHeroButtons()
+  updateChrome()
+  try {
+    await invoke<void>('prepare_classic_shaders')
+  } catch (error) {
+    classicPrepBusy = false
+    classicPrepCanceling = false
+    classicPrepAutoLaunch = false
+    classicPrepProgress = null
+    setNotice(error, true)
+    updateHeroShaderDock()
+    updateHeroButtons()
+    updateChrome()
+  }
+}
+
+async function refreshNativeState(): Promise<void> {
+  nativeStateRefreshing = true
+  try {
+    nativeState = await fetchNativeState(config)
+  } finally {
+    nativeStateRefreshing = false
+  }
+  if (tab === 'Play' || quickPlayMode) {
+    updateHeroShaderDock()
+    updateHeroButtons()
+  }
+  updateChrome()
+}
+
+async function refreshSaveProfiles(): Promise<void> {
+  if (!config.paths.dataDir) {
+    saveProfiles = []
     return
   }
-  shaderAutoAttempted = true
-  await launchProcess('shaders')
+  const req = ++saveProfilesRequest
+  saveProfilesLoading = true
+  try {
+    const list = await listSaveProfiles(config.paths.dataDir)
+    if (req !== saveProfilesRequest) return
+    saveProfiles = list
+    const active = list.find(p => p.active)
+    if (active && config.activeProfile !== active.id) {
+      config.activeProfile = active.id
+    }
+  } catch {
+    // Keep existing profiles if command unavailable
+  } finally {
+    if (req === saveProfilesRequest) {
+      saveProfilesLoading = false
+      if (quickPlayMode || (tab === 'Play' && ready)) renderPane()
+    }
+  }
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function handleSaveDialogConfirm(mode: SaveDialogMode): Promise<void> {
+  if (!config.paths.dataDir || saveProfilesBusy) {
+    saveDialogMode = null
+    syncQuickModal()
+    return
+  }
+  const nameInput = document.getElementById('save-name-input') as HTMLInputElement | null
+  const carryInput = document.getElementById('save-carry-settings') as HTMLInputElement | null
+  const trimmedName = (nameInput?.value ?? '').trim()
+
+  saveProfilesBusy = true
+  try {
+    if (mode.kind === 'create') {
+      if (!trimmedName) {
+        setNotice(t('saves.nameRequired'), true)
+        return
+      }
+      const created = await createSaveProfile(
+        config.paths.dataDir,
+        trimmedName,
+        Boolean(carryInput?.checked ?? true),
+      )
+      config.activeProfile = created.id
+      await saveConfig(t('saves.createdNotice', { name: created.name }))
+      await refreshSaveProfiles()
+      await refreshSettings()
+    } else if (mode.kind === 'rename') {
+      if (!trimmedName) {
+        setNotice(t('saves.nameRequired'), true)
+        return
+      }
+      await renameSaveProfile(config.paths.dataDir, mode.profile.id, trimmedName)
+      await refreshSaveProfiles()
+      flashSaved(t('saves.renamedNotice', { name: trimmedName }))
+    } else if (mode.kind === 'delete') {
+      await deleteSaveProfile(config.paths.dataDir, mode.profile.id)
+      await refreshSaveProfiles()
+      await refreshSettings()
+      flashSaved(t('saves.deletedNotice', { name: mode.profile.name }))
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    saveProfilesBusy = false
+    saveDialogMode = null
+    syncQuickModal()
+    if (quickPlayMode) mountQuickPlayShell()
+    else if (tab === 'Play') renderPane()
+  }
+}
+
+async function refreshMfgStatus(): Promise<void> {
+  if (!config.paths.larpExe) {
+    mfgStatus = undefined
+    return
+  }
+  const req = ++mfgRequest
+  const next = await invoke<MfgStatus>('mfg_status', { config }).catch(() => undefined)
+  if (!next || req !== mfgRequest) return
+  mfgStatus = next
+}
+
+async function launchProcess(
+  kind: ProcessKind,
+  forceEngine?: 'native' | 'classic',
+  bypassRebootGuard = false,
+): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
+  if (kind === 'play' && (classicPrepBusy || Boolean(nativeProgress))) return
   if (kind === 'play' && !ready) return
+  if (kind === 'play' || kind === 'shaders') {
+    await refreshDualEngineStatus()
+  }
+  if (kind === 'shaders' && dualEngineStatus?.activeEngine === 'classic' && !dualEngineStatus.classicReady) {
+    await prepareClassicShaders()
+    return
+  }
   if (kind === 'play') {
     const core = corePackages()
     const missingAny = !runtimesChecked || core.length === 0 || core.some(p => p.status !== 'Verified')
@@ -5756,12 +7273,24 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
       }
       setNotice()
     }
-    if (!shaderPrepChecked && !shaderPrepChecking) {
-      await refreshShaderPrepStatus(false)
+    const classicActive = (forceEngine ?? dualEngineStatus?.activeEngine) === 'classic'
+    if (classicActive && !dualEngineStatus?.classicReady) {
+      if (dualEngineStatus && !dualEngineStatus.classicDiskHeadroomOk) {
+        setNotice(t('dualEngine.classicLowDiskBody'), true)
+        return
+      }
+      setNotice(t('dualEngine.classicShadersNotReady'))
+      await prepareClassicShaders(true)
+      return
     }
-    if (!shaderPrep.verified) {
-      shaderUserCanceled = false
-      await launchProcess('shaders')
+    const nativeActive = (forceEngine ?? dualEngineStatus?.activeEngine) === 'native'
+    if (nativeActive && resolveNativeStage(nativeState, nativeProgress) !== 'ready') {
+      if (!(await preflightBeforeShaderPrep('native'))) return
+    }
+    if (rebootStatus?.required && !bypassRebootGuard) {
+      pendingPlayAfterReboot = () => launchProcess(kind, forceEngine, true)
+      rebootModalOpen = true
+      syncQuickModal()
       return
     }
     if (config.arabicMode && config.arabicMode !== 'off') {
@@ -5781,11 +7310,9 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     }
     fadeStopHypeAudio(350)
   }
-  if (kind === 'shaders') {
-    shaderUserCanceled = false
-  }
   starting = true
   launchingKind = kind
+  nativeCanceling = false
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
@@ -5793,7 +7320,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, forceEngine: forceEngine ?? null })
   } catch (error) {
     telemetry.startedAt = null
     const raw = String(error)
@@ -5803,18 +7330,14 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     } else if (raw.includes('ACTIVATION_REQUIRED')) {
       void refreshActivationStatus()
       setNotice(t('play.activationNeededSub'), true)
-    } else if (raw.includes('SHADER_DISK_SPACE_LOW')) {
-      const parts = raw.split('|')
-      const drive = parts[1] || 'C:'
-      const free = formatGbShort(Number(parts[2] ?? 0))
-      const required = formatGbShort(Number(parts[3] ?? 0))
-      const shortage = formatGbShort(Number(parts[4] ?? 0))
-      void refreshShaderPrepStatus(false)
-      setNotice(t('play.shaderGateLowSpaceDesc', { drive, free, required, shortage }), true)
-    } else if (raw.includes('SHADER_PREP_REQUIRED')) {
-      shaderPrep.verified = false
-      shaderPrepChecked = true
-      setNotice(t('play.heroLockedShadersSub'), true)
+    } else if (raw.includes('REBAR_REQUIRED')) {
+      await refreshRebarStatus()
+      rebarModalOpen = Boolean(rebarStatus && rebarStatus.status !== 'ready')
+      syncQuickModal()
+      setNotice(t('rebar.gateTitle'), true)
+    } else if (raw.includes('SHADER_DISK_SPACE_LOW') || raw.includes('NATIVE_DISK_SPACE_LOW')) {
+      void refreshNativeState()
+      setNotice(t('nativePrep.lowSpaceTitle'), true)
     } else {
       setNotice(error, true)
     }
@@ -5844,7 +7367,7 @@ function updateArabicProgressLive(): void {
   const badge = el('home-ar-badge')
   const sub = el('home-ar-sub')
   if (!bar || !fill || !arabicProgress) {
-    if (tab === 'Play' && arabicBusy) renderPane()
+    if ((quickPlayMode || tab === 'Play') && arabicBusy) renderPane()
     return
   }
   const pct =
@@ -5882,7 +7405,7 @@ async function refreshArabicMod(): Promise<void> {
     config.arabicMode = next.activeMode
     config.arabicFont = next.activeFont
     modsEnvOff = await isEnvModsOff(config)
-    if (tab === 'Play') renderPane()
+    if (quickPlayMode || tab === 'Play') renderPane()
     else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   } catch {
     // Keep last known Arabic state on inspect errors.
@@ -5924,7 +7447,7 @@ async function applyArabicLocalization(mode: ArabicMode, font?: ArabicFont): Pro
       ? undefined
       : { stage: 'checking', message: t('play.arabicInstallingSimple'), bytes: 0, total: null }
   setNotice()
-  if (tab === 'Play') renderPane()
+  if (quickPlayMode || tab === 'Play') renderPane()
   else if (tab === 'Settings') drawSettingsTabContent()
   updateChrome()
 
@@ -5953,7 +7476,7 @@ async function applyArabicLocalization(mode: ArabicMode, font?: ArabicFont): Pro
   } finally {
     arabicBusy = false
     arabicProgress = undefined
-    if (tab === 'Play') renderPane()
+    if (quickPlayMode || tab === 'Play') renderPane()
     else if (tab === 'Settings') drawSettingsTabContent()
     updateChrome()
   }
@@ -5975,7 +7498,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
     if (request === runtimeRequest) {
       runtimeLoading = false
       if (tab === 'Runtimes') renderPane()
-      else if (tab === 'Play') {
+      else if (quickPlayMode || tab === 'Play') {
         renderPane()
       } else if (tab === 'Settings' && settingsTab === 'upscaling') {
         drawSettingsTabContent()
@@ -5984,7 +7507,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
         updateChrome()
       }
       if (ready && areRuntimesReady()) {
-        void refreshShaderPrepStatus(true)
+        void refreshNativeState()
       }
     }
   }
@@ -6009,7 +7532,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
     runtimesChecked = true
     setNotice(t('runtimes.installedFgOk'))
     if (ready && areRuntimesReady()) {
-      void refreshShaderPrepStatus(true)
+      void refreshNativeState()
     }
   } catch (error) {
     setNotice(error, true)
@@ -6065,7 +7588,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
     runtimesChecked = true
     setNotice(act === 'import' ? t('runtimes.importedOk') : t('runtimes.installedOk'))
     if (ready && areRuntimesReady()) {
-      void refreshShaderPrepStatus(true)
+      void refreshNativeState()
     }
   } catch (error) {
     setNotice(error, true)
@@ -6109,6 +7632,23 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
   if (
+    quickModalOpen &&
+    (key === 'console' || key === 'resolution' || key === 'dlssPreset' || key === 'dlssInt8')
+  ) {
+    const activeCard = activeQuickVramCard()
+    const slotKey = tierOverrideKey(activeCard, vramTierStyleFor(activeCard))
+    recordQuickTierOverride(slotKey, `launch:${key}`, String(value ?? 'default'))
+    if (key === 'dlssPreset') {
+      const iniPreset = value === 'default' || !value ? 'default' : String(value).toLowerCase()
+      values.dlss_preset = pendingSettingWrites.dlss_preset = iniPreset
+      recordQuickTierOverride(slotKey, 'dlss_preset', iniPreset)
+      void flushSettingWrites()
+    }
+    if (config.autoTuneMode !== activeCard) {
+      config.autoTuneMode = activeCard
+      config.v10TuneMode = activeCard
+    }
+  } else if (
     [
       'console',
       'resolution',
@@ -6138,6 +7678,14 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     config.autoTuneMode !== 'custom'
   ) {
     config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
+  }
+  if (key === 'useMfgUnlocker' && !value) {
+    const curFg = settingValue('frame_generation')
+    if (curFg === '3x' || curFg === '4x') {
+      values.frame_generation = pendingSettingWrites.frame_generation = '2x'
+      void flushSettingWrites(`${t('play.frameGeneration')}: ${formatChoiceLabel('2x')}`)
+    }
   }
   if (key === 'console' || key === 'resolution') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
@@ -6168,36 +7716,53 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 async function applyBestPreset(): Promise<void> {
-  await applyHardwareTune('dukkan-enhanced')
+  await applyHardwareTune(defaultTuneCardForHardware())
+}
+
+async function resetBindingsToDefaults(): Promise<void> {
+  capturingBind = null
+  savingCount++
+  updateSyncPill()
+  try {
+    const payload = await invoke<BindingsPayload>('reset_bindings', {
+      bindingsPath: config.paths.bindings,
+      gameDir: config.paths.gameDir,
+    })
+    bindingsState = payload.bindings
+    bindingsPath = payload.path
+    bindingsExists = payload.exists
+    bindingsError = undefined
+    if (!config.paths.bindings && payload.path) {
+      config.paths.bindings = payload.path
+      await saveConfig()
+      void refreshReady()
+    }
+    drawSettingsTabContent()
+    flashSaved(t('settings.keybindsReset'))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  }
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'keybinds') {
-    capturingBind = null
-    savingCount++
-    updateSyncPill()
-    try {
-      const payload = await invoke<BindingsPayload>('reset_bindings', {
-        bindingsPath: config.paths.bindings,
-        gameDir: config.paths.gameDir,
-      })
-      bindingsState = payload.bindings
-      bindingsPath = payload.path
-      bindingsExists = payload.exists
-      bindingsError = undefined
-      if (!config.paths.bindings && payload.path) {
-        config.paths.bindings = payload.path
-        await saveConfig()
-        void refreshReady()
+    if (controlsSubTab === 'controller') {
+      for (const key of dualsenseFields) {
+        if (key in boot.defaultLaunch) {
+          Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+        }
       }
       drawSettingsTabContent()
-      flashSaved(t('settings.keybindsReset'))
-    } catch (error) {
-      setNotice(error, true)
-    } finally {
-      savingCount = Math.max(0, savingCount - 1)
-      updateSyncPill()
+      await saveConfig(t('keybinds.controllerResetDone'))
+      return
     }
+    config.launch.keyboardMouse = true
+    config.launch.pcControlsMode = 'jf_native'
+    await saveConfig()
+    await resetBindingsToDefaults()
     return
   }
 
@@ -6227,11 +7792,19 @@ async function resetActiveSettingsTab(): Promise<void> {
     tabLabel = t('settings.graphics')
     launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
     config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
+    launchChanged = true
+  } else if (settingsTab === 'hdr') {
+    tabLabel = t('settings.hdr')
+    launchChanged = resetKeys(hdrTabFields)
+    config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
     launchChanged = true
   } else if (settingsTab === 'upscaling') {
     tabLabel = t('settings.upscaling')
     launchChanged = resetKeys(upscalingTabFields)
     config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
     launchChanged = true
   } else if (settingsTab === 'advanced') {
     tabLabel = t('settings.advanced')
@@ -6242,6 +7815,7 @@ async function resetActiveSettingsTab(): Promise<void> {
     ]
     launchChanged = resetKeys(allAdv)
     config.autoTuneMode = 'custom'
+    config.v10TuneMode = 'custom'
     launchChanged = true
   }
 
@@ -6357,9 +7931,9 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
       if (id === 'shaders') {
-        shaderPrepChecked = false
-        void refreshShaderPrepStatus(false)
+        void refreshNativeState()
       }
+      void refreshRebootStatus()
     }
     return true
   } catch (error) {
@@ -6401,9 +7975,9 @@ async function applyAllSetupFixes(scope: 'home' | 'all' = 'all'): Promise<void> 
       appliedCount += report.applied.length
       if (report.rebootNeeded) rebootNeeded = true
       if (report.applied.includes('shaders')) {
-        shaderPrepChecked = false
-        void refreshShaderPrepStatus(false)
+        void refreshNativeState()
       }
+      void refreshRebootStatus()
       for (const fail of report.failed) {
         setupResults[fail.id] = fail.error
         failures.push(trExact(fail.error))
@@ -6534,11 +8108,14 @@ function renderSetup(): string {
               <span class="dot ${problems.length ? 'warn' : setupChecks.length ? 'ok' : 'hollow'}"></span>
               <span>${esc(setupLoading ? t('actions.checking') : problems.length ? t('setup.toLookAt', { count: problems.length }) : setupChecks.length ? t('setup.allGood') : t('setup.notChecked'))}</span>
             </span>
+            ${renderRebarStatusPill(rebarStatus)}
           </div>
           <div class="runtimes-dir"><span class="setup-header-sub">${esc((needsAdmin ? t('setup.adminPrefix') : '') + t('setup.noticeHint'))}</span></div>
         </div>
         <div class="runtimes-top-actions">
           <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>${esc(t('actions.recheck'))}</span></button>
+          <button type="button" class="btn sm" data-action="single-uac-setup"${singleUacBusy || setupBusy || setupLoading ? ' disabled' : ''}>${icons.check}<span>${esc(t('setup.singleUacBtn'))}</span></button>
+          <button type="button" class="btn sm ghost" data-action="restore-default-pagefile"${restorePagefileBusy || setupBusy || setupLoading ? ' disabled' : ''}><span>${esc(t('setup.restorePagefileBtn'))}</span></button>
           <button type="button" class="btn primary" data-action="setup-apply-all" data-scope="all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
             ${setupBusy === 'all' ? icons.refresh : icons.check}<span>${esc(setupBusy === 'all' ? t('actions.applying') : fixable.length ? t('actions.applyAll', { count: fixable.length }) : t('actions.nothingToFix'))}</span>
           </button>
@@ -6610,63 +8187,142 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       settingsTab = 'graphics'
       selectTab('Settings')
       break
-    case 'open-vram-fit':
-      if (config.simpleMode) {
-        config.simpleMode = false
-        void saveConfig()
-      }
-      settingsTab = 'graphics'
-      selectTab('Settings')
-      if (tab === 'Settings') drawSettingsTabContent()
-      updateChrome()
-      break
-    case 'trim-fit': {
-      if (!settingsLoaded || hardwarePending || !hardware) break
-      const plan = computeTrimPlan(hardware, config, getCombinedValues())
-      if (!plan) break
-      Object.assign(config.launch, plan.applyLaunch)
-      Object.assign(pendingSettingWrites, plan.applySettings)
-      config.autoTuneMode = 'custom'
-      setLastFitTrim(plan.undo)
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') drawSettingsTabContent()
-      await saveConfig()
-      await flushSettingWrites(t('vramFit.trimmedDone'))
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') drawSettingsTabContent()
-      break
-    }
-    case 'undo-fit': {
-      const undo = getLastFitTrim()
-      if (!undo) break
-      Object.assign(config.launch, undo.undoLaunch)
-      Object.assign(pendingSettingWrites, undo.undoSettings)
-      clearFitTrimUndo()
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') drawSettingsTabContent()
-      await saveConfig()
-      await flushSettingWrites()
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') drawSettingsTabContent()
-      break
-    }
-    case 'dismiss-fit':
-      dismissFitWarning(hardware, config, getCombinedValues())
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') drawSettingsTabContent()
-      break
     case 'hero-play':
     case 'topbar-launch':
       if (process?.active && process.kind === 'play') await stopProcess()
       else await launchProcess('play')
       break
-    case 'pause-shaders':
-      if (process?.active && process.kind === 'shaders') await stopProcess()
+    case 'native-prep-cancel':
+      nativeCanceling = true
+      updateChrome()
+      updateHeroButtons()
+      updateHeroShaderDock()
+      await cancelNativePrep()
       break
-    case 'resume-shaders':
-    case 'retry-shaders':
-      shaderUserCanceled = false
-      await launchProcess('shaders')
+    case 'recheck-native-state':
+      await refreshNativeState()
+      break
+    case 'classic-prep-cancel':
+      if (classicPrepCanceling) break
+      classicPrepCanceling = true
+      updateHeroShaderDock()
+      updateHeroButtons()
+      updateChrome()
+      try {
+        await invoke<void>('stop_process')
+      } catch (error) {
+        classicPrepCanceling = false
+        setNotice(error, true)
+        updateHeroShaderDock()
+        updateHeroButtons()
+        updateChrome()
+      }
+      break
+    case 'recheck-dual-engine':
+      await refreshDualEngineStatus()
+      break
+    case 'prepare-direct-native': {
+      const status = (await refreshDualEngineStatus()) ?? dualEngineStatus
+      if (status && !status.nativeDiskHeadroomOk) {
+        setNotice(t('dualEngine.upgradeBannerLowDisk'), true)
+        break
+      }
+      if (!(await preflightBeforeShaderPrep('native'))) break
+      await launchProcess('play', 'native')
+      break
+    }
+    case 'restart-pc-now':
+      try {
+        await invoke<void>('restart_pc_now')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    case 'play-anyway-reboot': {
+      const cont = pendingPlayAfterReboot
+      pendingPlayAfterReboot = null
+      rebootModalOpen = false
+      syncQuickModal()
+      if (cont) await cont()
+      break
+    }
+    case 'close-reboot-modal':
+      pendingPlayAfterReboot = null
+      rebootModalOpen = false
+      syncQuickModal()
+      break
+    case 'dismiss-case3-tip':
+      try {
+        localStorage.setItem(CASE3_TIP_DISMISS_KEY, '1')
+      } catch {}
+      if (quickPlayMode || tab === 'Play') renderPane()
+      break
+    case 'single-uac-setup':
+      if (singleUacBusy) break
+      singleUacBusy = true
+      if (tab === 'Setup') renderPane()
+      try {
+        const out = await invoke<SingleUacOutcome>('apply_single_uac_setup', {
+          config,
+          includeDevMode: dualEngineStatus?.probe?.routingCase === 5,
+        })
+        rebootStatus = out.reboot
+        if (out.declined) {
+          setNotice(t('setup.singleUacDeclined'))
+        } else if (out.applied) {
+          setNotice(t('setup.singleUacDone'))
+          void refreshDualEngineStatus()
+          await refreshSetup()
+        }
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        singleUacBusy = false
+        if (tab === 'Setup') renderPane()
+      }
+      break
+    case 'restore-default-pagefile':
+      if (restorePagefileBusy) break
+      restorePagefileBusy = true
+      if (tab === 'Setup') renderPane()
+      try {
+        rebootStatus = await invoke<RebootStatus>('restore_default_pagefile')
+        setNotice(t('setup.restorePagefileDone'))
+        await refreshSetup()
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        restorePagefileBusy = false
+        if (tab === 'Setup') renderPane()
+      }
+      break
+    case 'free-unused-cache': {
+      const target = triggerBtn?.dataset.cacheTarget as 'native' | 'classic' | 'legacy' | undefined
+      if (!target || !dualEngineStatus) break
+      const bytes =
+        target === 'native'
+          ? dualEngineStatus.nativeCacheBytes
+          : target === 'classic'
+            ? dualEngineStatus.classicCacheBytes
+            : dualEngineStatus.legacyCacheBytes
+      if (bytes <= 0 || dualEngineStatus.activeEngine === target) break
+      const sizeLabel = formatCacheBytes(bytes)
+      if (!window.confirm(t('dualEngine.freeCacheConfirm', { size: sizeLabel }))) break
+      freeingCacheTarget = target
+      if (tab === 'Settings' && settingsTab === 'advanced') drawSettingsTabContent()
+      try {
+        const freed = await invoke<number>('free_unused_engine_cache', { target })
+        setNotice(t('dualEngine.freeCacheDone', { size: formatCacheBytes(freed) }))
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        freeingCacheTarget = null
+        await refreshDualEngineStatus()
+      }
+      break
+    }
+    case 'expand-full-view':
+      await expandToFullWindow()
       break
     case 'scroll-up': {
       const canvas = el('canvas')
@@ -6683,8 +8339,72 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       canvas?.scrollTo({ top: 0, behavior: 'smooth' })
       break
     }
+    case 'restore-classic-keybinds':
+      await resetBindingsToDefaults()
+      break
+    case 'set-pc-controls-mode': {
+      const mode = triggerBtn?.dataset.mode
+      if (mode === 'jf_native' || mode === 'classic') {
+        config.launch.pcControlsMode = mode
+        void saveConfig()
+        if (mode === 'classic' && !bindingsState && !bindingsLoading) {
+          void refreshBindings()
+        }
+        if (tab === 'Settings' && settingsTab === 'keybinds') {
+          drawSettingsTabContent()
+        } else {
+          renderPane()
+        }
+      }
+      break
+    }
+    case 'open-native-controls-dir':
+      try {
+        await invoke<void>('open_native_controls_dir')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    case 'set-vram-variant': {
+      const mode = triggerBtn?.dataset.mode
+      const variant = triggerBtn?.dataset.variant
+      if (
+        mode &&
+        VRAM_TUNE_CARDS[mode] &&
+        (variant === 'performance' || variant === 'balanced' || variant === 'quality' || variant === 'ultra')
+      ) {
+        setVramTierStyle(mode as TuneCardId, variant)
+        lastQuickVramCard = mode as TuneCardId
+        await applyHardwareTune(mode as TunePresetId, { variant })
+      }
+      break
+    }
+    case 'quick-select-card': {
+      const card = triggerBtn?.dataset.card
+      if (card && VRAM_TUNE_CARDS[card]) {
+        lastQuickVramCard = card as TuneCardId
+        const variant = vramTierStyleFor(card)
+        await applyHardwareTune(card as TunePresetId, { variant })
+      }
+      break
+    }
+    case 'reset-quick-tier': {
+      const card = activeQuickVramCard()
+      const tier = vramTierStyleFor(card)
+      clearQuickTierOverrides(card, tier)
+      await applyHardwareTune(card, { variant: tier, ignoreOverrides: true })
+      break
+    }
+    case 'create-desktop-shortcuts':
+      try {
+        const created = await invoke<string[]>('create_desktop_shortcuts')
+        setNotice(t('shortcuts.createdNotice', { count: String(created.length) }), false)
+      } catch (error) {
+        setNotice(t('shortcuts.failedNotice', { error: String(error) }), true)
+      }
+      break
     case 'reset-auto-tune':
-      await applyHardwareTune('dukkan-enhanced')
+      await applyHardwareTune(defaultTuneCardForHardware())
       break
     case 'retry-auto-runtimes':
       autoRuntimeError = ''
@@ -6982,10 +8702,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'channel-modal-confirm':
       await confirmSwitchReleaseChannel()
       break
-    case 'recheck-shaders':
-      shaderUserCanceled = false
-      await refreshShaderPrepStatus(true)
-      break
     case 'install-update':
       if (updateInfo?.updateAvailable) {
         releaseNotesModalOpen = true
@@ -6997,6 +8713,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await refreshUpdateSpaceCheck()
       break
     case 'confirm-install-update': {
+      await refreshRebarStatus()
+      if (isRebarBlocked()) {
+        syncQuickModal()
+        break
+      }
       await refreshUpdateSpaceCheck()
       const space = activeUpdateSpace()
       if (space && !space.ok) {
@@ -7018,14 +8739,60 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateDismissed = true
       drawUpdateUi()
       break
-    case 'classic-continue':
-      await confirmNewPortUpgrade()
-      break
-    case 'classic-rollback':
-      await rollbackToClassicPort()
-      break
     case 'previous-update-rollback':
+      if (previousUpdateStatus?.available && previousUpdateStatus.switchMode !== 'offline_rollback') {
+        await rollbackToPreviousUpdate(true)
+        break
+      }
+      rebarModalOpen = false
+      v084ModalOpen = true
+      syncQuickModal()
+      break
+    case 'open-v084-modal':
+      rebarModalOpen = false
+      v084ModalOpen = true
+      syncQuickModal()
+      break
+    case 'open-rebar-modal':
+      if (rebarStatus && rebarStatus.status !== 'ready') {
+        rebarModalOpen = true
+        syncQuickModal()
+      }
+      break
+    case 'close-rebar-modal':
+      rebarModalOpen = false
+      syncQuickModal()
+      break
+    case 'close-v084-modal':
+      if (!previousRollbackBusy) {
+        v084ModalOpen = false
+        syncQuickModal()
+      }
+      break
+    case 'confirm-v084-switch':
       await rollbackToPreviousUpdate()
+      break
+    case 'titlebar-update':
+      if (updateInfo?.updateAvailable) {
+        releaseNotesModalOpen = true
+        syncQuickModal()
+        void refreshUpdateSpaceCheck()
+      } else {
+        await checkForUpdates(true)
+      }
+      break
+    case 'open-dev-settings':
+      try {
+        await invoke<void>('open_windows_developer_settings')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    case 'recheck-rebar':
+      await refreshRebarStatus()
+      break
+    case 'auto-enable-rebar':
+      await runAutoEnableRebar()
       break
     case 'open-quick-modal':
       quickModalOpen = true
@@ -7083,67 +8850,40 @@ function isMinorOrMajorUpgrade(current: string, latest: string): boolean {
   return l[0] !== c[0] || l[1] !== c[1]
 }
 
-async function refreshClassicRollbackStatus(): Promise<void> {
+async function refreshRebarStatus(): Promise<void> {
   try {
-    const status = await invoke<ClassicRollbackStatus>('classic_rollback_status')
-    classicRollbackStatus = status
-    if (status.available && !status.confirmedUpgrade) {
-      classicModalOpen = true
-    }
-    syncQuickModal()
-    if (tab === 'Settings') drawSettingsTabContent()
+    rebarStatus = await invoke<NativeRebarStatus>('native_rebar_status')
   } catch {
-    // Classic rollback status is absent on fresh installs or non-Tauri previews
+    rebarStatus = null
   }
+  if (!isRebarBlocked()) rebarModalOpen = false
+  if (quickPlayMode || tab === 'Play' || tab === 'Setup') renderPane()
+  updateChrome()
+  if (rebarModalOpen || releaseNotesModalOpen) syncQuickModal(true)
 }
 
-async function confirmNewPortUpgrade(): Promise<void> {
-  if (classicRollbackBusy) return
+async function runAutoEnableRebar(): Promise<void> {
+  if (rebarAutoEnabling) return
+  rebarAutoEnabling = true
+  if (quickPlayMode || tab === 'Play') renderPane()
+  if (rebarModalOpen || releaseNotesModalOpen) syncQuickModal(true)
   try {
-    await invoke('confirm_new_port_upgrade')
-    if (classicRollbackStatus) classicRollbackStatus.confirmedUpgrade = true
-    classicModalOpen = false
-    classicModalError = ''
-    syncQuickModal()
-    if (ready && areRuntimesReady()) {
-      void refreshShaderPrepStatus(true)
+    rebarStatus = await invoke<NativeRebarStatus>('auto_enable_rebar', {
+      larpExe: config.paths.larpExe || null,
+    })
+    if (rebarStatus.status === 'ready') {
+      rebarModalOpen = false
+      setNotice(t('rebar.autoEnableDone'), false)
+    } else {
+      setNotice(t('rebar.autoEnableStillOff'), true)
     }
   } catch (error) {
-    classicModalError = t('updates.classicConfirmFailed', { error: String(error) })
-    syncQuickModal()
-  }
-}
-
-async function rollbackToClassicPort(): Promise<void> {
-  if (classicRollbackBusy || previousRollbackBusy || updateInstalling) return
-  if (isBusyProcess()) {
-    setNotice(t('updates.stopFirst'), true)
-    return
-  }
-  if (runtimeBusy) {
-    setNotice(t('updates.waitRuntimes'), true)
-    return
-  }
-  try {
-    localStorage.removeItem(AUTO_UPDATE_KEY)
-  } catch {}
-  classicRollbackBusy = true
-  classicModalError = ''
-  const classicVersion = classicRollbackStatus?.classicVersion ?? ''
-  setNotice(t('updates.classicRollbackBusy', { version: classicVersion }))
-  updateTitlebarRollbackUi()
-  syncQuickModal()
-  if (tab === 'Settings') drawSettingsTabContent()
-  try {
-    await flushPendingStateBeforeRestart()
-    await invoke('rollback_to_classic_port', { larpExe: config.paths.larpExe })
-  } catch (error) {
-    classicRollbackBusy = false
-    classicModalError = String(error)
     setNotice(error, true)
-    updateTitlebarRollbackUi()
-    syncQuickModal()
-    if (tab === 'Settings') drawSettingsTabContent()
+  } finally {
+    rebarAutoEnabling = false
+    if (quickPlayMode || tab === 'Play' || tab === 'Setup') renderPane()
+    updateChrome()
+    if (rebarModalOpen || releaseNotesModalOpen) syncQuickModal(true)
   }
 }
 
@@ -7154,10 +8894,11 @@ async function refreshPreviousUpdateStatus(): Promise<void> {
     previousUpdateStatus = undefined
   }
   updateTitlebarRollbackUi()
+  if (v084ModalOpen) syncQuickModal(true)
 }
 
-async function rollbackToPreviousUpdate(): Promise<void> {
-  if (previousRollbackBusy || classicRollbackBusy || updateInstalling) return
+async function rollbackToPreviousUpdate(restorePreviousSnapshot = false): Promise<void> {
+  if (previousRollbackBusy || updateInstalling) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
     return
@@ -7166,21 +8907,31 @@ async function rollbackToPreviousUpdate(): Promise<void> {
     setNotice(t('updates.waitRuntimes'), true)
     return
   }
-  if (!previousUpdateStatus?.available) return
   try {
     localStorage.removeItem(AUTO_UPDATE_KEY)
   } catch {}
   previousRollbackBusy = true
-  const prevVer = previousUpdateStatus.previousVersion
-  setNotice(t('updates.titlebarRollbackBusy', { version: prevVer }))
+  const statusMsg =
+    restorePreviousSnapshot && previousUpdateStatus?.previousVersion
+      ? t('updates.titlebarRollbackBusy', { version: previousUpdateStatus.previousVersion })
+      : t('updates.v084Switching')
+  updateProgress = { stage: 'checking', message: statusMsg, bytes: 0, total: null }
+  setNotice(statusMsg)
   updateTitlebarRollbackUi()
+  if (v084ModalOpen) syncQuickModal(true)
   updateChrome()
   try {
     await flushPendingStateBeforeRestart()
-    await invoke<UpdateInfo>('rollback_to_previous_update', { larpExe: config.paths.larpExe })
+    if (restorePreviousSnapshot) {
+      await invoke<UpdateInfo>('rollback_to_previous_update', { larpExe: config.paths.larpExe })
+    } else {
+      await invoke<UpdateInfo>('switch_to_legacy_v084', { larpExe: config.paths.larpExe })
+    }
   } catch (error) {
     previousRollbackBusy = false
+    updateProgress = undefined
     updateTitlebarRollbackUi()
+    if (v084ModalOpen) syncQuickModal(true)
     updateChrome()
     setNotice(error, true)
   }
@@ -7188,10 +8939,43 @@ async function rollbackToPreviousUpdate(): Promise<void> {
 
 function drawUpdateUi(): void {
   const version = boot.appVersion
+  const hasUpdate = Boolean(updateInfo?.updateAvailable)
+  const titlebarUpdateBtn = el<HTMLButtonElement>('titlebar-update-btn')
+  if (titlebarUpdateBtn) {
+    titlebarUpdateBtn.disabled = !boot.updatesEnabled || updateChecking || updateInstalling
+    titlebarUpdateBtn.classList.toggle('has-update', hasUpdate && !updateInstalling)
+    titlebarUpdateBtn.classList.toggle('is-checking', updateChecking && !updateInstalling)
+    titlebarUpdateBtn.classList.toggle('is-installing', updateInstalling)
+    titlebarUpdateBtn.classList.toggle('is-error', updateCheckError && !updateChecking && !updateInstalling && !hasUpdate)
+    if (!boot.updatesEnabled) {
+      titlebarUpdateBtn.title = t('actions.localBuild')
+      titlebarUpdateBtn.innerHTML = `<span class="dot hollow"></span><span>v${esc(version)}</span>`
+    } else if (updateInstalling) {
+      const p = updateProgress
+      const hasTotal = p?.total != null && p.total > 0
+      const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
+      titlebarUpdateBtn.title = t('actions.updating')
+      titlebarUpdateBtn.innerHTML = `<span class="dot live"></span><span>${esc(pct != null ? `${t('actions.updating')} ${pct}%` : t('actions.updating'))}</span>`
+    } else if (updateChecking) {
+      titlebarUpdateBtn.title = t('actions.checking')
+      titlebarUpdateBtn.innerHTML = `<span class="dot hollow"></span><span>${esc(t('actions.checking'))}</span>`
+    } else if (hasUpdate && updateInfo) {
+      const lbl = t('actions.updateAvailableLabel', { version: updateInfo.latestVersion })
+      titlebarUpdateBtn.title = t('updates.availableTitle', { version: updateInfo.latestVersion })
+      titlebarUpdateBtn.innerHTML = `<span class="dot live"></span><span>${esc(lbl)}</span>`
+    } else if (updateCheckError) {
+      titlebarUpdateBtn.title = t('actions.checkUpdates')
+      titlebarUpdateBtn.innerHTML = `<span class="dot warn"></span><span>v${esc(version)}</span>`
+    } else {
+      titlebarUpdateBtn.title = `${t('brand.wordmark')} v${version} — ${t('actions.checkUpdates')}`
+      titlebarUpdateBtn.innerHTML = `<span class="dot ok"></span><span>v${esc(version)}</span>`
+    }
+  }
+
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = !boot.updatesEnabled || updateChecking || updateInstalling
-    railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
+    railBtn.classList.toggle('has-update', hasUpdate)
     if (!boot.updatesEnabled) {
       railBtn.title = t('actions.localBuild')
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.localBuild'))}</span>`
@@ -7199,7 +8983,7 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-row"><span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updating'))}</span></span>`
     } else if (updateChecking) {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${esc(t('actions.checking'))}</span>`
-    } else if (updateInfo?.updateAvailable) {
+    } else if (hasUpdate && updateInfo) {
       railBtn.innerHTML = `<span class="rail-update-row"><span class="dot live"></span><span class="rail-update-label">${esc(t('actions.updateAvailableLabel', { version: updateInfo.latestVersion }))}</span></span>`
       railBtn.title = t('updates.availableTitle', { version: updateInfo.latestVersion })
     } else {
@@ -7292,10 +9076,12 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     return
   }
   updateChecking = true
+  updateCheckError = false
   drawUpdateUi()
   try {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
+    updateCheckError = false
     updateSpaceCheck = info.spaceCheck ?? null
     void refreshPreviousUpdateStatus()
     if (info.updateAvailable) {
@@ -7318,6 +9104,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       setNotice(t('updates.upToDate', { version: info.currentVersion }))
     }
   } catch (error) {
+    updateCheckError = true
     if (manual) setNotice(error, true)
   } finally {
     updateChecking = false
@@ -7326,13 +9113,19 @@ async function checkForUpdates(manual: boolean): Promise<void> {
 }
 
 async function installUpdate(): Promise<void> {
-  if (updateInstalling || previousRollbackBusy || classicRollbackBusy) return
+  if (updateInstalling || previousRollbackBusy) return
   if (isBusyProcess()) {
     setNotice(t('updates.stopFirst'), true)
     return
   }
   if (runtimeBusy) {
     setNotice(t('updates.waitRuntimes'), true)
+    return
+  }
+  if (isRebarBlocked()) {
+    rebarModalOpen = true
+    syncQuickModal()
+    setNotice(t('rebar.gateTitle'), true)
     return
   }
   updateInstalling = true
@@ -7345,7 +9138,15 @@ async function installUpdate(): Promise<void> {
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined
-    setNotice(error, true)
+    const raw = String(error ?? '')
+    if (raw.includes('REBAR_REQUIRED')) {
+      await refreshRebarStatus()
+      rebarModalOpen = Boolean(rebarStatus && rebarStatus.status !== 'ready')
+      syncQuickModal()
+      setNotice(t('rebar.gateTitle'), true)
+    } else {
+      setNotice(error, true)
+    }
     updateChrome()
   }
 }
@@ -7370,6 +9171,25 @@ function wireEvents(): void {
       quickModalOpen = false
       syncQuickModal()
       if (tab === 'Play') renderPane()
+      return
+    }
+
+    if (target.id === 'v084-switch-modal' && !previousRollbackBusy) {
+      v084ModalOpen = false
+      syncQuickModal()
+      return
+    }
+
+    if (target.id === 'reboot-guard-modal') {
+      pendingPlayAfterReboot = null
+      rebootModalOpen = false
+      syncQuickModal()
+      return
+    }
+
+    if (target.id === 'rebar-eligibility-modal') {
+      rebarModalOpen = false
+      syncQuickModal()
       return
     }
 
@@ -7399,7 +9219,21 @@ function wireEvents(): void {
       return
     }
 
+    const tuneCardEl = target.closest<HTMLElement>('[data-tune-preset]')
     const button = target.closest<HTMLButtonElement>('button')
+    if (button?.dataset.action === 'set-vram-variant') {
+      event.stopPropagation()
+    } else if (!button && tuneCardEl) {
+      const cardMode = tuneCardEl.dataset.tunePreset
+      if (cardMode && cardMode !== 'custom') {
+        try {
+          await applyHardwareTune(cardMode as TunePresetId)
+        } catch (error) {
+          setNotice(error, true)
+        }
+      }
+      return
+    }
     if (!button) return
 
     try {
@@ -7410,7 +9244,8 @@ function wireEvents(): void {
         } catch {
           // Keep in-memory language even outside Tauri context
         }
-        mountShell()
+        if (quickPlayMode) mountQuickPlayShell()
+        else mountShell()
         applyThemeToDocument(config.theme)
         renderPane()
         renderNotice()
@@ -7470,10 +9305,18 @@ function wireEvents(): void {
         drawSettingsTabContent()
         void persistBindings(t('keybinds.sprintMode'))
         return
-      } else if (button.dataset.kbPrompts && bindingsState) {
-        bindingsState.prompts = button.dataset.kbPrompts as PromptStyle
-        drawSettingsTabContent()
-        void persistBindings(t('keybinds.prompts'))
+      } else if (button.dataset.controlsSubtab) {
+        const nextSub = button.dataset.controlsSubtab === 'controller' ? 'controller' : 'keyboard'
+        if (nextSub !== controlsSubTab) {
+          capturingBind = null
+          controlsSubTab = nextSub
+          drawSettingsTabContent()
+          const canvas = el('canvas')
+          if (canvas) canvas.scrollTop = 0
+        }
+        return
+      } else if (button.dataset.kbPrompts) {
+        await applyHomePrompts(button.dataset.kbPrompts as PromptStyle)
         return
       } else if (button.dataset.kbAutocenter && bindingsState) {
         bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
@@ -7482,8 +9325,15 @@ function wireEvents(): void {
         return
       } else if (button.dataset.tunePreset) {
         if (button.dataset.tunePreset === 'custom') {
-          if (config.autoTuneMode !== 'custom') {
+          const prevMode = normalizeTuneMode(config.autoTuneMode)
+          if (VRAM_TUNE_CARDS[prevMode]) {
+            lastQuickVramCard = prevMode as TuneCardId
+          } else if (!lastQuickVramCard) {
+            lastQuickVramCard = defaultTuneCardForHardware()
+          }
+          if (config.autoTuneMode !== 'custom' || config.v10TuneMode !== 'custom') {
             config.autoTuneMode = 'custom'
+            config.v10TuneMode = 'custom'
             void saveConfig()
           }
           quickModalOpen = true
@@ -7492,8 +9342,6 @@ function wireEvents(): void {
         } else {
           await applyHardwareTune(button.dataset.tunePreset as TunePresetId)
         }
-      } else if (button.dataset.frameBoost) {
-        await setFrameBoost(button.dataset.frameBoost as '2x' | '3x' | '4x')
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
@@ -7507,6 +9355,21 @@ function wireEvents(): void {
         drawSettingsTabContent()
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
+      } else if (button.dataset.saveAction) {
+        if (saveProfilesBusy || isBusyProcess() || nativeProgress) return
+        const act = button.dataset.saveAction
+        const active = saveProfiles.find(p => p.active) ?? saveProfiles[0]
+        if (act === 'open-create') {
+          saveDialogMode = { kind: 'create' }
+          syncQuickModal()
+        } else if (act === 'open-rename' && active) {
+          saveDialogMode = { kind: 'rename', profile: active }
+          syncQuickModal()
+        } else if (act === 'open-delete' && active && saveProfiles.length > 1) {
+          saveDialogMode = { kind: 'delete', profile: active }
+          syncQuickModal()
+        }
+        return
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
       } else if (button.dataset.pick) {
@@ -7539,7 +9402,7 @@ function wireEvents(): void {
           await changePath('mfgUnlocker', '')
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
-          setLaunchOptionValue(key as keyof LaunchOptions, defVal)
+          setLaunchOptionValue(key as keyof LaunchOptions, defVal ?? null)
         }
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
@@ -7567,8 +9430,34 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.engineMode && target instanceof HTMLSelectElement) {
+      const next = target.value as EngineModeOption
+      const mode: EngineModeOption = next === 'classic' || next === 'native' ? next : 'auto'
+      setConfiguredEngineMode(mode)
+      void saveConfig(`${t('dualEngine.engineModeLabel')}: ${mode}`).finally(() => {
+        void refreshDualEngineStatus()
+      })
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.saveSelect && target instanceof HTMLSelectElement) {
+      const nextId = target.value
+      if (nextId && config.paths.dataDir && !saveProfilesBusy && !isBusyProcess() && !nativeProgress) {
+        saveProfilesBusy = true
+        if (tab === 'Play' || quickPlayMode) renderPane()
+        void switchSaveProfile(config.paths.dataDir, nextId)
+          .then(async () => {
+            await refreshSaveProfiles()
+            await refreshSettings()
+            setNotice(t('saves.switchedNotice'))
+          })
+          .catch(error => {
+            setNotice(error, true)
+          })
+          .finally(() => {
+            saveProfilesBusy = false
+            if (tab === 'Play' || quickPlayMode) renderPane()
+          })
+      }
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
@@ -7581,19 +9470,39 @@ function wireEvents(): void {
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('status.autoSaved'))
     } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
+      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity' | 'walkScale'
       const parsed = Number.parseFloat(target.value)
       if (Number.isFinite(parsed) && parsed > 0) {
         bindingsState[key] =
           key === 'aimSensitivity'
             ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
+            : key === 'walkScale'
+              ? Math.min(1, Math.max(0.05, parsed))
+              : Math.min(5, Math.max(0.005, parsed))
         drawSettingsTabContent()
-        void persistBindings(t('status.savedPrefix', { label: t(key === 'aimSensitivity' ? 'keybinds.aimSens' : 'keybinds.stickSens') }))
+        const label =
+          key === 'aimSensitivity'
+            ? t('keybinds.aimSens')
+            : key === 'walkScale'
+              ? trExact(walkScaleControl.label)
+              : t('keybinds.stickSens')
+        void persistBindings(t('status.savedPrefix', { label }))
       } else {
         target.value = String(bindingsState[key])
       }
     }
+  })
+
+  app.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const target = event.target as HTMLElement | null
+    if (!target || target.closest('.vram-mode-btn')) return
+    const card = target.closest<HTMLElement>(
+      '[data-action="smart-tune"][role="button"], [data-tune-preset][role="button"]',
+    )
+    if (!card) return
+    event.preventDefault()
+    card.click()
   })
 
   app.addEventListener('input', event => {
@@ -7619,7 +9528,12 @@ function wireEvents(): void {
         const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'first_person_fov' || hdrSliderFields.includes(key)) {
+      } else if (
+        key === 'first_person_fov' ||
+        key === 'color_temperature' ||
+        key === 'nr_color_tone' ||
+        hdrSliderFields.includes(key)
+      ) {
         saveTitleSetting(key, fovSetting(definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
@@ -7627,10 +9541,11 @@ function wireEvents(): void {
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {
-      const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity'
+      const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity' | 'walkScale'
       const parsed = Number.parseFloat(target.value)
       if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] = parsed
+        bindingsState[key] =
+          key === 'walkScale' ? Math.min(1, Math.max(0.05, parsed)) : parsed
         const min = Number.parseFloat(target.min)
         const max = Number.parseFloat(target.max)
         const pct = Math.max(0, Math.min(100, ((parsed - min) / (max - min)) * 100))
@@ -7671,13 +9586,12 @@ function wireEvents(): void {
         return
       }
 
-      if (event.key === 'Escape' && classicModalOpen) {
+      if (event.key === 'Escape' && rebootModalOpen) {
         event.preventDefault()
         event.stopPropagation()
-        if (!classicRollbackBusy) {
-          classicModalOpen = false
-          syncQuickModal()
-        }
+        pendingPlayAfterReboot = null
+        rebootModalOpen = false
+        syncQuickModal()
         return
       }
 
@@ -7721,6 +9635,25 @@ function wireEvents(): void {
       else drawSettingsTabContent()
       el<HTMLInputElement>('setting-search')?.focus()
       return
+    }
+
+    if (event.target instanceof HTMLElement && event.target.closest('.controls-subtabs[role="tablist"]')) {
+      const subTabs: Array<'keyboard' | 'controller'> = ['keyboard', 'controller']
+      const currentIdx = Math.max(0, subTabs.indexOf(controlsSubTab))
+      const isRtl = document.documentElement.dir === 'rtl'
+      let nextIdx: number | null = null
+      if (event.key === 'ArrowRight') nextIdx = (currentIdx + (isRtl ? subTabs.length - 1 : 1)) % subTabs.length
+      else if (event.key === 'ArrowLeft') nextIdx = (currentIdx + (isRtl ? 1 : subTabs.length - 1)) % subTabs.length
+      else if (event.key === 'Home') nextIdx = 0
+      else if (event.key === 'End') nextIdx = subTabs.length - 1
+      if (nextIdx !== null) {
+        event.preventDefault()
+        capturingBind = null
+        controlsSubTab = subTabs[nextIdx]
+        drawSettingsTabContent()
+        document.querySelector<HTMLButtonElement>(`[data-controls-subtab="${controlsSubTab}"]`)?.focus()
+        return
+      }
     }
 
     if (event.target instanceof HTMLElement && event.target.closest('.underline-tabs[role="tablist"]')) {
@@ -7852,7 +9785,9 @@ function wireEvents(): void {
  * ============================================================================ */
 
 function visibleNavTabs() {
-  return config.simpleMode ? TABS.filter(item => item.id === 'Play' || item.id === 'Mods' || item.id === 'Settings') : TABS
+  return config.simpleMode
+    ? TABS.filter(item => item.id === 'Play' || item.id === 'Mods' || item.id === 'Settings')
+    : TABS
 }
 
 function mountShell(): void {
@@ -7861,13 +9796,15 @@ function mountShell(): void {
   const navTabs = visibleNavTabs()
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
-      <div class="titlebar" data-tauri-drag-region>
+      <div class="titlebar">
         <button type="button" class="titlebar-brand" data-action="dukkan-home" title="${esc(t('brand.websiteLink'))}">
           <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
           <span>${esc(t('brand.websitePill'))}</span>
         </button>
+        <div class="titlebar-drag" data-tauri-drag-region></div>
         <div class="titlebar-right">
-          <button type="button" class="titlebar-rollback" id="titlebar-rollback-btn" data-action="previous-update-rollback" hidden></button>
+          <button type="button" class="titlebar-rollback is-switch-online" id="titlebar-rollback-btn" data-action="open-v084-modal"></button>
+          <button type="button" id="titlebar-update-btn" class="titlebar-update-btn" data-action="titlebar-update"></button>
           <button type="button" class="titlebar-audio${audioMuted ? ' is-muted' : ''}" id="titlebar-audio-btn" data-action="toggle-audio" title="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-label="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-pressed="${audioMuted}">
             ${audioMuted ? icons.volumeOff : icons.volumeOn}
           </button>
@@ -7924,10 +9861,12 @@ function mountShell(): void {
                 <button type="button" class="dukkan-ext-link dukkan-wa-link" data-action="dukkan-whatsapp">${esc(t('brand.whatsappLink'))}</button>
               </div>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t('actions.checkUpdates'))}">
-              <span class="rail-update-ver"></span>
-              <span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>
-            </button>
+            <div class="rail-version-card">
+              <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${esc(t('actions.checkUpdates'))}">
+                <span class="rail-update-ver"></span>
+                <span class="rail-update-label">${esc(t('actions.checkUpdates'))}</span>
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -7962,9 +9901,6 @@ function mountShell(): void {
               <button type="button" class="btn sm ghost" id="scroll-nav-down" data-action="scroll-down" title="${esc(t('actions.scrollDown'))}">▼ ${esc(t('actions.scrollDown'))}</button>
               <button type="button" class="btn sm" id="scroll-nav-top" data-action="scroll-top" title="${esc(t('actions.scrollTop'))}">⤒ ${esc(t('actions.scrollTop'))}</button>
             </div>
-            <button type="button" class="btn text" data-process="shaders" title="${esc(t('actions.prepareShadersTip'))}">
-              ${icons.shaders}<span>${esc(t('actions.prepareShaders'))}</span>
-            </button>
           </footer>
         </div>
       </div>
@@ -7972,6 +9908,112 @@ function mountShell(): void {
     <div id="modal-root" hidden></div>`
   syncQuickModal(true)
   updateTitlebarRollbackUi()
+}
+
+function renderQuickPlayView(): string {
+  const gate = getPlayGateState()
+  const isPlaying = !!process?.active && process.kind === 'play' && !nativeProgress
+  const btnDisabled = isPlaying ? !gate.canStopActive : !gate.canLaunchPlay
+  const profileLocked = isBusyProcess() || Boolean(nativeProgress)
+  return `
+    <div class="quick-play-card">
+      <div class="quick-play-art-wrap">
+        <img class="quick-play-art" src="${gtaQuickPlayUrl}" alt="Grand Theft Auto 6">
+        <div class="quick-play-art-scrim"></div>
+        <div class="quick-play-art-badge">
+          <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
+          <span>${esc(t('brand.engineBadge'))}</span>
+        </div>
+      </div>
+      <div class="quick-play-body">
+        <div class="quick-play-head">
+          <div>
+            <div class="quick-play-title-row">
+              <h1 class="quick-play-title">Grand Theft Auto 6</h1>
+              ${renderDualEngineBadgeHtml()}
+            </div>
+            <p class="quick-play-sub" id="quick-play-sub">${esc(gate.heroSub)}</p>
+          </div>
+          <span class="dukkan-hero-status" id="quick-play-status">
+            <span class="dot ${gate.dotClass}"></span>
+            <span>${esc(gate.statusText)}</span>
+          </span>
+        </div>
+        ${
+          ready
+            ? renderSavePickerStrip({
+                profiles: saveProfiles,
+                loading: saveProfilesLoading,
+                busy: saveProfilesBusy,
+                locked: profileLocked,
+                compact: true,
+              })
+            : `<p class="setting-desc">${esc(t('quickPlay.setupNeeded'))}</p>`
+        }
+        ${renderQuickPlayRuntimeBar()}
+        ${renderQuickPlayV084Bar()}
+        ${renderDualEngineBannersHtml()}
+        <div id="quick-play-prep-area">${ready ? renderHeroShaderArea(gate, true) : ''}</div>
+        <div class="quick-play-actions">
+          <button type="button" class="btn primary btn-launch btn-hero-play${isPlaying ? ' is-running' : ''}" id="quick-play-launch" data-action="hero-play" data-state-key="${esc(`${isPlaying ? '1' : '0'}|${gate.buttonLabel}`)}"${btnDisabled ? ' disabled' : ''}>
+            ${isPlaying ? icons.stop : icons.play}<span>${esc(gate.buttonLabel)}</span>
+          </button>
+          <button type="button" class="btn sm ghost quick-play-expand-btn" data-action="expand-full-view">
+            ${icons.settings}<span>${esc(t('quickPlay.fullView'))}</span>
+          </button>
+        </div>
+      </div>
+    </div>`
+}
+
+function mountQuickPlayShell(): void {
+  const nextLang = getLang() === 'ar' ? 'en' : 'ar'
+  const nextLangLabel = getLang() === 'ar' ? t('brand.langEnglish') : t('brand.langArabic')
+  app.innerHTML = `
+    <div class="app-frame is-quick-play" id="app-frame">
+      <div class="titlebar">
+        <button type="button" class="titlebar-brand" data-action="dukkan-home" title="${esc(t('brand.websiteLink'))}">
+          <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
+          <span>${esc(t('brand.websitePill'))}</span>
+        </button>
+        <div class="titlebar-drag" data-tauri-drag-region></div>
+        <div class="titlebar-right">
+          <button type="button" class="titlebar-rollback is-switch-online" id="titlebar-rollback-btn" data-action="open-v084-modal"></button>
+          <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}"><span class="lang-full">${esc(nextLangLabel)}</span><span class="lang-short" aria-hidden="true">${nextLang === 'en' ? 'EN' : 'ع'}</span></button>
+          <button type="button" class="titlebar-audio${audioMuted ? ' is-muted' : ''}" id="titlebar-audio-btn" data-action="toggle-audio" title="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-label="${esc(audioMuted ? t('audio.unmute') : t('audio.mute'))}" aria-pressed="${audioMuted}">
+            ${audioMuted ? icons.volumeOff : icons.volumeOn}
+          </button>
+          <div class="win-controls" aria-label="${esc(t('window.controlsLabel'))}">
+            <button type="button" class="win-btn" data-action="win-min" title="${esc(t('window.minimize'))}" aria-label="${esc(t('window.minimize'))}">${icons.winMin}</button>
+            <button type="button" class="win-btn close" data-action="win-close" title="${esc(t('window.close'))}" aria-label="${esc(t('window.close'))}">${icons.winClose}</button>
+          </div>
+        </div>
+      </div>
+      <main class="quick-play-shell" id="canvas">
+        <div class="notice" id="notice" role="status" hidden></div>
+        <div id="pane">${renderQuickPlayView()}</div>
+      </main>
+    </div>
+    <div id="modal-root" hidden></div>`
+  syncQuickModal(true)
+  updateTitlebarRollbackUi()
+}
+
+async function expandToFullWindow(): Promise<void> {
+  try {
+    await invoke<void>('set_full_window_mode')
+  } catch {
+    // Allow preview fallback outside Tauri window resize
+  }
+  if (!quickPlayMode) return
+  quickPlayMode = false
+  mountShell()
+  applyThemeToDocument(config.theme)
+  renderPane()
+  renderNotice()
+  drawUpdateUi()
+  updateTitlebarRollbackUi()
+  void syncViewportScale()
 }
 
 
@@ -8015,15 +10057,31 @@ async function syncViewportScale(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  void syncViewportScale()
-  window.addEventListener('resize', () => void syncViewportScale())
-  window.setTimeout(() => void syncViewportScale(), 120)
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Tab') document.documentElement.dataset.tabbing = ''
+  }, true)
+  document.addEventListener('pointerdown', () => delete document.documentElement.dataset.tabbing, true)
+  initPicker()
+
+  const launchMode = await invoke<LaunchMode>('get_launch_mode').catch((): LaunchMode => ({ quickPlay: false }))
+  quickPlayMode = Boolean(launchMode.quickPlay)
+
+  if (!quickPlayMode) {
+    void syncViewportScale()
+  }
+  window.addEventListener('resize', () => {
+    if (!quickPlayMode) void syncViewportScale()
+  })
+  window.setTimeout(() => {
+    if (!quickPlayMode) void syncViewportScale()
+  }, 120)
 
   boot = await invoke<Bootstrap>('bootstrap')
   setLang(boot.language ?? navigator.language)
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
-  mountShell()
+  if (quickPlayMode) mountQuickPlayShell()
+  else mountShell()
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
@@ -8036,17 +10094,9 @@ async function main(): Promise<void> {
       if (process.active && !prevActive) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
+        nativeCanceling = false
+        nativeProgress = null
         telemetry.startedAt = null
-        if (process.kind === 'shaders') {
-          if (process.code === 'canceled') {
-            shaderUserCanceled = true
-          } else if (process.code === 'shaders_finished' && process.shaderVerified) {
-            shaderUserCanceled = false
-            shaderPrep = { ...shaderPrep, verified: true, reason: 'verified', cacheHasEntries: true }
-            shaderPrepChecked = true
-          }
-          void refreshShaderPrepStatus(false)
-        }
         const localizedMsg = localizeProcessMessage(process)
         if (process.failed && process.message) {
           if (process.code === 'failed') {
@@ -8058,7 +10108,11 @@ async function main(): Promise<void> {
         } else {
           setNotice(localizedMsg, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          void refreshNativeState()
+          void refreshSaveProfiles()
+        }
         if (process.kind === 'profile') void refreshSetup()
       }
       const structuralChange =
@@ -8071,7 +10125,50 @@ async function main(): Promise<void> {
       } else {
         updateTopbarLiveChip()
         updateHeroShaderDock()
+        updateSavePickerLockState()
       }
+    }),
+    listen<NativeProgress | null>('native-progress', ({ payload }) => {
+      const prev = nativeProgress
+      nativeProgress = payload
+      if (!payload) {
+        nativeCanceling = false
+        if (prev !== null && process?.active) {
+          nativeStateRefreshing = true
+          void refreshNativeState()
+        }
+      }
+      const isLiveTick =
+        prev !== null &&
+        payload !== null &&
+        prev.phase === payload.phase &&
+        prev.begins === payload.begins
+      if (!isLiveTick) {
+        updateChrome()
+      } else {
+        updateHeroButtons()
+        updateHeroShaderDock()
+        updateSavePickerLockState()
+      }
+    }),
+    listen<LaunchMode>('launch-mode-changed', ({ payload }) => {
+      const nextQuickPlay = Boolean(payload?.quickPlay)
+      if (nextQuickPlay === quickPlayMode) return
+      quickPlayMode = nextQuickPlay
+      if (quickPlayMode) {
+        tab = 'Play'
+        mountQuickPlayShell()
+        appliedViewportZoom = 1
+        void getCurrentWebview().setZoom(1).catch(() => {})
+      } else {
+        mountShell()
+        renderPane()
+        void syncViewportScale()
+      }
+      applyThemeToDocument(config.theme)
+      renderNotice()
+      drawUpdateUi()
+      updateTitlebarRollbackUi()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
@@ -8099,16 +10196,49 @@ async function main(): Promise<void> {
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload
       updateTopbarLiveChip()
-      if (tab === 'Play') updateAutoPrepBannerLive()
+      if (quickPlayMode || tab === 'Play') updateAutoPrepBannerLive()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
     listen<ArabicProgress>('arabic-progress', ({ payload }) => {
       arabicProgress = payload
-      if (tab === 'Play' && arabicBusy) updateArabicProgressLive()
+      if ((quickPlayMode || tab === 'Play') && arabicBusy) updateArabicProgressLive()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload
       drawUpdateUi()
+      if (v084ModalOpen && previousRollbackBusy) syncQuickModal(true)
+    }),
+    listen<ClassicPrepProgress>('classic-prep-progress', ({ payload }) => {
+      classicPrepBusy = true
+      const raw = payload ?? {}
+      const computedPct =
+        raw.percent ??
+        (raw.done != null && raw.total ? (raw.done / raw.total) * 100 : null)
+      classicPrepProgress = { ...raw, percent: computedPct }
+      updateHeroShaderDock()
+      updateHeroButtons()
+      updateChrome()
+    }),
+    listen<ClassicPrepDone>('classic-prep-done', async ({ payload }) => {
+      classicPrepBusy = false
+      classicPrepCanceling = false
+      classicPrepProgress = null
+      const shouldLaunch = classicPrepAutoLaunch
+      classicPrepAutoLaunch = false
+      await refreshDualEngineStatus()
+      if (payload?.cancelled) {
+        setNotice(t('dualEngine.classicPrepCanceled'))
+      } else if (payload?.ok) {
+        setNotice(t('dualEngine.classicPrepDone'))
+        if (shouldLaunch && !isBusyProcess()) {
+          void launchProcess('play')
+        }
+      } else {
+        setNotice(payload?.error || t('dualEngine.classicPrepFailed'), true)
+      }
+      updateHeroShaderDock()
+      updateHeroButtons()
+      updateChrome()
     }),
   ])
 
@@ -8127,27 +10257,31 @@ async function main(): Promise<void> {
 
   const readyPromise = refreshReady()
   void refreshActivationStatus()
-  void refreshClassicRollbackStatus()
   void refreshPreviousUpdateStatus()
+  void refreshRebarStatus()
+  void refreshRebootStatus()
+  const dualEngineReady = refreshDualEngineStatus()
   const settingsReady = refreshSettings().then(() => {
     settingsLoaded = true
   })
   void readyPromise
   await settingsReady
   void refreshBindings()
-  if (config.paths.larpExe) {
+  void refreshMfgStatus()
+  void refreshSaveProfiles()
+  void (async () => {
+    await readyPromise
+    if (!config.paths.larpExe) return
     void refreshArabicMod()
-    void refreshRuntimes(false).then(async () => {
-      await readyPromise
-      if (!autoRuntimeAttempted && corePackages().some(p => p.status !== 'Verified')) {
-        autoRuntimeAttempted = true
-        await ensureAllRuntimesInstalled({ silent: true })
-      }
-      if (ready && areRuntimesReady()) {
-        void refreshShaderPrepStatus(true)
-      }
-    })
-  }
+    await refreshRuntimes(false)
+    if (!autoRuntimeAttempted && corePackages().some(p => p.status !== 'Verified')) {
+      autoRuntimeAttempted = true
+      await ensureAllRuntimesInstalled({ silent: true })
+    }
+    if (ready && areRuntimesReady()) {
+      void refreshNativeState()
+    }
+  })()
   drawUpdateUi()
   void invoke<boolean>('is_experimental_unlocked')
     .then(unlocked => {
@@ -8180,9 +10314,9 @@ async function main(): Promise<void> {
     .then(async result => {
       hardware = result
       hardwarePending = false
-      await settingsReady
+      await Promise.all([settingsReady, dualEngineReady])
       await resolveHardwareProfile()
-      const sig = `v6|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
+      const sig = `v7|${activePresetEngine()}|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
       if (settingsLoaded) {
         const overrides = hasSettingsOverrides(
           values,
@@ -8197,8 +10331,13 @@ async function main(): Promise<void> {
           hasSettingsOverrides: overrides,
         })
         if (decision === 'apply') {
-          const normalized = normalizeTuneMode(config.autoTuneMode)
-          const targetMode: TunePresetId = normalized === 'custom' ? 'dukkan-enhanced-2' : normalized
+          const targetMode: TunePresetId =
+            !boot.hasSavedConfig && !config.v10TuneMode
+              ? defaultTuneCardForHardware()
+              : (() => {
+                  const normalized = normalizeTuneMode(config.v10TuneMode ?? config.autoTuneMode)
+                  return normalized === 'custom' ? defaultTuneCardForHardware() : normalized
+                })()
           await applyHardwareTune(targetMode, { silent: true, signature: sig })
         } else {
           let configDirty = false
@@ -8206,7 +10345,7 @@ async function main(): Promise<void> {
             config.autoTunedSignature = sig
             configDirty = true
           }
-          const normalized = normalizeTuneMode(config.autoTuneMode)
+          const normalized = normalizeTuneMode(config.v10TuneMode ?? config.autoTuneMode)
           if (normalized !== 'custom') {
             const expectedProfile = await resolveHardwareProfile(normalized)
             const matches = doesConfigMatchPreset(
@@ -8218,6 +10357,7 @@ async function main(): Promise<void> {
             )
             if (!matches) {
               config.autoTuneMode = 'custom'
+              config.v10TuneMode = 'custom'
               configDirty = true
             }
           }
@@ -8281,7 +10421,6 @@ function renderExperimentalChannelModal(): string {
         </header>
         <div class="flat-rows" style="display:flex;flex-direction:column;gap:8px;">
           <p class="setting-desc">${esc(body)}</p>
-          ${info.requiresShaderPrep ? `<p class="setting-desc">${esc(t('play.heroLockedShadersSub'))}</p>` : ''}
           ${experimentalChannelError ? `<p class="settings-activation-msg is-error" role="alert">${esc(experimentalChannelError)}</p>` : ''}
         </div>
         <div class="port-modal-actions">
@@ -8313,7 +10452,7 @@ async function checkReleaseChannel(channel: 'experimental' | 'stable'): Promise<
 
 async function confirmSwitchReleaseChannel(): Promise<void> {
   const info = experimentalChannelInfo
-  if (!info || experimentalChannelBusy || !experimentalUnlocked || previousRollbackBusy || classicRollbackBusy || updateInstalling) return
+  if (!info || experimentalChannelBusy || !experimentalUnlocked || previousRollbackBusy || updateInstalling) return
   experimentalChannelBusy = true
   experimentalChannelError = ''
   syncQuickModal()

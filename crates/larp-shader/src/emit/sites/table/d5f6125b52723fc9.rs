@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // d5f6125b52723fc9 (wave64, 64-bit node tests), the
 // screen probes' rays as f22a traces them (its sites in other registers, the views at other

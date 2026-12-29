@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3.
+
 //! The pipeline catalogs' bytes: a read-only memory mapping of the file's
 //! length at open, or a private copy where that is not wanted or not
 //! possible (`LARP_CATALOG_MMAP=0`, a system without file mappings).
@@ -15,13 +18,17 @@
 //! protocol while a view is live, including avoiding in-place prefix edits.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 /// Guest bytecode from an immutable catalog prefix or a private allocation.
 pub(super) enum ContainerBytes {
-    Mapped { catalog: Arc<Catalog>, start: usize, len: usize },
+    Mapped {
+        catalog: Arc<Catalog>,
+        start: usize,
+        len: usize,
+    },
     Owned(Arc<[u8]>),
 }
 
@@ -34,16 +41,18 @@ impl Default for ContainerBytes {
 impl ContainerBytes {
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Mapped { catalog, start, len } => {
-                let end = start.checked_add(*len).expect("mapped shader range overflow");
+            Self::Mapped {
+                catalog,
+                start,
+                len,
+            } => {
+                let end = start
+                    .checked_add(*len)
+                    .expect("mapped shader range overflow");
                 &catalog.bytes()[*start..end]
             }
             Self::Owned(bytes) => bytes,
         }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.as_slice().len()
     }
 
     #[cfg(test)]
@@ -81,6 +90,59 @@ enum Source {
 }
 
 impl Catalog {
+    pub(super) fn container(self: &Arc<Self>, range: std::ops::Range<usize>) -> ContainerBytes {
+        let bytes = &self.bytes()[range.clone()];
+        if self.mapped() {
+            ContainerBytes::Mapped {
+                catalog: Arc::clone(self),
+                start: range.start,
+                len: bytes.len(),
+            }
+        } else {
+            ContainerBytes::Owned(Arc::from(bytes))
+        }
+    }
+
+    /// Serialize an append against this snapshot. A stale snapshot cannot
+    /// truncate a later append. Windows rejects even a no-op set_len on a
+    /// live mapping, so only a torn, already unmapped tail is truncated.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "pipeline::created still owns catalog saves")
+    )]
+    pub(crate) fn append<'a>(
+        &self,
+        path: &Path,
+        tag: &[u8; 8],
+        bodies: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<u64> {
+        let mut file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        if file.metadata()?.len() != self.full_len() {
+            return Err(io::Error::other("catalog changed since scan"));
+        }
+        if self.valid != self.full_len {
+            file.set_len(self.valid as u64)?;
+        }
+        file.seek(SeekFrom::Start(self.valid as u64))?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        if self.valid == 0 {
+            out.write_all(tag)?;
+        }
+        for body in bodies {
+            let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+            out.write_all(&len.to_le_bytes())?;
+            out.write_all(body)?;
+        }
+        out.flush()?;
+        out.get_ref().sync_data()?;
+        out.stream_position()
+    }
+
     /// The file at `path` as a read-only mapping (a private copy when
     /// `LARP_CATALOG_MMAP=0` or the mapping fails), cut at `valid_len`.
     /// A missing file is an empty catalog.
@@ -131,17 +193,31 @@ impl Catalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::empty()),
             Err(error) => return Err(error),
         };
-        let len = usize::try_from(file.metadata()?.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "catalog longer than an address space"))?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "catalog longer than an address space",
+            )
+        })?;
         if len > isize::MAX as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "catalog exceeds slice length"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "catalog exceeds slice length",
+            ));
         }
         if len == 0 {
             return Ok(Self::empty());
         }
         #[cfg(windows)]
-        let catalog = match mmap.then(|| unsafe { Mapped::new(&file, len).ok() }).flatten() {
-            Some(mapped) => Self { source: Source::Mapped(mapped), valid: len, full_len: len },
+        let catalog = match mmap
+            .then(|| unsafe { Mapped::new(&file, len).ok() })
+            .flatten()
+        {
+            Some(mapped) => Self {
+                source: Source::Mapped(mapped),
+                valid: len,
+                full_len: len,
+            },
             _ => Self::owned(file, len)?,
         };
         #[cfg(not(windows))]
@@ -153,7 +229,11 @@ impl Catalog {
     }
 
     pub(crate) fn empty() -> Self {
-        Self { source: Source::Owned(Vec::new()), valid: 0, full_len: 0 }
+        Self {
+            source: Source::Owned(Vec::new()),
+            valid: 0,
+            full_len: 0,
+        }
     }
 
     /// The file's length when it was opened, before the valid prefix was cut.
@@ -168,7 +248,9 @@ impl Catalog {
             // as this catalog; it is only read, and the file was opened
             // without write access.
             #[cfg(windows)]
-            Source::Mapped(mapped) => unsafe { std::slice::from_raw_parts(mapped.view.Value.cast::<u8>(), self.valid) },
+            Source::Mapped(mapped) => unsafe {
+                std::slice::from_raw_parts(mapped.view.Value.cast::<u8>(), self.valid)
+            },
             Source::Owned(bytes) => &bytes[..self.valid],
         }
     }
@@ -190,11 +272,14 @@ impl Catalog {
     fn owned(file: File, len: usize) -> io::Result<Self> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-        file.take(len as u64).read_to_end(&mut bytes)?;
-        Ok(Self { valid: bytes.len(), full_len: bytes.len(), source: Source::Owned(bytes) })
+        bytes.resize(len, 0);
+        (&file).read_exact(&mut bytes)?;
+        Ok(Self {
+            valid: bytes.len(),
+            full_len: bytes.len(),
+            source: Source::Owned(bytes),
+        })
     }
-
-
 }
 
 impl Source {
@@ -248,8 +333,9 @@ impl Mapped {
         }
         let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
+            let err = io::Error::last_os_error();
             unsafe { CloseHandle(mapping) };
-            return Err(io::Error::last_os_error());
+            return Err(err);
         }
         Ok(Self { mapping, view, len })
     }

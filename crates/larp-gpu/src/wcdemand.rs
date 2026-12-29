@@ -14,14 +14,14 @@
 //! `XMemVirtualAlloc`), at a size no quality option reaches, and the two
 //! entries are detoured: an allocation's pages are committed when the
 //! allocator hands it out ([`allocated`]), and when it is freed the pages
-//! no neighbour shares are kept committed up to the LRU budget (64 MiB by default)
-//! or given back ([`freeing`]). The process then holds what the title has
-//! allocated plus a bounded hot page cache, eliminating kernel commit/decommit
-//! churn.
+//! no neighbour shares are kept up to a 64 MiB LRU budget (`LARP_WC_KEEP`,
+//! `0` to decommit immediately). By default the live list protects pages
+//! while the commit runs outside its lock (`LARP_WCDEMAND_FAST=0` keeps
+//! the lock). Adapted from larp-more-better v0.6.1 (1ba3715, GPL-3.0-or-later).
 //!
 //! On the console a freed range stays readable. A read or write of the
 //! heap outside a live allocation (the title's after a free, or one of
-//! ours of a buffer just released) faults here; the handler commits the
+//! ours of a buffer just released) can fault here. The handler commits the
 //! page and has the instruction run again, and the count is in the memory
 //! line ([`figures`]).
 
@@ -81,8 +81,7 @@ static LIVE: Mutex<Live> = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, k
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
-/// [`freeing`] and nanoseconds in them (each under the live allocations'
-/// lock, in every build).
+/// [`freeing`] and nanoseconds in them. Cache hits issue no host calls.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const COMMITS: usize = 4;
 const COMMIT_NS: usize = 5;
@@ -107,7 +106,14 @@ pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
 /// The heap was reserved at `[base, base + len)`, its pages to be
 /// committed with the host protection `protect`.
 pub fn reserved(base: usize, len: usize, protect: u32) {
-    crate::perf_flags::env_bool_default_on(&FAST, "LARP_WCDEMAND_FAST", "off-lock WC eager commit");
+    FAST.get_or_init(|| {
+        let on = crate::optimization("LARP_WCDEMAND_FAST");
+        tracing::info!(on, "perf: off-lock WC eager commit (LARP_WCDEMAND_FAST)");
+        on
+    });
+    if keep_budget_bytes() != 0 {
+        live().kept.reserve(base, base + len);
+    }
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
     RANGE[0].store(base, Release);
@@ -124,49 +130,65 @@ fn live() -> std::sync::MutexGuard<'static, Live> {
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
-/// are committed before the caller has the address.
+/// are committed before the caller has the address if the host allows it.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let len = len.max(1);
+    allocate(&LIVE, at, len.max(1), FAST.get().copied().unwrap_or(false), &COUNTS, |from, bytes| {
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation. Committing an already
+        // committed page leaves it as it is.
+        let done = unsafe { VirtualAlloc(from as *const _, bytes, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+        let error = done.is_null().then(std::io::Error::last_os_error);
+        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        if let Some(error) = error {
+            COUNTS[3].fetch_add(1, Relaxed);
+            tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+            return false;
+        }
+        true
+    });
+}
+
+fn allocate(
+    live: &Mutex<Live>,
+    at: usize,
+    len: usize,
+    fast: bool,
+    counters: &[AtomicU64; 8],
+    commit: impl FnOnce(usize, usize) -> bool,
+) {
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
-    let mut state = Some(live());
-    let active = state.as_mut().expect("live lock acquired");
-    let generation = active.add(at, len, &COUNTS);
-    let fast = FAST.get().copied().unwrap_or(false);
-    // `LARP_WC_KEEP`: pages a free kept committed serve it with no host call.
-    let keep = keep_budget_bytes() != 0;
+    let bytes = to - from;
+    let lock = || live.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = lock();
+    let generation = state.add(at, len, counters);
+    let keep = !state.kept.bits.is_empty();
     if keep {
-        let all = with_kept(fast, &mut active.kept, |kept| {
-            kept.take(from, to);
-            kept.all(from, to)
-        });
-        if all {
-            active.credit(at, generation, (to - from) as u64, &COUNTS);
+        state.kept.take(from, to);
+        if state.kept.all(from, to) {
+            state.credit(at, generation, bytes as u64, counters);
             return;
         }
     }
-    if fast {
-        // Free and trim cannot decommit pages reached by this live entry.
-        // The allocator only hands the caller its address after we return.
-        drop(state.take());
-    }
-    let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+    // Publish before unlocking so a neighbouring free or LRU eviction
+    // cannot decommit these pages while the kernel is committing them.
+    let held = if fast {
+        drop(state);
+        None
+    } else {
+        Some(state)
+    };
+    if !commit(from, bytes) {
+        // Keep the uncredited range live. A first touch may commit a shared
+        // page later, and a neighbour's free must still protect it.
         return;
     }
-    let mut state = state.unwrap_or_else(live);
-    if state.credit(at, generation, (to - from) as u64, &COUNTS) && keep {
-        with_kept(fast, &mut state.kept, |kept| kept.mark(from, to, true));
+    let mut state = held.unwrap_or_else(lock);
+    if state.credit(at, generation, bytes as u64, counters) && keep {
+        state.kept.mark(from, to, true);
     }
 }
 
@@ -177,8 +199,17 @@ pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut state = live();
-    let Live { ranges, kept, .. } = &mut *state;
+    release(&mut live(), at, keep_budget_bytes(), &COUNTS, decommit);
+}
+
+fn release(
+    state: &mut Live,
+    at: usize,
+    budget: usize,
+    counters: &[AtomicU64; 8],
+    mut decommit: impl FnMut(usize, usize),
+) {
+    let Live { ranges, kept, .. } = state;
     let Some(LiveRange { len, credited, .. }) = ranges.remove(&at) else {
         return;
     };
@@ -187,23 +218,28 @@ pub fn freeing(allocator: usize, at: usize) {
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
     // Failed eager commits and VEH first-touch commits record no live credit.
-    COUNTS[0].fetch_sub(credited, Relaxed);
-    if from < to {
-        let budget = keep_budget_bytes();
-        if budget != 0 {
-            with_kept(FAST.get().copied().unwrap_or(false), kept, |kept| {
-                keep_range(kept, ranges, from, to, budget);
-            });
-            return;
-        }
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    counters[0].fetch_sub(credited, Relaxed);
+    if from >= to {
+        return;
     }
+    if budget == 0 {
+        decommit(from, to);
+        return;
+    }
+    kept.keep(from, to);
+    let under_live = kept.trim(budget, ranges, decommit);
+    if under_live != 0 {
+        tracing::warn!(under_live, "write-combined heap: a kept range under a live allocation; left committed");
+    }
+}
+
+/// Called under the live lock for whole pages no live allocation reaches.
+fn decommit(from: usize, to: usize) {
+    let started = std::time::Instant::now();
+    // SAFETY: the lock excludes a simultaneous allocation of these pages.
+    unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
+    COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[DECOMMITS].fetch_add(1, Relaxed);
 }
 
 /// Bytes of the heap committed for live allocations now and at most (a
@@ -236,12 +272,12 @@ fn parse_keep_budget(raw: Option<&str>) -> usize {
     (mib as usize) << 20
 }
 
-/// Bytes of freed pages kept committed at most (`LARP_WC_KEEP`).
+/// `LARP_WC_KEEP` defaults to 64 MiB. Accept on/off or a MiB limit
+/// from 2 to 256, preserving `1` as the default-on switch.
 fn keep_budget_bytes() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let raw = std::env::var("LARP_WC_KEEP")
-            .ok();
+        let raw = std::env::var("LARP_WC_KEEP").ok();
         let budget = parse_keep_budget(raw.as_deref());
         tracing::info!(
             on = budget != 0,
@@ -252,8 +288,7 @@ fn keep_budget_bytes() -> usize {
     })
 }
 
-/// The kept ranges, under the live allocations' lock always (that lock
-/// first, then this).
+/// The kept ranges share the live allocations' lock.
 struct Kept {
     /// The reservation's start, 0 until [`Kept::reserve`].
     base: usize,
@@ -265,23 +300,6 @@ struct Kept {
     ages: std::collections::BTreeSet<(u64, usize)>,
     bytes: usize,
     next: u64,
-}
-
-static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
-
-fn kept() -> std::sync::MutexGuard<'static, Kept> {
-    let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    k.reserve(RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
-    k
-}
-
-fn with_kept<T>(fast: bool, inline: &mut Kept, work: impl FnOnce(&mut Kept) -> T) -> T {
-    if fast {
-        inline.reserve(RANGE[0].load(Acquire), RANGE[1].load(Relaxed));
-        work(inline)
-    } else {
-        work(&mut kept())
-    }
 }
 
 impl Kept {
@@ -337,14 +355,11 @@ impl Kept {
     /// Takes `[from, to)` out of the kept ranges (what is kept either side
     /// stays, with its age).
     fn take(&mut self, from: usize, to: usize) {
-        let mut hit: Vec<(usize, usize, u64)> = Vec::new();
-        if let Some((&s, &(e, age))) = self.ranges.range(..from).next_back()
-            && e > from
-        {
-            hit.push((s, e, age));
-        }
-        hit.extend(self.ranges.range(from..to).map(|(&s, &(e, age))| (s, e, age)));
-        for (s, e, age) in hit {
+        // Walk backwards so neither split remainder needs a temporary list.
+        while let Some((&s, &(e, age))) = self.ranges.range(..to).next_back() {
+            if e <= from {
+                break;
+            }
             self.ranges.remove(&s);
             self.ages.remove(&(age, s));
             self.bytes -= e - s;
@@ -372,11 +387,15 @@ impl Kept {
         Some((start, end))
     }
 
-    /// Past `budget`, the oldest kept ranges let go: those to decommit
-    /// (marked not committed here), and how many a live allocation of
-    /// `live` still reaches (left committed, never expected).
-    fn trim(&mut self, budget: usize, live: &BTreeMap<usize, LiveRange>) -> (Vec<(usize, usize)>, usize) {
-        let (mut out, mut under_live) = (Vec::new(), 0);
+    /// Evict oldest ranges under the live lock. Count any unexpected
+    /// overlap with live pages and leave those pages committed.
+    fn trim(
+        &mut self,
+        budget: usize,
+        live: &BTreeMap<usize, LiveRange>,
+        mut decommit: impl FnMut(usize, usize),
+    ) -> usize {
+        let mut under_live = 0;
         while self.bytes > budget {
             let Some((s, e)) = self.oldest() else { break };
             if live.range(..e).next_back().is_some_and(|(&a, r)| (a + r.len).next_multiple_of(PAGE) > s) {
@@ -384,27 +403,9 @@ impl Kept {
                 continue;
             }
             self.mark(s, e, false);
-            out.push((s, e));
+            decommit(s, e);
         }
-        (out, under_live)
-    }
-}
-
-/// A free's pages `[from, to)` kept; past the budget the oldest kept are
-/// decommitted. `live` is the live allocations (their lock held).
-fn keep_range(k: &mut Kept, live: &BTreeMap<usize, LiveRange>, from: usize, to: usize, budget: usize) {
-    k.keep(from, to);
-    let (gone, under_live) = k.trim(budget, live);
-    if under_live != 0 {
-        tracing::warn!(under_live, "write-combined heap: a kept range under a live allocation; left committed");
-    }
-    for (s, e) in gone {
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches (checked by `trim`, under the live lock).
-        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        under_live
     }
 }
 
@@ -458,7 +459,6 @@ fn install() {
 #[cfg(test)]
 mod keep_tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn keep_budget_accepts_mib_and_legacy_switches() {
@@ -490,6 +490,93 @@ mod keep_tests {
         let mut k = Kept::new();
         k.reserve(0x10000, 0x10000 + 64 * PAGE);
         k
+    }
+
+    #[test]
+    fn commit_locking_and_reuse_are_independent() {
+        for fast in [true, false] {
+            for keep in [true, false] {
+                let counters = [const { AtomicU64::new(0) }; 8];
+                let kept = if keep { reserved() } else { Kept::new() };
+                let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept });
+                let at = 0x12001;
+                let mut calls = 0;
+                let mut commit = |from, bytes| {
+                    calls += 1;
+                    assert_eq!((from, bytes), (0x12000, PAGE));
+                    if fast {
+                        assert!(state.try_lock().unwrap().ranges.contains_key(&at));
+                    } else {
+                        assert!(state.try_lock().is_err());
+                    }
+                    true
+                };
+                allocate(&state, at, 32, fast, &counters, &mut commit);
+                let mut freed = Vec::new();
+                release(&mut state.lock().unwrap(), at, if keep { PAGE } else { 0 }, &counters, |s, e| freed.push((s, e)));
+                assert_eq!(freed.len(), usize::from(!keep));
+                assert_eq!(counters[0].load(Relaxed), 0);
+                allocate(&state, at, 32, fast, &counters, &mut commit);
+                assert_eq!(calls, if keep { 1 } else { 2 });
+                assert_eq!(state.lock().unwrap().kept.bytes, 0);
+                assert_eq!(counters[0].load(Relaxed), PAGE as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn free_and_trim_protect_neighbours_during_off_lock_commit() {
+        let counters = [const { AtomicU64::new(0) }; 8];
+        let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: reserved() });
+        let base = 0x10000;
+        allocate(&state, base, 3 * PAGE + 1, true, &counters, |_, _| true);
+        // The new allocation shares the fourth page and needs a fifth.
+        allocate(&state, base + 3 * PAGE + 1, PAGE, true, &counters, |_, _| {
+            let mut live = state.try_lock().unwrap();
+            let mut freed = Vec::new();
+            release(&mut live, base, PAGE, &counters, |s, e| freed.push((s, e)));
+            assert_eq!(freed, [(base, base + 3 * PAGE)]);
+            assert!(live.kept.all(base + 3 * PAGE, base + 4 * PAGE));
+            true
+        });
+        assert_eq!(counters[0].load(Relaxed), (2 * PAGE) as u64);
+        assert!(state.lock().unwrap().kept.all(base + 3 * PAGE, base + 5 * PAGE));
+    }
+
+    #[test]
+    fn failed_commits_cannot_create_cache_hits_or_underflow_live_bytes() {
+        let counters = [const { AtomicU64::new(0) }; 8];
+        let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: reserved() });
+        allocate(&state, 0x10000, PAGE, true, &counters, |_, _| false);
+        release(&mut state.lock().unwrap(), 0x10000, PAGE, &counters, |_, _| unreachable!());
+        assert_eq!(counters[0].load(Relaxed), 0);
+        assert!(!state.lock().unwrap().kept.all(0x10000, 0x11000));
+        allocate(&state, 0x10000, PAGE, true, &counters, |_, _| true);
+        assert_eq!(counters[0].load(Relaxed), PAGE as u64);
+    }
+
+    #[test]
+    fn failed_commit_protects_shared_page_in_either_free_order() {
+        for fast in [false, true] {
+            for failed in [0x10000, 0x10000 + PAGE / 2] {
+                let neighbour = failed ^ (PAGE / 2);
+                for first in [failed, neighbour] {
+                    let counters = [const { AtomicU64::new(0) }; 8];
+                    let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: Kept::new() });
+                    allocate(&state, failed, PAGE / 2, fast, &counters, |_, _| false);
+                    assert_eq!(counters[0].load(Relaxed), 0);
+                    allocate(&state, neighbour, PAGE / 2, fast, &counters, |_, _| true);
+                    assert_eq!(counters[1].load(Relaxed), PAGE as u64);
+                    let mut live = state.lock().unwrap();
+                    release(&mut live, first, 0, &counters, |_, _| panic!("page still shared"));
+                    assert_eq!(counters[0].load(Relaxed), if first == failed { PAGE as u64 } else { 0 });
+                    let mut freed = Vec::new();
+                    release(&mut live, first ^ (PAGE / 2), 0, &counters, |s, e| freed.push((s, e)));
+                    assert_eq!(freed, [(0x10000, 0x10000 + PAGE)]);
+                    assert_eq!(counters[0].load(Relaxed), 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -533,13 +620,17 @@ mod keep_tests {
             k.keep(page(n), page(n + 2));
         }
         let none = BTreeMap::new();
-        assert_eq!(k.trim(6 * PAGE, &none), (vec![], 0));
-        assert_eq!(k.trim(4 * PAGE, &none), (vec![(page(0), page(2))], 0));
+        assert_eq!(k.trim(6 * PAGE, &none, |_, _| unreachable!()), 0);
+        let mut freed = Vec::new();
+        assert_eq!(k.trim(4 * PAGE, &none, |s, e| freed.push((s, e))), 0);
+        assert_eq!(freed, [(page(0), page(2))]);
         assert_eq!(k.bytes, 4 * PAGE);
         assert!(!k.all(page(0), page(2)));
         assert!(k.all(page(2), page(6)));
         let live = BTreeMap::from([(page(3), LiveRange { len: 16, generation: 0, credited: 0 })]);
-        assert_eq!(k.trim(0, &live), (vec![(page(4), page(6))], 1));
+        freed.clear();
+        assert_eq!(k.trim(0, &live, |s, e| freed.push((s, e))), 1);
+        assert_eq!(freed, [(page(4), page(6))]);
         assert_eq!(k.bytes, 0);
         assert!(k.all(page(2), page(4)));
     }

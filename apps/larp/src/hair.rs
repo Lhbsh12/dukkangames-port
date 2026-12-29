@@ -1,23 +1,21 @@
-//! Hair shadowed in the sun with the title's own `rt_local_shadows` (Low): issue #12,
-//! `docs/help-wanted-hair.md`. On by default; `LARP_HAIR_TILE_SHADOWS=off` (or `0`) leaves the
-//! title as it is. The title's bytes are compared first: another build of the title is left alone.
+//! Hair shadowed in the sun while the title's own ray-traced local shadows are at Low.
 //!
-//! What the title does (target title 1.0.2.1, image offsets). The sun's tiled shadows send
-//! a tile to the four hair programs (`CS_ShadowRenderTiledMiscHair*`) only when the tile
-//! classifier (`9991e29feaa26e3e`) gives it bit 0x8000, and it does so only for pixels inside a
-//! box of type 4 in the list the CPU hands it (`t1+2` boxes, `t1+3` types). The only box of
-//! type 4 is the one the strand-hair submit (+0x3b0180) adds around a character's hair
-//! (+0x3b14b9, `AddAABB(.., 2)`), when bit 28 of the hair's draw flags is set. That bit is
-//! composed at +0x3b10a5 from three bytes (+0x8d59c28, +0x8d59c29, +0x8d7aae0) that +0x5b28110
-//! sets once, at boot, only when the settings' `rt_local_shadows` (+0x58c) is above Low. At Low
-//! (the title's own, and what larp holds it at: `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL`) no hair
-//! box is made, the hair's tiles go through `CS_ShadowRenderTiledMiscAlpha`, and hair lit by
-//! the sun from behind or beside glows through its whole volume.
+//! The title sends a tile of the sun's shadows to its four hair programs
+//! (`CS_ShadowRenderTiledMiscHair*`) only where a box of type 4 lies, and the one box of that
+//! type is made around a character's hair (+0x3b14b9) when bit 28 of the hair's draw flags is
+//! set. The bit is put together at +0x3b10a5 from three bytes that +0x5b28110 sets once, at
+//! the start, and only where `rt_local_shadows` is above Low. At Low (the title's own, and
+//! where the layer holds it: `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL`) no box is made, the hair's
+//! tiles go through `CS_ShadowRenderTiledMiscAlpha`, and hair lit by the sun from behind or
+//! from the side glows through its whole volume.
 //!
-//! The patch: bit 28 is set whatever those bytes say. The three bytes stay as the title made
-//! them, so the local lights' ray-traced shadows (which the same bytes turn on, with the blocky
-//! tiles of issue #4 above Low) are untouched. The box list is bounded (+0x516e2d0 drops a box
-//! when the list is full), so more boxes cannot overrun it.
+//! Here bit 28 is set whatever the three bytes say. The bytes stay as the title made them, so
+//! the ray-traced shadows of the local lights, which the same bytes turn on, are as they were.
+//! The list of boxes is bounded (+0x516e2d0 drops a box when it is full), so more boxes cannot
+//! run past its end. The title's bytes are compared first; another build is left alone.
+//! `LARP_HAIR_TILE_SHADOWS=0` leaves the title as it is.
+//!
+//! From larp-more-better v0.8.1 (`apps/larp/src/hair.rs`, GPL-3.0-or-later).
 
 /// `cmp byte [rip+...], 0 ; je ; mov cl, [..c29] ; or cl, [..c28] ; mov eax, [rbp-10h] ;
 /// movzx ecx, cl ; and ecx, 1 ; shl ecx, 1Ch ; jmp +5`: bit 28 of the hair's draw flags from
@@ -53,12 +51,16 @@ pub fn install(base: usize, size: usize) {
         "off" | "0" => tracing::info!(
             "title patch: hair tile shadows left as the title has them (LARP_HAIR_TILE_SHADOWS=off)"
         ),
-        "" | "on" | "1" => tracing::info!("title patch: {}", hair_tile_shadows(base, size)),
+        "" | "on" | "1" => {
+            let msg = hair_tile_shadows(base, size);
+            tracing::info!("title patch: {msg}");
+        }
         other => {
             tracing::warn!(
                 "title patch: LARP_HAIR_TILE_SHADOWS={other} is not known (on, off); on"
             );
-            tracing::info!("title patch: {}", hair_tile_shadows(base, size));
+            let msg = hair_tile_shadows(base, size);
+            tracing::info!("title patch: {msg}");
         }
     }
 }

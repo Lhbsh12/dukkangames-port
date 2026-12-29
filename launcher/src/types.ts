@@ -1,9 +1,11 @@
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
-export type TunePresetId = 'dukkan-enhanced' | 'dukkan-enhanced-2' | 'dukkan-enhanced-visuals' | 'series-x' | 'ps5-pro' | 'cinematic'
-export type TuneMode = TunePresetId | 'custom'
+export type SettingsTab = 'graphics' | 'hdr' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type TunePresetId = '6gb-vram' | '8gb-vram' | '10gb-vram' | '12gb-vram' | 'series-x' | 'ps5-pro' | 'custom'
+export type TuneCardId = Exclude<TunePresetId, 'custom'>
+export type TuneMode = TunePresetId
+export type VramTierStyle = 'performance' | 'balanced' | 'quality' | 'ultra'
 export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
 export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -63,6 +65,15 @@ export interface LaunchOptions {
   dsTriggerStrength: string
   dsLightbar: string
   dsHaptics: boolean
+  dsSpeaker: boolean
+  dsSpeakerReviewed: boolean
+  keyboardMouse: boolean
+  dsSpeakerGainDb: number | null
+  dsHapticsGainDb: number | null
+  dsPoliceRadio: boolean
+  dsPs5Feel: 'auto' | 'on' | 'off' | string
+  dsHapticsLog: boolean
+  xboxLed: string
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
@@ -79,8 +90,10 @@ export interface LaunchOptions {
   nvapiCvv: boolean
   memoryMode: 'auto' | 'low_ram'
   frameGenerator: 'auto' | 'dlss' | 'fsr' | 'mvfg' | 'ditto' | 'xess' | 'skodar'
-  dualsenseSpeaker: boolean
+  dualsenseSpeaker?: boolean
   overlayLegacy: boolean
+  pcControlsMode?: 'jf_native' | 'classic'
+  engine?: 'auto' | 'classic' | 'native'
 }
 
 export interface Theme {
@@ -94,16 +107,23 @@ export interface Config {
   theme: Theme
   simpleMode: boolean
   autoTuneMode: TuneMode
+  v10TuneMode?: TunePresetId | string | null
+  vramTierStyle?: VramTierStyle | null
+  vramTierStyles?: Partial<Record<TuneCardId, VramTierStyle>>
+  vramTierOverrides?: Record<string, Values>
   autoTunedSignature: string
   arabicMode: ArabicMode
   arabicFont: ArabicFont
   updateChannel?: 'stable' | 'experimental' | string
   activeProfile?: string | null
+  lastActiveEngine?: string | null
+  desktopShortcutsInitialized?: boolean
 }
 
 export interface HardwareProfile {
   tier: GpuTier
   cpuTier: CpuTier
+  cpuTuned?: boolean
   isRtx: boolean
   supportsMfgSelector: boolean
   console: string
@@ -217,6 +237,119 @@ export interface PreviousUpdateStatus {
   previousVersion: string
   targetVersion: string
   capturedAtUnix: number | null
+  legacyTargetVersion: string
+  switchMode: 'offline_rollback' | 'online_download'
+}
+
+export interface NativeRebarStatus {
+  status: 'ready' | 'dev_mode_needed' | 'dev_mode_off' | 'compat_only' | 'rebar_off' | 'unsupported_gpu' | 'non_nvidia'
+  windowsBuild: number
+  needsDevMode: boolean
+  devModeEnabled: boolean
+  gpuName?: string | null
+  gpuTier: string
+  reason: string
+  adapterLuid?: string | null
+  driverVersion?: string | null
+  transientFailure?: boolean
+  uefiBoot?: boolean
+  firmwareYear?: number | null
+  isLaptop?: boolean
+  rebarCapableGpu?: boolean
+  rebarPlatformModern?: boolean
+  routingCase?: number
+  showOptionalRebarTip?: boolean
+  showWin11Note?: boolean
+  needsAutoDrsSetup?: boolean
+}
+
+export interface RebootStatus {
+  required: boolean
+  reasons: string[]
+  clearedAfterReboot: boolean
+}
+
+export interface ShaderDiskPreflight {
+  ok: boolean
+  engine: string
+  drive: string
+  freeBytes: number
+  requiredBytes: number
+  shortageBytes: number
+}
+
+export interface SingleUacOutcome {
+  applied: boolean
+  declined: boolean
+  actions: string[]
+  reboot: RebootStatus
+  probe: NativeRebarStatus | null
+  detail: string
+}
+
+export interface EngineCapabilities {
+  engine: string
+  arabic: boolean
+  vise: boolean
+  mango: boolean
+  jfNativeControls: boolean
+  mfgUnlocker: boolean
+  hdr: boolean
+  rayReconstruction: boolean
+  beerRr: boolean
+  rrPreset: boolean
+  nvapiCvv: boolean
+  steadyIndirectLight: boolean
+  farRtReflections: boolean
+  requiresDlssPath: boolean
+}
+
+export interface ClassicShaderPrepReceipt {
+  schema: number
+  status: string
+  engineBuildId: string
+  gpu: string
+  driverVersion: string
+  console: string
+  pipelines: number
+  createdUtc: string
+}
+
+export interface ClassicPrepProgress {
+  phase?: string
+  line?: string
+  message?: string
+  done?: number | null
+  total?: number | null
+  percent?: number | null
+}
+
+export interface ClassicPrepDone {
+  ok: boolean
+  pipelines: number
+  error?: string | null
+  cancelled?: boolean
+}
+
+export interface DualEngineStatus {
+  requestedEngine: string
+  activeEngine: string
+  fallbackReason: string | null
+  transientProbeFailure: boolean
+  probe: NativeRebarStatus
+  nativeReady: boolean
+  classicReady: boolean
+  classicReceipt: ClassicShaderPrepReceipt | null
+  canUpgradeToNative: boolean
+  classicExePresent: boolean
+  nativeCacheBytes: number
+  classicCacheBytes: number
+  legacyCacheBytes: number
+  nativeDiskHeadroomOk: boolean
+  classicDiskHeadroomOk: boolean
+  driver621FgWarning: boolean
+  driverVersion: string | null
+  capabilities: EngineCapabilities
 }
 
 export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
@@ -230,6 +363,8 @@ export interface Hardware {
   cpu?: string | null
   os: string
   driver?: string | null
+  displayWidth?: number | null
+  displayHeight?: number | null
   monitorMaxWidth?: number | null
   monitorMaxHeight?: number | null
 }
@@ -273,6 +408,7 @@ export type PlayGateReason =
   | 'missing_paths'
   | 'activation_required'
   | 'activation_pc_mismatch'
+  | 'rebar_blocked'
   | 'runtimes_installing'
   | 'runtimes_missing'
   | 'arabic_installing'
@@ -347,7 +483,68 @@ export interface Bindings {
   nativeActions: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
+  walkScale?: number
   keys: Record<string, string[]>
+  others?: [string, string][]
+  extraLines?: string[]
+  extraKeys?: Record<string, string[]>
+  warnings?: string[]
+}
+
+export type NativeStage = 'idle' | 'stage1' | 'stage2' | 'ready'
+
+export interface NativeState {
+  folder: string
+  missing: string[]
+  running: boolean
+  made: boolean
+  ready?: boolean
+  madeBytes: number
+  pipelineBytes: number
+  freeBytes: number | null
+  cacheFreeBytes?: number | null
+  cacheNeededBytes?: number
+  stage?: NativeStage
+  allowStage2PlayNow?: boolean
+  lacksRoom?: boolean
+  neededBytes?: number
+}
+
+export interface NativeProgress {
+  phase: 'prepare' | 'waiting'
+  title: string
+  about: string
+  stepLine: string
+  countLine: string
+  doingLine: string
+  percent: number
+  indeterminate: boolean
+  canPlayNow: boolean
+  playLabel: string
+  playAbout: string
+  begins: boolean
+  hastens: boolean
+}
+
+export interface SaveProfileInfo {
+  id: string
+  name: string
+  active: boolean
+  lastMission: string
+  storyPercent: number | null
+  isAutosave: boolean
+  updatedUnix: number
+  slots: number
+}
+
+export interface MfgStatus {
+  found: boolean
+  path: string | null
+  streamline: boolean
+}
+
+export interface LaunchMode {
+  quickPlay: boolean
 }
 
 export interface BindingsPayload {

@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/render.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of hot render-thread descriptor &
 //! material binding functions (target title 1.0.2.1):
 //!

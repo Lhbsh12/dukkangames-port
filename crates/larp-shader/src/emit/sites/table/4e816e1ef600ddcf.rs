@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 4e816e1ef600ddcf (wave64, 64-bit node test), the shadow mask's traced lights at
 // full resolution: per thread one shadow ray from the pixel toward a point of its light, t max

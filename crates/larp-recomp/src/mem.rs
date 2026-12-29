@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/mem.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of the title's Heap 0 / Heap 2
 //! GPU resource memory allocator & deallocator (target title 1.0.2.1):
 //!

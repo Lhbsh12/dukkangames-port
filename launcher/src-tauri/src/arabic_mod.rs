@@ -44,16 +44,21 @@ pub const SUPPORTED_FONTS: &[&str] = &["ibm_plex", "thmanyah_sans", "thmanyah_se
 struct ModFileSpec {
     in_archive: &'static str,
     rel_dest: &'static str,
+    legacy_rel: Option<&'static str>,
     bytes: u64,
     sha256: &'static str,
     allow_local_lar1: bool,
     legacy_bytes: &'static [u64],
 }
 
+const V1_STATE_REL: &str = "arabic_data/v1/arabic_v1.ini";
+const LEGACY_ARCHIVE_DIR: &str = "arabic_data/legacy-v084";
+
 const MOD_FILES: &[ModFileSpec] = &[
     ModFileSpec {
         in_archive: "mods/gta6_arabic_fr.dll",
         rel_dest: "arabic_data/gta6_arabic.dll.bin",
+        legacy_rel: None,
         bytes: 183_808,
         sha256: "8696bb8869827b5781dc2e3aa6abd26ddfecb843ac5fe8ac9389d42b07d7f338",
         allow_local_lar1: false,
@@ -61,7 +66,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_strings_packed.bin",
-        rel_dest: "arabic_data/ar_strings_packed.bin",
+        rel_dest: "arabic_data/v1/ar_strings_packed.bin",
+        legacy_rel: Some("arabic_data/ar_strings_packed.bin"),
         bytes: 49_701_567,
         sha256: "75d39419896da0163bd0101f3d3d0a00e21f16bce574a3fece3b04f6c89cb9e6",
         allow_local_lar1: true,
@@ -69,7 +75,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/ar_subtitles_only.bin",
-        rel_dest: "arabic_data/ar_subtitles_only.bin",
+        rel_dest: "arabic_data/v1/ar_subtitles_only.bin",
+        legacy_rel: Some("arabic_data/ar_subtitles_only.bin"),
         bytes: 41_068_898,
         sha256: "473899e3a4b74c743a5fa0e175b5cd5390af0e9ab010f79edfcf5226a85aec1c",
         allow_local_lar1: true,
@@ -77,7 +84,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_ibm_plex.bin",
-        rel_dest: "arabic_data/fonts/ar_font_ibm_plex.bin",
+        rel_dest: "arabic_data/v1/fonts/ar_font_ibm_plex.bin",
+        legacy_rel: Some("arabic_data/fonts/ar_font_ibm_plex.bin"),
         bytes: 926_819,
         sha256: "379b07b93e0c4aaa1a8d47758c1beb9cfec40e049f46514f53f7710ebff1116a",
         allow_local_lar1: false,
@@ -85,7 +93,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_tahoma.bin",
-        rel_dest: "arabic_data/fonts/ar_font_tahoma.bin",
+        rel_dest: "arabic_data/v1/fonts/ar_font_tahoma.bin",
+        legacy_rel: Some("arabic_data/fonts/ar_font_tahoma.bin"),
         bytes: 926_819,
         sha256: "a6a39a6a3562b376766e7c7a856c55ae8d889a77a29bff923ded757b642ee433",
         allow_local_lar1: false,
@@ -93,7 +102,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_sans.bin",
-        rel_dest: "arabic_data/fonts/ar_font_thmanyah_sans.bin",
+        rel_dest: "arabic_data/v1/fonts/ar_font_thmanyah_sans.bin",
+        legacy_rel: Some("arabic_data/fonts/ar_font_thmanyah_sans.bin"),
         bytes: 926_819,
         sha256: "04092d4fd769c5978a8f44ddf5a322ef2cae3637d73f25d9b9963f53dfb3b6b1",
         allow_local_lar1: false,
@@ -101,7 +111,8 @@ const MOD_FILES: &[ModFileSpec] = &[
     },
     ModFileSpec {
         in_archive: "mods/arabic_data/fonts/ar_font_thmanyah_serif.bin",
-        rel_dest: "arabic_data/fonts/ar_font_thmanyah_serif.bin",
+        rel_dest: "arabic_data/v1/fonts/ar_font_thmanyah_serif.bin",
+        legacy_rel: Some("arabic_data/fonts/ar_font_thmanyah_serif.bin"),
         bytes: 926_819,
         sha256: "55389a562a1333f0386e6a6fda9ad76dc637c7e96c901ab43214987a240dcf62",
         allow_local_lar1: false,
@@ -202,6 +213,7 @@ pub fn resolve_mods_dir(
 }
 
 /// Returns `true` if `path` is a regular file whose SHA-256 matches `expected_hex`.
+#[allow(dead_code)]
 pub fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
@@ -246,44 +258,140 @@ fn atomic_copy_verified(src: &Path, dest: &Path, expected_sha256: &str) -> Resul
     Ok(())
 }
 
-fn verify_or_repair_active_dll_with_expected_sha(
-    mods_dir: &Path,
-    expected_sha256: &str,
-) -> Result<bool> {
-    let backup = mods_dir.join(MOD_FILES[0].rel_dest);
-    let fr_dll = mods_dir.join("gta6_arabic_fr.dll");
-    let subs_dll = mods_dir.join("gta6_arabic_subs.dll");
-
-    let active_dll = if fr_dll.is_file() {
-        Some(fr_dll)
-    } else if subs_dll.is_file() {
-        Some(subs_dll)
-    } else {
-        None
-    };
-
-    if let Some(dll) = &active_dll {
-        if file_matches_sha256(dll, expected_sha256) {
-            return Ok(false);
-        }
-        ensure!(
-            file_matches_sha256(&backup, expected_sha256),
-            "Cannot repair {}: backup {} is missing or failed SHA-256 verification",
-            dll.display(),
-            backup.display()
-        );
-        atomic_copy_verified(&backup, dll, expected_sha256)?;
-        return Ok(true);
-    }
-
-    Ok(false)
+fn atomic_copy_file(src: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Destination has no parent directory: {}", dest.display()))?;
+    fs::create_dir_all(parent)?;
+    let mut reader = fs::File::open(src)
+        .with_context(|| format!("Opening source {}", src.display()))?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    let copied = std::io::copy(
+        &mut std::io::Read::by_ref(&mut reader).take(MAX_MEMBER + 1),
+        &mut tmp,
+    )?;
+    ensure!(
+        copied <= MAX_MEMBER,
+        "Source {} exceeds allowed size limit",
+        src.display()
+    );
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest)
+        .with_context(|| format!("Installing {}", dest.display()))?;
+    Ok(())
 }
 
-/// Checks any active Arabic DLL in `mods_dir` against `MOD_FILES[0].sha256` and repairs it
-/// atomically from `arabic_data/gta6_arabic.dll.bin` if corrupted.
-/// Returns `Ok(true)` if a repair was performed.
+/// Relocates any leftover `v0.8.4` `gta6_arabic_fr.{dll,ini}` or `gta6_arabic_subs.{dll,ini}`
+/// out of active `mods/` (and `mods/disabled/`) into `arabic_data/legacy-v084/` so
+/// `tequila-pc/src/mods.rs` keeps all 6 `JOB_HOOKS` enabled while preserving `v0.8.3`'s
+/// `arabic_data/gta6_arabic.dll.bin` untouched for `v0.8.4` rollback.
+pub fn retire_legacy_arabic_dlls(mods_dir: &Path) -> Result<bool> {
+    if !mods_dir.is_dir() {
+        return Ok(false);
+    }
+
+    let v1_state = mods_dir.join(V1_STATE_REL);
+    if !v1_state.is_file() {
+        let fr_dll = mods_dir.join("gta6_arabic_fr.dll");
+        let subs_dll = mods_dir.join("gta6_arabic_subs.dll");
+        if fr_dll.is_file() {
+            let (enabled, font, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
+            let _ = write_v1_state_ini(
+                &v1_state,
+                enabled.unwrap_or(true),
+                subs_only.unwrap_or(false),
+                font.as_deref().unwrap_or(DEFAULT_FONT),
+            );
+        } else if subs_dll.is_file() {
+            let (enabled, font, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_subs.ini"));
+            let _ = write_v1_state_ini(
+                &v1_state,
+                enabled.unwrap_or(true),
+                subs_only.unwrap_or(true),
+                font.as_deref().unwrap_or(DEFAULT_FONT),
+            );
+        }
+    }
+
+    let legacy_archive = mods_dir.join(LEGACY_ARCHIVE_DIR);
+    let mut relocated = false;
+    let disabled_dir = mods_dir.join(larp_modman::DISABLED_DIR);
+    for folder in [mods_dir, disabled_dir.as_path()] {
+        if !folder.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !larp_modman::is_arabic_managed(name) {
+                continue;
+            }
+            fs::create_dir_all(&legacy_archive)?;
+            let dest = legacy_archive.join(name);
+            if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            if fs::rename(&path, &dest).is_err() {
+                atomic_copy_file(&path, &dest)?;
+                fs::remove_file(&path)
+                    .with_context(|| format!("Removing legacy Arabic file {}", path.display()))?;
+            }
+            relocated = true;
+        }
+    }
+    Ok(relocated)
+}
+
+/// Seeds `arabic_data/v1/` locally from existing valid `v0.8.3` `arabic_data/` files
+/// without modifying or removing the `v0.8.3` files needed for `v0.8.4` rollback.
+pub fn seed_v1_from_legacy_arabic_data(mods_dir: &Path) -> Result<bool> {
+    if !mods_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut seeded = false;
+    for spec in MOD_FILES.iter().skip(1) {
+        let v1_dest = mods_dir.join(spec.rel_dest);
+        if spec_file_valid(spec, &v1_dest) {
+            continue;
+        }
+        let Some(legacy_rel) = spec.legacy_rel else {
+            continue;
+        };
+        let legacy_src = mods_dir.join(legacy_rel);
+        if !spec_file_valid(spec, &legacy_src) {
+            continue;
+        }
+        if spec.allow_local_lar1 {
+            atomic_copy_file(&legacy_src, &v1_dest)?;
+            seeded = true;
+        } else if atomic_copy_verified(&legacy_src, &v1_dest, spec.sha256).is_ok() {
+            seeded = true;
+        }
+    }
+    Ok(seeded)
+}
+
+/// Migrates `v0.8.4` Arabic assets to `arabic_data/v1/` and retires leftover
+/// `gta6_arabic*.dll` files from active `mods/` while preserving `v0.8.3` assets intact.
+pub fn migrate_legacy_to_v1_if_present(mods_dir: &Path) -> Result<bool> {
+    let retired = retire_legacy_arabic_dlls(mods_dir)?;
+    let seeded = seed_v1_from_legacy_arabic_data(mods_dir)?;
+    Ok(seeded || retired)
+}
+
+/// Deprecated in v1.0 (native Rust Arabic no longer loads `gta6_arabic*.dll`); retires any
+/// leftover legacy DLLs instead of placing them into active `mods/`.
+#[allow(dead_code)]
 pub fn verify_or_repair_active_dll(mods_dir: &Path) -> Result<bool> {
-    verify_or_repair_active_dll_with_expected_sha(mods_dir, MOD_FILES[0].sha256)
+    retire_legacy_arabic_dlls(mods_dir)
 }
 
 fn read_ini_values(path: &Path) -> (Option<bool>, Option<String>, Option<bool>) {
@@ -329,12 +437,12 @@ fn read_ini_values(path: &Path) -> (Option<bool>, Option<String>, Option<bool>) 
     (enabled, font, subs_only)
 }
 
-fn write_mod_ini(path: &Path, subtitles_only: bool, font: &str) -> Result<()> {
+fn write_v1_state_ini(path: &Path, enabled: bool, subtitles_only: bool, font: &str) -> Result<()> {
     let normalized_font = normalize_font(font);
     let content = format!(
-        "# Managed automatically by DukkanGames Port (Arabic Localization)\r\n\
+        "# Managed automatically by DukkanGames Port v1.0 (Native Arabic Localization)\r\n\
          [arabic]\r\n\
-         enabled = true\r\n\
+         enabled = {enabled}\r\n\
          target_language = all\r\n\
          subtitles_only = {subtitles_only}\r\n\
          font = {normalized_font}\r\n"
@@ -414,55 +522,91 @@ fn has_valid_lar1_header(path: &Path, file_len: u64) -> bool {
     true
 }
 
+fn spec_file_valid(spec: &ModFileSpec, candidate: &Path) -> bool {
+    fs::symlink_metadata(candidate)
+        .map(|meta| {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+            let len = meta.len();
+            if spec.allow_local_lar1 {
+                !spec.legacy_bytes.contains(&len)
+                    && (16..=MAX_MEMBER).contains(&len)
+                    && has_valid_lar1_header(candidate, len)
+            } else {
+                len == spec.bytes
+            }
+        })
+        .unwrap_or(false)
+}
+
 fn fast_pack_present(mods_dir: &Path) -> (bool, usize) {
     let mut missing = 0usize;
-    for spec in MOD_FILES {
-        let candidate = mods_dir.join(spec.rel_dest);
-        let ok = fs::symlink_metadata(&candidate)
-            .map(|meta| {
-                if !meta.file_type().is_file() {
-                    return false;
-                }
-                let len = meta.len();
-                if spec.allow_local_lar1 {
-                    !spec.legacy_bytes.contains(&len)
-                        && (16..=MAX_MEMBER).contains(&len)
-                        && has_valid_lar1_header(&candidate, len)
-                } else {
-                    len == spec.bytes
-                }
-            })
-            .unwrap_or(false);
-        if !ok {
+    for spec in MOD_FILES.iter().skip(1) {
+        let v1_ok = spec_file_valid(spec, &mods_dir.join(spec.rel_dest));
+        if !v1_ok {
             missing += 1;
         }
     }
     (missing == 0, missing)
 }
 
+fn fast_pack_present_or_legacy(mods_dir: &Path) -> (bool, usize) {
+    let (v1_ok, v1_missing) = fast_pack_present(mods_dir);
+    if v1_ok {
+        return (true, 0);
+    }
+    let mut missing = 0usize;
+    for spec in MOD_FILES.iter().skip(1) {
+        let ok = spec_file_valid(spec, &mods_dir.join(spec.rel_dest))
+            || spec
+                .legacy_rel
+                .is_some_and(|rel| spec_file_valid(spec, &mods_dir.join(rel)));
+        if !ok {
+            missing += 1;
+        }
+    }
+    if missing == 0 {
+        (true, 0)
+    } else {
+        (false, v1_missing)
+    }
+}
+
 fn inspect_in_dir_with_expected_sha(
     mods_dir: Option<&Path>,
     fallback_font: &str,
-    expected_dll_sha256: &str,
+    _expected_dll_sha256: &str,
 ) -> ArabicModStatus {
     let Some(mods_dir) = mods_dir.filter(|p| !p.as_os_str().is_empty()) else {
         return ArabicModStatus {
             installed: false,
             active_mode: MODE_OFF.to_owned(),
             active_font: normalize_font(fallback_font),
-            missing_count: MOD_FILES.len(),
+            missing_count: MOD_FILES.len() - 1,
             mods_dir: None,
             repaired: false,
         };
     };
-    let (installed, missing_count) = fast_pack_present(mods_dir);
-    let fr_dll = mods_dir.join("gta6_arabic_fr.dll");
-    let subs_dll = mods_dir.join("gta6_arabic_subs.dll");
+    let (installed, missing_count) = fast_pack_present_or_legacy(mods_dir);
+    let v1_state = mods_dir.join(V1_STATE_REL);
 
     let mut active_mode = MODE_OFF.to_owned();
     let mut active_font = normalize_font(fallback_font);
 
-    if installed && fr_dll.is_file() && file_matches_sha256(&fr_dll, expected_dll_sha256) {
+    if installed && v1_state.is_file() {
+        let (enabled, ini_font, subs_only) = read_ini_values(&v1_state);
+        if enabled.unwrap_or(false) {
+            active_mode = if subs_only.unwrap_or(false) {
+                MODE_SUBTITLES.to_owned()
+            } else {
+                MODE_FULL.to_owned()
+            };
+        }
+        if let Some(f) = ini_font {
+            active_font = f;
+        }
+    } else if installed && mods_dir.join("gta6_arabic_fr.dll").is_file() {
         let (enabled, ini_font, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
         if enabled.unwrap_or(true) {
             active_mode = if subs_only.unwrap_or(false) {
@@ -474,10 +618,8 @@ fn inspect_in_dir_with_expected_sha(
         if let Some(f) = ini_font {
             active_font = f;
         }
-    } else if installed && subs_dll.is_file() && file_matches_sha256(&subs_dll, expected_dll_sha256)
-    {
-        let (enabled, ini_font, subs_only) =
-            read_ini_values(&mods_dir.join("gta6_arabic_subs.ini"));
+    } else if installed && mods_dir.join("gta6_arabic_subs.dll").is_file() {
+        let (enabled, ini_font, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_subs.ini"));
         if enabled.unwrap_or(true) {
             active_mode = if subs_only.unwrap_or(true) {
                 MODE_SUBTITLES.to_owned()
@@ -572,14 +714,14 @@ fn download_and_extract_in_dir(
             }
             Err(err) => {
                 last_err = Some(anyhow::Error::from(err).context(format!(
-                    "Downloading GTA VI Arabic localization pack from {url}"
+                    "Downloading GTA 6 Arabic localization pack from {url}"
                 )));
             }
         }
     }
     let mut response = response_opt.ok_or_else(|| {
         last_err.unwrap_or_else(|| {
-            anyhow::anyhow!("Downloading GTA VI Arabic localization pack failed")
+            anyhow::anyhow!("Downloading GTA 6 Arabic localization pack failed")
         })
     })?;
     let total = response.content_length();
@@ -635,8 +777,8 @@ fn download_and_extract_in_dir(
 }
 
 /// Ensures the Arabic localization pack is installed, verified, and configured in `mods_dir`
-/// for the requested mode and font. Returns immediately without locking or mutating disk when
-/// `arabic_mode` normalizes to `"off"`.
+/// for the requested mode and font. When `arabic_mode` normalizes to `"off"`, leaves missing
+/// directories untouched and retires any leftover legacy `gta6_arabic*.dll` files if present.
 pub fn ensure_installed_for_mode(
     app: &AppHandle,
     mods_dir: &Path,
@@ -647,36 +789,58 @@ pub fn ensure_installed_for_mode(
     let mode = normalize_mode(arabic_mode);
     let font = normalize_font(arabic_font);
     if mode == MODE_OFF {
+        if mods_dir.is_dir() {
+            let _ = migrate_legacy_to_v1_if_present(mods_dir);
+            let v1_state = mods_dir.join(V1_STATE_REL);
+            if v1_state.is_file() {
+                let _ = write_v1_state_ini(&v1_state, false, false, &font);
+            }
+            sync_mod_locales_for_mode(mods_dir, false);
+        }
         return Ok(inspect_in_dir(Some(mods_dir), &font));
     }
 
     let _guard = INSTALL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let migrated = migrate_legacy_to_v1_if_present(mods_dir)
+        .with_context(|| format!("Migrating Arabic localization in {}", mods_dir.display()))?;
     let (present, _) = fast_pack_present(mods_dir);
-    let repaired = if present {
-        verify_or_repair_active_dll(mods_dir)
-            .with_context(|| format!("Verifying Arabic localization in {}", mods_dir.display()))?
-    } else {
+    if !present {
         download_and_extract_in_dir(app, mods_dir, fast_preflight)?;
-        false
-    };
+    }
 
-    let mut status = apply_mode_in_dir_with_expected_sha(
-        mods_dir,
-        &mode,
-        &font,
-        MOD_FILES[0].sha256,
-    )?;
-    status.repaired = repaired;
+    let mut status =
+        apply_mode_in_dir_with_expected_sha(mods_dir, &mode, &font, MOD_FILES[0].sha256)?;
+    status.repaired = migrated;
     Ok(status)
 }
 
-/// Returns `true` iff Full Arabic (`gta6_arabic_fr.dll`) is active and not restricted to subtitles.
-pub fn is_full_arabic_active(mods_dir: &Path) -> bool {
-    if !mods_dir.join("gta6_arabic_fr.dll").is_file() {
-        return false;
+/// Returns `true` iff Arabic localization is enabled in either subtitles or full mode.
+pub fn is_arabic_active(mods_dir: &Path) -> bool {
+    let v1_state = mods_dir.join(V1_STATE_REL);
+    if v1_state.is_file() {
+        let (enabled, _, _) = read_ini_values(&v1_state);
+        return enabled.unwrap_or(false);
     }
-    let (enabled, _, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
-    enabled.unwrap_or(true) && !subs_only.unwrap_or(false)
+    if mods_dir.join("gta6_arabic_fr.dll").is_file() {
+        let (enabled, _, _) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
+        return enabled.unwrap_or(true);
+    }
+    false
+}
+
+/// Returns `true` iff Full Arabic localization is active and not restricted to subtitles.
+#[allow(dead_code)]
+pub fn is_full_arabic_active(mods_dir: &Path) -> bool {
+    let v1_state = mods_dir.join(V1_STATE_REL);
+    if v1_state.is_file() {
+        let (enabled, _, subs_only) = read_ini_values(&v1_state);
+        return enabled.unwrap_or(false) && !subs_only.unwrap_or(false);
+    }
+    if mods_dir.join("gta6_arabic_fr.dll").is_file() {
+        let (enabled, _, subs_only) = read_ini_values(&mods_dir.join("gta6_arabic_fr.ini"));
+        return enabled.unwrap_or(true) && !subs_only.unwrap_or(false);
+    }
+    false
 }
 
 fn has_mod_file(folder: &Path, target: &str) -> bool {
@@ -842,7 +1006,7 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
 /// default when missing, empty, `auto`, or `RB+Left`.
 #[allow(dead_code)]
 pub fn ensure_mango_menu_pad_default(mods_dir: &Path) -> Result<()> {
-    sync_mango_menu_locale(mods_dir, is_full_arabic_active(mods_dir))
+    sync_mango_menu_locale(mods_dir, is_arabic_active(mods_dir))
 }
 
 /// Syncs `vise-menu-settings.json` and `MangoMenu/settings.ini` locales and controller
@@ -864,18 +1028,20 @@ fn apply_mode_in_dir_with_expected_sha(
 ) -> Result<ArabicModStatus> {
     let mode = normalize_mode(raw_mode);
     let font = normalize_font(raw_font);
-    let fr_dll = mods_dir.join("gta6_arabic_fr.dll");
-    let subs_dll = mods_dir.join("gta6_arabic_subs.dll");
+
+    if mods_dir.is_dir() {
+        migrate_legacy_to_v1_if_present(mods_dir)?;
+    }
+
+    let v1_state = mods_dir.join(V1_STATE_REL);
 
     if mode == MODE_OFF {
-        if fr_dll.is_file() {
-            fs::remove_file(&fr_dll).with_context(|| format!("Disabling {}", fr_dll.display()))?;
+        if mods_dir.is_dir() {
+            if v1_state.is_file() || fast_pack_present(mods_dir).0 {
+                write_v1_state_ini(&v1_state, false, false, &font)?;
+            }
+            sync_mod_locales_for_mode(mods_dir, false);
         }
-        if subs_dll.is_file() {
-            fs::remove_file(&subs_dll)
-                .with_context(|| format!("Disabling {}", subs_dll.display()))?;
-        }
-        sync_mod_locales_for_mode(mods_dir, false);
         return Ok(inspect_in_dir_with_expected_sha(
             Some(mods_dir),
             &font,
@@ -889,23 +1055,8 @@ fn apply_mode_in_dir_with_expected_sha(
         "Arabic pack files are not installed in {}",
         mods_dir.display()
     );
-    let base_dll = mods_dir.join(MOD_FILES[0].rel_dest);
-    if mode == MODE_SUBTITLES {
-        if fr_dll.is_file() {
-            fs::remove_file(&fr_dll)?;
-        }
-        atomic_copy_verified(&base_dll, &subs_dll, expected_dll_sha256)
-            .with_context(|| format!("Activating {}", subs_dll.display()))?;
-        write_mod_ini(&mods_dir.join("gta6_arabic_subs.ini"), true, &font)?;
-    } else {
-        if subs_dll.is_file() {
-            fs::remove_file(&subs_dll)?;
-        }
-        atomic_copy_verified(&base_dll, &fr_dll, expected_dll_sha256)
-            .with_context(|| format!("Activating {}", fr_dll.display()))?;
-        write_mod_ini(&mods_dir.join("gta6_arabic_fr.ini"), false, &font)?;
-    }
-    sync_mod_locales_for_mode(mods_dir, mode == MODE_FULL);
+    write_v1_state_ini(&v1_state, true, mode == MODE_SUBTITLES, &font)?;
+    sync_mod_locales_for_mode(mods_dir, mode != MODE_OFF);
     Ok(inspect_in_dir_with_expected_sha(
         Some(mods_dir),
         &font,
@@ -920,6 +1071,100 @@ pub fn apply_mode_in_dir(
     raw_font: &str,
 ) -> Result<ArabicModStatus> {
     apply_mode_in_dir_with_expected_sha(mods_dir, raw_mode, raw_font, MOD_FILES[0].sha256)
+}
+
+fn stage_for_engine_with_expected_sha(
+    mods_dir: &Path,
+    engine: &str,
+    raw_mode: &str,
+    raw_font: &str,
+    expected_dll_sha256: &str,
+) -> Result<()> {
+    let mode = normalize_mode(raw_mode);
+    let font = normalize_font(raw_font);
+
+    if engine.eq_ignore_ascii_case("native") || mode == MODE_OFF {
+        retire_legacy_arabic_dlls(mods_dir)?;
+        return Ok(());
+    }
+
+    if !engine.eq_ignore_ascii_case("classic") {
+        return Ok(());
+    }
+
+    // Seed missing Classic-layout data files from arabic_data/v1/ without touching v1/.
+    for spec in MOD_FILES.iter().skip(1) {
+        let Some(legacy_rel) = spec.legacy_rel else {
+            continue;
+        };
+        let legacy_dest = mods_dir.join(legacy_rel);
+        if spec_file_valid(spec, &legacy_dest) {
+            continue;
+        }
+        let v1_src = mods_dir.join(spec.rel_dest);
+        if !spec_file_valid(spec, &v1_src) {
+            continue;
+        }
+        if spec.allow_local_lar1 || expected_dll_sha256 != MOD_FILES[0].sha256 {
+            atomic_copy_file(&v1_src, &legacy_dest)?;
+        } else {
+            atomic_copy_verified(&v1_src, &legacy_dest, spec.sha256)?;
+        }
+    }
+
+    let dll_src = mods_dir.join(MOD_FILES[0].rel_dest);
+    ensure!(
+        dll_src.is_file(),
+        "Arabic Classic DLL source is missing at {}",
+        dll_src.display()
+    );
+
+    let (active_dll, active_ini, stale_dll, stale_ini, subtitles_only) = if mode == MODE_FULL {
+        (
+            "gta6_arabic_fr.dll",
+            "gta6_arabic_fr.ini",
+            "gta6_arabic_subs.dll",
+            "gta6_arabic_subs.ini",
+            false,
+        )
+    } else {
+        (
+            "gta6_arabic_subs.dll",
+            "gta6_arabic_subs.ini",
+            "gta6_arabic_fr.dll",
+            "gta6_arabic_fr.ini",
+            true,
+        )
+    };
+
+    for stale in [stale_dll, stale_ini] {
+        let stale_path = mods_dir.join(stale);
+        if stale_path.exists() {
+            let _ = fs::remove_file(&stale_path);
+        }
+    }
+
+    atomic_copy_verified(&dll_src, &mods_dir.join(active_dll), expected_dll_sha256)?;
+    let ini_content = format!(
+        "[arabic]\r\n\
+         enabled = true\r\n\
+         target_language = all\r\n\
+         subtitles_only = {subtitles_only}\r\n\
+         font = {font}\r\n"
+    );
+    settings::atomic_write(&mods_dir.join(active_ini), ini_content.as_bytes())?;
+    Ok(())
+}
+
+/// Stages Arabic files in `mods_dir` for the selected engine (`"native"` or `"classic"`).
+/// Preserves `arabic_data/gta6_arabic.dll.bin` and `arabic_data/v1/` intact.
+pub fn stage_for_engine(
+    mods_dir: &Path,
+    engine: &str,
+    mode: &str,
+    font: &str,
+) -> Result<()> {
+    stage_for_engine_with_expected_sha(mods_dir, engine, mode, font, MOD_FILES[0].sha256)
 }
 
 #[cfg(test)]
@@ -975,30 +1220,36 @@ mod tests {
                 .unwrap();
         assert_eq!(subs.active_mode, MODE_SUBTITLES);
         assert_eq!(subs.active_font, "thmanyah_sans");
-        assert!(mods.join("gta6_arabic_subs.dll").is_file());
+        assert!(!mods.join("gta6_arabic_subs.dll").exists());
         assert!(!mods.join("gta6_arabic_fr.dll").exists());
-        let subs_ini = fs::read_to_string(mods.join("gta6_arabic_subs.ini")).unwrap();
-        assert!(subs_ini.contains("target_language = all"));
-        assert!(subs_ini.contains("subtitles_only = true"));
-        assert!(subs_ini.contains("font = thmanyah_sans"));
+        let v1_ini = fs::read_to_string(mods.join(V1_STATE_REL)).unwrap();
+        assert!(v1_ini.contains("enabled = true"));
+        assert!(v1_ini.contains("target_language = all"));
+        assert!(v1_ini.contains("subtitles_only = true"));
+        assert!(v1_ini.contains("font = thmanyah_sans"));
 
-        let full = apply_mode_in_dir_with_expected_sha(&mods, MODE_FULL, "tahoma", &fake_sha)
-            .unwrap();
+        let full =
+            apply_mode_in_dir_with_expected_sha(&mods, MODE_FULL, "tahoma", &fake_sha).unwrap();
         assert_eq!(full.active_mode, MODE_FULL);
         assert_eq!(full.active_font, "tahoma");
-        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
         assert!(!mods.join("gta6_arabic_subs.dll").exists());
-        let fr_ini = fs::read_to_string(mods.join("gta6_arabic_fr.ini")).unwrap();
-        assert!(fr_ini.contains("target_language = all"));
-        assert!(fr_ini.contains("subtitles_only = false"));
-        assert!(fr_ini.contains("font = tahoma"));
+        assert!(is_full_arabic_active(&mods));
+        let v1_ini = fs::read_to_string(mods.join(V1_STATE_REL)).unwrap();
+        assert!(v1_ini.contains("enabled = true"));
+        assert!(v1_ini.contains("target_language = all"));
+        assert!(v1_ini.contains("subtitles_only = false"));
+        assert!(v1_ini.contains("font = tahoma"));
 
         let off =
             apply_mode_in_dir_with_expected_sha(&mods, MODE_OFF, "tahoma", &fake_sha).unwrap();
         assert_eq!(off.active_mode, MODE_OFF);
         assert!(off.installed);
+        assert!(!is_full_arabic_active(&mods));
         assert!(!mods.join("gta6_arabic_fr.dll").exists());
         assert!(!mods.join("gta6_arabic_subs.dll").exists());
+        let v1_ini = fs::read_to_string(mods.join(V1_STATE_REL)).unwrap();
+        assert!(v1_ini.contains("enabled = false"));
     }
 
     #[test]
@@ -1035,39 +1286,55 @@ mod tests {
     }
 
     #[test]
-    fn verify_or_repair_active_dll_handles_missing_corrupt_and_bad_backup() {
+    fn v1_migration_retires_legacy_dlls_and_preserves_v083_rollback_assets() {
         let temp = tempfile::tempdir().unwrap();
-        let fake_sha = seed_fake_arabic_pack(temp.path());
         let mods = temp.path().join("mods");
-        let backup = mods.join(MOD_FILES[0].rel_dest);
-        let active = mods.join("gta6_arabic_fr.dll");
 
-        // Missing active DLL -> no repair needed, stays absent.
-        assert!(!verify_or_repair_active_dll_with_expected_sha(&mods, &fake_sha).unwrap());
-        assert!(!active.exists());
+        // Seed a v0.8.4 layout: legacy arabic_data/* + active gta6_arabic_fr.{dll,ini}.
+        for spec in MOD_FILES {
+            let legacy_rel = spec.legacy_rel.unwrap_or(spec.rel_dest);
+            let dest = mods.join(legacy_rel);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            if spec.allow_local_lar1 {
+                let mut bytes = make_lar1_bytes(b"LAR1", 1, 2, 1, 8);
+                bytes.resize(spec.bytes as usize, 0);
+                fs::write(&dest, &bytes).unwrap();
+            } else {
+                let file = std::fs::File::create(&dest).unwrap();
+                file.set_len(spec.bytes).unwrap();
+            }
+        }
+        fs::write(mods.join("gta6_arabic_fr.dll"), b"legacy-dll").unwrap();
+        fs::write(
+            mods.join("gta6_arabic_fr.ini"),
+            "[arabic]\r\nenabled = true\r\nsubtitles_only = false\r\nfont = thmanyah_sans\r\n",
+        )
+        .unwrap();
+        let disabled = mods.join(larp_modman::DISABLED_DIR);
+        fs::create_dir_all(&disabled).unwrap();
+        fs::write(disabled.join("gta6_arabic_subs.dll"), b"legacy-subs-dll").unwrap();
 
-        // Corrupt active DLL with valid backup -> repaired atomically.
-        fs::write(&active, b"corrupt-dll-bytes").unwrap();
-        assert!(verify_or_repair_active_dll_with_expected_sha(&mods, &fake_sha).unwrap());
-        assert!(file_matches_sha256(&active, &fake_sha));
+        let pre = inspect_in_dir(Some(&mods), DEFAULT_FONT);
+        assert!(pre.installed);
+        assert_eq!(pre.active_mode, MODE_FULL);
+        assert_eq!(pre.active_font, "thmanyah_sans");
 
-        // Corrupt active DLL with bad backup -> returns error.
-        fs::write(&active, b"corrupt-again").unwrap();
-        fs::write(&backup, b"corrupt-backup").unwrap();
-        assert!(verify_or_repair_active_dll_with_expected_sha(&mods, &fake_sha).is_err());
-    }
+        assert!(migrate_legacy_to_v1_if_present(&mods).unwrap());
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_fr.ini").exists());
+        assert!(!disabled.join("gta6_arabic_subs.dll").exists());
+        assert!(mods.join("arabic_data/gta6_arabic.dll.bin").is_file());
+        assert!(mods.join("arabic_data/ar_strings_packed.bin").is_file());
+        assert!(mods.join(LEGACY_ARCHIVE_DIR).join("gta6_arabic_fr.dll").is_file());
+        assert!(mods.join(V1_STATE_REL).is_file());
+        assert!(is_full_arabic_active(&mods));
 
-    #[test]
-    fn inspect_in_dir_rejects_wrong_sha256_dll() {
-        let temp = tempfile::tempdir().unwrap();
-        let _fake_sha = seed_fake_arabic_pack(temp.path());
-        let mods = temp.path().join("mods");
-        fs::write(mods.join("gta6_arabic_fr.dll"), b"not-the-real-dll").unwrap();
-        write_mod_ini(&mods.join("gta6_arabic_fr.ini"), false, "ibm_plex").unwrap();
+        // Ensure v1 migration seeded arabic_data/v1/*.bin (non-LAR1 sizes checked).
+        assert!(mods.join("arabic_data/v1/ar_strings_packed.bin").is_file());
+        assert!(mods.join("arabic_data/v1/ar_subtitles_only.bin").is_file());
 
-        let status = inspect_in_dir(Some(&mods), DEFAULT_FONT);
-        assert!(status.installed);
-        assert_eq!(status.active_mode, MODE_OFF);
+        // Second pass is a no-op once retired.
+        assert!(!retire_legacy_arabic_dlls(&mods).unwrap());
     }
 
     #[test]
@@ -1119,6 +1386,12 @@ mod tests {
             fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
             "language=en-US\nmenu_pad=LB+RB+Down\n"
         );
+
+        let v1_state = mods.join(V1_STATE_REL);
+        write_v1_state_ini(&v1_state, true, true, DEFAULT_FONT).unwrap();
+        assert!(is_arabic_active(&mods));
+        write_v1_state_ini(&v1_state, false, false, DEFAULT_FONT).unwrap();
+        assert!(!is_arabic_active(&mods));
 
         // Malformed vise-menu-settings.json must not abort MangoMenu/settings.ini sync,
         // and non-[general] section language keys must stay untouched.
@@ -1237,8 +1510,8 @@ mod tests {
         let fake_sha = seed_fake_arabic_pack(temp.path());
         let mods = temp.path().join("mods");
 
-        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
-        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        let full_path = mods.join("arabic_data/v1/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/v1/ar_subtitles_only.bin");
         let full_bytes = make_lar1_bytes(b"LAR1", 1, 3, 1, 24);
         let subs_bytes = make_lar1_bytes(b"LAR1", 1, 2, 0, 12);
         assert_ne!(full_bytes.len() as u64, MOD_FILES[1].bytes);
@@ -1276,8 +1549,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let fake_sha = seed_fake_arabic_pack(temp.path());
         let mods = temp.path().join("mods");
-        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
-        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        let full_path = mods.join("arabic_data/v1/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/v1/ar_subtitles_only.bin");
 
         // Keep ar_subtitles_only.bin as valid rebuilt LAR1 throughout while mutating ar_strings_packed.bin.
         fs::write(&subs_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
@@ -1308,7 +1581,7 @@ mod tests {
 
         // Non-LAR1 files (DLL and fonts) must still require exact byte length even with LAR1 header.
         fs::write(&full_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
-        let font_path = mods.join("arabic_data/fonts/ar_font_ibm_plex.bin");
+        let font_path = mods.join("arabic_data/v1/fonts/ar_font_ibm_plex.bin");
         fs::write(&font_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
         let (present, missing) = fast_pack_present(&mods);
         assert!(!present, "font with arbitrary LAR1 size must not pass");
@@ -1320,8 +1593,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let _fake_sha = seed_fake_arabic_pack(temp.path());
         let mods = temp.path().join("mods");
-        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
-        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        let full_path = mods.join("arabic_data/v1/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/v1/ar_subtitles_only.bin");
         fs::write(&subs_path, make_lar1_bytes(b"LAR1", 1, 2, 1, 8)).unwrap();
 
         // 28-byte fake header claiming 1 entry with zero payload bytes.
@@ -1387,8 +1660,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let _fake_sha = seed_fake_arabic_pack(temp.path());
         let mods = temp.path().join("mods");
-        let full_path = mods.join("arabic_data/ar_strings_packed.bin");
-        let subs_path = mods.join("arabic_data/ar_subtitles_only.bin");
+        let full_path = mods.join("arabic_data/v1/ar_strings_packed.bin");
+        let subs_path = mods.join("arabic_data/v1/ar_subtitles_only.bin");
 
         // Current v0.8.3 packs pass.
         assert!(fast_pack_present(&mods).0);
@@ -1413,5 +1686,54 @@ mod tests {
             assert!(!fast_pack_present(&mods).0, "legacy subs len={legacy_len}");
             assert_eq!(fast_pack_present(&mods).1, 1, "legacy subs len={legacy_len}");
         }
+    }
+
+    #[test]
+    fn stage_for_engine_toggles_classic_dlls_and_retires_for_native_or_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+
+        // Classic full mode seeds legacy data files from v1/ and stages gta6_arabic_fr.{dll,ini}.
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_FULL, "thmanyah_sans", &fake_sha)
+            .unwrap();
+        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        assert!(mods.join("gta6_arabic_fr.ini").is_file());
+        assert!(!mods.join("gta6_arabic_subs.dll").exists());
+        assert!(mods.join("arabic_data/ar_strings_packed.bin").is_file());
+        assert!(mods.join("arabic_data/v1/ar_strings_packed.bin").is_file());
+        assert!(mods.join(MOD_FILES[0].rel_dest).is_file());
+        let fr_ini = fs::read_to_string(mods.join("gta6_arabic_fr.ini")).unwrap();
+        assert!(fr_ini.contains("enabled = true"));
+        assert!(fr_ini.contains("subtitles_only = false"));
+        assert!(fr_ini.contains("font = thmanyah_sans"));
+
+        // Classic subtitles mode swaps to gta6_arabic_subs.{dll,ini}.
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_SUBTITLES, "tahoma", &fake_sha)
+            .unwrap();
+        assert!(mods.join("gta6_arabic_subs.dll").is_file());
+        assert!(mods.join("gta6_arabic_subs.ini").is_file());
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_fr.ini").exists());
+        let subs_ini = fs::read_to_string(mods.join("gta6_arabic_subs.ini")).unwrap();
+        assert!(subs_ini.contains("subtitles_only = true"));
+        assert!(subs_ini.contains("font = tahoma"));
+
+        // Native mode retires active DLLs while preserving arabic_data/gta6_arabic.dll.bin and v1/.
+        stage_for_engine_with_expected_sha(&mods, "native", MODE_FULL, "tahoma", &fake_sha)
+            .unwrap();
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_subs.dll").exists());
+        assert!(mods.join(MOD_FILES[0].rel_dest).is_file());
+        assert!(mods.join("arabic_data/v1/ar_strings_packed.bin").is_file());
+
+        // Classic off mode also retires active DLLs.
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_FULL, "ibm_plex", &fake_sha)
+            .unwrap();
+        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_OFF, "ibm_plex", &fake_sha)
+            .unwrap();
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_subs.dll").exists());
     }
 }

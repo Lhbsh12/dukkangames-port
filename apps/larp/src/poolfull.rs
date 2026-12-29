@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3 (apps/larp/src/poolfull.rs and crates/larp-game/src/hooks.rs).
 //! A take from one of the title's element pools that comes back empty
 //! instead of trapping.
 //!
@@ -14,13 +16,51 @@
 //! the empty returns that met a full or unbacked pool, said at the 1st,
 //! 2nd, 4th, 8th and so on, with the pool's count and elements in use.
 //!
-//! Always on for the build it knows; nothing is placed unless both sites
-//! hold the bytes the table says.
+//! Enabled by default. LARP_POOL_FULL_GUARD=0 leaves both sites alone.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use larp_game::hooks::PoolFull;
+use crate::poolfix::image;
+use larp_game::hooks::{Function, Load};
+
+#[derive(Clone, Copy)]
+struct PoolFull {
+    /// `take(kind, source, key, flag, extra) -> element or 0`.
+    take: Function,
+    /// The take's empty return (`xor edi, edi; jmp` to the epilogue), then
+    /// the trap both pool checks branch to and the `xor edi, edi` after it:
+    /// `new` makes the trap a short jump back to the empty return.
+    trap: Load,
+    /// The title's global that points at the pool, and in the pool its
+    /// storage pointer, element count, elements in use and free-list head.
+    pool: usize,
+    storage_at: usize,
+    count_at: usize,
+    in_use_at: usize,
+    head_at: usize,
+    /// The free-list head's low 32 bits when no element is free.
+    empty: u32,
+}
+
+const TABLE: PoolFull = PoolFull {
+    take: Function {
+        rva: 0xC3_2580,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+        rip_relative: &[],
+    },
+    trap: Load {
+        rva: 0xC3_263B,
+        old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+        new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+    },
+    pool: 0xA9E_C960,
+    storage_at: 0x0,
+    count_at: 0xC,
+    in_use_at: 0x10,
+    head_at: 0x20,
+    empty: 0x1_FFFE,
+};
 
 struct At {
     base: usize,
@@ -54,7 +94,10 @@ impl Why {
         if h.storage == 0 {
             Some(Self::Unbacked { count: h.count })
         } else if h.head == empty {
-            Some(Self::Full { count: h.count, in_use: h.in_use })
+            Some(Self::Full {
+                count: h.count,
+                in_use: h.in_use,
+            })
         } else {
             None
         }
@@ -62,8 +105,12 @@ impl Why {
 
     fn text(self) -> String {
         match self {
-            Self::Full { count, in_use } => format!("every element taken ({in_use} in use of {count})"),
-            Self::Unbacked { count } => format!("the pool's storage for {count} elements was never made"),
+            Self::Full { count, in_use } => {
+                format!("every element taken ({in_use} in use of {count})")
+            }
+            Self::Unbacked { count } => {
+                format!("the pool's storage for {count} elements was never made")
+            }
         }
     }
 }
@@ -95,8 +142,12 @@ unsafe fn header(global: usize, p: &PoolFull) -> Option<Header> {
 
 fn note_empty() {
     let Some(at) = AT.get() else { return };
-    let Some(h) = (unsafe { header(at.base + at.p.pool, &at.p) }) else { return };
-    let Some(why) = Why::of(h, at.p.empty) else { return };
+    let Some(h) = (unsafe { header(at.base + at.p.pool, &at.p) }) else {
+        return;
+    };
+    let Some(why) = Why::of(h, at.p.empty) else {
+        return;
+    };
     let n = EMPTY_TAKES.fetch_add(1, Ordering::Relaxed) + 1;
     if said(n) {
         tracing::warn!(
@@ -108,7 +159,13 @@ fn note_empty() {
     }
 }
 
-extern "system" fn take(kind: u32, source: usize, key: *const usize, flag: usize, extra: u32) -> usize {
+extern "system" fn take(
+    kind: u32,
+    source: usize,
+    key: *const usize,
+    flag: usize,
+    extra: u32,
+) -> usize {
     let original: Take = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
     let got = original(kind, source, key, flag, extra);
     if got == 0 && !key.is_null() && unsafe { key.read() } != 0 {
@@ -137,42 +194,85 @@ fn place(
     detour_take: impl FnOnce() -> Result<(), String>,
 ) -> Placed {
     if take_bytes != p.take.entry {
-        return Placed::Nothing(format!("title+{:#x} (the take) is not the code the table names", p.take.rva));
+        return Placed::Nothing(format!(
+            "title+{:#x} (the take) is not the code the table names",
+            p.take.rva
+        ));
     }
     if trap_bytes != p.trap.old {
-        return Placed::Nothing(format!("title+{:#x} (the trap) is not the code the table names", p.trap.rva));
+        return Placed::Nothing(format!(
+            "title+{:#x} (the trap) is not the code the table names",
+            p.trap.rva
+        ));
     }
     publish();
     if let Err(e) = turn_trap() {
-        return Placed::Nothing(format!("the trap at title+{:#x} not turned: {e}", p.trap.rva + 7));
+        return Placed::Nothing(format!(
+            "the trap at title+{:#x} not turned: {e}",
+            p.trap.rva + 7
+        ));
     }
     match detour_take() {
         Ok(()) => Placed::TrapAndCount,
-        Err(e) => Placed::TrapOnly(format!("the take at title+{:#x} not detoured: {e}", p.take.rva)),
+        Err(e) => Placed::TrapOnly(format!(
+            "the take at title+{:#x} not detoured: {e}",
+            p.take.rva
+        )),
     }
+}
+
+fn enabled(value: Option<&str>) -> bool {
+    crate::vehfree::on(value, true)
 }
 
 /// Turns the pool take's trap into its empty return and counts the empty
 /// takes, in the image at `base`, if it is the build the table is for.
 /// Call before the title runs.
+#[allow(dead_code)]
 pub fn install(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pool_full) else {
-        tracing::debug!("hook: none for this build (pool full)");
+    if !enabled(std::env::var("LARP_POOL_FULL_GUARD").ok().as_deref()) {
+        tracing::info!("pool full: disabled via LARP_POOL_FULL_GUARD");
         return;
-    };
-    let take_bytes = unsafe { std::slice::from_raw_parts((base + p.take.rva) as *const u8, p.take.entry.len()) };
-    let trap_bytes = unsafe { std::slice::from_raw_parts((base + p.trap.rva) as *const u8, p.trap.old.len()) };
+    }
+    if !blake3_hex.eq_ignore_ascii_case(image::BUILD) || AT.get().is_some() {
+        tracing::warn!("pool full: unsupported build or already initialized");
+        return;
+    }
+    let p = TABLE;
+    let mut take_bytes = vec![0; p.take.entry.len()];
+    let mut trap_bytes = vec![0; p.trap.old.len()];
+    if base == 0
+        || base.checked_add(p.pool).is_none()
+        || !image::read(base + p.take.rva, &mut take_bytes)
+        || !image::read(base + p.trap.rva, &mut trap_bytes)
+    {
+        tracing::warn!("pool full: unreadable title code, skipping both hooks");
+        return;
+    }
+    // SAFETY: called during boot. Both sites are verified by place and
+    // rechecked by the loader before each write.
     let placed = place(
-        take_bytes,
-        trap_bytes,
+        &take_bytes,
+        &trap_bytes,
         &p,
         || {
             let _ = AT.set(At { base, p });
         },
-        || unsafe { larp_loader::patch(base + p.trap.rva, p.trap.old, p.trap.new) }.map_err(|e| e.to_string()),
         || {
-            unsafe { larp_loader::detour(base + p.take.rva, p.take.entry, p.take.rip_relative, take as *const () as usize, &ORIGINAL) }
+            unsafe { larp_loader::patch(base + p.trap.rva, p.trap.old, p.trap.new) }
                 .map_err(|e| e.to_string())
+        },
+        || {
+            unsafe {
+                larp_loader::detour(
+                    base + p.take.rva,
+                    p.take.entry,
+                    p.take.rip_relative,
+                    take as *const () as usize,
+                    &ORIGINAL,
+                )
+            }
+            .map_err(|e| e.to_string())
         },
     );
     match placed {
@@ -192,10 +292,17 @@ pub fn install(blake3_hex: &str, base: usize) {
 mod tests {
     use super::*;
 
-    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
     fn table() -> PoolFull {
-        larp_game::hooks::hooks(BUILD).and_then(|h| h.pool_full).expect("1.0.2.1 pool_full entry")
+        TABLE
+    }
+
+    #[test]
+    fn pool_full_can_be_disabled() {
+        assert!(enabled(None));
+        assert!(enabled(Some("on")));
+        for off in ["0", " Off ", "no", "false", ""] {
+            assert!(!enabled(Some(off)));
+        }
     }
 
     #[test]
@@ -207,11 +314,32 @@ mod tests {
 
     #[test]
     fn why_tells_a_full_pool_from_an_unbacked_one() {
-        let h = Header { storage: 0x1000, count: 8, in_use: 8, head: 0x1_FFFE };
-        assert_eq!(Why::of(h, 0x1_FFFE), Some(Why::Full { count: 8, in_use: 8 }));
-        assert_eq!(Why::of(Header { storage: 0, ..h }, 0x1_FFFE), Some(Why::Unbacked { count: 8 }));
+        let h = Header {
+            storage: 0x1000,
+            count: 8,
+            in_use: 8,
+            head: 0x1_FFFE,
+        };
+        assert_eq!(
+            Why::of(h, 0x1_FFFE),
+            Some(Why::Full {
+                count: 8,
+                in_use: 8
+            })
+        );
+        assert_eq!(
+            Why::of(Header { storage: 0, ..h }, 0x1_FFFE),
+            Some(Why::Unbacked { count: 8 })
+        );
         assert_eq!(Why::of(Header { head: 3, ..h }, 0x1_FFFE), None);
-        assert!(Why::Full { count: 8, in_use: 8 }.text().contains("8 in use of 8"));
+        assert!(
+            Why::Full {
+                count: 8,
+                in_use: 8
+            }
+            .text()
+            .contains("8 in use of 8")
+        );
     }
 
     #[test]
@@ -225,7 +353,15 @@ mod tests {
         let global = pool.as_mut_ptr() as usize;
         let none = 0usize;
         let got = unsafe { header(&global as *const usize as usize, &p) };
-        assert_eq!(got, Some(Header { storage: 0xABC0, count: 0x10, in_use: 7, head: 0x1_FFFE }));
+        assert_eq!(
+            got,
+            Some(Header {
+                storage: 0xABC0,
+                count: 0x10,
+                in_use: 7,
+                head: 0x1_FFFE
+            })
+        );
         assert_eq!(unsafe { header(&none as *const usize as usize, &p) }, None);
     }
 
@@ -259,7 +395,11 @@ mod tests {
         let mut trap = p.trap.old.to_vec();
         trap[2] = 0x90;
         let already = p.trap.new;
-        for (take_bytes, trap_bytes) in [(&take[..], p.trap.old), (p.take.entry, &trap[..]), (p.take.entry, already)] {
+        for (take_bytes, trap_bytes) in [
+            (&take[..], p.trap.old),
+            (p.take.entry, &trap[..]),
+            (p.take.entry, already),
+        ] {
             let steps = std::cell::RefCell::new(Vec::<&str>::new());
             let placed = place(
                 take_bytes,
@@ -283,23 +423,57 @@ mod tests {
     #[test]
     fn a_failed_detour_keeps_the_turned_trap_and_a_failed_turn_stops_there() {
         let p = table();
-        let placed = place(p.take.entry, p.trap.old, &p, || {}, || Ok(()), || Err("no room".into()));
-        assert!(matches!(placed, Placed::TrapOnly(ref why) if why.contains("no room")), "{placed:?}");
+        let placed = place(
+            p.take.entry,
+            p.trap.old,
+            &p,
+            || {},
+            || Ok(()),
+            || Err("no room".into()),
+        );
+        assert!(
+            matches!(placed, Placed::TrapOnly(ref why) if why.contains("no room")),
+            "{placed:?}"
+        );
         let detoured = std::cell::Cell::new(false);
-        let placed = place(p.take.entry, p.trap.old, &p, || {}, || Err("protect".into()), || {
-            detoured.set(true);
-            Ok(())
-        });
-        assert!(matches!(placed, Placed::Nothing(ref why) if why.contains("protect")), "{placed:?}");
+        let placed = place(
+            p.take.entry,
+            p.trap.old,
+            &p,
+            || {},
+            || Err("protect".into()),
+            || {
+                detoured.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(placed, Placed::Nothing(ref why) if why.contains("protect")),
+            "{placed:?}"
+        );
         assert!(!detoured.get());
     }
 
     #[cfg(windows)]
     mod run {
         use super::*;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-        };
+        use std::ffi::c_void;
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(
+                address: *const c_void,
+                size: usize,
+                kind: u32,
+                protect: u32,
+            ) -> *mut c_void;
+            fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
+        }
 
         /// The pool header the take reads, as words: storage, stride and
         /// count, elements in use, a word the take does not read, the head,
@@ -335,17 +509,20 @@ mod tests {
         fn fixture(window: &[u8]) -> Vec<u8> {
             let mut code = vec![0xCCu8; DONE + 5];
             let head: &[u8] = &[
-                0x57, 0x31, 0xFF, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x74, 0x58, 0x4C, 0x8B,
-                0x59, 0x28, 0x41, 0x89, 0xC1, 0x49, 0x89, 0xC2, 0x89, 0xC2, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00,
-                0xFF, 0xFF, 0xFF, 0xFF, 0x4D, 0x21, 0xC2, 0x47, 0x8B, 0x1C, 0x8B, 0x41, 0x81, 0xE3, 0xFF, 0xFF,
-                0x01, 0x00, 0x4D, 0x09, 0xD3, 0xF0, 0x4C, 0x0F, 0xB1, 0x59, 0x20, 0x75, 0xCA, 0xF0, 0xFF, 0x41,
-                0x10, 0x8B, 0x41, 0x30, 0x4C, 0x8B, 0x41, 0x28, 0x43, 0x09, 0x04, 0x88, 0x48, 0x8B, 0x39, 0x48,
-                0x85, 0xFF, 0x74, 0x12, 0x8B, 0x41, 0x08, 0x0F, 0xAF, 0xC2, 0x48, 0x01, 0xC7, 0xEB, 0x0A,
+                0x57, 0x31, 0xFF, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x74, 0x58,
+                0x4C, 0x8B, 0x59, 0x28, 0x41, 0x89, 0xC1, 0x49, 0x89, 0xC2, 0x89, 0xC2, 0x49, 0xB8,
+                0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x4D, 0x21, 0xC2, 0x47, 0x8B, 0x1C,
+                0x8B, 0x41, 0x81, 0xE3, 0xFF, 0xFF, 0x01, 0x00, 0x4D, 0x09, 0xD3, 0xF0, 0x4C, 0x0F,
+                0xB1, 0x59, 0x20, 0x75, 0xCA, 0xF0, 0xFF, 0x41, 0x10, 0x8B, 0x41, 0x30, 0x4C, 0x8B,
+                0x41, 0x28, 0x43, 0x09, 0x04, 0x88, 0x48, 0x8B, 0x39, 0x48, 0x85, 0xFF, 0x74, 0x12,
+                0x8B, 0x41, 0x08, 0x0F, 0xAF, 0xC2, 0x48, 0x01, 0xC7, 0xEB, 0x0A,
             ];
             assert_eq!(head.len(), WINDOW);
             code[..WINDOW].copy_from_slice(head);
             code[WINDOW..WINDOW + window.len()].copy_from_slice(window);
-            let tail: &[u8] = &[0x48, 0xC7, 0x41, 0x38, 0x01, 0x00, 0x00, 0x00, 0xE9, 0x96, 0x00, 0x00, 0x00];
+            let tail: &[u8] = &[
+                0x48, 0xC7, 0x41, 0x38, 0x01, 0x00, 0x00, 0x00, 0xE9, 0x96, 0x00, 0x00, 0x00,
+            ];
             code[BUILT..BUILT + tail.len()].copy_from_slice(tail);
             code[DONE..].copy_from_slice(&[0x48, 0x89, 0xF8, 0x5F, 0xC3]);
             code
@@ -355,11 +532,19 @@ mod tests {
         /// `larp_loader::patch` (the call `install` makes), on `pool`.
         fn take_turned(p: &PoolFull, pool: &mut Pool) -> usize {
             let code = fixture(p.trap.old);
-            let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+            let page = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    4096,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            } as *mut u8;
             assert!(!page.is_null());
             unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
             let window = page as usize + WINDOW;
-            unsafe { larp_loader::patch(window, p.trap.old, p.trap.new) }.expect("the window holds the table's old bytes");
+            unsafe { larp_loader::patch(window, p.trap.old, p.trap.new) }
+                .expect("the window holds the table's old bytes");
             let run: extern "system" fn(*mut Pool) -> usize = unsafe { std::mem::transmute(page) };
             let got = run(pool);
             unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
@@ -367,12 +552,33 @@ mod tests {
         }
 
         fn links(count: u32) -> Vec<u32> {
-            (0..count).map(|i| if i + 1 == count { 0x3_FFFE } else { (i + 1) | 0x2_0000 }).collect()
+            (0..count)
+                .map(|i| {
+                    if i + 1 == count {
+                        0x3_FFFE
+                    } else {
+                        (i + 1) | 0x2_0000
+                    }
+                })
+                .collect()
         }
 
         fn pool(storage: &mut [u8], links: &mut [u32], head: u64) -> Pool {
-            let storage = if storage.is_empty() { 0 } else { storage.as_mut_ptr() as u64 };
-            Pool([storage, 0x130 | (links.len() as u64) << 32, 0, 0, head, links.as_mut_ptr() as u64, 0x1_FFFF, 0])
+            let storage = if storage.is_empty() {
+                0
+            } else {
+                storage.as_mut_ptr() as u64
+            };
+            Pool([
+                storage,
+                0x130 | (links.len() as u64) << 32,
+                0,
+                0,
+                head,
+                links.as_mut_ptr() as u64,
+                0x1_FFFF,
+                0,
+            ])
         }
 
         #[test]
@@ -380,9 +586,21 @@ mod tests {
             let p = table();
             let code = fixture(p.trap.old);
             assert_eq!(code[WINDOW + 7], 0xCC);
-            assert_eq!(code[0x0E + 0x58], 0xCC, "the empty-list branch lands on the trap");
-            assert_eq!(code[0x54 + 0x12], 0xCC, "the no-storage branch lands on the trap");
-            assert_eq!(WINDOW + 7 + 0xA6, DONE, "the empty return's jmp lands on the epilogue");
+            assert_eq!(
+                code[0x0E + 0x58],
+                0xCC,
+                "the empty-list branch lands on the trap"
+            );
+            assert_eq!(
+                code[0x54 + 0x12],
+                0xCC,
+                "the no-storage branch lands on the trap"
+            );
+            assert_eq!(
+                WINDOW + 7 + 0xA6,
+                DONE,
+                "the empty return's jmp lands on the epilogue"
+            );
         }
 
         #[test]
@@ -399,7 +617,10 @@ mod tests {
             assert_eq!(l[0] & 0x1_FFFF, 0x1_FFFF);
 
             let mut pool2 = self::pool(&mut storage, &mut l, 2);
-            assert_eq!(take_turned(&p, &mut pool2), storage.as_ptr() as usize + 2 * 0x130);
+            assert_eq!(
+                take_turned(&p, &mut pool2),
+                storage.as_ptr() as usize + 2 * 0x130
+            );
             assert_eq!(pool2.head() as u32, 3);
         }
 

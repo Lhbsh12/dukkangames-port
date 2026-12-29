@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3 (apps/larp/src/poolfix.rs and crates/larp-game/src/hooks.rs).
 //! Boot-time expansion of the title's 48-byte render record pool
 //! (`g_heap_events_pool` in GPU slab R3) and 32-byte GPU record pool
 //! (`DAT_148f23608[9]`, stride 32, hash `0x037D22C8` in GPU slab R4).
@@ -21,7 +23,117 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use larp_game::hooks::{Function, RecordPools};
+use larp_game::hooks::Function;
+
+/// The local pool tables all describe retail 1.0.2.1. Check the full
+/// hash even if larp-game later adds more supported titles.
+pub(crate) mod image {
+    use larp_game::hooks::Function;
+    use std::ffi::c_void;
+
+    pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            src: *const c_void,
+            dst: *mut c_void,
+            len: usize,
+            copied: *mut usize,
+        ) -> i32;
+    }
+
+    // Let Windows check the source, including when an optional sampler
+    // races shutdown. Never accept a short read.
+    pub fn read(address: usize, bytes: &mut [u8]) -> bool {
+        if address == 0 || address.checked_add(bytes.len()).is_none() {
+            return false;
+        }
+        let mut copied = 0;
+        // SAFETY: bytes is writable for the requested length.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as *const _,
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                &mut copied,
+            )
+        };
+        ok != 0 && copied == bytes.len()
+    }
+
+    pub fn matches(base: usize, rva: usize, expected: &[u8]) -> bool {
+        let Some(addr) = base.checked_add(rva) else {
+            return false;
+        };
+        let mut got = vec![0; expected.len()];
+        base != 0 && !expected.is_empty() && read(addr, &mut got) && got == expected
+    }
+
+    pub fn verify_entries(base: usize, entries: &[Function]) -> bool {
+        for f in entries {
+            if !matches(base, f.rva, f.entry) {
+                tracing::warn!(
+                    "pool hook: unreadable or unexpected bytes at title+{:#x}, skipping group",
+                    f.rva
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RecordPools {
+    /// `FUN_145c5ff00() -> u64`: allocates GPU slabs R3 and R4 from the u64 byte
+    /// sizes stored at `r3_slab_size` and `r4_slab_size`.
+    gpu_slabs_init: Function,
+    r3_slab_size: usize,
+    r4_slab_size: usize,
+    /// `FUN_140cc8170(cfg, r4_bytes, param_3)`: slices R3/R4; reads the 48-byte
+    /// render record pool count `u32` at `cfg + record48_count_offset`.
+    frameheap_layout_init: Function,
+    record48_count_offset: usize,
+    /// `FUN_1450cef10(pool_idx: u32) -> u32`: returns the configured entry count
+    /// for each of the 24 GPU sub-pools (used by R4 sizing, `atMemoryPool` setup,
+    /// and graphics/compute SRV binding).
+    gpupool_count_lookup: Function,
+    /// Index of the 32-byte GPU record pool in `DAT_146500890[0..24]` (stride 32).
+    record32_pool_index: u32,
+}
+
+const TABLE: RecordPools = RecordPools {
+    // `push r15, r14, rsi, rdi, rbx; sub rsp, 40h` (0x5C5FF00).
+    gpu_slabs_init: Function {
+        rva: 0x5C5_FF00,
+        entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40,
+        ],
+        rip_relative: &[],
+    },
+    r3_slab_size: 0xA94_3918,
+    r4_slab_size: 0xA94_3920,
+    // `push r15, r14, r13, r12, rsi, rdi, rbp, rbx` (0x0CC8170).
+    frameheap_layout_init: Function {
+        rva: 0x0CC_8170,
+        entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+        ],
+        rip_relative: &[],
+    },
+    record48_count_offset: 0x18,
+    // `mov rax, [rip + 0x5AEFFD9]` (`g_gameconfig_pools`, 0x50CEF10).
+    gpupool_count_lookup: Function {
+        rva: 0x50C_EF10,
+        entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+        rip_relative: &[3],
+    },
+    record32_pool_index: 9,
+};
 
 /// Extra bytes added to GPU slabs R3 and R4 before `FUN_145c5ff00` allocates
 /// them (4 MiB each, rounded to 64 KiB by the title).
@@ -62,10 +174,6 @@ static ORIG_GPU_SLABS_INIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FRAMEHEAP_LAYOUT_INIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GPUPOOL_COUNT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 
-fn at() -> &'static At {
-    AT.get().expect("poolfix hooks installed before title runs")
-}
-
 /// Parses `LARP_RECORD_POOL`: unset/`1`/`on`/`true`/`auto` -> `Default`,
 /// `0`/`off`/`false`/`no` -> `None`, integer -> clamped `Explicit(n)`.
 fn parse_config(value: Option<&str>) -> Result<Option<PoolConfig>, String> {
@@ -81,7 +189,9 @@ fn parse_config(value: Option<&str>) -> Result<Option<PoolConfig>, String> {
         "1" | "on" | "true" | "auto" | "yes" => Ok(Some(PoolConfig::Default)),
         _ => match trimmed.parse::<u32>() {
             Ok(0) => Ok(None),
-            Ok(n) => Ok(Some(PoolConfig::Explicit(n.clamp(MIN_RECORD_COUNT, MAX_RECORD_COUNT)))),
+            Ok(n) => Ok(Some(PoolConfig::Explicit(
+                n.clamp(MIN_RECORD_COUNT, MAX_RECORD_COUNT),
+            ))),
             Err(_) => Err(format!("invalid LARP_RECORD_POOL={raw:?}")),
         },
     }
@@ -110,9 +220,7 @@ fn record48_target_count(stock: u32, cfg: PoolConfig) -> u32 {
 
 fn record32_target_count(stock: u32, cfg: PoolConfig) -> u32 {
     let desired = match cfg {
-        // Double stock (floor 40,000) so `pool[9]` always gains real headroom even
-        // if gameconfig already configured >20,000 entries.
-        PoolConfig::Default => DEFAULT_RECORD_COUNT.max(stock.saturating_mul(2)),
+        PoolConfig::Default => DEFAULT_RECORD_COUNT,
         PoolConfig::Explicit(n) => n,
     };
     bounded_target(stock, desired, RECORD32_STRIDE, R4_EXTRA_BYTES)
@@ -122,21 +230,38 @@ fn record32_target_count(stock: u32, cfg: PoolConfig) -> u32 {
 /// the title allocates its unified GPU slabs. If allocation fails on a tight-RAM
 /// host, restores the original sizes, leaves `SLABS_GROWN = false`, and retries.
 extern "system" fn hook_gpu_slabs_init() -> u64 {
-    let t = at();
     let orig: extern "system" fn() -> u64 =
         unsafe { std::mem::transmute(ORIG_GPU_SLABS_INIT.load(Ordering::Acquire)) };
+    let Some(t) = AT.get() else { return orig() };
     let r3_ptr = (t.base + t.rp.r3_slab_size) as *mut u64;
     let r4_ptr = (t.base + t.rp.r4_slab_size) as *mut u64;
 
-    // SAFETY: `r3_slab_size` and `r4_slab_size` are the title's own u64 slab size
-    // globals read exclusively by `FUN_145c5ff00` once during boot.
+    // SAFETY: these are the title's two slab globals, used only during boot.
+    unsafe { init_slabs(r3_ptr, r4_ptr, &SLABS_GROWN, || orig()) }
+}
+
+/// # Safety
+/// Both pointers are writable u64 slab sizes under exclusive boot-time access.
+/// On failure the allocator must have released its partial allocation.
+unsafe fn init_slabs(
+    r3_ptr: *mut u64,
+    r4_ptr: *mut u64,
+    grown: &AtomicBool,
+    mut orig: impl FnMut() -> u64,
+) -> u64 {
+    grown.store(false, Ordering::Release);
     let (old_r3, old_r4) = unsafe { (r3_ptr.read_unaligned(), r4_ptr.read_unaligned()) };
     if old_r3 == 0 || old_r4 == 0 {
         return orig();
     }
 
-    let new_r3 = old_r3.saturating_add(R3_EXTRA_BYTES);
-    let new_r4 = old_r4.saturating_add(R4_EXTRA_BYTES);
+    let (Some(new_r3), Some(new_r4)) = (
+        old_r3.checked_add(R3_EXTRA_BYTES),
+        old_r4.checked_add(R4_EXTRA_BYTES),
+    ) else {
+        tracing::warn!("poolfix: slab size overflow, retaining stock sizes");
+        return orig();
+    };
     unsafe {
         r3_ptr.write_unaligned(new_r3);
         r4_ptr.write_unaligned(new_r4);
@@ -144,7 +269,7 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
 
     let ret = orig();
     if (ret as u8) != 0 {
-        SLABS_GROWN.store(true, Ordering::Release);
+        grown.store(true, Ordering::Release);
         tracing::info!(
             "poolfix: grew GPU slabs R3 {} -> {} MiB, R4 {} -> {} MiB",
             old_r3 >> 20,
@@ -157,12 +282,13 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
 
     // `FUN_145c5ff00` already tore down and zeroed its partial allocation via
     // `FUN_142481c30`; restore stock slab sizes and retry cleanly.
-    SLABS_GROWN.store(false, Ordering::Release);
     unsafe {
         r3_ptr.write_unaligned(old_r3);
         r4_ptr.write_unaligned(old_r4);
     }
-    tracing::warn!("poolfix: expanded R3/R4 slab allocation failed; retrying with stock slab sizes");
+    tracing::warn!(
+        "poolfix: expanded R3/R4 slab allocation failed; retrying with stock slab sizes"
+    );
     orig()
 }
 
@@ -170,10 +296,12 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
 /// stack config block passed by `FUN_140cba630` before `FUN_140cc8170` slices R3
 /// and sets `DAT_1477ae300`.
 extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, param_3: i32) {
-    let t = at();
     let orig: extern "system" fn(usize, usize, i32) =
         unsafe { std::mem::transmute(ORIG_FRAMEHEAP_LAYOUT_INIT.load(Ordering::Acquire)) };
 
+    let Some(t) = AT.get() else {
+        return orig(cfg_ptr, r4_bytes, param_3);
+    };
     if SLABS_GROWN.load(Ordering::Acquire) && cfg_ptr != 0 {
         let count_ptr = (cfg_ptr + t.rp.record48_count_offset) as *mut u32;
         // SAFETY: `cfg_ptr` is the live stack config block built by `FUN_140cba630`;
@@ -183,7 +311,9 @@ extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, p
         if new_n > old_n {
             unsafe { count_ptr.write_unaligned(new_n) };
             let extra_kib = (u64::from(new_n - old_n) * RECORD48_STRIDE) >> 10;
-            tracing::info!("poolfix: 48-byte render record pool {old_n} -> {new_n} (+{extra_kib} KiB in R3)");
+            tracing::info!(
+                "poolfix: 48-byte render record pool {old_n} -> {new_n} (+{extra_kib} KiB in R3)"
+            );
         }
     }
 
@@ -194,11 +324,11 @@ extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, p
 /// all four title consumers (R4 sizing, `atMemoryPool` setup, and gfx/compute
 /// SRV binds).
 extern "system" fn hook_gpupool_count_lookup(pool_idx: u32) -> u32 {
-    let t = at();
     let orig: extern "system" fn(u32) -> u32 =
         unsafe { std::mem::transmute(ORIG_GPUPOOL_COUNT_LOOKUP.load(Ordering::Acquire)) };
     let stock = orig(pool_idx);
 
+    let Some(t) = AT.get() else { return stock };
     if pool_idx == t.rp.record32_pool_index && SLABS_GROWN.load(Ordering::Acquire) {
         let grown = record32_target_count(stock, t.cfg);
         if grown > stock && !LOGGED_RECORD32.swap(true, Ordering::AcqRel) {
@@ -213,45 +343,38 @@ extern "system" fn hook_gpupool_count_lookup(pool_idx: u32) -> u32 {
     stock
 }
 
-/// Atomically installs all three detours; if any fails, rolls back every
-/// previously placed detour and clears its trampoline pointer.
-fn install_all_atomic<FDetour, FRestore>(
+/// Record the exact jumps we placed. A rollback must never overwrite
+/// someone else's code or clear a trampoline still reachable by a hook.
+/// Until the whole group succeeds, the hooks just forward to the title.
+fn install_all_atomic(
     base: usize,
     detours: &[(&str, Function, usize, &AtomicUsize); 3],
-    mut apply_detour: FDetour,
-    mut restore_bytes: FRestore,
-) -> Result<usize, String>
-where
-    FDetour: FnMut(usize, &[u8], &[usize], usize, &AtomicUsize) -> Result<(), String>,
-    FRestore: FnMut(usize, &[u8]),
-{
-    let mut placed: Vec<(usize, &'static [u8], &AtomicUsize)> = Vec::with_capacity(detours.len());
+    mut apply: impl FnMut(usize, &[u8], &[usize], usize, &AtomicUsize) -> Result<Vec<u8>, String>,
+    mut restore: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut placed = Vec::with_capacity(detours.len());
     for &(name, f, hook, original) in detours {
-        if let Err(e) = apply_detour(base + f.rva, f.entry, f.rip_relative, hook, original) {
-            for (addr, orig_bytes, orig_tramp) in placed.into_iter().rev() {
-                restore_bytes(addr, orig_bytes);
-                orig_tramp.store(0, Ordering::Release);
+        let addr = base + f.rva;
+        match apply(addr, f.entry, f.rip_relative, hook, original) {
+            Ok(jump) => placed.push((addr, f.entry, original, jump)),
+            Err(e) => {
+                original.store(0, Ordering::Release);
+                for (target, entry, trampoline, jump) in placed.into_iter().rev() {
+                    match restore(target, &jump, entry) {
+                        Ok(()) => trampoline.store(0, Ordering::Release),
+                        Err(e) => tracing::error!("poolfix: rollback at {target:#x} failed: {e}"),
+                    }
+                }
+                return Err(format!("{name} at title+{:#x} not detoured: {e}", f.rva));
             }
-            return Err(format!("{name} at title+{:#x} not detoured: {e}; rolled back all poolfix hooks", f.rva));
         }
-        placed.push((base + f.rva, f.entry, original));
     }
     Ok(placed.len())
 }
 
-unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
-    let mut current = vec![0u8; orig.len()];
-    // SAFETY: mapped code verified readable at `target`.
-    unsafe { core::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), orig.len()) };
-    if current != orig {
-        if let Err(e) = unsafe { larp_loader::patch(target, &current, orig) } {
-            tracing::error!("poolfix: rollback at {target:#x} failed: {e}");
-        }
-    }
-}
-
 /// Installs the render record pool and 32-byte GPU record pool expansion hooks
 /// before title code runs.
+#[allow(dead_code)]
 pub fn install(blake3_hex: &str, base: usize) {
     let raw = std::env::var("LARP_RECORD_POOL").ok();
     let cfg = match parse_config(raw.as_deref()) {
@@ -266,23 +389,24 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     };
 
-    let Some(rp) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.record_pools) else {
-        tracing::debug!("poolfix: no hook table for this build");
+    if !blake3_hex.eq_ignore_ascii_case(image::BUILD) || AT.get().is_some() {
+        tracing::warn!("poolfix: unsupported build or already installed");
         return;
-    };
-
-    let expected: [(&str, usize, &[u8]); 3] = [
-        ("gpu_slabs_init", rp.gpu_slabs_init.rva, rp.gpu_slabs_init.entry),
-        ("frameheap_layout_init", rp.frameheap_layout_init.rva, rp.frameheap_layout_init.entry),
-        ("gpupool_count_lookup", rp.gpupool_count_lookup.rva, rp.gpupool_count_lookup.entry),
-    ];
-    for (name, rva, want) in expected {
-        // SAFETY: mapped title image before any title thread runs.
-        let got = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
-        if got != want {
-            tracing::warn!("poolfix: title+{rva:#x} ({name}) bytes do not match this build; left out");
-            return;
-        }
+    }
+    let rp = TABLE;
+    if !image::verify_entries(
+        base,
+        &[
+            rp.gpu_slabs_init,
+            rp.frameheap_layout_init,
+            rp.gpupool_count_lookup,
+        ],
+    ) {
+        return;
+    }
+    if !image::read(base.saturating_add(rp.r3_slab_size), &mut [0; 16]) {
+        tracing::warn!("poolfix: slab sizes unavailable");
+        return;
     }
 
     let detours: [(&str, Function, usize, &AtomicUsize); 3] = [
@@ -311,13 +435,20 @@ pub fn install(blake3_hex: &str, base: usize) {
         &detours,
         |addr, entry, rip_rel, hook, orig| {
             // SAFETY: all 3 sites verified above before any title thread runs.
-            unsafe { larp_loader::detour(addr, entry, rip_rel, hook, orig) }.map_err(|e| e.to_string())
+            unsafe { larp_loader::detour(addr, entry, rip_rel, hook, orig) }
+                .map_err(|e| e.to_string())?;
+            // SAFETY: still in single-threaded setup, immediately after the write.
+            Ok(unsafe { std::slice::from_raw_parts(addr as *const u8, entry.len()) }.to_vec())
         },
-        |addr, orig| unsafe { restore_code_bytes(addr, orig) },
+        |addr, jump, orig| {
+            unsafe { larp_loader::patch(addr, jump, orig) }.map_err(|e| e.to_string())
+        },
     ) {
         Ok(placed) => {
             let _ = AT.set(At { rp, base, cfg });
-            tracing::info!("poolfix: record48 + 32-byte GPU pool expansion installed ({placed}/3 hooks)");
+            tracing::info!(
+                "poolfix: record48 + 32-byte GPU pool expansion installed ({placed}/3 hooks)"
+            );
         }
         Err(why) => {
             tracing::warn!("poolfix: {why}");
@@ -330,6 +461,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_changed_byte_in_any_entry_rejects_the_whole_group() {
+        let mut entries = [
+            TABLE.gpu_slabs_init,
+            TABLE.frameheap_layout_init,
+            TABLE.gpupool_count_lookup,
+        ];
+        let mut code = Vec::new();
+        for f in &mut entries {
+            f.rva = code.len();
+            code.extend_from_slice(f.entry);
+        }
+        let base = code.as_ptr() as usize;
+        assert!(image::verify_entries(base, &entries));
+        for i in 0..code.len() {
+            code[i] ^= 1;
+            assert!(!image::verify_entries(base, &entries));
+            code[i] ^= 1;
+        }
+        assert!(!image::verify_entries(0, &entries));
+        assert!(!image::verify_entries(usize::MAX, &entries));
+        assert!(!image::matches(1, 0, &[0]));
+    }
+
+    #[test]
+    fn allocation_failure_restores_both_sizes_before_retrying_at_stock() {
+        let (mut r3, mut r4) = (100u64, 200u64);
+        let (a, b) = (&raw mut r3, &raw mut r4);
+        let grown = AtomicBool::new(false);
+        let mut attempts = Vec::new();
+        // SAFETY: local sizes, read by the simulated allocator between writes.
+        let result = unsafe {
+            init_slabs(a, b, &grown, || {
+                attempts.push((a.read(), b.read()));
+                // Only the low byte of the title's return indicates success.
+                if attempts.len() == 1 { 0x100 } else { 0x101 }
+            })
+        };
+        assert_eq!(result, 0x101);
+        assert_eq!(
+            attempts,
+            [(100 + R3_EXTRA_BYTES, 200 + R4_EXTRA_BYTES), (100, 200)]
+        );
+        assert!(!grown.load(Ordering::Acquire));
+        assert_eq!(unsafe { init_slabs(a, b, &grown, || 1) }, 1);
+        assert!(grown.load(Ordering::Acquire));
+        assert_eq!((r3, r4), attempts[0]);
+    }
+
+    #[test]
+    fn slab_headroom_limits_growth_to_complete_records() {
+        assert_eq!(bounded_target(10, 30, 48, SLAB_HEADROOM_BYTES + 95), 11);
+        assert_eq!(bounded_target(10, 30, 32, SLAB_HEADROOM_BYTES - 1), 10);
+        assert_eq!(bounded_target(u32::MAX, 30, 32, u64::MAX), u32::MAX);
+    }
+
+    #[test]
     fn env_config_parses_default_disable_and_clamped_explicit() {
         assert_eq!(parse_config(None), Ok(Some(PoolConfig::Default)));
         assert_eq!(parse_config(Some("")), Ok(Some(PoolConfig::Default)));
@@ -338,10 +525,22 @@ mod tests {
         assert_eq!(parse_config(Some("0")), Ok(None));
         assert_eq!(parse_config(Some("off")), Ok(None));
         assert_eq!(parse_config(Some("FALSE")), Ok(None));
-        assert_eq!(parse_config(Some("32000")), Ok(Some(PoolConfig::Explicit(32_000))));
-        assert_eq!(parse_config(Some("50000")), Ok(Some(PoolConfig::Explicit(40_000))));
-        assert_eq!(parse_config(Some("500")), Ok(Some(PoolConfig::Explicit(MIN_RECORD_COUNT))));
-        assert_eq!(parse_config(Some("999999")), Ok(Some(PoolConfig::Explicit(MAX_RECORD_COUNT))));
+        assert_eq!(
+            parse_config(Some("32000")),
+            Ok(Some(PoolConfig::Explicit(32_000)))
+        );
+        assert_eq!(
+            parse_config(Some("50000")),
+            Ok(Some(PoolConfig::Explicit(40_000)))
+        );
+        assert_eq!(
+            parse_config(Some("500")),
+            Ok(Some(PoolConfig::Explicit(MIN_RECORD_COUNT)))
+        );
+        assert_eq!(
+            parse_config(Some("999999")),
+            Ok(Some(PoolConfig::Explicit(MAX_RECORD_COUNT)))
+        );
         assert!(parse_config(Some("bogus")).is_err());
     }
 
@@ -378,14 +577,22 @@ mod tests {
 
     #[test]
     fn partial_detour_failure_rolls_back_all_three_sites() {
-        let rp = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-            .and_then(|h| h.record_pools)
-            .expect("1.0.2.1 record_pools table");
+        let rp = TABLE;
         let origs: [AtomicUsize; 3] = std::array::from_fn(|_| AtomicUsize::new(0));
         let detours = [
             ("gpu_slabs_init", rp.gpu_slabs_init, 1, &origs[0]),
-            ("frameheap_layout_init", rp.frameheap_layout_init, 2, &origs[1]),
-            ("gpupool_count_lookup", rp.gpupool_count_lookup, 3, &origs[2]),
+            (
+                "frameheap_layout_init",
+                rp.frameheap_layout_init,
+                2,
+                &origs[1],
+            ),
+            (
+                "gpupool_count_lookup",
+                rp.gpupool_count_lookup,
+                3,
+                &origs[2],
+            ),
         ];
         let patched: std::cell::RefCell<std::collections::BTreeMap<usize, Vec<u8>>> =
             std::cell::RefCell::new(std::collections::BTreeMap::new());
@@ -400,21 +607,27 @@ mod tests {
                 }
                 patched.borrow_mut().insert(addr, vec![0xE9; entry.len()]);
                 orig.store(0xBEEF_0000 + calls, Ordering::Release);
-                Ok(())
+                Ok(vec![0xE9; entry.len()])
             },
-            |addr, orig_bytes| {
+            |addr, jump, orig_bytes| {
+                assert_eq!(patched.borrow()[&addr], jump);
                 patched.borrow_mut().insert(addr, orig_bytes.to_vec());
+                Ok(())
             },
         );
         assert!(res.is_err());
         assert!(AT.get().is_none());
         let patched = patched.borrow();
         assert_eq!(
-            patched.get(&(0x2000_0000 + rp.gpu_slabs_init.rva)).map(Vec::as_slice),
+            patched
+                .get(&(0x2000_0000 + rp.gpu_slabs_init.rva))
+                .map(Vec::as_slice),
             Some(rp.gpu_slabs_init.entry)
         );
         assert_eq!(
-            patched.get(&(0x2000_0000 + rp.frameheap_layout_init.rva)).map(Vec::as_slice),
+            patched
+                .get(&(0x2000_0000 + rp.frameheap_layout_init.rva))
+                .map(Vec::as_slice),
             Some(rp.frameheap_layout_init.entry)
         );
         for orig in &origs {

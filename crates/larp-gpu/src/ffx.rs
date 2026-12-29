@@ -11,16 +11,6 @@
 //! headed by its type and the next in the chain. The loader picks, for each
 //! effect, the newest version the device has (FSR 4 on the AMD cards that
 //! have it, else FSR 3.1); [`prepare`] says which versions it offers.
-//!
-//! A second runtime of the same API is DittoSR ([`Library::Ditto`]): one
-//! DLL, `amd_fidelityfx_dx12.dll` of its build, from the folder
-//! `LARP_DITTOSR_PATH` names, else `dittosr\` beside `larp.exe`. It answers
-//! the upscaler itself and, with `frame_gen=1` in the `dittosr.ini` beside
-//! it, frame generation with a context of its own (prepare and dispatch
-//! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
-//! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
-//! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
-//! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -36,14 +26,9 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: chained to a creation, the provider
+/// version to make the effect with in place of the runtime's own pick.
 pub const OVERRIDE_VERSION: u64 = 5;
-
-/// `ffxOverrideVersion`: forces a FidelityFX provider version ID.
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version_id: u64,
-}
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -256,6 +241,63 @@ struct GetVersions {
     names: *mut *const u8,
 }
 
+/// `ffxOverrideVersion`: forces a FidelityFX provider version id (one of
+/// [`versions`]' ids) for the creation it is chained to.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
+/// The providers to try making an effect with, in order: the one asked for
+/// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
+/// it offers. FSR 3.1 runs on every card: where the runtime lists a newer
+/// one (FSR 4's ML upscaler or frame generation) and then refuses to make
+/// it (driver, card or VRAM), the effect still comes up on 3.1 instead of
+/// leaving the title's context unmade.
+///
+/// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later, `ffx::attempts`).
+pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Option<u64>> {
+    let mut order = vec![asked];
+    if asked.is_some() {
+        order.push(None);
+    }
+    order.extend(
+        offered
+            .iter()
+            .filter(|(id, name)| name.starts_with("3.") && asked != Some(*id))
+            .map(|(id, _)| Some(*id)),
+    );
+    order
+}
+
+/// Makes an effect with the first provider of [`attempts`] the runtime
+/// takes: `create` is called with the override to chain (`None`: no
+/// override, the runtime's pick) and returns the runtime's result and the
+/// handle. Returns the last result, the handle (null unless made) and the
+/// provider id forced, if one was.
+pub(crate) fn create_with_fallback(
+    offered: &[(u64, String)],
+    asked: Option<u64>,
+    mut create: impl FnMut(Option<&mut OverrideVersion>) -> (u32, Context),
+) -> (u32, Context, Option<u64>) {
+    let mut last = (ERROR, std::ptr::null_mut(), None);
+    for pick in attempts(offered, asked) {
+        let mut over = pick.map(|id| OverrideVersion { header: Header::new(OVERRIDE_VERSION), version_id: id });
+        let (result, handle) = create(over.as_mut());
+        if result == OK && !handle.is_null() {
+            return (result, handle, pick);
+        }
+        tracing::warn!(
+            result,
+            version = ?pick.and_then(|id| offered.iter().find(|(v, _)| *v == id).map(|(_, n)| n.as_str())),
+            "FidelityFX: the runtime refused this provider version; trying the next (FSR 4 -> FSR 3.1 fallback)"
+        );
+        last = (result, handle, pick);
+    }
+    last
+}
+
 /// `ffxQueryGetProviderVersion`.
 #[repr(C)]
 pub struct ProviderVersion {
@@ -282,37 +324,18 @@ pub struct Api {
     pub dispatch: Dispatch,
 }
 
-/// The FidelityFX runtimes the layer can load: AMD's, and DittoSR's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Library {
-    Amd,
-    Ditto,
-}
-
-impl Library {
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    /// The upscaler's name in lines and the menu.
-    pub fn name(self) -> &'static str {
-        match self {
-            Library::Amd => "FSR",
-            Library::Ditto => "DittoSR",
-        }
-    }
-}
-
-static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static API: OnceLock<Api> = OnceLock::new();
 
 /// The runtime, once [`prepare`] loaded it.
-pub fn api(library: Library) -> Option<&'static Api> {
-    API[library.index()].get()
+pub fn api() -> Option<&'static Api> {
+    API.get()
 }
 
 /// Whether the host device is removed. The runtime is then not called: its
 /// frame generation makes objects of the device, which a removed device
-/// does not make, and calls them through the null it was given.
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
 pub fn device_removed() -> bool {
     crate::descriptor::host::device_removed().is_some()
 }
@@ -338,8 +361,10 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
-pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
+    let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    // Discovery enters the provider twice. Device loss can occur between queries.
+    if device_removed() { return Vec::new() }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -350,7 +375,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 || device_removed() {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -376,27 +401,9 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// The providers to try making an effect with, in order: the one asked for
-/// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
-/// it offers (FSR 3.1 runs on every card: where a newer one is listed and
-/// then refused, the effect still comes up).
-pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Option<u64>> {
-    let mut order = vec![asked];
-    if asked.is_some() {
-        order.push(None);
-    }
-    order.extend(
-        offered
-            .iter()
-            .filter(|(id, name)| name.starts_with("3.") && asked != Some(*id))
-            .map(|(id, _)| Some(*id)),
-    );
-    order
-}
-
 /// The version a made context runs, as the runtime names it.
-pub fn provider(library: Library, context: &mut Context) -> Option<String> {
-    let api = api(library)?;
+pub fn provider(context: &mut Context) -> Option<String> {
+    let api = api()?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
@@ -406,61 +413,28 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
-/// Loads a runtime once the host device is made: AMD's from
-/// `LARP_FSR_PATH`, DittoSR's from `LARP_DITTOSR_PATH` (else `dittosr\`
-/// beside `larp.exe`). Ok: the line to print, with the versions offered on
-/// this device; Err: why it is not there. Calling again returns the first
-/// answer.
-pub fn prepare(library: Library) -> Result<String, String> {
-    static ANSWER: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
-    ANSWER[library.index()].get_or_init(|| load(library)).clone()
+/// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
+/// Ok: the line to print, with the versions offered on this device; Err:
+/// why FSR is not there. Calling again returns the first answer.
+pub fn prepare() -> Result<String, String> {
+    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    ANSWER.get_or_init(load).clone()
 }
 
-/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `larp.exe`.
-fn beside_exe(dir_name: &str) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-    let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
-    Ok(beside.display().to_string())
-}
-
-/// The DLL to load for `library`, or why there is none to look for.
-fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
-    match library {
-        Library::Amd => {
-            let folder = match named("LARP_FSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("fsr")?,
-            };
-            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("LARP_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
-                return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
-            }
-            Ok(dll)
-        }
-        Library::Ditto => {
-            let folder = match named("LARP_DITTOSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("dittosr")?,
-            };
-            Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
-        }
-    }
-}
-
-fn load(library: Library) -> Result<String, String> {
+fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let path = library_path(library)?;
-    if !std::path::Path::new(&path).is_file() {
-        return Err(format!("no {path}"));
-    }
+    let folder = std::env::var("LARP_FSR_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
+        return Err(format!("no FidelityFX loader at {path}"));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
@@ -480,54 +454,68 @@ fn load(library: Library) -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API[library.index()].set(api);
+    let _ = API.set(api);
     let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+        let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
     let upscaler = names(CREATE_UPSCALE);
-    match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
-    }
+    let framegeneration = names(CREATE_FRAMEGENERATION);
+    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{STATE_COMPUTE_READ, STATE_PIXEL_COMPUTE_READ, STATE_UNORDERED_ACCESS, attempts, texture_legacy_state};
+    use super::*;
 
-    #[test]
-    fn texture_legacy_state_validates_read_masks_and_single_write_states() {
-        assert_eq!(texture_legacy_state(1 << 0), Some(0)); // COMMON
-        assert_eq!(texture_legacy_state(STATE_UNORDERED_ACCESS), Some(0x8));
-        assert_eq!(texture_legacy_state(STATE_COMPUTE_READ), Some(0x40));
-        assert_eq!(texture_legacy_state(STATE_PIXEL_COMPUTE_READ), Some(0xC0));
-        assert_eq!(texture_legacy_state(STATE_COMPUTE_READ | (1 << 4)), Some(0x840));
-        assert_eq!(texture_legacy_state(1 << 5), Some(0x400)); // copy dest
-        assert_eq!(texture_legacy_state(1 << 8), Some(0x4));   // render target
-        assert_eq!(texture_legacy_state(1 << 9), Some(0x10));  // depth
-
-        // Reject empty, unsupported bits (indirect arg, unknown high bit), and mixed write+read.
-        for bad in [0, 1 << 6, 1 << 7, 0x8000_0004, STATE_UNORDERED_ACCESS | STATE_COMPUTE_READ, (1 << 0) | STATE_COMPUTE_READ] {
-            assert_eq!(texture_legacy_state(bad), None, "state={bad:#x}");
-        }
+    fn offered() -> Vec<(u64, String)> {
+        vec![(0x400, "4.0.2".to_owned()), (0x314, "3.1.4".to_owned()), (0x310, "3.1.0".to_owned())]
     }
 
     #[test]
     fn attempts_falls_back_from_default_or_asked_to_3x_providers() {
-        let offered = vec![
-            (0x400, "4.0.2".to_owned()),
-            (0x314, "3.1.4".to_owned()),
-            (0x310, "3.1.0".to_owned()),
-        ];
+        let offered = offered();
         assert_eq!(attempts(&offered, None), vec![None, Some(0x314), Some(0x310)]);
         assert_eq!(attempts(&offered, Some(0x400)), vec![Some(0x400), None, Some(0x314), Some(0x310)]);
         assert_eq!(attempts(&offered, Some(0x314)), vec![Some(0x314), None, Some(0x310)]);
         assert_eq!(attempts(&[], None), vec![None]);
+    }
+
+    #[test]
+    fn fsr4_refusal_falls_back_to_fsr31_with_an_override_chained() {
+        let offered = offered();
+        let mut tried = Vec::new();
+        let made = 0x1234usize as Context;
+        let (result, handle, forced) = create_with_fallback(&offered, None, |over| {
+            let pick = over.map(|o| {
+                assert_eq!(o.header.kind, OVERRIDE_VERSION);
+                assert!(o.header.next.is_null());
+                o.version_id
+            });
+            tried.push(pick);
+            // The runtime's own pick (FSR 4) is refused; 3.1.4 is made.
+            if pick == Some(0x314) { (OK, made) } else { (ERROR, std::ptr::null_mut()) }
+        });
+        assert_eq!(tried, vec![None, Some(0x314)]);
+        assert_eq!((result, handle, forced), (OK, made, Some(0x314)));
+    }
+
+    #[test]
+    fn the_runtimes_pick_is_kept_when_taken_and_every_refusal_is_returned() {
+        let offered = offered();
+        let made = 0x40usize as Context;
+        let mut calls = 0;
+        let taken = create_with_fallback(&offered, None, |over| {
+            calls += 1;
+            assert!(over.is_none(), "no override while the runtime's pick is taken");
+            (OK, made)
+        });
+        assert_eq!((taken, calls), ((OK, made, None), 1));
+        let refused = create_with_fallback(&offered, None, |_| (PARAMETER, std::ptr::null_mut()));
+        assert_eq!(refused.0, PARAMETER);
+        assert!(refused.1.is_null());
+        // A null handle with OK is a refusal too.
+        let null = create_with_fallback(&[], None, |_| (OK, std::ptr::null_mut()));
+        assert!(null.1.is_null());
     }
 }

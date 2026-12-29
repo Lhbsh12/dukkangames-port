@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // A probe gather (wave32, 64-bit node tests), built as 3592 is: a wave is one probe, a lane one
 // ray from the probe's position along one of its directions; the same eight walks against the

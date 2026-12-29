@@ -23,6 +23,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub mod truekeys;
+
 pub const DISABLED_DIR: &str = "disabled";
 pub const REMOVED_DIR: &str = "removed";
 pub const ORDER_FILE: &str = "load-order.txt";
@@ -225,12 +227,11 @@ pub struct ModEntry {
     pub managed_by: Option<ManagedOwner>,
 }
 
-/// Returns `true` when `LARP_NO_MODS=1` is set in the environment.
 pub fn env_off() -> bool {
     std::env::var(NO_MODS_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
-/// The kind of mod `path` names by extension (`.dll` or `.asi`).
+/// The kind of mod `path` names, by its extension.
 pub fn mod_kind(path: &Path) -> Option<ModKind> {
     let ext = path.extension()?;
     if ext.eq_ignore_ascii_case("dll") {
@@ -297,8 +298,9 @@ pub fn active_arabic_mods(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Parses `load-order.txt`: strips UTF-8 BOM, skips blank lines and `#` comments,
-/// and keeps only the first occurrence of any case-insensitive filename.
+/// The names listed in the text of a `load-order.txt`: blank lines and lines
+/// starting with `#` are skipped, and of a repeated name (in any case) the
+/// first counts.
 pub fn parse_order(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     text.trim_start_matches('\u{feff}')
@@ -318,21 +320,21 @@ fn order_text(dir: &Path) -> io::Result<String> {
     }
 }
 
-/// Reads `load-order.txt` from `dir`; empty when missing or unreadable.
+/// The load order of `dir`; empty when there is no readable `load-order.txt`.
 pub fn read_order(dir: &Path) -> Vec<String> {
     order_text(dir)
         .map(|text| parse_order(&text))
         .unwrap_or_default()
 }
 
-/// Sorts `files` into load order: listed names first in `order` sequence, then
-/// remaining files ASCII-sorted by path. Listed names without matching files are ignored.
+/// Sorts `files` into load order: those listed in `order` first, as listed,
+/// then the rest by path. Listed names with no file are ignored.
 pub fn apply_order(order: &[String], files: &mut [PathBuf]) {
     files.sort();
     if order.is_empty() {
         return;
     }
-    // Stable sort keeps unlisted files ASCII-sorted by path.
+    // Stable, so unlisted files stay sorted by path.
     files.sort_by_key(|path| {
         let name = file_name(path);
         order
@@ -729,9 +731,14 @@ fn check_editable_name(name: &str) -> io::Result<()> {
     }
 }
 
-/// Returns `true` for names Windows reserves for devices (`CON`, `PRN`, `AUX`,
-/// `NUL`, `CONIN$`, `CONOUT$`, `COM0`–`COM9`, `LPT0`–`LPT9`, superscripts `¹²³`,
-/// or names ending in a dot or space).
+#[cfg(test)]
+fn check_name(name: &str) -> io::Result<()> {
+    check_editable_name(name)
+}
+
+/// A name Windows does not treat as an ordinary file name: a device (`CON`,
+/// `NUL`, `COM1`, `LPT²` and so on, in any case, whatever follows the first
+/// dot) or one ending in a dot or a space.
 fn windows_reserved(name: &str) -> bool {
     if name.ends_with(['.', ' ']) {
         return true;
@@ -758,7 +765,7 @@ fn windows_reserved(name: &str) -> bool {
         || numbered("LPT")
 }
 
-/// Finds the user mod file in `folder` matching `name` case-insensitively.
+/// The mod file of `folder` called `name`, in any case.
 fn find(folder: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     Ok(mod_files(folder)?
         .into_iter()
@@ -769,8 +776,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Moves `file` into `mods\removed\` without overwriting earlier removals,
-/// numbering duplicates as `<stem> (2).<ext>`, `<stem> (3).<ext>`, etc.
+/// Moves `file` into `removed\`, numbering it rather than replacing an earlier
+/// removal.
 fn move_to_removed(dir: &Path, file: &Path) -> io::Result<()> {
     let removed = dir.join(REMOVED_DIR);
     fs::create_dir_all(&removed)?;
@@ -787,575 +794,4 @@ fn move_to_removed(dir: &Path, file: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("larp-modman-{}-{id}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Temp(path)
-        }
-
-        fn mods(&self) -> PathBuf {
-            self.0.join("mods")
-        }
-
-        fn file(&self, relative: &str, text: &str) -> PathBuf {
-            let path = self.0.join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, text).unwrap();
-            path
-        }
-
-        fn read(&self, relative: &str) -> String {
-            fs::read_to_string(self.0.join(relative)).unwrap()
-        }
-
-        fn has(&self, relative: &str) -> bool {
-            self.0.join(relative).exists()
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn names(dir: &Path) -> Vec<(String, Option<usize>, Option<ManagedOwner>)> {
-        list(dir)
-            .unwrap()
-            .into_iter()
-            .map(|m| (m.name, m.position, m.managed_by))
-            .collect()
-    }
-
-    fn on(name: &str, position: usize) -> (String, Option<usize>, Option<ManagedOwner>) {
-        (name.into(), Some(position), None)
-    }
-
-    fn off(name: &str) -> (String, Option<usize>, Option<ManagedOwner>) {
-        (name.into(), None, None)
-    }
-
-    fn arabic(name: &str) -> (String, Option<usize>, Option<ManagedOwner>) {
-        (name.into(), None, Some(ManagedOwner::ArabicLocalization))
-    }
-
-    fn kind<T: std::fmt::Debug>(result: io::Result<T>) -> ErrorKind {
-        result.unwrap_err().kind()
-    }
-
-    #[test]
-    fn no_mods_folder_is_empty_and_stays_absent() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-
-        assert_eq!(list(&dir).unwrap(), Vec::new());
-        assert!(mod_files(&dir).unwrap().is_empty());
-        assert!(read_order(&dir).is_empty());
-        assert!(!is_all_off(&dir));
-        set_all_off(&dir, false).unwrap();
-        assert_eq!(kind(disable(&dir, "a.dll")), ErrorKind::NotFound);
-        assert_eq!(kind(remove(&dir, "a.dll")), ErrorKind::NotFound);
-        assert_eq!(kind(set_order(&dir, "a.dll", 1)), ErrorKind::NotFound);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn lists_only_mods_with_kind_size_and_position() {
-        let temp = Temp::new();
-        temp.file("mods/b.asi", "12345");
-        temp.file("mods/a.DLL", "1");
-        temp.file("mods/readme.txt", "no");
-        temp.file("mods/removed/old.dll", "no");
-        temp.file("mods/sub/deep.dll", "no");
-        temp.file("mods/arabic_data/ar_strings_packed.bin", "ar");
-        temp.file("mods/arabic_data/nested.dll", "ignore");
-        temp.file("mods/disabled/c.dll", "123");
-        let mods = list(&temp.mods()).unwrap();
-        let summary: Vec<_> = mods
-            .iter()
-            .map(|m| (m.name.as_str(), m.kind, m.size, m.enabled, m.position, m.managed_by))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("a.DLL", ModKind::Dll, 1, true, Some(1), None),
-                ("b.asi", ModKind::Asi, 5, true, Some(2), None),
-                ("c.dll", ModKind::Dll, 3, false, None, None),
-            ]
-        );
-        assert_eq!(mods[2].path, temp.mods().join("disabled").join("c.dll"));
-        assert_eq!(mod_files(&temp.mods()).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn arabic_managed_files_are_readonly_and_protected() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/arabic_data/gta6_arabic.dll.bin", "payload");
-        temp.file("mods/gta6_arabic_fr.dll", "arabic-dll");
-        temp.file("mods/gta6_arabic_fr.ini", "[arabic]\nfont=ibm_plex\n");
-        temp.file("mods/b.dll", "user-b");
-        temp.file("mods/a.asi", "user-a");
-
-        assert_eq!(
-            names(&dir),
-            vec![arabic("gta6_arabic_fr.dll"), on("a.asi", 1), on("b.dll", 2)]
-        );
-        assert_eq!(resolve_load_order(&dir).unwrap().len(), 2);
-
-        for protected in [
-            "gta6_arabic_fr.dll",
-            "GTA6_ARABIC_FR.DLL",
-            "gta6_arabic_subs.dll",
-            "gta6_arabic_fr.ini",
-            "GTA6_ARABIC_SUBS.INI",
-        ] {
-            assert!(is_arabic_managed(protected), "{protected}");
-            assert_eq!(kind(enable(&dir, protected)), ErrorKind::PermissionDenied, "enable {protected}");
-            assert_eq!(kind(disable(&dir, protected)), ErrorKind::PermissionDenied, "disable {protected}");
-            assert_eq!(kind(remove(&dir, protected)), ErrorKind::PermissionDenied, "remove {protected}");
-            assert_eq!(kind(set_order(&dir, protected, 1)), ErrorKind::PermissionDenied, "order {protected}");
-            let fake_source = temp.file(&format!("downloads/{protected}"), "spoof");
-            assert_eq!(kind(add(&dir, &fake_source, true)), ErrorKind::PermissionDenied, "add {protected}");
-        }
-
-        // Verify Arabic files remained completely intact.
-        assert_eq!(temp.read("mods/gta6_arabic_fr.dll"), "arabic-dll");
-        assert_eq!(temp.read("mods/gta6_arabic_fr.ini"), "[arabic]\nfont=ibm_plex\n");
-        assert_eq!(temp.read("mods/arabic_data/gta6_arabic.dll.bin"), "payload");
-        assert!(!temp.has("mods/disabled/gta6_arabic_fr.dll"));
-        assert!(!temp.has("mods/removed/gta6_arabic_fr.dll"));
-    }
-
-    #[test]
-    fn parses_load_order_edge_cases() {
-        let text = "\u{feff}# comment\r\n\r\n  b.dll  \r\n\t\nA.asi\n  # indented comment\nB.DLL\n\
-                    name # not a comment.dll\nmissing.dll";
-        assert_eq!(
-            parse_order(text),
-            ["b.dll", "A.asi", "name # not a comment.dll", "missing.dll"]
-        );
-        assert!(parse_order("").is_empty());
-        assert!(parse_order("\n# only\n\n").is_empty());
-    }
-
-    #[test]
-    fn orders_listed_first_then_the_rest_by_name() {
-        let mut files: Vec<PathBuf> = ["m/d.dll", "m/a.dll", "m/C.dll", "m/b.dll"]
-            .map(Into::into)
-            .into();
-        let mut today = files.clone();
-        today.sort();
-        apply_order(&[], &mut files);
-        assert_eq!(files, today);
-        apply_order(
-            &parse_order("ghost.dll\nD.DLL\n#a.dll\nb.dll\nd.dll\n"),
-            &mut files,
-        );
-        let expected: Vec<PathBuf> = ["m/d.dll", "m/b.dll", "m/C.dll", "m/a.dll"]
-            .map(Into::into)
-            .into();
-        assert_eq!(files, expected);
-    }
-
-    #[test]
-    fn disables_and_enables_by_moving() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/Menu.dll", "menu");
-        disable(&dir, "menu.DLL").unwrap();
-        assert!(!temp.has("mods/Menu.dll"));
-        assert_eq!(temp.read("mods/disabled/Menu.dll"), "menu");
-        assert_eq!(names(&dir), [off("Menu.dll")]);
-        disable(&dir, "menu.dll").unwrap();
-        enable(&dir, "menu.dll").unwrap();
-        enable(&dir, "menu.dll").unwrap();
-        assert_eq!(temp.read("mods/Menu.dll"), "menu");
-        assert_eq!(kind(enable(&dir, "other.dll")), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn never_overwrites_the_other_copy_when_toggling() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/a.dll", "new");
-        temp.file("mods/disabled/a.dll", "old");
-        assert_eq!(kind(disable(&dir, "a.dll")), ErrorKind::AlreadyExists);
-        assert_eq!(kind(enable(&dir, "a.dll")), ErrorKind::AlreadyExists);
-        assert_eq!(temp.read("mods/a.dll"), "new");
-        assert_eq!(temp.read("mods/disabled/a.dll"), "old");
-    }
-
-    #[test]
-    fn refuses_names_that_leave_the_mods_folder_or_hit_dos_devices() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/a.dll", "a");
-        temp.file("outside.dll", "keep");
-        for name in [
-            "../outside.dll",
-            "..\\outside.dll",
-            "disabled/a.dll",
-            "C:a.dll",
-            "a.txt",
-            "..",
-            "",
-            "CON.dll",
-            "nul.dll",
-            "aux.asi",
-            "Prn.dll",
-            "com0.dll",
-            "com1.dll",
-            "LPT0.asi",
-            "LPT9.asi",
-            "com\u{b9}.dll",
-            "lpt\u{b2}.dll",
-            "com\u{b3}.asi",
-            "con.foo.dll",
-            "conin$.dll",
-            "conout$.asi",
-            "a.dll.",
-            "a.dll ",
-        ] {
-            assert_eq!(kind(remove(&dir, name)), ErrorKind::InvalidInput, "{name}");
-            assert_eq!(kind(disable(&dir, name)), ErrorKind::InvalidInput, "{name}");
-            assert_eq!(kind(set_order(&dir, name, 1)), ErrorKind::InvalidInput, "{name}");
-        }
-        let outside = temp.0.join("outside.dll");
-        assert_eq!(kind(remove(&dir, outside.to_str().unwrap())), ErrorKind::InvalidInput);
-        assert_eq!(temp.read("outside.dll"), "keep");
-    }
-
-    #[test]
-    fn adds_a_copy_and_creates_the_folder() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        let source = temp.file("downloads/new.asi", "one");
-        assert_eq!(add(&dir, &source, false).unwrap(), dir.join("new.asi"));
-        assert_eq!(temp.read("mods/new.asi"), "one");
-        assert_eq!(temp.read("downloads/new.asi"), "one");
-        assert!(!temp.has("mods/new.asi.part"));
-    }
-
-    #[test]
-    fn add_refuses_other_files() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        let text = temp.file("downloads/readme.txt", "x");
-        assert_eq!(kind(add(&dir, &text, true)), ErrorKind::InvalidInput);
-        assert_eq!(kind(add(&dir, &temp.0.join("downloads/gone.dll"), true)), ErrorKind::NotFound);
-        fs::create_dir_all(temp.0.join("downloads/folder.dll")).unwrap();
-        assert_eq!(kind(add(&dir, &temp.0.join("downloads/folder.dll"), true)), ErrorKind::NotFound);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn add_replaces_only_when_asked_and_keeps_the_old_file() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/disabled/x.dll", "old");
-        let source = temp.file("downloads/X.dll", "new");
-        assert_eq!(kind(add(&dir, &source, false)), ErrorKind::AlreadyExists);
-        assert_eq!(temp.read("mods/disabled/x.dll"), "old");
-        add(&dir, &source, true).unwrap();
-        assert_eq!(temp.read("mods/X.dll"), "new");
-        assert!(!temp.has("mods/disabled/x.dll"));
-        assert_eq!(temp.read("mods/removed/x.dll"), "old");
-    }
-
-    #[test]
-    fn add_refuses_the_installed_file_itself() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        let installed = temp.file("mods/a.dll", "a");
-        assert_eq!(kind(add(&dir, &installed, true)), ErrorKind::InvalidInput);
-        assert_eq!(temp.read("mods/a.dll"), "a");
-    }
-
-    #[test]
-    fn removes_into_removed_without_replacing_earlier_removals() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/a.dll", "first");
-        remove(&dir, "a.dll").unwrap();
-        temp.file("mods/a.dll", "second");
-        temp.file("mods/disabled/a.dll", "third");
-        remove(&dir, "A.dll").unwrap();
-        assert!(list(&dir).unwrap().is_empty());
-        assert_eq!(temp.read("mods/removed/a.dll"), "first");
-        assert_eq!(temp.read("mods/removed/a (2).dll"), "second");
-        assert_eq!(temp.read("mods/removed/a (3).dll"), "third");
-        assert_eq!(kind(remove(&dir, "a.dll")), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn moves_a_mod_in_the_load_order() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        for name in ["a.dll", "b.dll", "c.asi"] {
-            temp.file(&format!("mods/{name}"), name);
-        }
-        set_order(&dir, "c.asi", 1).unwrap();
-        assert_eq!(names(&dir), [on("c.asi", 1), on("a.dll", 2), on("b.dll", 3)]);
-        set_order(&dir, "C.ASI", 99).unwrap();
-        assert_eq!(names(&dir), [on("a.dll", 1), on("b.dll", 2), on("c.asi", 3)]);
-        set_order(&dir, "b.dll", 1).unwrap();
-        assert_eq!(names(&dir), [on("b.dll", 1), on("a.dll", 2), on("c.asi", 3)]);
-        assert_eq!(
-            temp.read("mods/load-order.txt"),
-            format!("{ORDER_HEADER}\r\nb.dll\r\na.dll\r\nc.asi\r\n")
-        );
-        assert!(!temp.has("mods/load-order.txt.part"));
-        assert_eq!(kind(set_order(&dir, "b.dll", 0)), ErrorKind::InvalidInput);
-        assert_eq!(kind(set_order(&dir, "z.dll", 1)), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn reordering_keeps_comments_and_names_of_absent_mods() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/a.dll", "a");
-        temp.file("mods/b.dll", "b");
-        temp.file("mods/disabled/off.dll", "off");
-        temp.file(
-            "mods/load-order.txt",
-            "first-gone.dll\n# mine\na.dll\noff.dll\nb.dll\n",
-        );
-        set_order(&dir, "b.dll", 1).unwrap();
-        assert_eq!(
-            temp.read("mods/load-order.txt"),
-            "# mine\r\nfirst-gone.dll\r\nb.dll\r\na.dll\r\noff.dll\r\n"
-        );
-        enable(&dir, "off.dll").unwrap();
-        assert_eq!(names(&dir), [on("b.dll", 1), on("a.dll", 2), on("off.dll", 3)]);
-    }
-
-    #[test]
-    fn all_off_is_a_marker_beside_the_disabled_folder() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        set_all_off(&dir, true).unwrap();
-        assert!(is_all_off(&dir));
-        assert!(!temp.has("mods/all-off.txt.part"));
-        temp.file("mods/a.dll", "a");
-        disable(&dir, "a.dll").unwrap();
-        assert!(dir.join(DISABLED_DIR).is_dir());
-        set_all_off(&dir, true).unwrap();
-        set_all_off(&dir, false).unwrap();
-        set_all_off(&dir, false).unwrap();
-        assert!(!is_all_off(&dir));
-        assert_eq!(names(&dir), [off("a.dll")]);
-    }
-
-    #[test]
-    fn nothing_is_written_inside_the_game_folder_exe_or_microsoft_config() {
-        for marker in [GAME_EXE, GAME_CONFIG] {
-            let temp = Temp::new();
-            let dir = temp.mods();
-            temp.file("mods/a.dll", "a");
-            let source = temp.file("downloads/b.dll", "b");
-            temp.file(marker, "");
-            assert_eq!(game_folder_of(&dir), Some(temp.0.clone()), "{marker}");
-            let refused = [
-                disable(&dir, "a.dll"),
-                add(&dir, &source, false).map(|_| ()),
-                remove(&dir, "a.dll"),
-                set_order(&dir, "a.dll", 1),
-                set_all_off(&dir, true),
-            ];
-            for result in refused {
-                assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied, "{marker}");
-            }
-            assert_eq!(list(&dir).unwrap().len(), 1);
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn ordinary_names_close_to_devices_are_accepted() {
-        for name in ["console.dll", "com10.dll", "lpt.asi", "nullify.dll", "a.con.dll"] {
-            assert!(check_editable_name(name).is_ok(), "{name}");
-        }
-    }
-
-    fn junction(link: &Path, target: &Path) -> bool {
-        fs::create_dir_all(target).unwrap();
-        if let Some(parent) = link.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .output()
-            .is_ok_and(|out| out.status.success())
-            && link.is_dir()
-    }
-
-    fn assert_all_refused(dir: &Path, source: &Path) {
-        let refused = [
-            disable(dir, "a.dll"),
-            add(dir, source, false).map(|_| ()),
-            remove(dir, "a.dll"),
-            set_order(dir, "a.dll", 1),
-            set_all_off(dir, true),
-        ];
-        for result in refused {
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
-        }
-    }
-
-    #[test]
-    fn a_junction_into_the_game_folder_is_refused() {
-        let temp = Temp::new();
-        let game = temp.0.join("game");
-        temp.file("game/MicrosoftGame.config", "<Game/>");
-        let dir = temp.mods();
-        if !junction(&dir, &game.join("mods")) {
-            eprintln!("junctions unavailable: test skipped");
-            return;
-        }
-        temp.file("mods/a.dll", "a");
-        let source = temp.file("downloads/b.dll", "b");
-        assert_eq!(game_folder_of(&dir), None);
-        assert_all_refused(&dir, &source);
-        assert_eq!(fs::read_dir(game.join("mods")).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn junctioned_disabled_or_removed_folders_into_the_game_folder_are_refused() {
-        for sub in [DISABLED_DIR, REMOVED_DIR] {
-            let temp = Temp::new();
-            let game = temp.0.join("game");
-            temp.file("game/game_scarlett_master.exe", "");
-            let dir = temp.mods();
-            temp.file("mods/a.dll", "a");
-            if !junction(&dir.join(sub), &game.join("inner")) {
-                eprintln!("junctions unavailable: test skipped");
-                return;
-            }
-            let source = temp.file("downloads/b.dll", "b");
-            assert_all_refused(&dir, &source);
-            assert!(temp.has("mods/a.dll"), "{sub}");
-            assert_eq!(fs::read_dir(game.join("inner")).unwrap().count(), 0, "{sub}");
-        }
-    }
-
-    #[test]
-    fn a_junction_elsewhere_is_still_allowed() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        if !junction(&dir, &temp.0.join("elsewhere")) {
-            eprintln!("junctions unavailable: test skipped");
-            return;
-        }
-        temp.file("mods/a.dll", "a");
-        disable(&dir, "a.dll").unwrap();
-        assert!(temp.has("elsewhere/disabled/a.dll"));
-    }
-
-    #[test]
-    fn file_junction_or_reparse_target_refuses_writes() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        let outside = temp.0.join("outside_target");
-        fs::create_dir_all(&outside).unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        let part_link = dir.join("b.dll.part");
-        if !junction(&part_link, &outside) {
-            eprintln!("junctions unavailable: test skipped");
-            return;
-        }
-        let source = temp.file("downloads/b.dll", "b");
-        assert_eq!(kind(add(&dir, &source, false)), ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn validate_archive_rel_path_rejects_traversal_and_reserved_paths() {
-        for bad in [
-            "",
-            "/abs.dll",
-            "../evil.dll",
-            "sub/../../evil.dll",
-            "C:evil.dll",
-            "CON.dll",
-            "arabic_data/ar_strings_packed.bin",
-            "gta6_arabic_fr.dll",
-            "disabled/x.dll",
-            "removed/x.dll",
-            ".manifests/x.txt",
-            "load-order.txt",
-            "all-off.txt",
-            ".manifests /x.txt",
-            "disabled /x.dll",
-            "arabic_data /x.bin",
-            "load-order.txt ",
-            "foo.dll.",
-        ] {
-            assert!(validate_archive_rel_path(bad).is_err(), "expected err for {bad}");
-        }
-        assert_eq!(
-            validate_archive_rel_path("catalog/vehicles/car.png").unwrap(),
-            Path::new("catalog").join("vehicles").join("car.png")
-        );
-    }
-
-    #[test]
-    fn remove_cleans_up_tracked_zip_companions() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/phonemod-v6.dll", "dll");
-        temp.file("mods/pandamart.ini", "[pm]");
-        temp.file("mods/catalog/vehicles/car.png", "png");
-        temp.file("mods/.manifests/phonemod-v6.dll.txt", "pandamart.ini\r\ncatalog/vehicles/car.png\r\n");
-
-        remove(&dir, "phonemod-v6.dll").unwrap();
-        assert!(!temp.has("mods/phonemod-v6.dll"));
-        assert!(!temp.has("mods/pandamart.ini"));
-        assert!(!temp.has("mods/catalog/vehicles/car.png"));
-        assert!(temp.has("mods/removed/phonemod-v6.dll"));
-        assert!(temp.has("mods/removed/pandamart.ini"));
-        assert!(temp.has("mods/removed/car.png"));
-        assert!(!temp.has("mods/catalog/vehicles"));
-        assert!(!temp.has("mods/catalog"));
-        assert!(dir.is_dir());
-    }
-
-    #[test]
-    fn remove_prunes_empty_companion_dirs_only_and_keeps_nonempty_siblings() {
-        let temp = Temp::new();
-        let dir = temp.mods();
-        temp.file("mods/pack.dll", "dll");
-        temp.file("mods/pack_data/empty_sub/a.txt", "a");
-        temp.file("mods/pack_data/empty_sub/b.txt", "b");
-        temp.file("mods/pack_data/keep_sub/user_note.txt", "keep");
-        temp.file(
-            "mods/.manifests/pack.dll.txt",
-            "pack_data/empty_sub/a.txt\r\npack_data/empty_sub/b.txt\r\n",
-        );
-
-        remove(&dir, "pack.dll").unwrap();
-        assert!(!temp.has("mods/pack_data/empty_sub"));
-        assert!(temp.has("mods/pack_data/keep_sub/user_note.txt"));
-        assert!(temp.has("mods/removed/a.txt"));
-        assert!(temp.has("mods/removed/b.txt"));
-        assert!(dir.is_dir());
-    }
-
-    #[test]
-    fn asi_hosts_include_vicehook_and_vise() {
-        assert_eq!(ASI_HOSTS, &["vicehook.dll", "vise.dll"]);
-    }
-}
+mod tests;

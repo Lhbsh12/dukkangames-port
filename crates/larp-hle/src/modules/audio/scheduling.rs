@@ -1,27 +1,37 @@
-//! Mixer scheduling is chosen when the title sets its priority, then
-//! applied to the running mixer at its first XMA read. MMCSS is thread-local.
+//! Mixer scheduling for the title audio mixer (`0x221c1f0`). Registers the
+//! thread in MMCSS `"Pro Audio"` by default unless demoted via
+//! `LARP_AUDIO_MIXER_DEMOTE=1`, overridden via `LARP_AUDIO_PRIO`, or opted out
+//! via `LARP_AUDIO_MMCSS=0`. MMCSS is thread-local.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, GetThreadId, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentThread, GetCurrentThreadId, GetThreadId, GetThreadPriority, SetThreadPriority,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
-use super::telemetry;
-
+#[allow(dead_code)]
 pub(in crate::modules) const TITLE_MIX_WORKER: usize = 0x221_c1f0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::modules) struct MixerPolicy {
     pub(in crate::modules) priority: i32,
     mmcss: bool,
+}
+
+fn mmcss_disabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
 }
 
 pub(super) fn mixer_policy(
@@ -45,13 +55,34 @@ pub(super) fn mixer_policy(
     })
 }
 
+fn mixer_policy_with_mmcss(
+    rva: usize,
+    requested: i32,
+    priority: Option<&str>,
+    demote: Option<&str>,
+    mmcss_env: Option<&str>,
+) -> Option<MixerPolicy> {
+    let mut policy = mixer_policy(rva, requested, priority, demote)?;
+    if mmcss_disabled(mmcss_env) {
+        policy.mmcss = false;
+    }
+    Some(policy)
+}
+
 pub(in crate::modules) fn title_policy(rva: usize, requested: i32) -> Option<MixerPolicy> {
     if rva != TITLE_MIX_WORKER || requested != THREAD_PRIORITY_TIME_CRITICAL {
         return None;
     }
     let priority = std::env::var("LARP_AUDIO_PRIO").ok();
     let demote = std::env::var("LARP_AUDIO_MIXER_DEMOTE").ok();
-    mixer_policy(rva, requested, priority.as_deref(), demote.as_deref())
+    let mmcss = std::env::var("LARP_AUDIO_MMCSS").ok();
+    mixer_policy_with_mmcss(
+        rva,
+        requested,
+        priority.as_deref(),
+        demote.as_deref(),
+        mmcss.as_deref(),
+    )
 }
 
 type Join = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
@@ -106,7 +137,7 @@ impl AudioClass {
 
 impl Drop for AudioClass {
     fn drop(&mut self) {
-        // SAFETY: the handle stays with the worker or mixer that obtained it.
+        // SAFETY: the handle stays with the mixer thread that obtained it.
         unsafe { (self.revert)(self.handle) };
     }
 }
@@ -114,6 +145,7 @@ impl Drop for AudioClass {
 static MIXER_TID: AtomicU32 = AtomicU32::new(0);
 static MIXER_POLICY: OnceLock<MixerPolicy> = OnceLock::new();
 
+#[allow(dead_code)]
 pub(in crate::modules) fn note_mixer(thread: HANDLE, policy: MixerPolicy, applied: bool) {
     // SAFETY: the handle was passed to the title priority hook.
     let tid = unsafe { GetThreadId(thread) };
@@ -132,22 +164,25 @@ pub(in crate::modules) fn note_mixer(thread: HANDLE, policy: MixerPolicy, applie
 
 struct Mixer {
     _class: Option<AudioClass>,
-    last_read: Cell<Option<Instant>>,
-    sample_next_read: Cell<bool>,
 }
 
 thread_local! {
     static TID: u32 = unsafe { GetCurrentThreadId() };
+    static CHECKED: Cell<bool> = const { Cell::new(false) };
     static MIXER: RefCell<Option<Mixer>> = const { RefCell::new(None) };
 }
 
 pub(super) fn mixer_read() {
-    if MIXER_TID.load(Ordering::Acquire) != TID.with(|tid| *tid) {
-        return;
-    }
-    MIXER.with(|mixer| {
-        let mut mixer = mixer.borrow_mut();
-        let mixer = mixer.get_or_insert_with(|| {
+    let registered = MIXER_TID.load(Ordering::Acquire);
+    if registered != 0 {
+        if registered != TID.with(|tid| *tid) {
+            return;
+        }
+        MIXER.with(|mixer| {
+            let mut mixer = mixer.borrow_mut();
+            if mixer.is_some() {
+                return;
+            }
             let requested = MIXER_POLICY.get().is_some_and(|p| p.mmcss);
             let class = requested.then(AudioClass::pro_audio).flatten();
             tracing::info!(
@@ -155,32 +190,50 @@ pub(super) fn mixer_read() {
                 mmcss_active = class.is_some(),
                 "title audio mixer Pro Audio"
             );
-            Mixer {
-                _class: class,
-                last_read: Cell::new(None),
-                sample_next_read: Cell::new(true),
-            }
+            *mixer = Some(Mixer { _class: class });
         });
-        if !mixer.sample_next_read.replace(false) {
+        return;
+    }
+    if CHECKED.with(Cell::get) {
+        return;
+    }
+    CHECKED.with(|checked| checked.set(true));
+    // Fallback when `placement.rs` has not explicitly registered the mixer TID:
+    // the title's mixer thread (`0x221c1f0`) runs at THREAD_PRIORITY_TIME_CRITICAL
+    // when issuing XMA advance_read commands.
+    // SAFETY: pseudo-handle refers to the calling thread.
+    let current_prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+    let Some(policy) = title_policy(TITLE_MIX_WORKER, current_prio) else {
+        return;
+    };
+    let applied = if policy.priority != current_prio {
+        // SAFETY: pseudo-handle refers to the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), policy.priority) != 0 }
+    } else {
+        true
+    };
+    let tid = TID.with(|tid| *tid);
+    MIXER_POLICY.get_or_init(|| policy);
+    MIXER_TID.store(tid, Ordering::Release);
+    tracing::info!(
+        tid,
+        priority = policy.priority,
+        applied,
+        mmcss_requested = policy.mmcss,
+        "title audio mixer priority"
+    );
+    MIXER.with(|mixer| {
+        let mut mixer = mixer.borrow_mut();
+        if mixer.is_some() {
             return;
         }
-        let now = Instant::now();
-        if let Some(last) = mixer.last_read.replace(Some(now)) {
-            let gap = now.saturating_duration_since(last).as_micros() as u64;
-            if (5_333..100_000).contains(&gap) {
-                telemetry::MIXER_GAP.record(gap);
-            }
-        }
-    });
-}
-
-/// The first advance after the mixer's own sleep samples each block once,
-/// even when it advances many voices during that block.
-pub(in crate::modules) fn mixer_pacer() {
-    MIXER.with(|mixer| {
-        if let Some(mixer) = mixer.borrow().as_ref() {
-            mixer.sample_next_read.set(true);
-        }
+        let class = policy.mmcss.then(AudioClass::pro_audio).flatten();
+        tracing::info!(
+            mmcss_requested = policy.mmcss,
+            mmcss_active = class.is_some(),
+            "title audio mixer Pro Audio"
+        );
+        *mixer = Some(Mixer { _class: class });
     });
 }
 
@@ -191,6 +244,13 @@ mod tests {
     #[test]
     fn only_the_title_mixer_keeps_time_critical_and_requests_mmcss() {
         assert_eq!(
+            mixer_policy(TITLE_MIX_WORKER, 15, None, None),
+            Some(MixerPolicy {
+                priority: 15,
+                mmcss: true
+            })
+        );
+        assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, None, Some("0")),
             Some(MixerPolicy {
                 priority: 15,
@@ -199,6 +259,7 @@ mod tests {
         );
         assert_eq!(mixer_policy(TITLE_MIX_WORKER, 2, None, None), None);
         assert_eq!(mixer_policy(0x43c_4140, 15, None, None), None);
+        assert_eq!(mixer_policy(TITLE_MIX_WORKER, i32::MAX, None, None), None);
     }
 
     #[test]
@@ -219,6 +280,33 @@ mod tests {
         );
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), None),
+            Some(MixerPolicy {
+                priority: 15,
+                mmcss: true
+            })
+        );
+    }
+
+    #[test]
+    fn mmcss_env_opt_out_disables_mixer_mmcss_without_changing_default() {
+        assert_eq!(
+            mixer_policy_with_mmcss(TITLE_MIX_WORKER, 15, None, None, None),
+            Some(MixerPolicy {
+                priority: 15,
+                mmcss: true
+            })
+        );
+        for off in ["0", "off", "FALSE", " no "] {
+            assert_eq!(
+                mixer_policy_with_mmcss(TITLE_MIX_WORKER, 15, None, None, Some(off)),
+                Some(MixerPolicy {
+                    priority: 15,
+                    mmcss: false
+                })
+            );
+        }
+        assert_eq!(
+            mixer_policy_with_mmcss(TITLE_MIX_WORKER, 15, None, None, Some("1")),
             Some(MixerPolicy {
                 priority: 15,
                 mmcss: true

@@ -268,8 +268,8 @@ test('titlebar one-click previous-update rollback is wired cleanly and distinct 
   assert.match(titlebarMarkup, /id="titlebar-rollback-btn"/, '#titlebar-rollback-btn must be rendered inside .titlebar');
   assert.match(
     titlebarMarkup,
-    /data-action="previous-update-rollback"/,
-    'data-action="previous-update-rollback" must be wired on the titlebar rollback button',
+    /data-action="open-v084-modal"/,
+    'data-action="open-v084-modal" must be wired on the titlebar rollback/switch button',
   );
   assert.equal(
     titlebarMarkup.includes('classic-rollback'),
@@ -278,7 +278,12 @@ test('titlebar one-click previous-update rollback is wired cleanly and distinct 
   );
 
   assert.match(mainTs, /case\s+'previous-update-rollback'\s*:/, 'Action switch must handle previous-update-rollback');
-  assert.match(mainTs, /case\s+'classic-rollback'\s*:/, 'Classic rollback action must remain intact');
+  assert.match(mainTs, /case\s+'open-v084-modal'\s*:/, 'Action switch must handle open-v084-modal');
+  assert.equal(
+    mainTs.includes("case 'classic-rollback':"),
+    false,
+    'classic-rollback action case must be removed in v1.0 Native-only build',
+  );
   assert.match(css, /\.titlebar-rollback\b/, 'dukkan.css must style .titlebar-rollback');
 });
 
@@ -294,32 +299,32 @@ test('previous-update-rollback clears AUTO_UPDATE_KEY and flushes pending state 
   assert.match(flushBody, /flushSettingWrites/, 'flushPendingStateBeforeRestart must flush pending setting writes');
   assert.match(flushBody, /persistBindings/, 'flushPendingStateBeforeRestart must flush dirty bindings');
 
-  const invokeIdx = mainTs.indexOf("rollback_to_previous_update'");
-  const invokeDoubleIdx = mainTs.indexOf('rollback_to_previous_update"');
+  const invokeIdx = mainTs.indexOf("switch_to_legacy_v084'");
+  const invokeDoubleIdx = mainTs.indexOf('switch_to_legacy_v084"');
   const rollbackInvokeIdx = invokeIdx !== -1 ? invokeIdx : invokeDoubleIdx;
-  assert.notEqual(rollbackInvokeIdx, -1, 'src/main.ts must invoke rollback_to_previous_update');
+  assert.notEqual(rollbackInvokeIdx, -1, 'src/main.ts must invoke switch_to_legacy_v084');
 
-  // Inspect the rollback function or case block containing rollback_to_previous_update
+  // Inspect the rollback/switch function containing switch_to_legacy_v084
   const fnStart = Math.max(
     mainTs.lastIndexOf('async function ', rollbackInvokeIdx),
-    mainTs.lastIndexOf("case 'previous-update-rollback'", rollbackInvokeIdx),
+    mainTs.lastIndexOf("case 'confirm-v084-switch'", rollbackInvokeIdx),
   );
-  assert.notEqual(fnStart, -1, 'rollback_to_previous_update must be invoked inside an async rollback handler');
+  assert.notEqual(fnStart, -1, 'switch_to_legacy_v084 must be invoked inside an async rollback/switch handler');
   const rollbackBlock = mainTs.slice(fnStart, rollbackInvokeIdx + 120);
 
   const clearAutoUpdateIdx = rollbackBlock.search(/localStorage\.removeItem\(\s*AUTO_UPDATE_KEY\s*\)/);
   const flushAwaitIdx = rollbackBlock.search(/await\s+flushPendingStateBeforeRestart\s*\(/);
-  const localInvokeIdx = rollbackBlock.indexOf('rollback_to_previous_update');
+  const localInvokeIdx = rollbackBlock.indexOf('switch_to_legacy_v084');
 
-  assert.notEqual(clearAutoUpdateIdx, -1, 'previous-update rollback must clear AUTO_UPDATE_KEY');
-  assert.notEqual(flushAwaitIdx, -1, 'previous-update rollback must await flushPendingStateBeforeRestart()');
+  assert.notEqual(clearAutoUpdateIdx, -1, 'v0.8.4 rollback/switch must clear AUTO_UPDATE_KEY');
+  assert.notEqual(flushAwaitIdx, -1, 'v0.8.4 rollback/switch must await flushPendingStateBeforeRestart()');
   assert.ok(
     clearAutoUpdateIdx < localInvokeIdx,
-    'AUTO_UPDATE_KEY must be cleared before invoking rollback_to_previous_update',
+    'AUTO_UPDATE_KEY must be cleared before invoking switch_to_legacy_v084',
   );
   assert.ok(
     flushAwaitIdx < localInvokeIdx,
-    'flushPendingStateBeforeRestart() must be awaited before invoking rollback_to_previous_update',
+    'flushPendingStateBeforeRestart() must be awaited before invoking switch_to_legacy_v084',
   );
 
   // Startup auto-tune guard must be wired in main.ts
@@ -362,15 +367,15 @@ test('prior verified fixes remain intact (no Custom Profiles, 7 Smart Tune cards
 
   const mainTs = readText('src/main.ts');
   const cardFnStart = mainTs.indexOf('function renderSmartTuneCard()');
-  const cardFnEnd = mainTs.indexOf('function renderDrawScaleSelectHtml', cardFnStart);
+  const cardFnEnd = mainTs.indexOf('function renderChoiceSelectHtml', cardFnStart);
   assert.ok(cardFnStart !== -1 && cardFnEnd > cardFnStart, 'renderSmartTuneCard() must exist');
   const cardHtml = mainTs.slice(cardFnStart, cardFnEnd);
 
   const presetMatches = [...cardHtml.matchAll(/data-tune-preset="([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(
     presetMatches,
-    ['dukkan-enhanced', 'dukkan-enhanced-2', 'dukkan-enhanced-visuals', 'series-x', 'ps5-pro', 'cinematic', 'custom'],
-    'All 7 Smart PC Auto-Tune cards (6 presets + Custom) must remain present in renderSmartTuneCard()',
+    ['6gb-vram', '8gb-vram', '10gb-vram', '12gb-vram', 'series-x', 'ps5-pro', 'custom'],
+    'All 7 Smart PC Auto-Tune cards (6 v1.0 presets + Custom) must be present in renderSmartTuneCard()',
   );
 
   const modsTs = readText('src/standardMods.ts');

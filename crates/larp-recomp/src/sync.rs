@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/sync.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of the guest engine's hottest core concurrency
 //! and lock-free primitives (target title 1.0.2.1):
 //!
@@ -167,7 +168,7 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
 #[inline(always)]
 pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     // install_detour refuses every TLS user until the loader publishes this slot.
-    let tls_idx = larp_loader::title_tls_index().expect("title TLS required for this detour") as usize;
+    let tls_idx = super::title_tls_index().expect("title TLS required for this detour") as usize;
     let tls_array: *const *mut u8;
     // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
     unsafe {

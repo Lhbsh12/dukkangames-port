@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // irradiance probe with far traversal (wave32, 64-bit node test). Per thread a shadow
 // ray from the probe's position towards the light (direction the negated constant

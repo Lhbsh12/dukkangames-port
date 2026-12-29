@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 96ccb14ef981fd85 (wave32, 32-bit node tests), 002e93a6cc2aa355's
 // (002e93a6cc2aa355) program at another rate, as 0e64f14fae060d04

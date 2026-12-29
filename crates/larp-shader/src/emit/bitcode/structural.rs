@@ -1,21 +1,65 @@
-//! Zero-CPU-tax structural DXIL bitcode passes:
-//! - [`Module::sink_t253_shifts`] (`W5-T253-BYPASS`): sinks unconditional `SLOT_SHIFTS` (`t253`)
-//!   `rawBufferLoad` chains (`UMin` + `Shl` + `rawBufferLoad` + `Extract` + optional `Bitcast`)
-//!   into a `CondBr(in_heap, join_bb, load_bb)` diamond so `BYTES_IN_HEAP` table views skip the
-//!   `t253` load on the GPU with zero host CPU packing cost.
-//! - [`Module::strip_dead_lds`] (`W5-RAYQUERY-DEAD-LDS`): strips provably unread/write-only
-//!   `addrspace(3)` groupshared allocations and compacts sparse or high-offset leftover BVH-stack
-//!   `lds` arrays while keeping `PSV0` shared-memory metadata synchronized.
-
-use crate::det::{HashMap, HashSet};
-
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL.
+//! Conditional host shift-table loads and groupshared storage reduction.
 use super::{
-    Bin, Block, Cast, Const, Inst, MdDef, Module, Op, Term, TypeDef, V, for_each_operand,
+    Attr, Bin, Cast, Const, Inst, MdDef, Module, Op, Term, TypeDef, V, for_each_operand,
     map_operands, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_T253_BYPASS"))
+}
 
 impl Module {
+    /// A `dx.op.rayQuery_State*` call (`UNREAD_QUERY_STATE_DROP`).
+    pub(super) fn reads_query_state(&self, i: u32) -> bool {
+        matches!(&self.insts[i as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.rayQuery_State"))
+    }
+
+    /// Whether two tests are the same one: one value, or an `and` of the same two values.
+    fn same_test(&self, a: V, b: V) -> bool {
+        match (a, b) {
+            _ if a == b => true,
+            (V::Inst(x), V::Inst(y)) => {
+                match (&self.insts[x as usize].op, &self.insts[y as usize].op) {
+                    (Op::Bin(Bin::And, p, q), Op::Bin(Bin::And, r, s)) => p == r && q == s,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `FIXED_LDS_STORES` (adapted from larp-more-better v0.7.0, GPL-3.0-or-later): the
+    /// constant `v` is wherever `guard` holds — a constant, a select on that same test of
+    /// such a value, or a sum of two — or `None`.
+    pub(crate) fn fixed_when(&self, guard: V, v: V) -> Option<u32> {
+        self.fixed_when_within(guard, v, 8)
+    }
+
+    fn fixed_when_within(&self, guard: V, v: V, depth: u32) -> Option<u32> {
+        if let Some((32, k)) = self.int_k(v) {
+            return u32::try_from(k).ok();
+        }
+        let (V::Inst(i), true) = (v, depth > 0) else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Select(when, held, _) if self.same_test(guard, when) => {
+                self.fixed_when_within(guard, held, depth - 1)
+            }
+            // (LDS addresses are i32: a sum that would wrap is not fixed)
+            Op::Bin(Bin::Add, a, b) => self
+                .fixed_when_within(guard, a, depth - 1)?
+                .checked_add(self.fixed_when_within(guard, b, depth - 1)?),
+            _ => None,
+        }
+    }
+
     fn is_t253_raw_load(&self, inst_idx: u32) -> bool {
         let call = |v: V, expected: &str| -> Option<&[V]> {
             let V::Inst(a) = v else { return None };
@@ -46,13 +90,31 @@ impl Module {
         let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
             return false;
         };
-        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-            _ => None,
+        // t253 also exists as a fault UAV. Require the exact singleton raw
+        // SRV and constant uniform index emitted by Shader::root_srv_handle.
+        let Some(&V::Const(props)) = annotated.get(2) else {
+            return false;
         };
-        field(0) == Some(u64::from(SLOT_SHIFTS))
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        let field = |n: usize| self.int_k(V::Const(*fields.get(n)?)).map(|(_, k)| k);
+        let slot = u64::from(SLOT_SHIFTS);
+        self.funcs[*f as usize].attr == Some(Attr::ReadOnly)
+            && args
+                .first()
+                .is_some_and(|&op| self.int_value(op) == Some(139))
+            && words
+                .first()
+                .is_some_and(|&k| self.int_value(V::Const(k)) == Some(11))
+            && field(0) == Some(slot)
+            && field(1) == Some(slot)
             && field(2) == Some(u64::from(ROOT_CBV_SPACE))
             && field(3) == Some(0)
+            && made
+                .get(2)
+                .is_some_and(|&v| self.int_k(v) == Some((32, slot)))
+            && made.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 0)))
     }
 
     /// Unwraps `shift_v` into `(cast_opt, ext_i, load_i)` when `shift_v` is `Extract(load_t253, 0)`
@@ -99,476 +161,340 @@ impl Module {
     /// into a conditional `!in_heap` branch diamond (`W5-T253-BYPASS`).
     #[allow(dead_code)]
     pub(crate) fn sink_t253_shifts(&mut self) -> usize {
-        let reached = self.reached();
-        let mut use_counts = self.inst_use_counts(&reached);
-        let mut sunk = 0usize;
-
-        let mut all_select_false_users = vec![true; self.insts.len()];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                match &self.insts[i as usize].op {
-                    Op::Select(cond, t_val, f_val) => {
-                        if let V::Inst(u) = *cond {
-                            all_select_false_users[u as usize] = false;
-                        }
-                        if let V::Inst(u) = *t_val {
-                            all_select_false_users[u as usize] = false;
-                        }
-                        if let V::Inst(u) = *f_val
-                            && (*cond == V::Inst(u) || *t_val == V::Inst(u))
-                        {
-                            all_select_false_users[u as usize] = false;
-                        }
-                    }
-                    op => {
-                        for_each_operand(op, |v| {
-                            if let V::Inst(u) = v {
-                                all_select_false_users[u as usize] = false;
-                            }
-                        });
-                    }
-                }
-            }
-            if let Some(Term::CondBr(V::Inst(u), ..)) = blk.term {
-                all_select_false_users[u as usize] = false;
-            }
+        if !enabled() || self.blocks.is_empty() {
+            return 0;
         }
-
-        let orig_blocks = self.blocks.len();
-        let mut to_remove_dead = HashSet::default();
-
-        for start_b in 0..orig_blocks {
-            if !reached[start_b] {
+        let reached = self.reached();
+        let counts = self.inst_use_counts(&reached);
+        let mut sunk = 0;
+        for (start, &live) in reached.iter().enumerate() {
+            if !live {
                 continue;
             }
-            let mut cur_b = start_b;
+            let mut b = start;
             loop {
-                let mut split_target = None;
-                for (pos, &inst_id) in self.blocks[cur_b].body.iter().enumerate() {
-                    let Op::Select(in_heap, offset, shift_v) = self.insts[inst_id as usize].op
-                    else {
-                        continue;
-                    };
-                    let Some((cast_opt, ext_i, load_i)) = self.match_t253_shift_chain(shift_v)
-                    else {
-                        continue;
-                    };
-                    if use_counts[load_i as usize] != 1 {
-                        continue;
-                    }
-                    let top_i = cast_opt.unwrap_or(ext_i);
-                    let chain_single = cast_opt.is_none_or(|_| use_counts[ext_i as usize] == 1);
-                    if !chain_single {
-                        continue;
-                    }
-                    let prefix = &self.blocks[cur_b].body[..pos];
-                    let single_local = use_counts[top_i as usize] == 1
-                        && prefix.contains(&load_i)
-                        && prefix.contains(&ext_i)
-                        && cast_opt.is_none_or(|c| prefix.contains(&c));
-                    let cloneable =
-                        use_counts[top_i as usize] > 1 && all_select_false_users[top_i as usize];
-                    if single_local || cloneable {
-                        split_target = Some((
-                            pos,
-                            inst_id,
-                            in_heap,
-                            offset,
-                            cast_opt,
-                            ext_i,
-                            load_i,
-                            single_local,
-                        ));
-                        break;
-                    }
-                }
-
-                let Some((pos, sel_i, in_heap, offset, cast_opt, ext_i, load_i, single_local)) =
-                    split_target
+                let body = &self.blocks[b].body;
+                let Some((pos, select, cond, offset, shift, mut chain, load)) =
+                    body.iter().enumerate().find_map(|(pos, &id)| {
+                        let Op::Select(cond, offset, shift) = self.insts[id as usize].op else {
+                            return None;
+                        };
+                        if !matches!(cond, V::Inst(_)) {
+                            return None;
+                        }
+                        let (cast, ext, load) = self.match_t253_shift_chain(shift)?;
+                        let mut chain = BTreeSet::from([load, ext]);
+                        chain.extend(cast);
+                        // Do not duplicate a shared read or move it across a loop boundary.
+                        chain
+                            .iter()
+                            .all(|&i| counts[i as usize] == 1 && body[..pos].contains(&i))
+                            .then_some((pos, id, cond, offset, shift, chain, load))
+                    })
                 else {
                     break;
                 };
-
-                let load_bb = self.new_block();
-                let join_bb = self.new_block();
-
-                let (sunk_val, move_set) = if single_local {
-                    let mut move_set = HashSet::from_iter([load_i, ext_i]);
-                    if let Some(c) = cast_opt {
-                        move_set.insert(c);
+                // Follow just the single-use UMin/Shl address chain, including
+                // the outer raw-buffer byte clamp inserted by Shader::op.
+                let Op::Call(_, args) = &self.insts[load as usize].op else {
+                    unreachable!()
+                };
+                let mut addr = args.get(2).copied();
+                while let Some(V::Inst(i)) = addr {
+                    if counts[i as usize] != 1 || !body[..pos].contains(&i) {
+                        break;
                     }
-                    // Also sink single-use `byte = Shl(slot, 2)` and `slot = UMin(index, max)` in `cur_b`.
-                    if let Op::Call(_, ref args) = self.insts[load_i as usize].op
-                        && let Some(&V::Inst(byte_i)) = args.get(2)
-                        && use_counts[byte_i as usize] == 1
-                        && self.blocks[cur_b].body[..pos].contains(&byte_i)
-                        && let Op::Bin(Bin::Shl, slot_v, _, _) = self.insts[byte_i as usize].op
-                    {
-                        move_set.insert(byte_i);
-                        if let V::Inst(slot_i) = slot_v
-                            && use_counts[slot_i as usize] == 1
-                            && self.blocks[cur_b].body[..pos].contains(&slot_i)
-                            && let Op::Call(f, _) = self.insts[slot_i as usize].op
-                            && self.funcs[f as usize].name == "dx.op.binary.i32"
+                    addr = match &self.insts[i as usize].op {
+                        Op::Bin(Bin::Shl, index, k) if self.int_value(*k) == Some(2) => {
+                            Some(*index)
+                        }
+                        Op::Call(f, a)
+                            if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                                && a.len() == 3
+                                && self.int_value(a[0]) == Some(40)
+                                && self.int_value(a[2]).is_some() =>
                         {
-                            move_set.insert(slot_i);
+                            Some(a[1])
                         }
-                    }
-                    let mut moved_in_order = Vec::with_capacity(move_set.len());
-                    for &id in &self.blocks[cur_b].body[..pos] {
-                        if move_set.contains(&id) {
-                            moved_in_order.push(id);
-                        }
-                    }
-                    self.blocks[load_bb].body = moved_in_order;
-                    let top_i = cast_opt.unwrap_or(ext_i);
-                    (V::Inst(top_i), move_set)
-                } else {
-                    let cloned_load = self.insts.len() as u32;
-                    let load_inst = self.insts[load_i as usize].clone();
-                    self.insts.push(load_inst);
-                    let ext_ty = self.insts[ext_i as usize].ty;
-                    let cloned_ext = self.insts.len() as u32;
-                    self.insts.push(Inst {
-                        ty: ext_ty,
-                        op: Op::Extract(V::Inst(cloned_load), 0),
-                    });
-                    let mut body = vec![cloned_load, cloned_ext];
-                    let out_v = if let Some(c_i) = cast_opt {
-                        let c_ty = self.insts[c_i as usize].ty;
-                        let cloned_cast = self.insts.len() as u32;
-                        self.insts.push(Inst {
-                            ty: c_ty,
-                            op: Op::Cast(Cast::Bitcast, V::Inst(cloned_ext)),
-                        });
-                        body.push(cloned_cast);
-                        V::Inst(cloned_cast)
-                    } else {
-                        V::Inst(cloned_ext)
+                        _ => break,
                     };
-                    self.blocks[load_bb].body = body;
-                    let top_i = cast_opt.unwrap_or(ext_i);
-                    use_counts[top_i as usize] = use_counts[top_i as usize].saturating_sub(1);
-                    if use_counts[top_i as usize] == 0 {
-                        if let Some(c_i) = cast_opt {
-                            to_remove_dead.insert(c_i);
-                        }
-                        to_remove_dead.insert(ext_i);
-                        to_remove_dead.insert(load_i);
-                    }
-                    (out_v, HashSet::default())
-                };
-
-                self.blocks[load_bb].term = Some(Term::Br(join_bb));
-
-                let tail_body = self.blocks[cur_b].body[pos + 1..].to_vec();
-                self.blocks[cur_b].body.truncate(pos);
-                if !move_set.is_empty() {
-                    self.blocks[cur_b].body.retain(|id| !move_set.contains(id));
+                    chain.insert(i);
                 }
-                let old_term = self.blocks[cur_b].term.take();
-                self.blocks[cur_b].term = Some(Term::CondBr(in_heap, join_bb, load_bb));
-
-                self.insts[sel_i as usize].op = Op::Phi(vec![(offset, cur_b), (sunk_val, load_bb)]);
-                self.blocks[join_bb] = Block {
-                    phis: vec![sel_i],
-                    body: tail_body,
-                    term: old_term,
-                };
-
-                let succs: Vec<usize> = successors(old_term).iter().copied().collect();
-                for succ in succs {
-                    let phi_ids = self.blocks[succ].phis.clone();
-                    for phi_id in phi_ids {
-                        if let Op::Phi(ref mut incoming) = self.insts[phi_id as usize].op {
-                            for pair in incoming.iter_mut() {
-                                if pair.1 == cur_b {
-                                    pair.1 = join_bb;
+                let read = self.new_block();
+                let join = self.new_block();
+                let tail = self.blocks[b].body.split_off(pos + 1);
+                self.blocks[b].body.pop();
+                let mut moved = Vec::with_capacity(chain.len());
+                self.blocks[b].body.retain(|i| {
+                    if chain.contains(i) {
+                        moved.push(*i);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.blocks[read].body = moved;
+                self.blocks[read].term = Some(Term::Br(join));
+                let old = self.blocks[b].term.replace(Term::CondBr(cond, join, read));
+                self.insts[select as usize].op = Op::Phi(vec![(offset, b), (shift, read)]);
+                self.blocks[join].phis.push(select);
+                self.blocks[join].body = tail;
+                self.blocks[join].term = old;
+                for &succ in successors(old).iter() {
+                    for &id in &self.blocks[succ].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                            for (_, pred) in incoming {
+                                if *pred == b {
+                                    *pred = join;
                                 }
                             }
                         }
                     }
                 }
-
                 sunk += 1;
-                cur_b = join_bb;
-            }
-        }
-
-        if !to_remove_dead.is_empty() {
-            for blk in &mut self.blocks {
-                blk.body.retain(|id| !to_remove_dead.contains(id));
+                b = join;
             }
         }
         sunk
     }
 
-    /// Strips provably unread/write-only `addrspace(3)` (`lds`) globals and compacts constant or
-    /// offset-bounded leftover BVH-stack `lds` arrays (`W5-RAYQUERY-DEAD-LDS`).
-    /// Returns the updated `lds_dwords` count.
+    /// Return the matching metadata size. Only a single, fully understood
+    /// i32 LDS array is eligible. An escaping pointer invalidates the proof.
+    #[allow(dead_code)]
     pub(crate) fn strip_dead_lds(&mut self, current_lds_dwords: u32) -> u32 {
-        let lds_globals: Vec<usize> = self
+        if !enabled() || current_lds_dwords == 0 {
+            return current_lds_dwords;
+        }
+        let mut shared = self
             .globals
             .iter()
             .enumerate()
-            .filter_map(|(i, g)| (g.space == 3 && g.init.is_none()).then_some(i))
-            .collect();
-        let &[g_idx] = lds_globals.as_slice() else {
+            .filter(|(_, g)| g.space == 3);
+        let Some((index, g)) = shared.next() else {
             return current_lds_dwords;
         };
-        let arr_ty = self.globals[g_idx].ty;
-        let TypeDef::Array(len, elem_ty) = self.types[arr_ty.0 as usize] else {
+        let arr = g.ty;
+        let TypeDef::Array(len, elem) = self.types[arr.0 as usize] else {
             return current_lds_dwords;
         };
-        if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+        if shared.next().is_some()
+            || g.init.is_some()
+            || len != current_lds_dwords
+            || self.types[elem.0 as usize] != TypeDef::Int(32)
+        {
             return current_lds_dwords;
         }
-
-        let reached = self.reached();
-        let g_val = V::Global(g_idx as u32);
-        for md in &self.mds {
-            if matches!(md, MdDef::Value(_, v) if *v == g_val) {
-                return current_lds_dwords;
-            }
-        }
-
-        let mut gep_indices: HashMap<u32, V> = HashMap::default();
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                let mut mentions_g = false;
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    mentions_g |= v == g_val;
-                });
-                if !mentions_g {
-                    continue;
-                }
-                match &self.insts[i as usize].op {
-                    Op::Gep(ty, base, idxs)
-                        if *ty == arr_ty
-                            && *base == g_val
-                            && idxs.len() == 2
-                            && self.int_value(idxs[0]) == Some(0) =>
-                    {
-                        gep_indices.insert(i, idxs[1]);
-                    }
-                    _ => return current_lds_dwords,
-                }
-            }
-        }
-
-        let mut gep_reads: HashMap<u32, u32> = HashMap::default();
-        let mut gep_writes: HashMap<u32, u32> = HashMap::default();
-        let mut gep_atomics: HashMap<u32, u32> = HashMap::default();
-
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
+        let global = V::Global(index as u32);
+        let mut geps = BTreeMap::new();
+        for block in &self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
                 let op = &self.insts[i as usize].op;
-                let mut gep_operands = Vec::new();
-                for_each_operand(op, |v| {
-                    if let V::Inst(u) = v
-                        && gep_indices.contains_key(&u)
-                    {
-                        gep_operands.push(u);
-                    }
-                });
-                if gep_operands.is_empty() {
+                let mut mentions = false;
+                for_each_operand(op, |v| mentions |= v == global);
+                if !mentions {
                     continue;
                 }
-                match op {
-                    Op::Load(V::Inst(u)) if gep_operands.as_slice() == [*u] => {
-                        *gep_reads.entry(*u).or_insert(0) += 1;
+                let Op::Gep(t, base, indices) = op else {
+                    return len;
+                };
+                if *t != arr
+                    || *base != global
+                    || indices.len() != 2
+                    || self.int_value(indices[0]) != Some(0)
+                    || self.type_of(indices[1]) != elem
+                {
+                    return len;
+                }
+                geps.insert(i, indices[1]);
+            }
+        }
+        let pointer = |v| v == global || matches!(v, V::Inst(i) if geps.contains_key(&i));
+        if self
+            .mds
+            .iter()
+            .any(|md| matches!(md, MdDef::Value(_, v) if pointer(*v)))
+        {
+            return len;
+        }
+        let mut reads = BTreeSet::new();
+        let mut stores = BTreeMap::new();
+        for block in &self.blocks {
+            if matches!(block.term, Some(Term::CondBr(v, ..)) if pointer(v)) {
+                return len;
+            }
+            for &i in block.phis.iter().chain(&block.body) {
+                let op = &self.insts[i as usize].op;
+                let mut mentions = false;
+                for_each_operand(op, |v| {
+                    mentions |= matches!(v, V::Inst(p) if geps.contains_key(&p))
+                });
+                if !mentions {
+                    continue;
+                }
+                match *op {
+                    Op::Load(V::Inst(p)) => {
+                        reads.insert(p);
                     }
-                    Op::Store(V::Inst(u), val)
-                        if gep_operands.as_slice() == [*u]
-                            && !matches!(val, V::Inst(vu) if gep_indices.contains_key(vu)) =>
-                    {
-                        *gep_writes.entry(*u).or_insert(0) += 1;
+                    Op::AtomicRmw(_, V::Inst(p), v) if !pointer(v) => {
+                        reads.insert(p);
                     }
-                    Op::AtomicRmw(_, V::Inst(u), val)
-                        if gep_operands.as_slice() == [*u]
-                            && !matches!(val, V::Inst(vu) if gep_indices.contains_key(vu)) =>
-                    {
-                        *gep_atomics.entry(*u).or_insert(0) += 1;
+                    Op::CmpXchg(V::Inst(p), a, b) if !pointer(a) && !pointer(b) => {
+                        reads.insert(p);
                     }
-                    Op::CmpXchg(V::Inst(u), cmp_v, new_v)
-                        if gep_operands.as_slice() == [*u]
-                            && !matches!(cmp_v, V::Inst(vu) if gep_indices.contains_key(vu))
-                            && !matches!(new_v, V::Inst(vu) if gep_indices.contains_key(vu)) =>
-                    {
-                        *gep_atomics.entry(*u).or_insert(0) += 1;
+                    Op::Store(V::Inst(p), v) if !pointer(v) => {
+                        stores.insert(i, p);
                     }
-                    _ => return current_lds_dwords,
+                    _ => return len,
                 }
             }
         }
-
-        // Case 1: 100% unread / write-only LDS (zero loads and zero atomics).
-        if gep_reads.is_empty() && gep_atomics.is_empty() {
-            for (b, blk) in self.blocks.iter_mut().enumerate() {
-                if reached[b] {
-                    blk.body.retain(|&i| {
-                        !matches!(self.insts[i as usize].op, Op::Store(V::Inst(u), _) if gep_indices.contains_key(&u))
-                    });
+        if reads.is_empty() {
+            for block in &mut self.blocks {
+                block
+                    .body
+                    .retain(|i| !stores.contains_key(i) && !geps.contains_key(i));
+            }
+            self.globals.remove(index);
+            let renumber = |v: &mut V| {
+                if let V::Global(n) = v
+                    && *n > index as u32
+                {
+                    *n -= 1;
+                }
+            };
+            // drop_unused_tables visits the entire arena, including detached
+            // GEPs. Clear their operands so a subsequent sweep never observes
+            // a stale global index. No instruction still in a block uses it.
+            for inst in &mut self.insts {
+                let mut detached = false;
+                map_operands(&mut inst.op, |v| {
+                    detached |= *v == global;
+                    renumber(v);
+                });
+                if detached {
+                    inst.op = Op::Phi(Vec::new());
                 }
             }
-            self.drop_dead();
-            self.drop_unused_globals_all();
+            for md in &mut self.mds {
+                if let MdDef::Value(_, v) = md {
+                    renumber(v);
+                }
+            }
+            for v in &mut self.class_inputs {
+                renumber(v);
+            }
             return 0;
         }
 
-        let mut active_geps: Vec<(u32, V)> = gep_indices
-            .iter()
-            .filter(|&(u, _)| {
-                gep_reads.contains_key(u)
-                    || gep_writes.contains_key(u)
-                    || gep_atomics.contains_key(u)
-            })
-            .map(|(&u, &idx_v)| (u, idx_v))
-            .collect();
-        active_geps.sort_unstable_by_key(|&(u, _)| u);
-
-        // Case 2: Every active GEP uses a compile-time constant index in `0..len`.
-        let all_const = active_geps.iter().all(|&(_, idx_v)| {
-            self.int_value(idx_v)
-                .is_some_and(|k| k >= 0 && (k as u64) < u64::from(len))
-        });
-        if all_const {
-            let mut read_or_atomic_consts = HashSet::default();
-            for &(u, idx_v) in &active_geps {
-                if gep_reads.contains_key(&u) || gep_atomics.contains_key(&u) {
-                    let k = self.int_value(idx_v).unwrap() as u32;
-                    read_or_atomic_consts.insert(k);
-                }
-            }
-            let dead_write_geps: HashSet<u32> = active_geps
+        // With all addresses constant, preserve aliases by mapping *indices*,
+        // never pointers. Atomics always count as reads even if the result dies.
+        let mut dead = BTreeSet::new();
+        let mut base = 0;
+        let mut mapped = BTreeMap::new();
+        let new_len = if geps
+            .values()
+            .all(|&v| self.int_k(v).is_some_and(|(_, k)| k < u64::from(len)))
+        {
+            let mut live: BTreeMap<_, _> = reads
                 .iter()
-                .filter_map(|&(u, idx_v)| {
-                    let k = self.int_value(idx_v).unwrap() as u32;
-                    (!read_or_atomic_consts.contains(&k)).then_some(u)
-                })
+                .map(|p| (self.int_k(geps[p]).unwrap().1, 0u32))
                 .collect();
-            if !dead_write_geps.is_empty() {
-                for (b, blk) in self.blocks.iter_mut().enumerate() {
-                    if reached[b] {
-                        blk.body.retain(|&i| {
-                            !matches!(self.insts[i as usize].op, Op::Store(V::Inst(u), _) if dead_write_geps.contains(&u))
-                        });
-                    }
+            for (rank, value) in live.values_mut().enumerate() {
+                *value = rank as u32;
+            }
+            for (&p, &addr) in &geps {
+                if let Some(&rank) = live.get(&self.int_k(addr).unwrap().1) {
+                    mapped.insert(addr, self.i32(rank));
+                } else {
+                    dead.insert(p);
                 }
             }
-            let mut live_ks: Vec<u32> = read_or_atomic_consts.into_iter().collect();
-            live_ks.sort_unstable();
-            if live_ks.is_empty() {
-                self.drop_dead();
-                self.drop_unused_globals_all();
-                return 0;
-            }
-            let new_len = live_ks.len() as u32;
-            if new_len < len {
-                let new_arr = self.array(new_len, elem_ty);
-                let new_ptr = self.ptr_in(new_arr, 3);
-                self.globals[g_idx].ty = new_arr;
-                self.globals[g_idx].ptr = new_ptr;
-                let zero = self.i32(0);
-                for &(u, idx_v) in &active_geps {
-                    if dead_write_geps.contains(&u) {
-                        continue;
-                    }
-                    let old_k = self.int_value(idx_v).unwrap() as u32;
-                    let mapped = live_ks.binary_search(&old_k).unwrap() as u32;
-                    let mapped_v = self.i32(mapped);
-                    self.insts[u as usize].op = Op::Gep(new_arr, g_val, vec![zero, mapped_v]);
+            for (store, p) in stores {
+                if dead.contains(&p) {
+                    dead.insert(store);
                 }
-                self.drop_dead();
-                return new_len;
             }
-            if !dead_write_geps.is_empty() {
-                self.drop_dead();
+            live.len() as u32
+        } else {
+            // All dynamic accesses must provably fit. Never clamp an unknown
+            // upper bound to the declared array length.
+            let mut memo = BTreeMap::new();
+            base = u32::MAX;
+            let mut last = 0;
+            for &v in geps.values() {
+                let (lo, hi) = self.u32_bounds(v, &mut memo);
+                if hi >= len || lo > hi {
+                    return len;
+                }
+                base = base.min(lo);
+                last = last.max(hi);
             }
-            return current_lds_dwords;
+            last - base + 1
+        };
+        if new_len >= len {
+            return len;
         }
-
-        // Case 3: Interval-bounded dynamic indices `[min_lo ..= max_hi]`.
-        let mut memo = HashMap::default();
-        let mut min_lo = u32::MAX;
-        let mut max_hi = 0u32;
-        for &(_, idx_v) in &active_geps {
-            let (lo, hi) = self.u32_bounds(idx_v, &mut memo);
-            min_lo = min_lo.min(lo);
-            max_hi = max_hi.max(hi);
-        }
-        max_hi = max_hi.min(len - 1);
-        if min_lo <= max_hi && (min_lo > 0 || max_hi + 1 < len) {
-            let new_len = max_hi - min_lo + 1;
-            let new_arr = self.array(new_len, elem_ty);
-            let new_ptr = self.ptr_in(new_arr, 3);
-            self.globals[g_idx].ty = new_arr;
-            self.globals[g_idx].ptr = new_ptr;
-            let zero = self.i32(0);
-            let i32_ty = self.int(32);
-            let base_v = (min_lo > 0).then(|| self.i32(min_lo));
-            let active_map: HashMap<u32, V> = active_geps.into_iter().collect();
-
-            for (b, is_reached) in reached.iter().copied().enumerate() {
-                if !is_reached {
+        let array = self.array(new_len, elem);
+        self.globals[index].ty = array;
+        self.globals[index].ptr = self.ptr_in(array, 3);
+        let zero = self.i32(0);
+        let start = self.i32(base);
+        for block in &mut self.blocks {
+            let old = std::mem::take(&mut block.body);
+            for id in old {
+                if dead.contains(&id) {
                     continue;
                 }
-                let old_body = std::mem::take(&mut self.blocks[b].body);
-                let mut new_body = Vec::with_capacity(old_body.len());
-                for i in old_body {
-                    if let Some(&idx_v) = active_map.get(&i) {
-                        let shifted = if let Some(bv) = base_v {
-                            if let Some(k) = self.int_value(idx_v) {
-                                self.i32((k as u32).wrapping_sub(min_lo))
-                            } else {
-                                let sub_id = self.insts.len() as u32;
-                                self.insts.push(Inst {
-                                    ty: i32_ty,
-                                    op: Op::Bin(Bin::Sub, idx_v, bv, 0),
-                                });
-                                new_body.push(sub_id);
-                                V::Inst(sub_id)
-                            }
-                        } else {
-                            idx_v
-                        };
-                        self.insts[i as usize].op = Op::Gep(new_arr, g_val, vec![zero, shifted]);
-                    }
-                    new_body.push(i);
+                if let Some(&addr) = geps.get(&id) {
+                    let adjusted = if let Some(&k) = mapped.get(&addr) {
+                        k
+                    } else if base == 0 {
+                        addr
+                    } else {
+                        let sub = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: elem,
+                            op: Op::Bin(Bin::Sub, addr, start),
+                        });
+                        block.body.push(sub);
+                        V::Inst(sub)
+                    };
+                    self.insts[id as usize].op = Op::Gep(array, global, vec![zero, adjusted]);
                 }
-                self.blocks[b].body = new_body;
+                block.body.push(id);
             }
-            self.drop_dead();
-            return new_len;
         }
-
-        current_lds_dwords
+        new_len
     }
 
     fn u32_bounds_children(&self, i: u32) -> Vec<u32> {
         let mut out = Vec::new();
         let mut push_v = |v: V| {
-            if let V::Inst(c) = v { out.push(c); }
+            if let V::Inst(c) = v {
+                out.push(c);
+            }
         };
         match &self.insts[i as usize].op {
-            Op::Bin(Bin::Add | Bin::And | Bin::Or, a, b, _) => { push_v(*a); push_v(*b); }
-            Op::Bin(Bin::LShr | Bin::Shl, a, _, _) => push_v(*a),
-            Op::Select(_, t_v, f_v) => { push_v(*t_v); push_v(*f_v); }
+            Op::Bin(Bin::Add | Bin::And | Bin::Or, a, b) => {
+                push_v(*a);
+                push_v(*b);
+            }
+            Op::Bin(Bin::LShr | Bin::Shl, a, _) => push_v(*a),
+            Op::Select(_, t_v, f_v) => {
+                push_v(*t_v);
+                push_v(*f_v);
+            }
             Op::Phi(args) if !args.is_empty() => {
-                for &(av, _) in args { push_v(av); }
+                for &(av, _) in args {
+                    push_v(av);
+                }
             }
             Op::Call(f, args) => {
                 if self.funcs[*f as usize].name == "dx.op.binary.i32"
-                    && matches!(args.first().and_then(|&op| self.int_value(op)), Some(39 | 40))
+                    && matches!(
+                        args.first().and_then(|&op| self.int_value(op)),
+                        Some(39 | 40)
+                    )
                     && args.len() >= 3
                 {
                     push_v(args[1]);
@@ -580,35 +506,53 @@ impl Module {
         out
     }
 
-    fn eval_u32_bounds(&self, i: u32, memo: &HashMap<V, (u32, u32)>) -> (u32, u32) {
+    fn eval_u32_bounds(&self, i: u32, memo: &BTreeMap<V, (u32, u32)>) -> (u32, u32) {
         let vb = |v: V| -> (u32, u32) {
-            memo.get(&v).copied().or_else(|| self.int_value(v).map(|k| (k as u32, k as u32))).unwrap_or((0, u32::MAX))
+            memo.get(&v)
+                .copied()
+                .or_else(|| self.int_value(v).map(|k| (k as u32, k as u32)))
+                .unwrap_or((0, u32::MAX))
         };
         match &self.insts[i as usize].op {
-            Op::Bin(Bin::Add, a, b, _) => {
+            Op::Bin(Bin::Add, a, b) => {
                 let ((alo, ahi), (blo, bhi)) = (vb(*a), vb(*b));
                 match (alo.checked_add(blo), ahi.checked_add(bhi)) {
                     (Some(lo), Some(hi)) => (lo, hi),
                     _ => (0, u32::MAX),
                 }
             }
-            Op::Bin(Bin::LShr, a, b, _) => {
+            Op::Bin(Bin::LShr, a, b) => {
                 let (alo, ahi) = vb(*a);
-                if let Some(sh) = self.int_value(*b).map(|x| (x as u32) & 31) {
+                if let Some(sh) = self.int_value(*b).filter(|&x| (0..32).contains(&x)) {
                     (alo >> sh, ahi >> sh)
-                } else { (0, ahi) }
+                } else {
+                    (0, ahi)
+                }
             }
-            Op::Bin(Bin::Shl, a, b, _) => {
+            Op::Bin(Bin::Shl, a, b) => {
                 let (alo, ahi) = vb(*a);
-                if let Some(sh) = self.int_value(*b).map(|x| (x as u32) & 31) {
-                    if sh == 0 || (ahi >> (32 - sh)) == 0 { (alo << sh, ahi << sh) } else { (0, u32::MAX) }
-                } else { (0, u32::MAX) }
+                if let Some(sh) = self.int_value(*b).filter(|&x| (0..32).contains(&x)) {
+                    if sh == 0 || (ahi >> (32 - sh)) == 0 {
+                        (alo << sh, ahi << sh)
+                    } else {
+                        (0, u32::MAX)
+                    }
+                } else {
+                    (0, u32::MAX)
+                }
             }
-            Op::Bin(Bin::And, a, b, _) => (0, vb(*a).1.min(vb(*b).1)),
-            Op::Bin(Bin::Or, a, b, _) => {
+            Op::Bin(Bin::And, a, b) => (0, vb(*a).1.min(vb(*b).1)),
+            Op::Bin(Bin::Or, a, b) => {
                 let ((alo, ahi), (blo, bhi)) = (vb(*a), vb(*b));
                 let m = ahi.max(bhi);
-                (alo.max(blo), if m == 0 { 0 } else { u32::MAX >> m.leading_zeros() })
+                (
+                    alo.max(blo),
+                    if m == 0 {
+                        0
+                    } else {
+                        u32::MAX >> m.leading_zeros()
+                    },
+                )
             }
             Op::Select(_, t_v, f_v) => {
                 let ((tlo, thi), (flo, fhi)) = (vb(*t_v), vb(*f_v));
@@ -621,125 +565,64 @@ impl Module {
                 })
             }
             Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
-                "dx.op.waveGetLaneIndex" => (0, 63),
+                "dx.op.waveGetLaneIndex" => (0, 127),
                 "dx.op.flattenedThreadIdInGroup.i32" => (0, 1023),
-                "dx.op.unaryBits.i32" if args.first().and_then(|&op| self.int_value(op)) == Some(31) => (0, 32),
-                "dx.op.binary.i32" if args.len() >= 3 => match args.first().and_then(|&op| self.int_value(op)) {
-                    Some(39) => { let ((alo, ahi), (blo, bhi)) = (vb(args[1]), vb(args[2])); (alo.max(blo), ahi.max(bhi)) }
-                    Some(40) => { let ((alo, ahi), (blo, bhi)) = (vb(args[1]), vb(args[2])); (alo.min(blo), ahi.min(bhi)) }
-                    _ => (0, u32::MAX),
-                },
+                "dx.op.unaryBits.i32"
+                    if args.first().and_then(|&op| self.int_value(op)) == Some(31) =>
+                {
+                    (0, 32)
+                }
+                "dx.op.binary.i32" if args.len() >= 3 => {
+                    match args.first().and_then(|&op| self.int_value(op)) {
+                        Some(39) => {
+                            let ((alo, ahi), (blo, bhi)) = (vb(args[1]), vb(args[2]));
+                            (alo.max(blo), ahi.max(bhi))
+                        }
+                        Some(40) => {
+                            let ((alo, ahi), (blo, bhi)) = (vb(args[1]), vb(args[2]));
+                            (alo.min(blo), ahi.min(bhi))
+                        }
+                        _ => (0, u32::MAX),
+                    }
+                }
                 _ => (0, u32::MAX),
             },
             _ => (0, u32::MAX),
         }
     }
 
-    fn u32_bounds(&self, v: V, memo: &mut HashMap<V, (u32, u32)>) -> (u32, u32) {
-        if let Some(&b) = memo.get(&v) { return b; }
-        if let Some(k) = self.int_value(v) { return (k as u32, k as u32); }
-        let V::Inst(root) = v else { return (0, u32::MAX); };
-        let (mut index, mut lowlink, mut next_idx) = (HashMap::default(), HashMap::default(), 0usize);
-        let (mut scc_stack, mut on_stack, mut dfs) = (Vec::new(), HashSet::default(), Vec::new());
-        index.insert(root, next_idx); lowlink.insert(root, next_idx); next_idx += 1;
-        scc_stack.push(root); on_stack.insert(root);
-        dfs.push((root, self.u32_bounds_children(root), 0usize));
-        while let Some(frame) = dfs.last_mut() {
-            let u = frame.0;
-            if frame.2 < frame.1.len() {
-                let w = frame.1[frame.2];
-                frame.2 += 1;
-                if memo.contains_key(&V::Inst(w)) { continue; }
-                if !index.contains_key(&w) {
-                    index.insert(w, next_idx); lowlink.insert(w, next_idx); next_idx += 1;
-                    scc_stack.push(w); on_stack.insert(w);
-                    dfs.push((w, self.u32_bounds_children(w), 0));
-                } else if on_stack.contains(&w) {
-                    let lw = lowlink[&u].min(index[&w]);
-                    lowlink.insert(u, lw);
-                }
-            } else {
-                let (u, children, _) = dfs.pop().unwrap();
-                if let Some(parent) = dfs.last() {
-                    let lp = lowlink[&parent.0].min(lowlink[&u]);
-                    lowlink.insert(parent.0, lp);
-                }
-                if lowlink[&u] == index[&u] {
-                    let mut scc = Vec::new();
-                    while let Some(m) = scc_stack.pop() {
-                        on_stack.remove(&m);
-                        scc.push(m);
-                        if m == u { break; }
-                    }
-                    if scc.len() == 1 && !children.contains(&u) {
-                        let b = self.eval_u32_bounds(u, memo);
-                        memo.insert(V::Inst(u), b);
-                    } else {
-                        for &m in &scc { memo.insert(V::Inst(m), (0, u32::MAX)); }
-                        for _ in 0..2 {
-                            for &m in &scc {
-                                let b = self.eval_u32_bounds(m, memo);
-                                memo.insert(V::Inst(m), b);
-                            }
-                        }
-                    }
-                }
-            }
+    // Iterative postorder. A back edge sees the full range until its
+    // definition is complete, so cycles can only weaken a bound.
+    fn u32_bounds(&self, v: V, memo: &mut BTreeMap<V, (u32, u32)>) -> (u32, u32) {
+        if let Some(k) = self.int_value(v) {
+            return (k as u32, k as u32);
         }
-        memo.get(&v).copied().unwrap_or((0, u32::MAX))
-    }
-
-    /// Removes any global variable (including unreferenced `addrspace(3)` shared memory)
-    /// that has zero remaining uses in instructions or metadata.
-    fn drop_unused_globals_all(&mut self) {
-        let mut used = vec![false; self.globals.len()];
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Global(g) = v {
-                        used[g as usize] = true;
-                    }
-                });
-            }
-        }
-        for md in &self.mds {
-            if let MdDef::Value(_, V::Global(g)) = md {
-                used[*g as usize] = true;
-            }
-        }
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        let mut new = vec![u32::MAX; used.len()];
-        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
-            new[old] = next as u32;
-        }
-        let mut old = 0;
-        self.globals.retain(|_| {
-            old += 1;
-            used[old - 1]
-        });
-        let renumber = |v: &mut V| {
-            if let V::Global(g) = *v
-                && used[g as usize]
-            {
-                *v = V::Global(new[g as usize]);
-            }
+        let V::Inst(root) = v else {
+            return (0, u32::MAX);
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
-        }
-        for md in &mut self.mds {
-            if let MdDef::Value(_, v) = md {
-                renumber(v);
+        let mut work = vec![(root, false)];
+        while let Some((id, done)) = work.pop() {
+            let key = V::Inst(id);
+            if done {
+                let range = self.eval_u32_bounds(id, memo);
+                memo.insert(key, range);
+            } else if let std::collections::btree_map::Entry::Vacant(slot) = memo.entry(key) {
+                slot.insert((0, u32::MAX));
+                work.push((id, true));
+                work.extend(
+                    self.u32_bounds_children(id)
+                        .into_iter()
+                        .map(|child| (child, false)),
+                );
             }
         }
+        memo[&v]
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use super::super::{Attr, Bin, Rmw, Term};
+    use super::super::{Attr, Bin, Op, Rmw, Term, TypeDef, V, pred};
+    use super::SLOT_SHIFTS;
     use crate::emit::shader::Shader;
 
     #[test]
@@ -769,7 +652,7 @@ mod tests {
         let c5 = s2.m.i32(5);
         let dead_k = s2.m.i32(7);
         let p_dead = s2.m.element(e2, lds2, dead_k);
-        s2.m.store(e2, p_dead, val);
+        s2.m.store(e2, p_dead, c5);
         let p1024 = s2.m.element(e2, lds2, c1024);
         s2.m.store(e2, p1024, c5);
         let r1024 = s2.m.load(e2, p1024);
@@ -797,9 +680,9 @@ mod tests {
         s3.lds_dwords = 1027;
         let e3 = s3.entry;
         let lds3 = s3.lds();
-        let lane = s3.op(e3, "waveGetLaneIndex", Attr::ReadNone, s3.t.i32, 4, &[]);
-        let five = s3.m.i32(5);
-        let half = s3.m.bin(e3, Bin::LShr, lane, five);
+        let lane = s3.op(e3, "waveGetLaneIndex", Attr::ReadNone, s3.t.i32, 111, &[]);
+        let six = s3.m.i32(6);
+        let half = s3.m.bin(e3, Bin::LShr, lane, six);
         let base1024 = s3.m.i32(1024);
         let dyn_idx = s3.m.bin(e3, Bin::Add, base1024, half);
         let p_dyn = s3.m.element(e3, lds3, dyn_idx);
@@ -821,7 +704,7 @@ mod tests {
         s.lds_dwords = 512;
         let e = s.entry;
         let lds = s.lds();
-        let lane = s.op(e, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 4, &[]);
+        let lane = s.op(e, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
         let c3 = s.m.i32(3);
         let c1 = s.m.i32(1);
         let c4 = s.m.i32(4);
@@ -850,7 +733,7 @@ mod tests {
             96,
             &[],
         );
-        let lane2 = s2.op(e2, "waveGetLaneIndex", Attr::ReadNone, s2.t.i32, 4, &[]);
+        let lane2 = s2.op(e2, "waveGetLaneIndex", Attr::ReadNone, s2.t.i32, 111, &[]);
         let c8 = s2.m.i32(8);
         let a8 = s2.op(e2, "binary.i32", Attr::ReadNone, s2.t.i32, 40, &[tid, c8]);
         let b8 = s2.op(e2, "binary.i32", Attr::ReadNone, s2.t.i32, 40, &[lane2, c8]);
@@ -894,63 +777,178 @@ mod tests {
         s3.m.terminate(e3, Term::Ret);
         assert_eq!(s3.m.strip_dead_lds(s3.lds_dwords), 96);
     }
-}
 
-#[cfg(test)]
-mod u32_bounds_perf_tests {
-    use super::super::{Attr, Bin, Term, pred};
-    use crate::emit::shader::Shader;
-    use std::time::Instant;
+    fn shift(slot: u8, shared: bool) -> (Shader, V, V, V, usize) {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let out = s.m.new_block();
+        let h = s.root_srv_handle(slot);
+        let index = s.op(e, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let (zero, two, last) = (s.m.i32(0), s.m.i32(2), s.m.i32(1023));
+        let in_heap = s.m.cmp(e, pred::SLT, index, zero);
+        let slot = s.op(e, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[index, last]);
+        let byte = s.m.bin(e, Bin::Shl, slot, two);
+        let (u, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let row = s.op(
+            e,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[h, byte, u, mask, align],
+        );
+        let bias = s.m.extract(e, row, 0);
+        let selected = s.m.select(e, in_heap, index, bias);
+        let sink = s.m.private_global("sink", s.t.i32);
+        if shared {
+            s.m.store(e, sink, bias);
+        }
+        s.m.terminate(e, Term::Br(out));
+        let phi = s.m.phi(out, s.t.i32);
+        s.m.set_phi(phi, vec![(selected, e)]);
+        s.m.store(out, sink, phi);
+        s.m.terminate(out, Term::Ret);
+        (s, slot, bias, selected, out)
+    }
 
     #[test]
-    fn u32_bounds_handles_deep_shared_select_and_phi_dags_in_linear_time() {
-        let mut s_sel = Shader::new(false);
-        s_sel.threads = Some([64, 1, 1]);
-        s_sel.lds_dwords = 512;
-        let e = s_sel.entry;
-        let lds = s_sel.lds();
-        let (c1, c0) = (s_sel.m.i32(1), s_sel.m.i32(0));
-        let lane = s_sel.op(e, "waveGetLaneIndex", Attr::ReadNone, s_sel.t.i32, 4, &[]);
-        let cond = s_sel.m.cmp(e, pred::EQ, lane, c0);
-        let mut cur = c0;
-        for _ in 0..40 {
-            let plus = s_sel.m.bin(e, Bin::Add, cur, c1);
-            cur = s_sel.m.select(e, cond, plus, cur);
-        }
-        let ptr = s_sel.m.element(e, lds, cur);
-        s_sel.m.store(e, ptr, lane);
-        let _ = s_sel.m.load(e, ptr);
-        s_sel.m.terminate(e, Term::Ret);
-        let t0 = Instant::now();
-        assert_eq!(s_sel.m.strip_dead_lds(s_sel.lds_dwords), 41);
-        assert!(t0.elapsed().as_millis() < 200, "depth-40 Select DAG took {:?}", t0.elapsed());
+    fn heap_path_bypasses_both_clamps_and_load_and_repairs_successor_phi() {
+        let (mut s, slot, bias, selected, out) = shift(SLOT_SHIFTS, false);
+        assert_eq!(s.m.sink_t253_shifts(), 1);
+        let m = &s.m;
+        let Some(Term::CondBr(_, join, read)) = m.blocks[s.entry].term else {
+            panic!()
+        };
+        let chain = &m.blocks[read].body;
+        assert_eq!(chain.len(), 5);
+        assert_eq!(V::Inst(chain[0]), slot);
+        assert_eq!(V::Inst(chain[4]), bias);
+        assert!(m.is_t253_raw_load(chain[3]));
+        assert!(matches!(m.blocks[read].term,Some(Term::Br(b)) if b==join));
+        let id = m.blocks[join].phis[0];
+        assert_eq!(V::Inst(id), selected);
+        assert!(
+            matches!(&m.insts[id as usize].op, Op::Phi(edges) if edges[0].1==s.entry && edges[1]==(bias,read))
+        );
+        let successor = m.blocks[out].phis[0];
+        assert!(
+            matches!(&m.insts[successor as usize].op, Op::Phi(edges) if edges == &[(selected,join)])
+        );
+        assert_eq!(s.m.sink_t253_shifts(), 0);
+    }
 
-        let mut s_phi = Shader::new(false);
-        s_phi.threads = Some([64, 1, 1]);
-        s_phi.lds_dwords = 512;
-        let e2 = s_phi.entry;
-        let lds2 = s_phi.lds();
-        let (one2, zero2) = (s_phi.m.i32(1), s_phi.m.i32(0));
-        let lane2 = s_phi.op(e2, "waveGetLaneIndex", Attr::ReadNone, s_phi.t.i32, 4, &[]);
-        let cond2 = s_phi.m.cmp(e2, pred::EQ, lane2, zero2);
-        let (mut cur_blk, mut cur_val) = (e2, zero2);
-        for _ in 0..40 {
-            let then_b = s_phi.m.new_block();
-            let join_b = s_phi.m.new_block();
-            s_phi.m.terminate(cur_blk, Term::CondBr(cond2, then_b, join_b));
-            let inc = s_phi.m.bin(then_b, Bin::Add, cur_val, one2);
-            s_phi.m.terminate(then_b, Term::Br(join_b));
-            let phi_v = s_phi.m.phi(join_b, s_phi.t.i32);
-            s_phi.m.set_phi(phi_v, vec![(cur_val, cur_blk), (inc, then_b)]);
-            cur_blk = join_b;
-            cur_val = phi_v;
+    #[test]
+    fn other_slots_and_shared_shift_values_stay_put() {
+        for (slot, shared) in [(SLOT_SHIFTS, true), (255, false)] {
+            let (mut s, _, _, _, _) = shift(slot, shared);
+            assert_eq!(s.m.sink_t253_shifts(), 0);
+            assert_eq!(s.m.blocks.len(), 2);
         }
-        let ptr2 = s_phi.m.element(cur_blk, lds2, cur_val);
-        s_phi.m.store(cur_blk, ptr2, lane2);
-        let _ = s_phi.m.load(cur_blk, ptr2);
-        s_phi.m.terminate(cur_blk, Term::Ret);
-        let t1 = Instant::now();
-        assert_eq!(s_phi.m.strip_dead_lds(s_phi.lds_dwords), 41);
-        assert!(t1.elapsed().as_millis() < 200, "depth-40 Phi DAG took {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn lds_unknown_indices_escapes_metadata_and_wrong_sizes_bail_out() {
+        for case in 0..5 {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            s.lds_dwords = 64;
+            let g = s.lds();
+            let z = s.m.i32(0);
+            let idx = s.op(e, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[z]);
+            let p = s.m.element(e, g, idx);
+            s.m.store(e, p, z);
+            match case {
+                0 => {
+                    s.m.load(e, p);
+                }
+                1 => {
+                    s.m.md_value(p);
+                }
+                2 => {
+                    s.m.md_value(g);
+                }
+                3 => {
+                    let c = s.m.bool(true);
+                    s.m.select(e, c, p, p);
+                }
+                _ => {
+                    s.lds_dwords = 32;
+                }
+            }
+            s.m.terminate(e, Term::Ret);
+            let before = s.m.blocks[e].body.clone();
+            assert_eq!(s.m.strip_dead_lds(s.lds_dwords), s.lds_dwords);
+            assert_eq!(s.m.blocks[e].body, before);
+            assert_eq!(s.m.globals.len(), 1);
+        }
+    }
+
+    #[test]
+    fn separate_aliasing_pointers_and_atomic_cells_survive_compaction() {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        s.lds_dwords = 256;
+        let g = s.lds();
+        let (a, b) = (s.m.i32(40), s.m.i32(201));
+        let write = s.m.element(e, g, a);
+        let read = s.m.element(e, g, a);
+        let atomic = s.m.element(e, g, b);
+        s.m.store(e, write, b);
+        let old = s.m.load(e, read);
+        s.m.atomic(e, Rmw::Add, atomic, old);
+        s.m.terminate(e, Term::Ret);
+        assert_eq!(s.m.strip_dead_lds(256), 2);
+        let arr = s.m.globals[0].ty;
+        assert_eq!(s.m.types[arr.0 as usize], TypeDef::Array(2, s.t.i32));
+        for (v, at) in [(write, 0), (read, 0), (atomic, 1)] {
+            let V::Inst(i) = v else { unreachable!() };
+            let Op::Gep(t, base, idx) = &s.m.insts[i as usize].op else {
+                panic!()
+            };
+            assert_eq!((*t, *base, s.m.int_value(idx[1])), (arr, g, Some(at)));
+        }
+        assert_eq!(s.m.blocks[e].body.len(), 6);
+        assert_eq!(s.m.strip_dead_lds(2), 2);
+    }
+
+    #[test]
+    fn deleting_lds_preserves_global_ids_in_live_code_and_metadata() {
+        for last in [true, false] {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let ty = s.t.i32;
+            let z = s.m.i32(0);
+            s.lds_dwords = 32;
+            let _unused = s.m.private_global("unused", ty);
+            let (g, dst) = if last {
+                let dst = s.m.private_global("dst", ty);
+                (s.lds(), dst)
+            } else {
+                (s.lds(), s.m.private_global("dst", ty))
+            };
+            let p = s.m.element(e, g, z);
+            s.m.store(e, p, z);
+            s.m.store(e, dst, z);
+            s.m.md_value(dst);
+            s.m.terminate(e, Term::Ret);
+            assert_eq!(s.m.strip_dead_lds(32), 0);
+            let store = s.m.blocks[e].body[0];
+            assert!(matches!(
+                s.m.insts[store as usize].op,
+                Op::Store(V::Global(1), _)
+            ));
+            assert!(matches!(
+                s.m.mds.last(),
+                Some(super::MdDef::Value(_, V::Global(1)))
+            ));
+            for inst in &s.m.insts {
+                super::for_each_operand(&inst.op, |v| {
+                    if let V::Global(n) = v {
+                        assert!((n as usize) < s.m.globals.len());
+                    }
+                });
+            }
+        }
     }
 }

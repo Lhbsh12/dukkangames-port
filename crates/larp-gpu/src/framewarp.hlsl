@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 // Private frame-warp compute passes. Matrices multiply row vectors on the left.
 cbuffer MatrixBuffer : register(b0) {
     row_major float4x4 TargetToSource;
@@ -20,6 +21,7 @@ cbuffer Options : register(b1) {
 #define UPDATE_RESERVOIR 32
 #define COMPOSITE_ONLY 64
 #define CLEAR_SPLAT 128
+#define HUD_PLANES 256
 
 Texture2D<float4> Source : register(t0);
 Texture2D<float4> RealHudless : register(t1);
@@ -73,6 +75,7 @@ void CS_ExtractHudDelta(uint3 id : SV_DispatchThreadID) {
 
 float4 Composite(uint2 p, float3 warped) {
     float4 b = RealShown.Load(int3(p, 0));
+    if ((Flags & HUD_PLANES) != 0) return float4(warped, b.a);
     float alpha = HudAlpha.Load(int3(p, 0));
     float3 h = RealHudless.Load(int3(p, 0)).rgb;
     float3 color = b.rgb + (1.0 - alpha) * (warped - h);

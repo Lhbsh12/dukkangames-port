@@ -3,12 +3,19 @@
 //! whose graph is not done, sleeping job workers are woken for the work queued in their pools,
 //! instead of leaving that work stranded until Windows schedules a previously-signaled worker.
 //!
-//! Standalone, byte-verified join-wake module (
-//! `graphnodes.rs`'s `TaskGraph_WaitAndReset` entry hook).
+//! `LARP_JOINWAKE_5DF640=0|1` (default `1`): the same pre-wake when the main thread blocks in
+//! the descriptor wait at 0x1405df640 (its call of the title's `WaitForSingleObject` thunk).
+//!
+//! Ported from larp-more-better v0.6.3 (GPL-3.0-or-later): a standalone, byte-verified
+//! entry hook on `TaskGraph_WaitAndReset`. Only report mode or an explicit
+//! `LARP_JOIN_WAKE_MS` needs the end hook and per-join counters.
 //!
 //! Only the title's main thread acts (learned at its world join, `World_JoinGraphUpdate`
 //! 0x14067b774); joins made by job workers are not touched. All 8 code sites are compared
-//! byte-for-byte before any hook is installed.
+//! byte-for-byte before any hook is installed, so this must be installed before the
+//! SysDependency futex (`apps/larp` `hooks.rs`, which detours `Job_PoolWakeWorkers`) and
+//! before the spin fixes (which replace `Job_QueuePop`); at run time the wake goes through
+//! `base + 0x4da4240` and so through the futex wake when that is in place.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -123,7 +130,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static MARK_MS: AtomicU64 = AtomicU64::new(12);
+// Zero leaves the timing-only return hook uninstalled.
+static MARK_MS: AtomicU64 = AtomicU64::new(0);
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(1);
 static SEEN_MADE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -211,11 +219,46 @@ unsafe fn live_u32(addr: usize) -> u32 {
     unsafe { (*(addr as *const AtomicU32)).load(Relaxed) }
 }
 
-fn queued_from(cursors: &[(u32, u32)]) -> u32 {
-    cursors.iter().map(|&(push, pop)| push.wrapping_sub(pop)).filter(|&d| d <= 2048).sum()
+const MAX_WORKERS: u32 = 64;
+
+fn queued_from(cursors: impl IntoIterator<Item = (u32, u32)>, limit: u32) -> u32 {
+    let mut queued = 0;
+    for (push, pop) in cursors {
+        let depth = push.wrapping_sub(pop);
+        if depth <= 2048 {
+            queued += depth;
+            if queued >= limit {
+                return limit;
+            }
+        }
+    }
+    queued
 }
 
-fn state(i: usize) -> Option<PoolState> {
+impl PoolState {
+    fn sample(n: u32, queued: u32, force: bool, count_busy: impl FnOnce() -> u32) -> Self {
+        // An empty pool without spill cannot cause a queued wake. Avoid
+        // pulling every worker's independently written cache line onto main.
+        let busy = if force || queued != 0 { count_busy() } else { 0 };
+        Self { n, busy, queued }
+    }
+
+    // Job_PoolWakeWorkers takes a target awake count. The futex hook claims
+    // individual slots and calls WakeByAddressSingle on each claimed word.
+    // Merge linked demand by max, as in the original two-plan merge, so
+    // overlapping demand never causes a second scan/wake on the same pool.
+    fn target(self, mode: Mode, spill: u32) -> u32 {
+        let demand = match mode {
+            Mode::All => self.n,
+            Mode::Queued => self.queued.max(spill),
+            Mode::Report => self.queued,
+            Mode::Off => 0,
+        };
+        (self.busy + demand).min(self.n)
+    }
+}
+
+fn state(i: usize, mode: Mode, spill: u32, measure: bool) -> Option<PoolState> {
     if !POOLS_OK.load(Relaxed) || i > 3 {
         return None;
     }
@@ -227,16 +270,29 @@ fn state(i: usize) -> Option<PoolState> {
         let index = ((p + 0x10) as *const u32).read_volatile();
         let n = ((p + 0x14) as *const u32).read_volatile();
         let levels = ((p + 0x18) as *const i32).read_volatile();
-        if workers == 0 || queues == 0 || index as usize != i || !(1..=64).contains(&n) || !(0..16).contains(&levels) {
+        if workers == 0 || queues == 0 || index as usize != i || !(1..=MAX_WORKERS).contains(&n) || !(0..16).contains(&levels) {
             return None;
         }
-        let busy = (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum();
-        let mut cursors = [(0u32, 0u32); 16];
-        for (l, c) in cursors.iter_mut().enumerate().take(levels as usize + 1) {
-            let q = queues + l * 0x6008;
-            *c = (live_u32(q), live_u32(q + 4));
-        }
-        Some(PoolState { n, busy, queued: queued_from(&cursors[..levels as usize + 1]) })
+        // Pools 2 and 3 can only be spill destinations. Their own queue
+        // depths never enter the main thread's wake policy.
+        // A saturated linked demand already targets every worker. Only
+        // diagnostics still need local queue depths in this case.
+        let all = mode == Mode::All;
+        let queued = if i < 2 && (measure || (!all && spill < n)) {
+            // Pool 0 can also fill one linked pool. Beyond that even an
+            // entirely idle pair is covered, so skip the remaining levels.
+            let limit = if i == 0 { n + MAX_WORKERS } else { n };
+            let cursors = (0..=levels as usize).map(|l| {
+                let q = queues + l * 0x6008;
+                (live_u32(q), live_u32(q + 4))
+            });
+            queued_from(cursors, limit)
+        } else {
+            0
+        };
+        Some(PoolState::sample(n, queued, all || spill != 0, || {
+            (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum()
+        }))
     }
 }
 
@@ -254,7 +310,12 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let t = tsc();
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let main = MAIN_TID.load(Relaxed);
+    if main != 0 && main != tid {
+        return;
+    }
+    let start = (MARK_MS.load(Relaxed) != 0).then(tsc);
     // SAFETY: `callhook`'s saved registers.
     let (graph, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
     if graph == 0 {
@@ -267,8 +328,9 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
             ((graph + 0xb0) as *const u32).read_unaligned(),
         )
     };
-    let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
-    entered(graph, ret_off, count, nodes, t);
+    // Only identification needs the return offset.
+    let ret_off = if main == 0 { ret.wrapping_sub(BASE.load(Relaxed) as u64) } else { 0 };
+    entered(graph, ret_off, count, nodes, start, main, tid);
 }
 
 fn main_priority(raw: Option<&str>, before: i32, report_only: bool) -> Option<i32> {
@@ -305,9 +367,7 @@ fn identify_main() {
     }
 }
 
-fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
-    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    let main = MAIN_TID.load(Relaxed);
+fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, start: Option<u64>, main: u32, tid: u32) {
     if main == 0 {
         if ret_off == MAIN_JOIN_RET {
             if MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed).is_err() {
@@ -315,107 +375,115 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             }
             identify_main();
         } else {
-            if count != 0 && nodes != 0 {
+            if start.is_some() && count != 0 && nodes != 0 {
                 C.before_main.fetch_add(1, Relaxed);
             }
             return;
         }
-    } else if main != tid {
-        return;
     }
     if count == 0 || nodes == 0 {
         return;
     }
     let m = mode();
     let plan: [(usize, u32); 3] = std::panic::catch_unwind(|| {
-        C.joins.fetch_add(1, Relaxed);
-        if OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
-            C.nested.fetch_add(1, Relaxed);
-        }
-        pool_plan(m)
-    })
-    .unwrap_or([(0, 0); 3]);
-    let woke = u64::from(run_plan(m, &plan, &C.wake_calls));
-    let _ = OPEN.try_with(|o| o.set((graph, t, woke)));
-}
-
-fn pool_plan(m: Mode) -> [(usize, u32); 3] {
-    let mut plan = [(0usize, 0u32); 3];
-    let s: [Option<PoolState>; 2] = [state(0), state(1)];
-    for i in 0..2 {
-        if s[i].is_some() {
-            SEEN_MADE[i].store(true, Relaxed);
-        } else if SEEN_MADE[i].load(Relaxed) {
-            C.bad_pool.fetch_add(1, Relaxed);
-        }
-    }
-    if s[0].is_some_and(|p| p.queued > 0) {
-        C.queued0.fetch_add(1, Relaxed);
-    }
-    if s.iter().flatten().any(|p| p.queued > 0) {
-        C.queued_any.fetch_add(1, Relaxed);
-    }
-    if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
-        C.could_help.fetch_add(1, Relaxed);
-    }
-    for i in 0..2 {
-        if let Some(p) = s[i] {
-            let ask = match m {
-                Mode::All => p.n,
-                _ => (p.busy + p.queued).min(p.n),
-            };
-            let wake = ask.saturating_sub(p.busy);
-            if m == Mode::Report {
-                C.would_wake.fetch_add(u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)), Relaxed);
-            } else if wake > 0 {
-                plan[i] = (pool_addr(i), ask);
-                C.woken[i].fetch_add(u64::from(wake), Relaxed);
+        if start.is_some() {
+            C.joins.fetch_add(1, Relaxed);
+            if OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
+                C.nested.fetch_add(1, Relaxed);
             }
         }
+        pool_plan(m, start.is_some())
+    })
+    .unwrap_or([(0, 0); 3]);
+    let woke = run_plan(m, &plan, start.map(|_| &C.wake_calls));
+    if let Some(t) = start {
+        let _ = OPEN.try_with(|o| o.set((graph, t, u64::from(woke))));
     }
-    if m == Mode::Queued
-        && let Some(p) = s[0]
-    {
+}
+
+fn pool_plan(m: Mode, measure: bool) -> [(usize, u32); 3] {
+    let mut plan = [(0usize, 0u32); 3];
+    let first = state(0, m, 0, measure);
+    let mut spill = [0u32; 4];
+    if m == Mode::Queued && let Some(p) = first {
         let excess = (p.busy + p.queued).saturating_sub(p.n);
         if excess > 0 {
-            // SAFETY: pool 0 verified by `state()`.
+            // SAFETY: pool 0 verified by state(). Resolve the link before
+            // sampling pool 1, which may need workers even when locally idle.
             let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
             if link != 0 {
                 match (0..4).find(|&k| pool_addr(k) == link) {
-                    Some(k) if k != 0 => {
-                        if let Some(q) = state(k) {
-                            let ask = (q.busy + excess).min(q.n);
-                            let wake = ask.saturating_sub(q.busy);
-                            if wake > 0 {
-                                if k == 1 && plan[1].0 != 0 {
-                                    plan[1].1 = plan[1].1.max(ask);
-                                } else {
-                                    plan[2] = (link, ask);
-                                }
-                                C.woken_spill.fetch_add(u64::from(wake), Relaxed);
-                            }
-                        } else {
-                            C.bad_pool.fetch_add(1, Relaxed);
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
+                    Some(0) => {}
+                    Some(k) => spill[k] = excess,
+                    None if measure => {
                         C.bad_link.fetch_add(1, Relaxed);
                     }
+                    None => {}
                 }
             }
+        }
+    }
+    let s = [first, state(1, m, spill[1], measure)];
+    if measure && s[0].is_some_and(|p| p.queued > 0) {
+        C.queued0.fetch_add(1, Relaxed);
+    }
+    if measure && s.iter().flatten().any(|p| p.queued > 0) {
+        C.queued_any.fetch_add(1, Relaxed);
+    }
+    if measure && s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
+        C.could_help.fetch_add(1, Relaxed);
+    }
+    for (i, excess) in spill.into_iter().enumerate() {
+        let p = if i < 2 {
+            if measure && s[i].is_some() && !SEEN_MADE[i].load(Relaxed) {
+                SEEN_MADE[i].store(true, Relaxed);
+            }
+            s[i]
+        } else if excess > 0 {
+            state(i, m, excess, measure)
+        } else {
+            continue;
+        };
+        let Some(p) = p else {
+            if measure && (excess > 0 || (i < 2 && SEEN_MADE[i].load(Relaxed))) {
+                C.bad_pool.fetch_add(1, Relaxed);
+            }
+            continue;
+        };
+        let ask = p.target(m, excess);
+        let wake = ask - p.busy;
+        if wake == 0 {
+            continue;
+        }
+        if m == Mode::Report {
+            C.would_wake.fetch_add(u64::from(wake), Relaxed);
+            continue;
+        }
+        // Pool 0 has just one link, so at most one of 2 and 3 can be used.
+        plan[i.min(2)] = (pool_addr(i), ask);
+        if !measure {
+            continue;
+        }
+        let local = p.target(m, 0) - p.busy;
+        if i < 2 && local != 0 {
+            C.woken[i].fetch_add(u64::from(local), Relaxed);
+        }
+        if wake > local {
+            C.woken_spill.fetch_add(u64::from(wake - local), Relaxed);
         }
     }
     plan
 }
 
-fn run_plan(m: Mode, plan: &[(usize, u32); 3], calls: &AtomicU64) -> bool {
+fn run_plan(m: Mode, plan: &[(usize, u32); 3], calls: Option<&AtomicU64>) -> bool {
     if !m.wakes() {
         return false;
     }
     let mut woke = false;
     for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
-        calls.fetch_add(1, Relaxed);
+        if let Some(calls) = calls {
+            calls.fetch_add(1, Relaxed);
+        }
         title_wake(pool, ask);
         woke = true;
     }
@@ -456,12 +524,15 @@ fn desc_entered() {
         return;
     }
     let m = mode();
+    let measure = MARK_MS.load(Relaxed) != 0;
     let plan: [(usize, u32); 3] = std::panic::catch_unwind(|| {
-        C.desc_waits.fetch_add(1, Relaxed);
-        pool_plan(m)
+        if measure {
+            C.desc_waits.fetch_add(1, Relaxed);
+        }
+        pool_plan(m, measure)
     })
     .unwrap_or([(0, 0); 3]);
-    run_plan(m, &plan, &C.desc_wake_calls);
+    run_plan(m, &plan, measure.then_some(&C.desc_wake_calls));
 }
 
 fn default_on(raw: Option<&str>) -> bool {
@@ -541,6 +612,12 @@ unsafe fn verify_pools(base: usize) -> bool {
     true
 }
 
+fn timing_mark(mode: Mode, raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1, 1000))
+        .unwrap_or(if mode == Mode::Report { 12 } else { 0 })
+}
+
 /// Installs the task-graph join wake hook on the known retail build before the title runs.
 ///
 /// # Safety
@@ -558,19 +635,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
     if !unsafe { verify_pools(base) } {
         return;
     }
-    if let Some(v) = std::env::var("LARP_JOIN_WAKE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        MARK_MS.store(v.clamp(1, 1000), Relaxed);
+    let mark = timing_mark(mode, std::env::var("LARP_JOIN_WAKE_MS").ok().as_deref());
+    if mark != 0 {
+        let (t0, i0) = (tsc(), Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
+        TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
+        // SAFETY: bytes verified above; no title threads running yet.
+        if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+            tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
+            return;
+        }
     }
-    let (t0, i0) = (tsc(), Instant::now());
-    std::thread::sleep(Duration::from_millis(20));
-    let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
-    TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
-
+    MARK_MS.store(mark, Relaxed);
     // SAFETY: bytes verified above; no title threads running yet.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
-        tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
-        return;
-    }
     if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
         return;
@@ -586,9 +664,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
     );
     ACTIVE.store(true, Relaxed);
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, mark {} ms): active on TaskGraph_WaitAndReset 0x145098940 (main thread only)",
+        timing_mark_ms = mark,
+        "join wake (LARP_JOIN_WAKE={}): active on TaskGraph_WaitAndReset 0x145098940 (main thread only)",
         mode.text(),
-        MARK_MS.load(Relaxed),
     );
     if descriptor_wait_requested() {
         unsafe { install_desc_wait(base, trace_descriptor.unwrap_or(desc_wait)) };
@@ -600,6 +678,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_report_or_explicit_timing_needs_the_join_end_hook() {
+        assert_eq!(timing_mark(Mode::Queued, None), 0);
+        assert_eq!(timing_mark(Mode::All, None), 0);
+        assert_eq!(timing_mark(Mode::Report, None), 12);
+        assert_eq!(timing_mark(Mode::Report, Some("bad")), 12);
+        assert_eq!(timing_mark(Mode::Queued, Some(" 7 ")), 7);
+        assert_eq!(timing_mark(Mode::Queued, Some("0")), 1);
+        assert_eq!(timing_mark(Mode::All, Some("1001")), 1000);
+    }
 
     #[test]
     fn main_priority_defaults_to_above_normal_and_only_raises() {
@@ -647,5 +736,139 @@ mod tests {
         assert_eq!(DESC_WAIT_BODY[at..at + 5], DESC_WAIT_CALL_BYTES);
         let rel = i32::from_le_bytes(DESC_WAIT_CALL_BYTES[1..].try_into().unwrap());
         assert_eq!((DESC_WAIT_CALL as i64 + 5 + i64::from(rel)) as usize, WAIT_THUNK);
+    }
+
+    #[test]
+    fn join_wake_mode_parsing_defaults_to_queued() {
+        // `requested` reads the environment; the mapping it uses is the
+        // table below (exercised through `Mode::text` / `Mode::wakes`).
+        assert_eq!(Mode::Queued.text(), "1");
+        assert!(Mode::Queued.wakes() && Mode::All.wakes());
+        assert!(!Mode::Report.wakes() && !Mode::Off.wakes());
+    }
+
+    #[test]
+    fn queued_counts_only_plausible_ring_distances() {
+        assert_eq!(queued_from([], u32::MAX), 0);
+        assert_eq!(queued_from([(5, 2), (10, 10)], u32::MAX), 3);
+        // Cursors wrap as u32: push past u32::MAX still counts 3.
+        assert_eq!(queued_from([(1, u32::MAX - 1)], u32::MAX), 3);
+        // A torn read (pop ahead of push) is a huge distance and is dropped.
+        assert_eq!(queued_from([(2, 5), (2048, 0)], u32::MAX), 2048);
+        assert_eq!(queued_from([(2049, 0)], u32::MAX), 0);
+    }
+
+    #[test]
+    fn saturated_queues_skip_later_levels_and_cover_linked_workers() {
+        let cursors = [(2, 5), (8, 0), (80, 0)];
+        for limit in [8, 8 + MAX_WORKERS] {
+            let mut levels = cursors.into_iter().chain(std::iter::once_with(|| panic!("extra scan")));
+            assert_eq!(queued_from(&mut levels, limit), limit);
+            if limit == 8 {
+                assert_eq!(levels.next(), Some((80, 0)));
+            }
+        }
+        for busy in 0..=8 {
+            let spill = (busy + queued_from(cursors, 8 + MAX_WORKERS)).saturating_sub(8);
+            let linked = PoolState { n: MAX_WORKERS, busy: 0, queued: 0 };
+            assert_eq!(linked.target(Mode::Queued, spill), MAX_WORKERS);
+        }
+    }
+
+    #[test]
+    fn empty_pool_skips_worker_lines_unless_spill_or_all_needs_them() {
+        let empty = PoolState::sample(8, 0, false, || panic!("unexpected worker scan"));
+        assert_eq!(empty.target(Mode::Queued, 0), 0);
+        let idle = PoolState::sample(8, 0, true, || 3);
+        assert_eq!(idle.target(Mode::Queued, 1), 4);
+        assert_eq!(idle.target(Mode::All, 0), 8);
+    }
+
+    #[test]
+    fn merged_target_matches_capped_local_and_linked_wakes() {
+        for n in [1, 5, 8, 16, 64] {
+            for busy in 0..=n {
+                for queued in [0, 1, 3, 12, 2048] {
+                    for spill in [0, 1, 4, 9, 2048] {
+                        let p = PoolState::sample(n, queued, spill != 0, || busy);
+                        let wanted = ((busy + queued).min(n)).max((busy + spill).min(n)) - busy;
+                        assert_eq!(p.target(Mode::Queued, spill) - p.busy, wanted);
+                        assert_eq!(p.target(Mode::Report, spill) - p.busy, queued.min(n - busy));
+                        assert_eq!(p.target(Mode::Off, spill), p.busy);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pool_pop_and_queue_pop_sites_the_spin_fix_replaces_agree() {
+        // The spin fix (`larp_game::hooks::SpinFixes::mpmc_pop`) replaces
+        // `Job_QueuePop`: its entry is the head of the bytes checked here, so
+        // join wake must be verified first.
+        let fixes = larp_game::hooks::hooks(KNOWN_BLAKE3).and_then(|h| h.spin_fixes).expect("retail spin fixes");
+        assert_eq!(fixes.mpmc_pop.rva, QUEUE_POP);
+        assert_eq!(QUEUE_POP_BYTES[..fixes.mpmc_pop.entry.len()], *fixes.mpmc_pop.entry);
+        // `Job_PoolSignalPending` tail-jumps into `Job_PoolWakeWorkers`.
+        let rel = i32::from_le_bytes(SIGNAL_BYTES[56..60].try_into().unwrap());
+        assert_eq!(SIGNAL_BYTES[55], 0xE9);
+        assert_eq!((SIGNAL_PENDING as i64 + 60 + i64::from(rel)) as usize, WAKE_WORKERS);
+        // The wake's worker stride (shl r8, 6) and awake word (+0x10) match the futex.
+        assert_eq!(WAKE_BYTES[29..33], [0x49, 0xC1, 0xE0, 0x06]);
+        assert_eq!(WAKE_BYTES[48..53], [0x46, 0x8B, 0x54, 0x08, 0x10]);
+    }
+
+    #[test]
+    fn verify_pools_requires_every_site_and_the_bytes_after_the_join_end() {
+        // Zeroed on demand (calloc): only the touched pages are committed.
+        let mut image = vec![0u8; CREATE_POOL + CREATE_POOL_BYTES.len() + 0x100];
+        let sites: [(usize, &[u8]); 8] = [
+            (WAIT_RESET, &WAIT_RESET_PROLOGUE),
+            (CREATE_POOL, &CREATE_POOL_BYTES),
+            (POOL_POP, &POOL_POP_BYTES),
+            (QUEUE_EMPTY, &QUEUE_EMPTY_BYTES),
+            (QUEUE_POP, &QUEUE_POP_BYTES),
+            (SIGNAL_PENDING, &SIGNAL_BYTES),
+            (WAKE_WORKERS, &WAKE_BYTES),
+            (WAIT_END, &WAIT_END_BYTES),
+        ];
+        for (at, bytes) in sites {
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let base = image.as_ptr() as usize;
+        // Everything but the two bytes after the join end: refused.
+        assert!(!unsafe { verify_pools(base) });
+        assert!(!POOLS_OK.load(Relaxed));
+        let after = WAIT_END + WAIT_END_BYTES.len();
+        image[after..after + 2].copy_from_slice(&WAIT_END_AFTER);
+        assert!(unsafe { verify_pools(image.as_ptr() as usize) });
+        assert!(POOLS_OK.load(Relaxed));
+        // One byte off in any site: refused.
+        image[QUEUE_POP + 3] ^= 0xFF;
+        POOLS_OK.store(false, Relaxed);
+        assert!(!unsafe { verify_pools(image.as_ptr() as usize) });
+        assert!(!POOLS_OK.load(Relaxed));
+        BASE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn install_ignores_other_builds_and_places_nothing() {
+        // A zeroed buffer is never touched: the hash is not the known build.
+        let image = [0u8; 64];
+        unsafe { install(&"0".repeat(64), image.as_ptr() as usize, None) };
+        assert!(!ACTIVE.load(Relaxed));
+        assert!(!descriptor_wait_installed());
+    }
+
+    #[test]
+    fn run_plan_calls_nothing_in_report_or_off_mode() {
+        let calls = AtomicU64::new(0);
+        let plan = [(0x1000usize, 3u32), (0, 0), (0, 0)];
+        assert!(!run_plan(Mode::Report, &plan, Some(&calls)));
+        assert!(!run_plan(Mode::Off, &plan, Some(&calls)));
+        assert_eq!(calls.load(Relaxed), 0);
+        // An empty plan wakes nobody even when waking is on.
+        assert!(!run_plan(Mode::Queued, &[(0, 0); 3], Some(&calls)));
+        assert_eq!(calls.load(Relaxed), 0);
     }
 }

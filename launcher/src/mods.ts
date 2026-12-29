@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import { icons } from './controls'
 import { t } from './i18n'
@@ -15,6 +16,19 @@ import './styles/mods.css'
 
 export type ManagedOwner = 'arabic_localization'
 
+export type ModProblemCode =
+  | 'broken'
+  | 'not64Bit'
+  | 'notDll'
+  | 'unreadable'
+  | 'duplicate'
+  | 'missingDlls'
+
+export interface ModProblem {
+  code: ModProblemCode
+  names: string[]
+}
+
 export interface ModRow {
   name: string
   path: string
@@ -22,6 +36,9 @@ export interface ModRow {
   size: number
   enabled: boolean
   position: number | null
+  host?: string | null
+  isHost?: boolean
+  problem?: ModProblem | null
   managedBy: ManagedOwner | null
 }
 
@@ -31,6 +48,13 @@ export interface ModList {
   envOff: boolean
   gameFolder: string | null
   mods: ModRow[]
+}
+
+export interface InstallReport {
+  list: ModList
+  installed: string[]
+  conflicts: string[]
+  notes: string[]
 }
 
 interface StandardModsProgress {
@@ -60,6 +84,10 @@ const ARABIC_MANAGED_NAMES = new Set([
   'gta6_arabic_subs.ini',
 ])
 
+const MOD_FILES = ['dll', 'asi', 'zip']
+const SETTINGS_FILES = ['ini', 'json', 'toml', 'cfg', 'txt']
+const VC_RUNTIME = /^(msvcp|vcruntime|concrt)140/i
+
 const ICON_CHEVRON_UP =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 9.8 3.5-3.6 3.5 3.6"/></svg>'
 
@@ -78,17 +106,34 @@ function baseName(path: string): string {
   return clean.split(/[\\/]/).pop() || clean
 }
 
-function extractInstalledConflictName(msg: string): string | undefined {
-  const match = msg.match(/^(?:.*:\s*)?(.+?)\s+is already installed\b/i)
-  const extracted = match?.[1]?.trim()
-  return extracted || undefined
-}
-
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '') + '\u00A0GiB'
   if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '') + '\u00A0MiB'
   if (bytes >= 1024) return Math.round(bytes / 1024) + '\u00A0KiB'
   return bytes + '\u00A0B'
+}
+
+function problemText(problem: ModProblem): string {
+  switch (problem.code) {
+    case 'broken':
+      return t('mods.problemBroken')
+    case 'not64Bit':
+      return t('mods.problemNot64Bit')
+    case 'notDll':
+      return t('mods.problemNotDll')
+    case 'unreadable':
+      return t('mods.problemUnreadable')
+    case 'duplicate':
+      return t('mods.problemDuplicate')
+    case 'missingDlls':
+      if (problem.names.some(name => /^vise_core\.dll$/i.test(name))) {
+        return t('mods.problemNeedsVise')
+      }
+      if (problem.names.every(name => VC_RUNTIME.test(name))) {
+        return t('mods.problemNeedsVcRuntime')
+      }
+      return t('mods.problemMissingDlls', { dlls: problem.names.join(', ') })
+  }
 }
 
 export async function fetchModList(config: Config): Promise<ModList> {
@@ -112,21 +157,19 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   let standardProgress: StandardModsProgress | undefined
   let modsError: string | undefined
   let modsBusy = false
+  let installing = false
+  let dropping = false
   let pendingRefresh = false
   let pickingMod = false
-  let pendingReplace: string | undefined
-  let pendingReplaceLabel: string | undefined
+  let pendingInstall: { sources: string[]; conflicts: string[] } | undefined
+  let installNotes: string[] = []
+  let lastRemovedName: string | undefined
   let modsRequest = 0
   let unmounted = false
   const unlisteners: UnlistenFn[] = []
 
   function notify(message: string, isError = false): void {
     onNotice?.(message, isError)
-  }
-
-  function clearPendingReplace(): void {
-    pendingReplace = undefined
-    pendingReplaceLabel = undefined
   }
 
   function isHiddenSupportMod(mod: ModRow): boolean {
@@ -158,7 +201,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       <div class="${cls}" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text"><strong>${title}</strong> ${body}</p>
+          <div class="callout-text"><strong>${title}</strong> ${body}</div>
         </div>
         ${actions ? `<div class="callout-actions">${actions}</div>` : ''}
       </div>`
@@ -208,7 +251,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           .map(part => `<kbd class="mods-hotkey" dir="ltr">${esc(part)}</kbd>`)
           .join('')
       : ''
-    const dotClass = !isActive ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
+    const dotClass = !isActive ? 'hollow' : envOff || allOff || mod?.problem ? 'warn' : 'ok'
     const toggleLockAttr = toggleLocked ? 'disabled' : ''
     const restoreLockAttr = restoreLocked ? 'disabled' : ''
     const peerSpec = spec.exclusiveGroup
@@ -242,6 +285,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           <div class="mods-actions">${controls}</div>
         </div>
         <p class="mods-meta">${esc(pickText(spec.description))}</p>
+        ${mod?.problem ? `<p class="mods-problem">${esc(problemText(mod.problem))}</p>` : ''}
         <p class="mods-detail mods-card-footer">
           <bdi dir="ltr" class="mods-ltr" title="${esc(mod?.path ?? spec.fileName)}">${safeName}</bdi> · <bdi dir="auto">${esc(t('mods.creditsLabel', { author: spec.author, license: spec.license }))}</bdi>${mod ? ` · <bdi dir="ltr" class="mods-ltr">${esc(formatBytes(mod.size))}</bdi>` : ''}
         </p>
@@ -260,11 +304,14 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const sizeHtml = `<span class="mods-ltr">${esc(formatBytes(mod.size))}</span>`
     const lockAttr = locked ? 'disabled' : ''
     const pos = visiblePos
-    const dotClass = !mod.enabled ? 'hollow' : envOff || allOff ? 'warn' : 'ok'
-    const detail = mod.enabled
-      ? esc(t('mods.loadsPosition', { position: pos, total: enabledUserCount }))
-      : esc(t('mods.disabledDetail'))
-    const orderBtns = mod.enabled
+    const dotClass = !mod.enabled ? 'hollow' : envOff || allOff || mod.problem ? 'warn' : 'ok'
+    let detail = t('mods.disabledDetail')
+    if (mod.enabled) {
+      if (mod.host) detail = t('mods.loadedBy', { host: mod.host })
+      else if (mod.isHost) detail = t('mods.loadsAsi', { position: pos, total: enabledUserCount })
+      else detail = t('mods.loadsPosition', { position: pos, total: enabledUserCount })
+    }
+    const orderBtns = mod.enabled && !mod.host
       ? `<button type="button" class="btn sm icon-only ghost" data-mod-move="${safeName}" data-mod-position="${pos - 1}"
            title="${esc(t('mods.moveEarlierTitle'))}" aria-label="${esc(t('mods.moveEarlierAria', { name: mod.name }))}" ${locked || pos <= 1 ? 'disabled' : ''}>${ICON_CHEVRON_UP}</button>
          <button type="button" class="btn sm icon-only ghost" data-mod-move="${safeName}" data-mod-position="${pos + 1}"
@@ -279,7 +326,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             <h3 class="mods-name mods-ltr" title="${esc(mod.path)}">${safeName}</h3>
             <span class="mods-kind-tag">${esc(mod.kind.toUpperCase())}</span>
           </div>
-          <p class="mods-detail">${detail} · ${sizeHtml}</p>
+          <p class="mods-detail">${esc(detail)} · ${sizeHtml}</p>
+          ${mod.problem ? `<p class="mods-problem">${esc(problemText(mod.problem))}</p>` : ''}
         </div>
         <div class="mods-actions">
           ${orderBtns}
@@ -303,7 +351,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
 
     let summary = modsError ? t('mods.summaryUnavailable') : t('mods.summaryReading')
     if (list) {
-      if (list.envOff) summary = t('mods.summaryEnvOff')
+      if (installing) summary = t('mods.installingSummary')
+      else if (list.envOff) summary = t('mods.summaryEnvOff')
       else if (list.allOff) summary = arabicMods.length > 0 ? t('mods.summaryAllOffArabic') : t('mods.summaryAllOff')
       else if (userMods.length === 0) summary = t('mods.summaryEmpty')
       else summary = t('mods.summaryCounts', { enabled: enabledUserCount, total: userMods.length })
@@ -402,7 +451,15 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
               ),
             )
             .join('')
-        : `<div class="mods-empty-state">${esc(t('mods.emptyState'))}</div>`
+        : `<div class="mods-empty-state mods-empty">
+             ${
+               list.gameFolder
+                 ? `<span>${esc(t('mods.emptyReadOnly'))}</span>`
+                 : `<span class="mods-empty-icon">${icons.upload}</span>
+                    <strong>${esc(t('mods.emptyState'))}</strong>
+                    <span>${esc(t('mods.emptyDragText'))}</span>`
+             }
+           </div>`
       const customSection = `
         <section class="mods-section" aria-label="${customTitle}">
           <h2 class="mods-section-title">${customTitle}</h2>
@@ -412,10 +469,41 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       body = `${builtinSection}${arabicSection}${customSection}`
     }
 
-    const replaceName = pendingReplace ? (pendingReplaceLabel ?? baseName(pendingReplace)) : ''
+    const conflictCallout = pendingInstall
+      ? renderCallout(
+          'replace',
+          esc(
+            pendingInstall.conflicts.length === 1
+              ? t('mods.replaceTitle', { name: pendingInstall.conflicts[0] })
+              : t('mods.conflictManyTitle', { names: pendingInstall.conflicts.join(', ') }),
+          ),
+          esc(t('mods.replaceBody')),
+          `<button type="button" class="btn sm primary" data-mods-action="replace-confirm" ${locked ? 'disabled' : ''}>${esc(t('mods.replaceBtn'))}</button>
+           <button type="button" class="btn sm ghost" data-mods-action="replace-cancel">${esc(t('mods.cancelBtn'))}</button>`,
+        )
+      : ''
+
+    const notesCallout = installNotes.length
+      ? renderCallout(
+          'info',
+          esc(t('mods.notesTitle')),
+          `<ul class="mods-notes">${installNotes.map(note => `<li>${esc(note)}</li>`).join('')}</ul>`,
+          `<button type="button" class="btn sm ghost" data-mods-action="notes-dismiss">${esc(t('mods.dismissBtn'))}</button>`,
+        )
+      : ''
+
+    const undoCallout = lastRemovedName
+      ? renderCallout(
+          'info',
+          esc(t('mods.undoRemovedTitle', { name: lastRemovedName })),
+          '',
+          `<button type="button" class="btn sm primary" data-mods-action="undo-remove" ${locked ? 'disabled' : ''}>${esc(t('mods.undoBtn'))}</button>
+           <button type="button" class="btn sm ghost" data-mods-action="undo-dismiss">${esc(t('mods.dismissBtn'))}</button>`,
+        )
+      : ''
 
     container.innerHTML = `
-      <div class="mods-stack">
+      <div class="mods-stack mods-page${dropping ? ' mods-dropping' : ''}">
         <section class="mods-header-bar">
           <div class="mods-summary">
             <div class="mods-summary-top">
@@ -425,7 +513,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             ${list ? `<div class="mods-dir"><span class="mods-dir-text" title="${esc(list.dir)}">${esc(list.dir)}</span></div>` : ''}
           </div>
           <div class="mods-top-actions">
-            <button type="button" class="btn sm primary" data-mods-action="add" ${locked ? 'disabled' : ''}>${icons.upload}<span>${esc(t('mods.addBtn'))}</span></button>
+            <button type="button" class="btn sm primary" data-mods-action="add" ${locked ? 'disabled' : ''}>${icons.upload}<span>${esc(t('mods.addFilesBtn'))}</span></button>
+            <button type="button" class="btn sm" data-mods-action="add-folder" ${locked ? 'disabled' : ''}>${icons.folder}<span>${esc(t('mods.addFolderBtn'))}</span></button>
             <button type="button" class="btn sm" data-mods-action="folder" ${list ? '' : 'disabled'}>${icons.folder}<span>${esc(t('mods.openFolderBtn'))}</span></button>
             <button type="button" class="btn sm" data-mods-action="refresh" ${modsBusy ? 'disabled' : ''}>${icons.refresh}<span>${esc(t('mods.refreshBtn'))}</span></button>
             <button type="button" class="btn sm" data-mods-action="${list?.allOff ? 'all-on' : 'all-off'}" ${locked ? 'disabled' : ''}>${esc(list?.allOff ? t('mods.allOnBtn') : t('mods.allOffBtn'))}</button>
@@ -436,27 +525,12 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         ${list && list.allOff && !list.envOff ? renderCallout('info', esc(t('mods.allOffTitle')), esc(t('mods.allOffBody'))) : ''}
         ${list?.gameFolder ? renderCallout('warn', esc(t('mods.readOnlyTitle')), esc(t('mods.readOnlyBody'))) : ''}
         ${recoveryBanner}
-        ${pendingReplace ? renderCallout(
-          'replace',
-          esc(t('mods.replaceTitle', { name: replaceName })),
-          esc(t('mods.replaceBody')),
-          `<button type="button" class="btn sm primary" data-mods-action="replace-confirm" ${locked ? 'disabled' : ''}>${esc(t('mods.replaceBtn'))}</button>
-           <button type="button" class="btn sm ghost" data-mods-action="replace-cancel">${esc(t('mods.cancelBtn'))}</button>`,
-        ) : ''}
+        ${undoCallout}
+        ${conflictCallout}
+        ${notesCallout}
         ${body}
+        ${dropping ? `<div class="mods-drop" aria-hidden="true"><span>${esc(t('mods.dropTitle'))}</span></div>` : ''}
       </div>`
-  }
-
-  function clearStalePendingReplace(): void {
-    if (!pendingReplace || !modList) return
-    const label = pendingReplaceLabel ?? baseName(pendingReplace)
-    if (label.includes('/') || label.includes('\\') || !/\.(?:dll|asi)$/i.test(label)) {
-      return
-    }
-    const lower = label.toLowerCase()
-    if (!getVisibleUserMods(modList).some(mod => mod.name.toLowerCase() === lower)) {
-      clearPendingReplace()
-    }
   }
 
   async function refresh(): Promise<void> {
@@ -478,92 +552,60 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         standardProgress = undefined
       }
       modsError = undefined
-      clearStalePendingReplace()
       emitCounts()
     } catch (error) {
       if (unmounted || request !== modsRequest) return
       modList = undefined
       standardBusy = false
-      clearPendingReplace()
+      pendingInstall = undefined
       modsError = String(error)
       onCountChange?.(0, 0, true)
     }
     render()
   }
 
-  async function change(command: string, args: Record<string, unknown>): Promise<boolean> {
-    if (modsBusy || unmounted) return false
+  async function run<T>(
+    command: string,
+    args: Record<string, unknown>,
+    listOf: (result: T) => ModList,
+  ): Promise<T | undefined> {
+    if (modsBusy || unmounted) return undefined
     modsBusy = true
     render()
     const request = ++modsRequest
-    let changed = false
+    let result: T | undefined
     try {
-      const next = await invoke<ModList>(command, { config: getConfig(), ...args })
-      changed = true
+      result = await invoke<T>(command, { config: getConfig(), ...args })
       if (!unmounted && request === modsRequest) {
-        modList = next
+        modList = listOf(result)
         modsError = undefined
-        clearStalePendingReplace()
         emitCounts()
       }
     } catch (error) {
       if (!unmounted) notify(String(error), true)
     }
     modsBusy = false
-    if ((!changed || pendingRefresh) && !unmounted) {
+    installing = false
+    if ((result === undefined || pendingRefresh) && !unmounted) {
       pendingRefresh = false
       await refresh()
     } else {
       render()
     }
-    return changed
+    return result
   }
 
-  async function addMod(source: string, overwrite: boolean): Promise<void> {
-    const previousLabel = pendingReplaceLabel
-    clearPendingReplace()
-    if (modsBusy || unmounted) return
-    modsBusy = true
-    render()
-    const request = ++modsRequest
-    try {
-      const next = await invoke<ModList>('mods_add', { config: getConfig(), source, overwrite })
-      if (!unmounted && request === modsRequest) {
-        modList = next
-        modsError = undefined
-        emitCounts()
-        notify(t('mods.addedNotice', { name: previousLabel ?? baseName(source) }))
-      }
-    } catch (error) {
-      const msg = String(error)
-      if (!overwrite && /already installed/i.test(msg)) {
-        pendingReplace = source
-        pendingReplaceLabel = extractInstalledConflictName(msg) ?? baseName(source)
-      } else {
-        if (!unmounted) notify(msg, true)
-      }
-    }
-    modsBusy = false
-    if (pendingRefresh && !unmounted) {
-      pendingRefresh = false
-      await refresh()
-    } else {
-      render()
-    }
-  }
+  const change = async (command: string, args: Record<string, unknown>): Promise<boolean> =>
+    (await run<ModList>(command, args, next => next)) !== undefined
 
-  async function pickMod(): Promise<void> {
-    if (pickingMod || modsBusy || unmounted) return
-    pickingMod = true
-    try {
-      const chosen = await open({
-        title: t('mods.dialogTitle'),
-        directory: false,
-        multiple: false,
-        filters: [{ name: t('mods.dialogFilter'), extensions: ['dll', 'asi', 'zip'] }],
-      })
-      if (typeof chosen !== 'string' || unmounted) return
-      const fileName = baseName(chosen)
+  async function installSources(sources: string[], overwrite = false): Promise<void> {
+    if (!sources.length || unmounted) return
+    if (modsBusy || !modList || !!modList.gameFolder) {
+      notify(modsBusy ? t('mods.busyError') : t('mods.cannotDropError'), true)
+      return
+    }
+    for (const source of sources) {
+      const fileName = baseName(source)
       const lower = fileName.toLowerCase()
       if (ARABIC_MANAGED_NAMES.has(lower)) {
         notify(t('mods.arabicProtectedError', { name: fileName }), true)
@@ -573,13 +615,47 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         notify(t('mods.standardProtectedError', { name: fileName }), true)
         return
       }
-      if (getVisibleUserMods(modList).some(mod => mod.name.toLowerCase() === lower)) {
-        pendingReplace = chosen
-        pendingReplaceLabel = fileName
-        render()
-        return
-      }
-      await addMod(chosen, false)
+    }
+    pendingInstall = undefined
+    installNotes = []
+    installing = true
+    const report = await run<InstallReport>(
+      'mods_install',
+      { sources, overwrite },
+      res => res.list,
+    )
+    if (!report || unmounted) return
+    installNotes = report.notes ?? []
+    if (report.conflicts.length > 0) {
+      pendingInstall = { sources, conflicts: report.conflicts }
+    } else if (report.installed.length > 0) {
+      lastRemovedName = undefined
+      notify(t('mods.addedNotice', { name: report.installed.join(', ') }))
+    } else {
+      notify(t('mods.nothingAddedNotice'))
+    }
+    render()
+  }
+
+  async function pickMod(directory: boolean): Promise<void> {
+    if (pickingMod || modsBusy || unmounted) return
+    pickingMod = true
+    try {
+      const chosen = await open(
+        directory
+          ? { title: t('mods.pickFolderTitle'), directory: true, multiple: false }
+          : {
+              title: t('mods.dialogTitle'),
+              directory: false,
+              multiple: true,
+              filters: [
+                { name: t('mods.filterMods'), extensions: MOD_FILES },
+                { name: t('mods.filterAll'), extensions: [...MOD_FILES, ...SETTINGS_FILES] },
+              ],
+            },
+      )
+      if (!chosen || unmounted) return
+      await installSources(Array.isArray(chosen) ? chosen : [chosen], false)
     } finally {
       pickingMod = false
     }
@@ -612,7 +688,10 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       if (action) {
         switch (action) {
           case 'add':
-            await pickMod()
+            await pickMod(false)
+            break
+          case 'add-folder':
+            await pickMod(true)
             break
           case 'folder':
             try {
@@ -636,10 +715,28 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             }
             break
           case 'replace-confirm':
-            if (pendingReplace) await addMod(pendingReplace, true)
+            if (pendingInstall) await installSources(pendingInstall.sources, true)
             break
           case 'replace-cancel':
-            clearPendingReplace()
+            pendingInstall = undefined
+            render()
+            break
+          case 'notes-dismiss':
+            installNotes = []
+            render()
+            break
+          case 'undo-remove':
+            if (lastRemovedName) {
+              const name = lastRemovedName
+              if (await change('mods_undo_remove', { name })) {
+                lastRemovedName = undefined
+                notify(t('mods.undoneNotice', { name }))
+                render()
+              }
+            }
+            break
+          case 'undo-dismiss':
+            lastRemovedName = undefined
             render()
             break
         }
@@ -659,7 +756,9 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           return
         }
         if (await change('mods_remove', { name })) {
+          lastRemovedName = name
           notify(t('mods.removedNotice', { name }))
+          render()
         }
         return
       }
@@ -740,6 +839,33 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       void refresh()
     }
   })
+
+  try {
+    void getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (unmounted) return
+      const locked = modsBusy || !modList || !!modList.gameFolder
+      if (payload.type === 'enter') {
+        const next = payload.paths.length > 0 && !locked
+        if (dropping !== next) {
+          dropping = next
+          render()
+        }
+      } else if (payload.type === 'leave') {
+        if (dropping) {
+          dropping = false
+          render()
+        }
+      } else if (payload.type === 'drop') {
+        dropping = false
+        void installSources(payload.paths)
+      }
+    }).then(unlisten => {
+      if (unmounted) unlisten()
+      else unlisteners.push(unlisten)
+    }).catch(() => {})
+  } catch {
+    // Drag-drop unavailable outside Tauri webview
+  }
 
   render()
   void refresh()

@@ -42,6 +42,11 @@ const LEGACY_RETIRED_VODKA_SHADERS: &[&str] = &[
 const UPDATE_JOURNAL_NAME: &str = ".update-journal.json";
 
 pub const REPO: &str = env!("DUKKAN_PORT_UPDATE_REPO");
+pub const LEGACY_V084_BRIDGE_TAG: &str = "v0.8.4-dukkangames.3";
+pub const LEGACY_V084_TAG: &str = "v0.8.4-dukkangames.2";
+pub const LEGACY_V084_VERSION: &str = "0.8.4-dukkangames.3";
+pub const CLASSIC_ENGINE_REL: &str = "presets/classic-engine/DukkanGamesClassic.exe";
+pub const CLASSIC_ENGINE_NAME: &str = "DukkanGamesClassic.exe";
 pub const ASSET_NAME: &str = "dukkangames-port-win64.zip";
 const LEGACY_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
@@ -50,7 +55,7 @@ pub const EXPERIMENTAL_FLAG_FILE: &str = "experimental.flag";
 pub const CURRENT_VERSION: &str = env!("DUKKAN_PORT_APP_VERSION");
 pub const UPDATE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../dukkan-update-ed25519.pub");
 
-const BUILD_STAMP_PREFIXES: &[&[u8]] = &[b"DUKKAN-PORT-BUILD-ID:", b"VODKA-BUILD-ID:"];
+const BUILD_STAMP_PREFIXES: &[&[u8]] = &[b"DUKKAN-PORT-BUILD-ID:"];
 
 fn find_build_stamp(exe: &[u8]) -> Result<&str> {
     ensure!(exe.starts_with(b"MZ"), "Not a DukkanGames Port executable");
@@ -144,6 +149,7 @@ const DEFAULT_CLASSIC_VERSION: &str = "0.7.5-dukkangames.5";
 const DEFAULT_CLASSIC_TAG: &str = "v0.7.5-dukkangames.5";
 const CLASSIC_BACKUP_DIR: &str = "classic-backup";
 const CLASSIC_MANIFEST_NAME: &str = "manifest.json";
+#[allow(dead_code)]
 const CLASSIC_BACKUP_HEADROOM_BYTES: u64 = 52 * 1024 * 1024;
 
 const PREVIOUS_BACKUP_DIR: &str = "previous-update-backup";
@@ -177,6 +183,8 @@ pub struct PreviousUpdateStatus {
     pub previous_version: String,
     pub target_version: String,
     pub captured_at_unix: Option<u64>,
+    pub legacy_target_version: String,
+    pub switch_mode: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -356,10 +364,14 @@ fn is_experimental_tag(tag: &str) -> bool {
     all_digits(maj) && all_digits(min) && all_digits(pat) && all_digits(pre)
 }
 
-pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+fn is_experimental_unlocked_for_version(base: &Path, config_channel: &str, version: &str) -> bool {
     base.join(EXPERIMENTAL_FLAG_FILE).is_file()
         || config_channel.eq_ignore_ascii_case("experimental")
-        || CURRENT_VERSION.contains("-exp.")
+        || version.contains("-exp.")
+}
+
+pub fn is_experimental_unlocked(base: &Path, config_channel: &str) -> bool {
+    is_experimental_unlocked_for_version(base, config_channel, CURRENT_VERSION)
 }
 
 fn select_latest_experimental_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
@@ -681,10 +693,45 @@ pub fn assess_update_space_for_paths(
     )
 }
 
+fn native_space_extras(install_dir: &Path, cfg: &crate::config::Config) -> Vec<(PathBuf, u64)> {
+    let mut probe = cfg.clone();
+    if probe.paths.larp_exe.as_os_str().is_empty() {
+        probe.paths.larp_exe = install_dir.join("DukkanGamesEngine.exe");
+    }
+    if probe.paths.cache_dir.as_os_str().is_empty() {
+        probe.paths.cache_dir = install_dir.join("cache-v06");
+    }
+    if crate::native::is_ready(&probe) {
+        return Vec::new();
+    }
+    let Ok(st) = crate::native::state(&probe) else {
+        return Vec::new();
+    };
+    let root = st.folder.parent().unwrap_or(&st.folder).to_path_buf();
+    let cache = probe.paths.cache_dir;
+    let same_drive = !cache.as_os_str().is_empty()
+        && root.components().next() == cache.components().next();
+    let mut out = Vec::new();
+    if same_drive {
+        let req = st.needed_bytes.max(st.cache_needed_bytes);
+        if req > 0 {
+            out.push((root, req));
+        }
+    } else {
+        if !st.made && st.needed_bytes > 0 {
+            out.push((root, st.needed_bytes));
+        }
+        if st.cache_needed_bytes > 0 && !cache.as_os_str().is_empty() {
+            out.push((cache, st.cache_needed_bytes));
+        }
+    }
+    out
+}
+
 pub fn check_space_for_update(
     base: &Path,
     asset_size: Option<u64>,
-    require_new_cache_headroom: bool,
+    check_native_prep_room: bool,
 ) -> crate::pcsetup::SpacePreflight {
     let install_dir = std::env::current_exe()
         .ok()
@@ -695,7 +742,7 @@ pub fn check_space_for_update(
         .flatten()
         .or_else(|| crate::config::Config::read_saved(&install_dir).ok().flatten())
         .unwrap_or_else(|| crate::config::Config::initial(base));
-    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let cache_dir = crate::config::resolve_native_cache_dir(&cfg.paths.cache_dir);
     let extra = [base.join("data")];
     let save_candidates = collect_save_backup_candidates(&install_dir, &extra);
     let has_saves = save_candidates
@@ -703,17 +750,32 @@ pub fn check_space_for_update(
         .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
     let mirror = crate::pcsetup::default_pre_update_backup_mirror();
     let snapshot_headroom = measure_install_release_bytes(&install_dir).max(PREVIOUS_UPDATE_HEADROOM_BYTES);
-    let mut extras: Vec<(&Path, u64)> = vec![(base, snapshot_headroom)];
-    if require_new_cache_headroom && needs_classic_snapshot_capture(base) {
-        extras.push((base, CLASSIC_BACKUP_HEADROOM_BYTES));
+    let mut owned_extras: Vec<(PathBuf, u64)> = vec![(base.to_path_buf(), snapshot_headroom)];
+    if check_native_prep_room {
+        let probe = crate::hardware::native_rebar_status();
+        let resolved = crate::hardware::resolve_active_engine(&cfg.launch.engine, &probe);
+        if resolved.active == "native" {
+            owned_extras.extend(native_space_extras(&install_dir, &cfg));
+        } else {
+            let classic_cache = crate::config::map_cache_dir_for_engine(
+                &cfg.paths.cache_dir,
+                crate::config::ENGINE_CLASSIC,
+            );
+            let classic_ready = crate::shader_prep::read_classic_receipt(&install_dir).is_some()
+                && crate::shader_prep::classic_cache_has_files(&classic_cache);
+            if !classic_ready {
+                owned_extras.push((classic_cache, crate::shader_prep::CLASSIC_CACHE_MIN_FREE_BYTES));
+            }
+        }
     }
+    let extras: Vec<(&Path, u64)> = owned_extras.iter().map(|(p, b)| (p.as_path(), *b)).collect();
     assess_update_space_for_paths_with_extras(
         &install_dir,
         &cache_dir,
         mirror.as_deref(),
         has_saves,
         asset_size,
-        require_new_cache_headroom,
+        false,
         &extras,
     )
 }
@@ -758,6 +820,22 @@ fn check_stable_for_base() -> Result<UpdateInfo> {
 
 fn fetch_latest_experimental_release(
     repo: &str,
+    api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    fetch_latest_experimental_release_for_version(
+        repo,
+        CURRENT_VERSION,
+        api_url,
+        allow_local_http,
+        public_key,
+    )
+}
+
+fn fetch_latest_experimental_release_for_version(
+    repo: &str,
+    current_version: &str,
     api_url: &str,
     allow_local_http: bool,
     public_key: &[u8; 32],
@@ -830,9 +908,175 @@ fn fetch_latest_experimental_release(
 
     Ok(UpdateInfo {
         signed_digest,
-        current_version: CURRENT_VERSION.to_owned(),
+        current_version: current_version.to_owned(),
         latest_version,
-        update_available: is_newer(CURRENT_VERSION, release.tag_name.trim().trim_start_matches(['v', 'V'])),
+        update_available: is_newer(current_version, release.tag_name.trim().trim_start_matches(['v', 'V'])),
+        release_name: release
+            .name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| release.tag_name.clone()),
+        release_url: if !release
+            .html_url
+            .starts_with(&format!("https://github.com/{repo}/releases/"))
+        {
+            format!("https://github.com/{repo}/releases/tag/{}", release.tag_name)
+        } else {
+            release.html_url.clone()
+        },
+        notes: release.body.clone().unwrap_or_default(),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        checksums_sig_url: checksums_sig.map(|a| a.browser_download_url.clone()),
+        source: "GitHub".to_owned(),
+        space_check: None,
+    })
+}
+
+fn select_experimental_or_stable_update(
+    exp_res: Result<UpdateInfo>,
+    stable_res: Result<UpdateInfo>,
+    current_version: &str,
+) -> Result<UpdateInfo> {
+    if let Ok(stable) = &stable_res
+        && stable.update_available
+    {
+        let exp_or_current = match &exp_res {
+            Ok(exp) if exp.update_available => exp.latest_version.as_str(),
+            _ => current_version,
+        };
+        if is_newer(exp_or_current, &stable.latest_version) {
+            return stable_res;
+        }
+    }
+    exp_res.or(stable_res)
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    dir.is_dir()
+        && fs::read_dir(dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some())
+}
+
+fn is_native_prep_ready(base: &Path) -> bool {
+    let cfg = crate::config::Config::read_saved(base)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::config::Config::initial(base));
+    let native_dir = cfg
+        .paths
+        .larp_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(crate::native::FOLDER))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| base.join(crate::native::FOLDER));
+    if !native_dir.join("render.pack").is_file() || !native_dir.join("prepared.txt").is_file() {
+        return false;
+    }
+    let cache_dir = if cfg.paths.cache_dir.as_os_str().is_empty() {
+        base.join("cache-native")
+    } else {
+        cfg.paths.cache_dir
+    };
+    dir_has_entries(&crate::native::pipelines(&cache_dir))
+        || dir_has_entries(&crate::native::pipelines(&base.join("cache")))
+}
+
+fn select_latest_v1_stable_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
+    releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && !is_experimental_tag(&r.tag_name))
+        .filter_map(|r| {
+            let ver = parse_semver(&r.tag_name)?;
+            (ver.major >= 1 && ver.pre.is_empty()).then_some((ver, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, r)| r)
+}
+
+fn fetch_latest_v1_stable_release_for_version(
+    repo: &str,
+    current_version: &str,
+    api_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(
+        !repo.is_empty(),
+        "This build has no DukkanGames Port update repository configured."
+    );
+    let list_url = format!("{}/repos/{repo}/releases?per_page=30", api_url.trim_end_matches('/'));
+    let client = http_client(Duration::from_secs(20), allow_local_http)?;
+    let response = client
+        .get(&list_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .context("Checking GitHub for v1.0 DukkanGames Port releases")?;
+    let status = response.status();
+    ensure!(status.is_success(), "GitHub returned HTTP {status}");
+    let mut body = String::new();
+    response.take(2_097_153).read_to_string(&mut body)?;
+    ensure!(body.len() <= 2_097_152, "Release metadata too large");
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(&body).with_context(|| "Parsing GitHub releases list")?;
+    let release = select_latest_v1_stable_release(&releases)
+        .context("No published v1.0 stable release found")?;
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let checksums_sig = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+    let update_available = is_newer(current_version, &latest_version);
+    if update_available && !allow_local_http {
+        for (file, entry) in [
+            (ASSET_NAME, asset),
+            (CHECKSUMS_NAME, checksums),
+            (CHECKSUMS_SIG_NAME, checksums_sig),
+        ] {
+            ensure!(
+                entry.is_some_and(|a| release_asset(repo, &release.tag_name, file, &a.browser_download_url)),
+                "Missing or invalid v1.0 DukkanGames Port release file {file}"
+            );
+        }
+    }
+
+    let signed_digest = if update_available {
+        let sums = checksums.context("Missing SHA256SUMS.txt on v1.0 release")?;
+        let sig = checksums_sig.context("Missing SHA256SUMS.txt.sig on v1.0 release")?;
+        Some(signed_checksum(
+            &client,
+            &sums.browser_download_url,
+            &sig.browser_download_url,
+            repo,
+            &release.tag_name,
+            public_key,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: current_version.to_owned(),
+        latest_version,
+        update_available,
         release_name: release
             .name
             .clone()
@@ -864,9 +1108,110 @@ pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
         .flatten()
         .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
     let mut info = if is_exp {
-        fetch_latest_experimental_release(REPO, "https://api.github.com", false, UPDATE_PUBLIC_KEY)?
+        let exp_res =
+            fetch_latest_experimental_release(REPO, "https://api.github.com", false, UPDATE_PUBLIC_KEY);
+        let stable_res = check_stable_for_base().and_then(|stable| {
+            if stable.update_available {
+                Ok(stable)
+            } else if let Ok(v1) = fetch_latest_v1_stable_release_for_version(
+                REPO,
+                CURRENT_VERSION,
+                "https://api.github.com",
+                false,
+                UPDATE_PUBLIC_KEY,
+            ) && v1.update_available
+            {
+                Ok(v1)
+            } else {
+                Ok(stable)
+            }
+        });
+        select_experimental_or_stable_update(exp_res, stable_res, CURRENT_VERSION)?
     } else {
-        check_stable_for_base()?
+        let stable = check_stable_for_base()?;
+        if stable.update_available {
+            stable
+        } else if let Ok(v1) = fetch_latest_v1_stable_release_for_version(
+            REPO,
+            CURRENT_VERSION,
+            "https://api.github.com",
+            false,
+            UPDATE_PUBLIC_KEY,
+        ) && (v1.update_available
+            || parse_semver(&stable.latest_version).is_some_and(|v| v.major < 1))
+        {
+            v1
+        } else {
+            stable
+        }
+    };
+    info.space_check = Some(check_space_for_update(base, info.asset_size, true));
+    Ok(info)
+}
+
+#[cfg(test)]
+fn check_for_base_with_api(
+    base: &Path,
+    repo: &str,
+    current_version: &str,
+    api_base_url: &str,
+    allow_local_http: bool,
+    public_key: &[u8; 32],
+) -> Result<UpdateInfo> {
+    ensure!(!repo.is_empty(), "This build has no DukkanGames Port update repository configured.");
+    let is_exp = crate::config::Config::read_saved(base)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
+    let latest_url = format!(
+        "{}/repos/{repo}/releases/latest",
+        api_base_url.trim_end_matches('/')
+    );
+    let mut info = if is_exp {
+        let exp_res = fetch_latest_experimental_release_for_version(
+            repo,
+            current_version,
+            api_base_url,
+            allow_local_http,
+            public_key,
+        );
+        let stable_res =
+            check_release_url(repo, current_version, &latest_url, allow_local_http, public_key)
+                .map(|stable| {
+                    if !stable.update_available
+                        && let Ok(v1) = fetch_latest_v1_stable_release_for_version(
+                            repo,
+                            current_version,
+                            api_base_url,
+                            allow_local_http,
+                            public_key,
+                        )
+                        && v1.update_available
+                    {
+                        v1
+                    } else {
+                        stable
+                    }
+                });
+        select_experimental_or_stable_update(exp_res, stable_res, current_version)?
+    } else {
+        let stable =
+            check_release_url(repo, current_version, &latest_url, allow_local_http, public_key)?;
+        if stable.update_available {
+            stable
+        } else if let Ok(v1) = fetch_latest_v1_stable_release_for_version(
+            repo,
+            current_version,
+            api_base_url,
+            allow_local_http,
+            public_key,
+        ) && (v1.update_available
+            || parse_semver(&stable.latest_version).is_some_and(|v| v.major < 1))
+        {
+            v1
+        } else {
+            stable
+        }
     };
     info.space_check = Some(check_space_for_update(base, info.asset_size, true));
     Ok(info)
@@ -882,14 +1227,18 @@ pub fn check_channel_release_for_base(base: &Path, channel: &str) -> Result<Chan
                 false,
                 UPDATE_PUBLIC_KEY,
             )?;
-            let req_prep = !(base.join("cache-v07").is_dir()
-                && base.join("shader-prep-receipt-v07.json").is_file());
+            let req_prep = !is_native_prep_ready(base);
             (info, req_prep)
         }
         "stable" => {
             let info = check_stable_for_base()?;
-            let req_prep = !(base.join("cache-v06").is_dir()
-                && base.join("shader-prep-receipt.json").is_file());
+            let is_v1 = parse_semver(&info.latest_version).is_some_and(|v| v.major >= 1);
+            let req_prep = if is_v1 {
+                !is_native_prep_ready(base)
+            } else {
+                !(base.join("cache-v06").is_dir()
+                    && base.join("shader-prep-receipt.json").is_file())
+            };
             (info, req_prep)
         }
         _ => bail!("Invalid release channel: {channel}"),
@@ -1117,6 +1466,17 @@ fn download_verified_zip(
     info: &UpdateInfo,
     dir: &Path,
 ) -> Result<NamedTempFile> {
+    download_verified_zip_with_progress(client, info, dir, &mut |stage, msg, bytes, total| {
+        emit_progress(app, stage, msg, bytes, total);
+    })
+}
+
+fn download_verified_zip_with_progress(
+    client: &Client,
+    info: &UpdateInfo,
+    dir: &Path,
+    on_progress: &mut dyn FnMut(&str, String, u64, Option<u64>),
+) -> Result<NamedTempFile> {
     let asset_url = info
         .asset_url
         .as_deref()
@@ -1127,8 +1487,7 @@ fn download_verified_zip(
         .as_deref()
         .context("Missing verified Ed25519 digest")?;
 
-    emit_progress(
-        app,
+    on_progress(
         "downloading",
         format!("Downloading DukkanGames Port v{}…", info.latest_version),
         0,
@@ -1171,8 +1530,7 @@ fn download_verified_zip(
         temp.write_all(&buffer[..n])
             .context("Writing update archive")?;
         if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
+            on_progress(
                 "downloading",
                 format!("Downloading DukkanGames Port v{}…", info.latest_version),
                 downloaded,
@@ -1184,10 +1542,9 @@ fn download_verified_zip(
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-    emit_progress(
-        app,
+    on_progress(
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksum…".to_owned(),
         downloaded,
         total,
     );
@@ -1242,13 +1599,34 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         return true;
     };
     let top = first.to_string_lossy().to_ascii_lowercase();
-    let is_single = parts.next().is_none();
+    let mut rest = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(p) => rest.push(p.to_string_lossy().to_ascii_lowercase()),
+            _ => return true,
+        }
+    }
+    if top == "native" {
+        if rest.is_empty() {
+            return true;
+        }
+        let norm = format!("native/{}", rest.join("/"));
+        return !matches!(
+            norm.as_str(),
+            "native/tequila_native.dll"
+                | "native/tequila-native.exe"
+                | "native/d3d12/d3d12core.dll"
+        );
+    }
+    let is_single = rest.is_empty();
     if matches!(
         top.as_str(),
         "data"
             | "saves"
+            | "save-profiles"
             | "save-backups"
             | "savesvault"
+            | "storage"
             | "profiles"
             | "classic-backup"
             | "previous-update-backup"
@@ -1258,6 +1636,9 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "cache-v06"
             | "cache-v07"
             | "cache-v08"
+            | "cache-native"
+            | "cache-classic"
+            | "native-controls"
             | "pipelines"
             | "shaders"
             | "logs"
@@ -1284,10 +1665,14 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
                 | "shader-prep-receipt.json"
                 | "shader-prep-receipt-v07.json"
                 | "shader-prep-receipt-v08.json"
+                | "shader-prep-receipt-classic.json"
+                | "shader-prep-receipt-classic.json.part"
                 | "lmb.toml"
                 | "experimental.flag"
                 | "config.json"
                 | "activation-receipt.json"
+                | "game-icon.ico"
+                | "achievements.json"
                 | "settings.ini"
                 | "bindings.ini"
                 | "options.ini"
@@ -1356,15 +1741,24 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             "DukkanGamesEngine.exe"
                 | "DukkanGamesEngine-znver5.exe"
                 | "DukkanGamesEngine-alderlake.exe"
+                | "DukkanGamesClassic.exe"
                 | "DukkanGamesPort.exe"
                 | "DukkanGamesMods.exe"
                 | "LICENSE"
+                | "ATTRIBUTION.md"
                 | "README.md"
                 | "CHANGELOG.md"
                 | "THIRD-PARTY.txt",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "presets", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "presets" | "docs", Some(_)) => Some(clean),
+        ("native", Some(_)) => {
+            let norm = clean.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            crate::native::SHIPPED
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&norm))
+                .then_some(clean)
+        }
         ("shader-replace", Some(part)) => {
             let name = part.as_os_str().to_str()?;
             if name == "nvidia-od" {
@@ -1848,15 +2242,20 @@ impl<'a> Journal<'a> {
         &mut self,
         root: &Path,
         keep: &HashSet<String>,
+        preserve_native: bool,
     ) -> Result<()> {
         for (abs_path, clean_rel) in collect_install_release_files(root)? {
             let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+            let rel_lower = rel_str.to_ascii_lowercase();
+            if preserve_native && rel_lower.starts_with("native/") {
+                continue;
+            }
             ensure!(
                 allowed_release_entry(&rel_str).is_some() && !is_protected_user_path(&clean_rel),
                 "Refusing to retire non-release or protected file: {}",
                 abs_path.display()
             );
-            if !keep.contains(&rel_str.to_ascii_lowercase()) {
+            if !keep.contains(&rel_lower) {
                 self.retire(&abs_path)?;
             }
         }
@@ -1959,7 +2358,7 @@ fn apply_transactional_update(
     current_exe: Option<&Path>,
     after_replace: impl FnOnce(Option<&Path>) -> Result<()>,
 ) -> Result<()> {
-    apply_transactional_update_with_options(extracted, install_dir, current_exe, false, after_replace)
+    apply_transactional_update_with_options(extracted, install_dir, current_exe, false, false, after_replace)
 }
 
 fn apply_transactional_update_with_options(
@@ -1967,6 +2366,7 @@ fn apply_transactional_update_with_options(
     install_dir: &Path,
     current_exe: Option<&Path>,
     retire_extra_release_files: bool,
+    preserve_native: bool,
     after_replace: impl FnOnce(Option<&Path>) -> Result<()>,
 ) -> Result<()> {
     let mut journal = Journal {
@@ -2015,7 +2415,7 @@ fn apply_transactional_update_with_options(
         }
         journal.retire_shaders(install_dir, &extracted.new_shader_files)?;
         if retire_extra_release_files {
-            journal.retire_extra_release_files(install_dir, &keep_rels)?;
+            journal.retire_extra_release_files(install_dir, &keep_rels, preserve_native)?;
         }
         for (file, dest, bytes, running) in launchers {
             journal.replace(dest, file, bytes, running)?;
@@ -2073,6 +2473,15 @@ fn collect_save_backup_candidates(install_dir: &Path, extra_data_dirs: &[PathBuf
     dirs
 }
 
+struct UpdateRestartHooks<'a> {
+    current_exe: &'a Path,
+    current_version: &'a str,
+    allow_local_http: bool,
+    mirror_override: Option<&'a Path>,
+    on_progress: &'a mut dyn FnMut(&str, String, u64, Option<u64>),
+    relaunch: &'a mut dyn FnMut(&Path, &[&str]) -> Result<()>,
+}
+
 fn stage_and_restart_update(
     app: &AppHandle,
     core_exe: &Path,
@@ -2082,6 +2491,45 @@ fn stage_and_restart_update(
     pre_restart: impl FnOnce() -> Result<()>,
 ) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let mut on_progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        emit_progress(app, stage, message, bytes, total);
+    };
+    let mut relaunch = |launch_target: &Path, args: &[&str]| -> Result<()> {
+        process::command(launch_target)
+            .args(args)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    };
+    let out = stage_and_restart_update_with_hooks(
+        core_exe,
+        extra_data_dirs,
+        base_hint,
+        info,
+        UpdateRestartHooks {
+            current_exe: &current_exe,
+            current_version: CURRENT_VERSION,
+            allow_local_http: false,
+            mirror_override: mirror.as_deref(),
+            on_progress: &mut on_progress,
+            relaunch: &mut relaunch,
+        },
+        pre_restart,
+    )?;
+    app.exit(0);
+    Ok(out)
+}
+
+fn stage_and_restart_update_with_hooks(
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    base_hint: &Path,
+    info: UpdateInfo,
+    hooks: UpdateRestartHooks<'_>,
+    pre_restart: impl FnOnce() -> Result<()>,
+) -> Result<UpdateInfo> {
+    let current_exe = hooks.current_exe;
     let install_dir = current_exe
         .parent()
         .context("Missing DukkanGames Port install directory")?;
@@ -2096,55 +2544,59 @@ fn stage_and_restart_update(
                     && local_core.exists())),
         "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before updating."
     );
-    remove_file_with_retry(&append_suffix(&current_exe, ".old"));
-    remove_file_with_retry(&append_suffix(&current_exe, ".new"));
+    remove_file_with_retry(&append_suffix(current_exe, ".old"));
+    remove_file_with_retry(&append_suffix(current_exe, ".new"));
+
+    ensure!(!crate::native::running(), crate::native::RUNNING);
+    let _ = crate::native::stop_later(&install_dir.join(crate::native::FOLDER));
 
     let cfg = crate::config::Config::read_saved(base_hint)
         .ok()
         .flatten()
         .or_else(|| crate::config::Config::read_saved(install_dir).ok().flatten())
         .unwrap_or_else(|| crate::config::Config::initial(base_hint));
-    let cache_dir = crate::config::resolve_v06_cache_dir(&cfg.paths.cache_dir);
+    let cache_dir = crate::config::resolve_native_cache_dir(&cfg.paths.cache_dir);
     let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     let has_saves = save_candidates
         .iter()
         .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
-    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
     let snapshot_headroom = measure_install_release_bytes(install_dir).max(PREVIOUS_UPDATE_HEADROOM_BYTES);
-    let mut extras: Vec<(&Path, u64)> = vec![(base_hint, snapshot_headroom)];
-    if needs_classic_snapshot_capture(base_hint) {
-        extras.push((base_hint, CLASSIC_BACKUP_HEADROOM_BYTES));
-    }
+    let mut owned_extras: Vec<(PathBuf, u64)> = vec![(base_hint.to_path_buf(), snapshot_headroom)];
+    owned_extras.extend(native_space_extras(install_dir, &cfg));
+    let extras: Vec<(&Path, u64)> = owned_extras.iter().map(|(p, b)| (p.as_path(), *b)).collect();
     let space = assess_update_space_for_paths_with_extras(
         install_dir,
         &cache_dir,
-        mirror.as_deref(),
+        hooks.mirror_override,
         has_saves,
         info.asset_size,
-        true,
+        false,
         &extras,
     );
     ensure!(
         space.ok,
         "{}",
-        format_space_error(&space, "update DukkanGames Port and prepare its shader cache")
+        format_space_error(&space, "update DukkanGames Port and prepare Native pipelines")
     );
 
-    let client = http_client(Duration::from_secs(1800), false)?;
-    let temp = download_verified_zip(app, &client, &info, install_dir)?;
+    let client = http_client(Duration::from_secs(1800), hooks.allow_local_http)?;
+    let temp =
+        download_verified_zip_with_progress(&client, &info, install_dir, &mut *hooks.on_progress)?;
 
-    emit_progress(
-        app,
+    (hooks.on_progress)(
         "backing_up_saves",
-        "Backing up your game saves before updating…",
+        "Backing up your game saves before updating…".to_owned(),
         0,
         None,
     );
-    crate::pcsetup::backup_saves_before_update(&info.latest_version, &save_candidates)
-        .context("Backing up your game saves before updating DukkanGames Port")?;
+    crate::pcsetup::backup_saves_before_update_with_mirror(
+        &info.latest_version,
+        &save_candidates,
+        hooks.mirror_override,
+    )
+    .context("Backing up your game saves before updating DukkanGames Port")?;
 
-    emit_progress(
-        app,
+    (hooks.on_progress)(
         "installing",
         format!("Installing DukkanGames Port v{}…", info.latest_version),
         0,
@@ -2156,34 +2608,56 @@ fn stage_and_restart_update(
     let extracted = read_release_archive(archive_file)?;
     drop(temp);
 
-    emit_progress(
-        app,
+    (hooks.on_progress)(
         "snapshotting",
-        "Saving rollback snapshot of your current version…",
+        "Saving rollback snapshot of your current version…".to_owned(),
         0,
         None,
     );
-    capture_previous_update_snapshot(base_hint, install_dir, CURRENT_VERSION, &info.latest_version)
+    capture_previous_update_snapshot(base_hint, install_dir, hooks.current_version, &info.latest_version)
         .context("Saving pre-update rollback snapshot")?;
 
-    apply_transactional_update(&extracted, install_dir, Some(&current_exe), |target| {
+    let latest_version = info.latest_version.clone();
+    let on_progress = hooks.on_progress;
+    let relaunch = hooks.relaunch;
+    apply_transactional_update(&extracted, install_dir, Some(current_exe), |target| {
         pre_restart()?;
-        emit_progress(
-            app,
+        on_progress(
             "restarting",
-            format!("Updated to v{} — restarting DukkanGames Port…", info.latest_version),
+            format!("Updated to v{latest_version} — restarting DukkanGames Port…"),
             0,
             None,
         );
-        let launch_target = target.unwrap_or(&current_exe);
-        process::command(launch_target)
-            .args(["--wait-ms", "450"])
-            .spawn()
-            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        let launch_target = target.unwrap_or(current_exe);
+        relaunch(launch_target, &["--wait-ms", "450"])?;
         Ok(())
     })?;
-    app.exit(0);
     Ok(info)
+}
+
+fn install_discovered_update_with_hooks(
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    base_hint: &Path,
+    info: UpdateInfo,
+    hooks: UpdateRestartHooks<'_>,
+) -> Result<UpdateInfo> {
+    if !info.update_available {
+        bail!("DukkanGames Port v{} is already up to date", info.current_version);
+    }
+    let promoted_to_stable = !is_experimental_tag(&format!("v{}", info.latest_version))
+        && crate::config::Config::read_saved(base_hint)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.update_channel.eq_ignore_ascii_case("experimental"));
+    let save_base = base_hint.to_path_buf();
+    stage_and_restart_update_with_hooks(core_exe, extra_data_dirs, base_hint, info, hooks, move || {
+        if promoted_to_stable && let Ok(mut cfg) = crate::config::Config::load(&save_base) {
+            cfg.update_channel = "stable".to_owned();
+            cfg.save(&save_base)?;
+        }
+        Ok(())
+    })
 }
 
 /// Download, Ed25519 + SHA-256 verify, back up player saves, extract, self-replace, and relaunch.
@@ -2204,10 +2678,34 @@ pub fn install_and_restart_with_data_dirs(
                 .unwrap_or_default()
         });
     let info = check_for_base(&base_hint)?;
-    if !info.update_available {
-        bail!("DukkanGames Port v{} is already up to date", info.current_version);
-    }
-    stage_and_restart_update(app, core_exe, extra_data_dirs, &base_hint, info, || Ok(()))
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let mut on_progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        emit_progress(app, stage, message, bytes, total);
+    };
+    let mut relaunch = |launch_target: &Path, args: &[&str]| -> Result<()> {
+        process::command(launch_target)
+            .args(args)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    };
+    let out = install_discovered_update_with_hooks(
+        core_exe,
+        extra_data_dirs,
+        &base_hint,
+        info,
+        UpdateRestartHooks {
+            current_exe: &current_exe,
+            current_version: CURRENT_VERSION,
+            allow_local_http: false,
+            mirror_override: mirror.as_deref(),
+            on_progress: &mut on_progress,
+            relaunch: &mut relaunch,
+        },
+    )?;
+    app.exit(0);
+    Ok(out)
 }
 
 /// Switch between the `stable` and `experimental` release channels, intentionally bypassing the
@@ -2351,11 +2849,13 @@ fn has_classic_shader_cache(base: &Path) -> bool {
             .filter(|s| !s.is_empty())
     {
         let p = Path::new(cache_raw);
-        let is_v06 = p
+        let is_non_classic = p
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("cache-v06"));
-        if !is_v06 {
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("cache-v06") || n.eq_ignore_ascii_case("cache-native")
+            });
+        if !is_non_classic {
             return dir_non_empty(p);
         }
     }
@@ -2366,6 +2866,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[allow(dead_code)]
 fn manifest_has_verified_classic_binaries(
     base: &Path,
     manifest: &ClassicBackupManifest,
@@ -2386,6 +2887,7 @@ fn manifest_has_verified_classic_binaries(
     has_engine
 }
 
+#[allow(dead_code)]
 fn needs_classic_snapshot_capture(base: &Path) -> bool {
     let receipt_src = base.join("shader-prep-receipt.json");
     let Ok(receipt_bytes) = fs::read(&receipt_src) else {
@@ -2575,38 +3077,14 @@ pub fn retire_legacy_shaders_on_boot(base: &Path) -> Result<usize> {
     Ok(removed)
 }
 
-pub fn classic_rollback_status(base: &Path) -> ClassicRollbackStatus {
-    let manifest_path = classic_manifest_path(base);
-    let Ok(bytes) = fs::read(&manifest_path) else {
-        return ClassicRollbackStatus {
-            available: false,
-            classic_version: String::new(),
-            classic_tag: String::new(),
-            confirmed_upgrade: false,
-            has_classic_cache: false,
-            captured_at_unix: None,
-        };
-    };
-    let Ok(manifest) = serde_json::from_slice::<ClassicBackupManifest>(&bytes) else {
-        return ClassicRollbackStatus {
-            available: false,
-            classic_version: String::new(),
-            classic_tag: String::new(),
-            confirmed_upgrade: false,
-            has_classic_cache: false,
-            captured_at_unix: None,
-        };
-    };
-    let available = classic_backup_dir(base)
-        .join("shader-prep-receipt.json")
-        .is_file();
+pub fn classic_rollback_status(_base: &Path) -> ClassicRollbackStatus {
     ClassicRollbackStatus {
-        available,
-        classic_version: manifest.classic_version,
-        classic_tag: manifest.classic_tag,
-        confirmed_upgrade: manifest.confirmed_upgrade,
-        has_classic_cache: has_classic_shader_cache(base),
-        captured_at_unix: Some(manifest.captured_at_unix),
+        available: false,
+        classic_version: String::new(),
+        classic_tag: String::new(),
+        confirmed_upgrade: false,
+        has_classic_cache: false,
+        captured_at_unix: None,
     }
 }
 
@@ -2740,6 +3218,7 @@ fn verified_offline_classic_files(
 
 /// Restores the Classic Port release offline from `<base>/classic-backup/` when complete and
 /// SHA-256 verified, or falls back to downloading & Ed25519-verifying the tagged release online.
+#[allow(dead_code)]
 pub fn rollback_to_classic_port(
     app: &AppHandle,
     base: &Path,
@@ -2974,23 +3453,10 @@ fn collect_install_release_files(install_dir: &Path) -> Result<Vec<(PathBuf, Pat
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if is_protected_user_path(Path::new(&*name_str)) {
-            continue;
-        }
         let path = entry.path();
-        if allowed_release_entry(&name_str).is_some() {
-            let Some(meta) = checked_metadata(&path)? else {
-                continue;
-            };
-            ensure!(
-                meta.is_file(),
-                "Release entry is not a regular file: {}",
-                path.display()
-            );
-            out.push((path, PathBuf::from(&*name_str)));
-        } else if matches!(
-            &*name_str,
-            "scripts" | "licenses" | "presets" | "shader-replace"
+        if matches!(
+            name_str.to_ascii_lowercase().as_str(),
+            "scripts" | "licenses" | "presets" | "docs" | "shader-replace" | "native"
         ) {
             let Some(meta) = checked_metadata(&path)? else {
                 continue;
@@ -3012,7 +3478,8 @@ fn collect_install_release_files(install_dir: &Path) -> Result<Vec<(PathBuf, Pat
                         .strip_prefix(install_dir)
                         .context("Computing relative release path")?;
                     if cmeta.is_dir() {
-                        if !is_protected_user_path(rel) {
+                        let rel_lower = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                        if !is_protected_user_path(rel) || rel_lower == "native/d3d12" {
                             stack.push(child_path);
                         }
                     } else if cmeta.is_file() {
@@ -3025,6 +3492,21 @@ fn collect_install_release_files(install_dir: &Path) -> Result<Vec<(PathBuf, Pat
                     }
                 }
             }
+            continue;
+        }
+        if is_protected_user_path(Path::new(&*name_str)) {
+            continue;
+        }
+        if allowed_release_entry(&name_str).is_some() {
+            let Some(meta) = checked_metadata(&path)? else {
+                continue;
+            };
+            ensure!(
+                meta.is_file(),
+                "Release entry is not a regular file: {}",
+                path.display()
+            );
+            out.push((path, PathBuf::from(&*name_str)));
         }
     }
     Ok(out)
@@ -3194,6 +3676,8 @@ pub fn previous_update_status(base: &Path) -> PreviousUpdateStatus {
         previous_version: String::new(),
         target_version: String::new(),
         captured_at_unix: None,
+        legacy_target_version: LEGACY_V084_VERSION.to_owned(),
+        switch_mode: "online_download".to_owned(),
     };
     let backup_dir = previous_backup_dir(base);
     let Ok(Some(dir_meta)) = checked_metadata(&backup_dir) else {
@@ -3251,11 +3735,19 @@ pub fn previous_update_status(base: &Path) -> PreviousUpdateStatus {
     if !has_engine || !has_port {
         return unavailable();
     }
+    let is_legacy_backup = parse_semver(&manifest.previous_version).is_some_and(|v| v.major < 1);
     PreviousUpdateStatus {
         available: true,
         previous_version: manifest.previous_version,
         target_version: manifest.target_version,
         captured_at_unix: Some(manifest.captured_at_unix),
+        legacy_target_version: LEGACY_V084_VERSION.to_owned(),
+        switch_mode: if is_legacy_backup {
+            "offline_rollback"
+        } else {
+            "online_download"
+        }
+        .to_owned(),
     }
 }
 
@@ -3396,10 +3888,9 @@ fn verified_previous_update_files(
     ))
 }
 
-/// Restores the previously installed version offline from `<base>/previous-update-backup/`,
-/// retiring any extra release files added by the newer update while preserving all user data,
-/// settings, saves, key bindings, mappings, and mods, then relaunches immediately.
-pub fn rollback_to_previous_update(
+/// Downloads, Ed25519 + SHA-256 verifies, backs up player saves, preserves `native/` and
+/// protected user paths, installs the signed legacy `v0.8.4-dukkangames.2` release, and relaunches.
+pub fn download_and_install_legacy_v084(
     app: &AppHandle,
     base: &Path,
     core_exe: &Path,
@@ -3423,17 +3914,303 @@ pub fn rollback_to_previous_update(
     remove_file_with_retry(&append_suffix(&current_exe, ".old"));
     remove_file_with_retry(&append_suffix(&current_exe, ".new"));
 
+    ensure!(!crate::native::running(), crate::native::RUNNING);
+    let _ = crate::native::stop_later(&install_dir.join(crate::native::FOLDER));
+
+    let info = fetch_tagged_release(REPO, LEGACY_V084_BRIDGE_TAG, None, false, UPDATE_PUBLIC_KEY)
+        .or_else(|_| fetch_tagged_release(REPO, LEGACY_V084_TAG, None, false, UPDATE_PUBLIC_KEY))?;
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
+    let has_saves = save_candidates
+        .iter()
+        .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
+    let space = assess_update_space_for_paths(
+        install_dir,
+        Path::new(""),
+        mirror.as_deref(),
+        has_saves,
+        info.asset_size,
+        false,
+    );
+    ensure!(
+        space.ok,
+        "{}",
+        format_space_error(&space, "download and install DukkanGames Port v0.8.4")
+    );
+
+    let mut on_progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        emit_progress(app, stage, message, bytes, total);
+    };
+    let client = http_client(Duration::from_secs(1800), false)?;
+    let temp = download_verified_zip_with_progress(&client, &info, install_dir, &mut on_progress)?;
+
+    on_progress(
+        "backing_up_saves",
+        "Backing up your game saves before switching to v0.8.4…".to_owned(),
+        0,
+        None,
+    );
+    crate::pcsetup::backup_saves_before_update_with_mirror(
+        &info.latest_version,
+        &save_candidates,
+        mirror.as_deref(),
+    )
+    .context("Backing up your game saves before switching to DukkanGames Port v0.8.4")?;
+
+    on_progress(
+        "installing",
+        format!("Installing DukkanGames Port v{}…", info.latest_version),
+        0,
+        None,
+    );
+    let archive_file = temp
+        .reopen()
+        .context("Reopening downloaded legacy update archive")?;
+    let extracted = read_release_archive(archive_file)?;
+    drop(temp);
+
+    let latest_version = info.latest_version.clone();
+    let base_owned = base.to_path_buf();
+    let mut launch_err = None;
+    apply_transactional_update_with_options(
+        &extracted,
+        install_dir,
+        Some(&current_exe),
+        true,
+        true,
+        |target| {
+            let _ = fs::write(base_owned.join(".from-v1-rollback"), b"1\n");
+            consume_previous_update_backup(&base_owned);
+            on_progress(
+                "restarting",
+                format!("Switched to v{latest_version} — restarting DukkanGames Port…"),
+                0,
+                None,
+            );
+            let launch_target = target.unwrap_or(&current_exe);
+            if let Err(err) = process::command(launch_target)
+                .args(["--wait-ms", "450"])
+                .spawn()
+                .with_context(|| format!("Relaunching {}", launch_target.display()))
+            {
+                launch_err = Some(err);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(err) = launch_err {
+        return Err(err);
+    }
+    app.exit(0);
+    Ok(info)
+}
+
+fn consume_previous_update_backup(base: &Path) {
+    let backup_dir = previous_backup_dir(base);
+    if checked_metadata(&backup_dir).ok().flatten().is_some() {
+        let consumed = base.join(unique_previous_temp_name("consumed"));
+        if fs::rename(&backup_dir, &consumed).is_ok() {
+            let _ = fs::remove_dir_all(&consumed);
+        }
+    }
+}
+
+fn should_use_offline_rollback_for_legacy_v084(status: &PreviousUpdateStatus) -> bool {
+    status.available
+        && status.switch_mode == "offline_rollback"
+        && parse_semver(&status.previous_version).is_some_and(|v| v.major < 1)
+}
+
+fn dispatch_legacy_v084_switch<T, FOffline, FOnline>(
+    base: &Path,
+    on_offline: FOffline,
+    on_online: FOnline,
+) -> Result<T>
+where
+    FOffline: FnOnce() -> Result<T>,
+    FOnline: FnOnce() -> Result<T>,
+{
+    let status = previous_update_status(base);
+    if should_use_offline_rollback_for_legacy_v084(&status) {
+        on_offline()
+    } else {
+        on_online()
+    }
+}
+
+/// Switches to legacy DukkanGames Port `v0.8.4`, preferring an offline rollback snapshot ONLY
+/// when the snapshot actually holds a legacy `< 1.0` build and otherwise downloading the signed
+/// legacy release from GitHub.
+pub fn switch_to_legacy_v084(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+) -> Result<UpdateInfo> {
+    dispatch_legacy_v084_switch(
+        base,
+        || rollback_to_previous_update(app, base, core_exe, extra_data_dirs),
+        || download_and_install_legacy_v084(app, base, core_exe, extra_data_dirs),
+    )
+}
+
+/// Restores the previously installed version offline from `<base>/previous-update-backup/`,
+/// retiring any extra release files added by the newer update while preserving all user data,
+/// settings, saves, key bindings, mappings, and mods, then relaunches immediately.
+pub fn rollback_to_previous_update(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+) -> Result<UpdateInfo> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
+    let mut on_progress = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        emit_progress(app, stage, message, bytes, total);
+    };
+    let mut relaunch = |launch_target: &Path, args: &[&str]| -> Result<()> {
+        process::command(launch_target)
+            .args(args)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+        Ok(())
+    };
+    let info = rollback_to_previous_update_with_hooks(
+        &current_exe,
+        CURRENT_VERSION,
+        base,
+        core_exe,
+        extra_data_dirs,
+        mirror.as_deref(),
+        &mut on_progress,
+        &mut relaunch,
+    )?;
+    app.exit(0);
+    Ok(info)
+}
+
+fn file_size_and_sha256(path: &Path) -> Result<(u64, String)> {
+    let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+/// Materializes `presets/classic-engine/DukkanGamesClassic.exe` beside the launcher
+/// as `DukkanGamesClassic.exe` atomically when missing or changed.
+pub fn materialize_classic_engine(install_dir: &Path) -> Result<Option<PathBuf>> {
+    let src = install_dir
+        .join("presets")
+        .join("classic-engine")
+        .join(CLASSIC_ENGINE_NAME);
+    let dest = install_dir.join(CLASSIC_ENGINE_NAME);
+    if !src.is_file() {
+        return Ok(dest.is_file().then_some(dest));
+    }
+    let (src_size, src_sha) = file_size_and_sha256(&src)?;
+    if dest.is_file()
+        && let Ok((dest_size, dest_sha)) = file_size_and_sha256(&dest)
+        && dest_size == src_size
+        && dest_sha == src_sha
+    {
+        return Ok(Some(dest));
+    }
+    let part = install_dir.join(format!("{CLASSIC_ENGINE_NAME}.part"));
+    {
+        let mut reader = File::open(&src).with_context(|| format!("Opening {}", src.display()))?;
+        let mut writer =
+            File::create(&part).with_context(|| format!("Creating {}", part.display()))?;
+        std::io::copy(&mut reader, &mut writer)
+            .with_context(|| format!("Copying {} to {}", src.display(), part.display()))?;
+        writer
+            .sync_all()
+            .with_context(|| format!("Flushing {}", part.display()))?;
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&part, &dest) {
+            Ok(()) => return Ok(Some(dest)),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&part);
+    Err(last_err.unwrap()).with_context(|| format!("Renaming {} to {}", part.display(), dest.display()))
+}
+
+fn rollback_to_previous_update_with_hooks(
+    current_exe: &Path,
+    current_version: &str,
+    base: &Path,
+    core_exe: &Path,
+    extra_data_dirs: &[PathBuf],
+    mirror_override: Option<&Path>,
+    on_progress: &mut dyn FnMut(&str, String, u64, Option<u64>),
+    relaunch: &mut dyn FnMut(&Path, &[&str]) -> Result<()>,
+) -> Result<UpdateInfo> {
+    let install_dir = current_exe
+        .parent()
+        .context("Missing DukkanGames Port install directory")?;
+    let local_core = install_dir.join("DukkanGamesEngine.exe");
+    ensure!(
+        current_exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesPort.exe"))
+            && local_core.is_file()
+            && (core_exe.as_os_str().is_empty()
+                || (core_exe.canonicalize().ok() == local_core.canonicalize().ok()
+                    && local_core.exists())),
+        "Keep DukkanGamesPort.exe beside DukkanGamesEngine.exe before rolling back."
+    );
+    remove_file_with_retry(&append_suffix(current_exe, ".old"));
+    remove_file_with_retry(&append_suffix(current_exe, ".new"));
+
+    ensure!(!crate::native::running(), crate::native::RUNNING);
+    let _ = crate::native::stop_later(&install_dir.join(crate::native::FOLDER));
+
     let (manifest, extracted, total_bytes) = verified_previous_update_files(base)?;
+    let preserve_native = parse_semver(&manifest.previous_version).is_some_and(|v| v.major < 1);
+    let pre_v1_config_bytes = if preserve_native {
+        let pre_cfg_path = previous_backup_dir(base).join("pre-v1-launcher-config.json");
+        if let Some(meta) = checked_metadata(&pre_cfg_path)? {
+            ensure!(
+                meta.is_file(),
+                "Previous update pre-v1-launcher-config.json is not a regular file"
+            );
+            Some(
+                fs::read(&pre_cfg_path)
+                    .with_context(|| format!("Reading {}", pre_cfg_path.display()))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let save_candidates = collect_save_backup_candidates(install_dir, extra_data_dirs);
     let has_saves = save_candidates
         .iter()
         .any(|dir| !dir.as_os_str().is_empty() && crate::pcsetup::has_saved_game_data(dir));
-    let mirror = crate::pcsetup::default_pre_update_backup_mirror();
     let rollback_space = assess_update_space_for_paths(
         install_dir,
         Path::new(""),
-        mirror.as_deref(),
+        mirror_override,
         has_saves,
         Some(total_bytes),
         false,
@@ -3444,59 +4221,64 @@ pub fn rollback_to_previous_update(
         format_space_error(&rollback_space, "roll back to the previous update")
     );
 
-    emit_progress(
-        app,
+    on_progress(
         "backing_up_saves",
-        "Backing up your game saves before rolling back…",
+        "Backing up your game saves before rolling back…".to_owned(),
         0,
         None,
     );
-    crate::pcsetup::backup_saves_before_update(&manifest.previous_version, &save_candidates)
-        .context("Backing up your game saves before rolling back to the previous update")?;
+    crate::pcsetup::backup_saves_before_update_with_mirror(
+        &manifest.previous_version,
+        &save_candidates,
+        mirror_override,
+    )
+    .context("Backing up your game saves before rolling back to the previous update")?;
 
-    emit_progress(
-        app,
+    on_progress(
         "installing",
         format!("Restoring DukkanGames Port v{}…", manifest.previous_version),
         0,
         None,
     );
+    let previous_version = manifest.previous_version.clone();
     apply_transactional_update_with_options(
         &extracted,
         install_dir,
-        Some(&current_exe),
+        Some(current_exe),
         true,
+        preserve_native,
         |target| {
-            emit_progress(
-                app,
+            if let Some(cfg_bytes) = pre_v1_config_bytes.as_deref() {
+                crate::settings::atomic_write(&base.join("launcher-config.json"), cfg_bytes)
+                    .context("Restoring pre-v1 launcher-config.json")?;
+            }
+            if preserve_native {
+                let _ = fs::write(base.join(".from-v1-rollback"), b"1\n");
+                let classic_in_manifest = manifest
+                    .files
+                    .iter()
+                    .any(|f| f.rel_path.eq_ignore_ascii_case(CLASSIC_ENGINE_NAME));
+                if !classic_in_manifest {
+                    remove_file_with_retry(&install_dir.join(CLASSIC_ENGINE_NAME));
+                }
+            }
+            on_progress(
                 "restarting",
-                format!(
-                    "Restored v{} — restarting DukkanGames Port…",
-                    manifest.previous_version
-                ),
+                format!("Restored v{previous_version} — restarting DukkanGames Port…"),
                 0,
                 None,
             );
-            let launch_target = target.unwrap_or(&current_exe);
-            process::command(launch_target)
-                .args(["--wait-ms", "450"])
-                .spawn()
-                .with_context(|| format!("Relaunching {}", launch_target.display()))?;
+            let launch_target = target.unwrap_or(current_exe);
+            relaunch(launch_target, &["--wait-ms", "450"])?;
             Ok(())
         },
     )?;
 
-    let backup_dir = previous_backup_dir(base);
-    if backup_dir.exists() {
-        let consumed = base.join(unique_previous_temp_name("consumed"));
-        if fs::rename(&backup_dir, &consumed).is_ok() {
-            let _ = fs::remove_dir_all(&consumed);
-        }
-    }
+    consume_previous_update_backup(base);
 
-    let info = UpdateInfo {
+    Ok(UpdateInfo {
         signed_digest: None,
-        current_version: CURRENT_VERSION.to_owned(),
+        current_version: current_version.to_owned(),
         latest_version: manifest.previous_version,
         update_available: false,
         release_name: format!("Previous Update v{}", manifest.target_version),
@@ -3508,9 +4290,7 @@ pub fn rollback_to_previous_update(
         checksums_sig_url: None,
         source: "Previous Update Backup".to_owned(),
         space_check: Some(rollback_space),
-    };
-    app.exit(0);
-    Ok(info)
+    })
 }
 
 const DEFAULT_GAME_MANIFEST_URL: &str = "https://cdn.dukkangames.com/data/data-manifest.json";
@@ -4237,7 +5017,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_build_id_reads_dukkan_and_vodka_stamps_safely() {
+    fn installed_build_id_reads_dukkan_stamps_safely() {
         let dir = tempfile::tempdir().unwrap();
         let dukkan = dir.path().join("DukkanGamesEngine.exe");
         fs::write(&dukkan, b"MZ\0padding\0DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;\0").unwrap();
@@ -4245,7 +5025,11 @@ mod tests {
 
         let upstream = dir.path().join("vodka.exe");
         fs::write(&upstream, b"MZ\0padding\0VODKA-BUILD-ID:88d765f72692-20261211220843;\0").unwrap();
-        assert_eq!(installed_build_id(&upstream).as_deref(), Some("88d765f72692-20261211220843"));
+        assert_eq!(installed_build_id(&upstream), None);
+
+        let tequila = dir.path().join("tequila.exe");
+        fs::write(&tequila, b"MZ\0padding\0TEQUILA-BUILD-ID:88d765f72692-20261211220843;\0").unwrap();
+        assert_eq!(installed_build_id(&tequila), None);
 
         let not_pe = dir.path().join("txt.exe");
         fs::write(&not_pe, b"DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;").unwrap();
@@ -4296,11 +5080,8 @@ mod tests {
         assert!(!capture_classic_snapshot(base).unwrap());
 
         let status = classic_rollback_status(base);
-        assert!(status.available);
-        assert!(!status.confirmed_upgrade);
-        assert!(status.has_classic_cache);
-        assert_eq!(status.classic_version, DEFAULT_CLASSIC_VERSION);
-        assert_eq!(status.classic_tag, DEFAULT_CLASSIC_TAG);
+        // Classic rollback is permanently unavailable in v1.0 Native-only builds.
+        assert!(!status.available);
         assert_eq!(
             fs::read(classic_backup_dir(base).join("shader-prep-receipt.json")).unwrap(),
             classic_receipt_bytes
@@ -4312,8 +5093,7 @@ mod tests {
 
         confirm_new_port_upgrade(base).unwrap();
         let confirmed = classic_rollback_status(base);
-        assert!(confirmed.available);
-        assert!(confirmed.confirmed_upgrade);
+        assert!(!confirmed.available);
     }
 
     #[test]
@@ -4448,6 +5228,11 @@ mod tests {
         let v06 = base.join("cache-v06");
         fs::create_dir_all(&v06).unwrap();
         fs::write(v06.join("shaders.data"), b"v06").unwrap();
+        assert!(!has_classic_shader_cache(base));
+
+        let native_cache = base.join("cache-native");
+        fs::create_dir_all(&native_cache).unwrap();
+        fs::write(native_cache.join("index.bin"), b"native").unwrap();
         assert!(!has_classic_shader_cache(base));
 
         let classic = base.join("cache");
@@ -4679,11 +5464,15 @@ mod tests {
     fn experimental_unlock_checks_flag_and_channel() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        assert!(!is_experimental_unlocked(base, "stable"));
-        assert!(is_experimental_unlocked(base, "experimental"));
+        assert!(!is_experimental_unlocked_for_version(base, "stable", "1.0.0-dukkangames.1"));
+        assert!(is_experimental_unlocked_for_version(base, "experimental", "1.0.0-dukkangames.1"));
+        assert_eq!(
+            is_experimental_unlocked(base, "stable"),
+            CURRENT_VERSION.contains("-exp.")
+        );
 
         fs::write(base.join(EXPERIMENTAL_FLAG_FILE), b"").unwrap();
-        assert!(is_experimental_unlocked(base, "stable"));
+        assert!(is_experimental_unlocked_for_version(base, "stable", "1.0.0-dukkangames.1"));
     }
 
     #[test]
@@ -4919,6 +5708,7 @@ mod tests {
             &install,
             Some(&current_port),
             true,
+            false,
             |_| bail!("simulated relaunch failure"),
         );
         assert!(failed.is_err());
@@ -4945,6 +5735,7 @@ mod tests {
             &install,
             Some(&current_port),
             true,
+            false,
             |_| Ok(()),
         )
         .unwrap();
@@ -5095,5 +5886,963 @@ mod tests {
         fs::write(&snap_presets, b"not-a-dir").unwrap();
         assert!(!previous_update_status(&base).available);
         assert!(verified_previous_update_files(&base).is_err());
+    }
+
+    #[test]
+    fn is_protected_user_path_native_allows_only_three_shipped_files_and_protects_user_state() {
+        for allowed in [
+            "native/tequila_native.dll",
+            "native/tequila-native.exe",
+            "native/d3d12/d3d12core.dll",
+            "native/D3D12/D3D12Core.dll",
+        ] {
+            assert!(
+                !is_protected_user_path(Path::new(allowed)),
+                "Expected shipped native file to be updatable: {allowed}"
+            );
+            assert!(
+                allowed_release_entry(allowed).is_some(),
+                "Expected shipped native file to be allowed in release ZIP: {allowed}"
+            );
+        }
+
+        for protected_native in [
+            "native",
+            "native/d3d12",
+            "native/tequila.exe",
+            "native/render.pack",
+            "native/render.pack.from",
+            "native/render.pack.missing.txt",
+            "native/render.pack.0.part",
+            "native/render.pipelines",
+            "native/render.pipelines.from",
+            "native/render.pipelines.tmp.part",
+            "native/prepared.txt",
+            "native/preparing.lock",
+            "native/preparing.stop",
+            "native/making",
+            "native/making/render.pack-1-b9/0",
+            "native/vcruntime140.dll",
+            "native/vcruntime140_1.dll",
+            "native/msvcp140.dll",
+            "native/unknown-user-file.bin",
+            "native/D3D12/other.dll",
+        ] {
+            assert!(
+                is_protected_user_path(Path::new(protected_native)),
+                "Expected generated/unknown native path to be protected: {protected_native}"
+            );
+            assert!(
+                allowed_release_entry(protected_native).is_none(),
+                "Expected generated/unknown native path to be blocked from release ZIP: {protected_native}"
+            );
+        }
+
+        for protected_top in [
+            "save-profiles",
+            "save-profiles/p1/saves/slot.dat",
+            "storage",
+            "storage/settings.bin",
+            "game-icon.ico",
+            "achievements.json",
+            "mods/removed/old-mod.dll",
+            "previous-update-backup",
+            "classic-backup",
+            "profiles",
+            "savesvault",
+            "cache-v07",
+            "cache-v08",
+            "cache-native/dstorage/index.bin",
+            "native-controls/native-input/native-input.ini",
+            "experimental.flag",
+            "shader-prep-receipt-v07.json",
+            "shader-prep-receipt-v08.json",
+            "lmb.toml",
+            "all-off.txt",
+            "mod-order.txt",
+        ] {
+            assert!(
+                is_protected_user_path(Path::new(protected_top)),
+                "Expected protected user path: {protected_top}"
+            );
+            assert!(
+                allowed_release_entry(protected_top).is_none(),
+                "Expected protected user path to be blocked from release ZIP: {protected_top}"
+            );
+        }
+
+        assert_eq!(
+            allowed_release_entry("ATTRIBUTION.md"),
+            Some(PathBuf::from("ATTRIBUTION.md"))
+        );
+        assert!(is_protected_user_path(Path::new("cache-classic")));
+        assert!(is_protected_user_path(Path::new("cache-classic/pipelines/a.bin")));
+        assert!(is_protected_user_path(Path::new("shader-prep-receipt-classic.json")));
+        assert!(allowed_release_entry("cache-classic/pipelines/a.bin").is_none());
+        assert!(allowed_release_entry("shader-prep-receipt-classic.json").is_none());
+        assert_eq!(
+            allowed_release_entry(CLASSIC_ENGINE_NAME),
+            Some(PathBuf::from(CLASSIC_ENGINE_NAME))
+        );
+        assert_eq!(
+            allowed_release_entry(CLASSIC_ENGINE_REL),
+            Some(PathBuf::from(CLASSIC_ENGINE_REL))
+        );
+    }
+
+    #[test]
+    fn materialize_classic_engine_copies_skips_matching_and_updates_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path();
+        assert_eq!(materialize_classic_engine(install).unwrap(), None);
+
+        let dest = install.join(CLASSIC_ENGINE_NAME);
+        fs::write(&dest, b"preexisting").unwrap();
+        assert_eq!(materialize_classic_engine(install).unwrap(), Some(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"preexisting");
+
+        let src_dir = install.join("presets").join("classic-engine");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join(CLASSIC_ENGINE_NAME);
+        fs::write(&src, b"classic-v1").unwrap();
+        assert_eq!(materialize_classic_engine(install).unwrap(), Some(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"classic-v1");
+        assert!(!install.join(format!("{CLASSIC_ENGINE_NAME}.part")).exists());
+
+        // Matching size & hash keeps file intact.
+        assert_eq!(materialize_classic_engine(install).unwrap(), Some(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"classic-v1");
+
+        // Changed source atomically updates destination.
+        fs::write(&src, b"classic-v2-updated").unwrap();
+        assert_eq!(materialize_classic_engine(install).unwrap(), Some(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"classic-v2-updated");
+    }
+
+    #[test]
+    fn v1_to_v084_rollback_preserves_native_tree_and_user_state_while_retiring_extra_v1_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(install.join("native/D3D12")).unwrap();
+        fs::create_dir_all(install.join("data/7952987A/save-profiles/main/saves")).unwrap();
+        fs::create_dir_all(install.join("data/7952987A/storage")).unwrap();
+        fs::create_dir_all(install.join("cache-v06/shaders")).unwrap();
+        fs::create_dir_all(install.join("arabic_data/v1")).unwrap();
+
+        let current_port = install.join("DukkanGamesPort.exe");
+        let engine = install.join("DukkanGamesEngine.exe");
+        fs::write(&engine, b"v084-engine").unwrap();
+        fs::write(&current_port, b"v084-port").unwrap();
+        assert!(
+            capture_previous_update_snapshot(&base, &install, "0.8.4-dukkangames.2", "1.0.0-exp.1")
+                .unwrap()
+        );
+
+        // Apply v1.0.0-exp.1 update that adds native/* and ATTRIBUTION.md + DukkanGamesMods.exe
+        let v1_zip = dir.path().join("v1.zip");
+        {
+            let f = File::create(&v1_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in [
+                ("DukkanGamesPort.exe", b"v1-port".as_slice()),
+                ("DukkanGamesEngine.exe", b"v1-engine".as_slice()),
+                ("DukkanGamesMods.exe", b"v1-mods".as_slice()),
+                ("ATTRIBUTION.md", b"v1-attribution".as_slice()),
+                ("native/tequila_native.dll", b"v1-native-dll".as_slice()),
+                ("native/tequila-native.exe", b"v1-native-exe".as_slice()),
+                ("native/D3D12/D3D12Core.dll", b"v1-d3d12core".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let v1_extracted = read_release_archive(File::open(&v1_zip).unwrap()).unwrap();
+        apply_transactional_update(&v1_extracted, &install, Some(&current_port), |_| Ok(())).unwrap();
+        remove_file_with_retry(&append_suffix(&current_port, ".old"));
+
+        // Player runs Native prep + creates user state
+        fs::write(install.join("native/render.pack"), b"native-pack").unwrap();
+        fs::write(install.join("native/tequila.exe"), b"native-game-exe").unwrap();
+        fs::write(install.join("native/prepared.txt"), b"ok").unwrap();
+        fs::write(install.join("game-icon.ico"), b"ico-bytes").unwrap();
+        fs::write(install.join("cache-v06/shaders/s.bin"), b"v06-cache").unwrap();
+        fs::write(install.join("arabic_data/v1/ar_strings_packed.bin"), b"ar-v1").unwrap();
+        fs::write(
+            install.join("data/7952987A/save-profiles/main/saves/s.dat"),
+            b"profile-save",
+        )
+        .unwrap();
+        fs::write(install.join("data/7952987A/storage/s.bin"), b"storage-bin").unwrap();
+
+        let (manifest, v084_extracted, _) = verified_previous_update_files(&base).unwrap();
+        let preserve_native = parse_semver(&manifest.previous_version).is_some_and(|v| v.major < 1);
+        assert!(preserve_native);
+
+        apply_transactional_update_with_options(
+            &v084_extracted,
+            &install,
+            Some(&current_port),
+            true,
+            preserve_native,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        // v0.8.4 binaries restored, extra non-native v1 files retired
+        assert_eq!(fs::read(&engine).unwrap(), b"v084-engine");
+        assert_eq!(fs::read(&current_port).unwrap(), b"v084-port");
+        assert!(!install.join("DukkanGamesMods.exe").exists());
+        assert!(!install.join("ATTRIBUTION.md").exists());
+
+        // native/* (both shipped 3 files and generated files) + all user state preserved!
+        assert_eq!(fs::read(install.join("native/tequila_native.dll")).unwrap(), b"v1-native-dll");
+        assert_eq!(fs::read(install.join("native/tequila-native.exe")).unwrap(), b"v1-native-exe");
+        assert_eq!(fs::read(install.join("native/D3D12/D3D12Core.dll")).unwrap(), b"v1-d3d12core");
+        assert_eq!(fs::read(install.join("native/render.pack")).unwrap(), b"native-pack");
+        assert_eq!(fs::read(install.join("native/tequila.exe")).unwrap(), b"native-game-exe");
+        assert_eq!(fs::read(install.join("native/prepared.txt")).unwrap(), b"ok");
+        assert_eq!(fs::read(install.join("game-icon.ico")).unwrap(), b"ico-bytes");
+        assert_eq!(fs::read(install.join("cache-v06/shaders/s.bin")).unwrap(), b"v06-cache");
+        assert_eq!(fs::read(install.join("arabic_data/v1/ar_strings_packed.bin")).unwrap(), b"ar-v1");
+        assert_eq!(
+            fs::read(install.join("data/7952987A/save-profiles/main/saves/s.dat")).unwrap(),
+            b"profile-save"
+        );
+        assert_eq!(fs::read(install.join("data/7952987A/storage/s.bin")).unwrap(), b"storage-bin");
+    }
+
+    #[test]
+    fn experimental_channel_promotes_to_newer_stable_and_inspects_native_prep() {
+        let mk_info = |ver: &str, avail: bool| UpdateInfo {
+            current_version: "1.0.0-exp.1".to_owned(),
+            latest_version: ver.to_owned(),
+            update_available: avail,
+            release_name: ver.to_owned(),
+            release_url: String::new(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            checksums_sig_url: None,
+            source: "GitHub".to_owned(),
+            space_check: None,
+            signed_digest: None,
+        };
+
+        // Stable 1.0.0-dukkangames.1 beats 1.0.0-exp.1
+        let promoted = select_experimental_or_stable_update(
+            Ok(mk_info("1.0.0-exp.1", false)),
+            Ok(mk_info("1.0.0-dukkangames.1", true)),
+            "1.0.0-exp.1",
+        )
+        .unwrap();
+        assert_eq!(promoted.latest_version, "1.0.0-dukkangames.1");
+        assert!(promoted.update_available);
+
+        // Newer experimental 1.0.0-exp.2 beats older stable 0.8.4-dukkangames.2
+        let stays_exp = select_experimental_or_stable_update(
+            Ok(mk_info("1.0.0-exp.2", true)),
+            Ok(mk_info("0.8.4-dukkangames.2", false)),
+            "1.0.0-exp.1",
+        )
+        .unwrap();
+        assert_eq!(stays_exp.latest_version, "1.0.0-exp.2");
+
+        // Native prep state inspection
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        assert!(!is_native_prep_ready(base));
+        fs::create_dir_all(base.join("native")).unwrap();
+        fs::write(base.join("native/render.pack"), b"pack").unwrap();
+        assert!(!is_native_prep_ready(base));
+        fs::write(base.join("native/prepared.txt"), b"ok").unwrap();
+        assert!(!is_native_prep_ready(base));
+        fs::create_dir_all(base.join("cache-native/pipelines/pc")).unwrap();
+        fs::write(base.join("cache-native/pipelines/pc/created.bin"), b"pipe").unwrap();
+        assert!(is_native_prep_ready(base));
+    }
+
+    #[test]
+    fn mock_server_e2e_upgrade_promotion_and_offline_rollback_preserves_native_and_user_data() {
+        use std::net::TcpStream;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let repo = "Lhbsh12/dukkangames-port";
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        let mirror = dir.path().join("save-backup-mirror");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&mirror).unwrap();
+
+        let port_exe = install.join("DukkanGamesPort.exe");
+        let engine_exe = install.join("DukkanGamesEngine.exe");
+        fs::write(&port_exe, b"v084-port").unwrap();
+        fs::write(&engine_exe, b"v084-engine").unwrap();
+
+        // Seed all protected user data directories and files
+        let data_root = install.join("data");
+        fs::create_dir_all(data_root.join("7952987A/saves/slot1")).unwrap();
+        fs::create_dir_all(data_root.join("7952987A/save-profiles/main/saves")).unwrap();
+        fs::create_dir_all(data_root.join("7952987A/storage")).unwrap();
+        fs::create_dir_all(install.join("saves")).unwrap();
+        fs::create_dir_all(install.join("save-profiles/alt")).unwrap();
+        fs::create_dir_all(install.join("storage")).unwrap();
+        fs::create_dir_all(install.join("cache-v06/shaders")).unwrap();
+        fs::create_dir_all(install.join("mods")).unwrap();
+        fs::create_dir_all(install.join("arabic_data/v1")).unwrap();
+
+        let protected_files: Vec<(PathBuf, Vec<u8>)> = vec![
+            (data_root.join("7952987A/saves/slot1/save.dat"), b"save-slot1".to_vec()),
+            (install.join("saves/root-save.dat"), b"root-save".to_vec()),
+            (data_root.join("7952987A/save-profiles/main/saves/p.dat"), b"profile-save".to_vec()),
+            (install.join("save-profiles/alt/meta.json"), b"{\"name\":\"Alt\"}".to_vec()),
+            (data_root.join("7952987A/storage/state.bin"), b"storage-data".to_vec()),
+            (install.join("storage/root-state.bin"), b"root-storage".to_vec()),
+            (install.join("cache-v06/shaders/s.bin"), b"v06-cache".to_vec()),
+            (install.join("settings.ini"), b"hdr = on\n".to_vec()),
+            (data_root.join("7952987A/settings.ini"), b"upscaler = dlss\n".to_vec()),
+            (install.join("bindings.ini"), b"Jump=Space\n".to_vec()),
+            (install.join("mods/custom.asi"), b"custom-mod".to_vec()),
+            (install.join("arabic_data/v1/ar_strings_packed.bin"), b"ar-pack".to_vec()),
+            (install.join("activation-receipt.json"), b"{\"ok\":true}".to_vec()),
+            (base.join("experimental.flag"), b"1".to_vec()),
+            (install.join("experimental.flag"), b"1".to_vec()),
+            (install.join("game-icon.ico"), b"vi-icon-bytes".to_vec()),
+        ];
+        for (path, bytes) in &protected_files {
+            fs::write(path, bytes).unwrap();
+        }
+
+        let mut cfg = crate::config::Config::initial(&base);
+        cfg.paths.data_dir = data_root.clone();
+        cfg.paths.cache_dir = install.join("cache-v06");
+        cfg.paths.larp_exe = engine_exe.clone();
+        cfg.update_channel = "experimental".to_owned();
+        cfg.save(&base).unwrap();
+
+        let make_release_assets = |tag: &str, files: &[(&str, &[u8])]| {
+            let zip_path = dir.path().join(format!("{tag}.zip"));
+            {
+                let f = File::create(&zip_path).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                let opts = SimpleFileOptions::default();
+                for (name, bytes) in files {
+                    zw.start_file(*name, opts).unwrap();
+                    zw.write_all(bytes).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            let zip_bytes = fs::read(&zip_path).unwrap();
+            let hash = format!("{:x}", Sha256::digest(&zip_bytes));
+            let sums = format!("# DukkanGames Port {repo} {tag}\n{hash}  {ASSET_NAME}\n").into_bytes();
+            let sig: Vec<u8> = key
+                .sign(&sums)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into_bytes();
+            (zip_bytes, sums, sig)
+        };
+
+        let (exp_zip, exp_sums, exp_sig) = make_release_assets(
+            "v1.0.0-exp.1",
+            &[
+                ("DukkanGamesPort.exe", b"v1exp1-port"),
+                ("DukkanGamesEngine.exe", b"v1exp1-engine"),
+                ("DukkanGamesMods.exe", b"v1exp1-mods"),
+                ("ATTRIBUTION.md", b"v1exp1-attr"),
+                ("native/tequila_native.dll", b"v1exp1-native-dll"),
+                ("native/tequila-native.exe", b"v1exp1-native-exe"),
+                ("native/D3D12/D3D12Core.dll", b"v1exp1-d3d12core"),
+            ],
+        );
+        let (stable_zip, stable_sums, stable_sig) = make_release_assets(
+            "v1.0.0",
+            &[
+                ("DukkanGamesPort.exe", b"v1stable-port"),
+                ("DukkanGamesEngine.exe", b"v1stable-engine"),
+                ("DukkanGamesMods.exe", b"v1stable-mods"),
+                ("docs/extra-v1-stable.md", b"v1stable-extra"),
+                ("native/tequila_native.dll", b"v1stable-native-dll"),
+                ("native/tequila-native.exe", b"v1stable-native-exe"),
+                ("native/D3D12/D3D12Core.dll", b"v1stable-d3d12core"),
+            ],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_base = format!("http://{addr}");
+
+        let exp_release_obj = |base_url: &str| {
+            serde_json::json!({
+                "tag_name": "v1.0.0-exp.1",
+                "name": "DukkanGames Port v1.0.0-exp.1",
+                "prerelease": true,
+                "draft": false,
+                "html_url": format!("https://github.com/{repo}/releases/tag/v1.0.0-exp.1"),
+                "assets": [
+                    { "name": ASSET_NAME, "browser_download_url": format!("{base_url}/exp/win64.zip"), "size": exp_zip.len() },
+                    { "name": CHECKSUMS_NAME, "browser_download_url": format!("{base_url}/exp/SHA256SUMS.txt"), "size": exp_sums.len() },
+                    { "name": CHECKSUMS_SIG_NAME, "browser_download_url": format!("{base_url}/exp/SHA256SUMS.txt.sig"), "size": exp_sig.len() }
+                ]
+            })
+        };
+        let stable_v084_obj = serde_json::json!({
+            "tag_name": "v0.8.4-dukkangames.2",
+            "name": "DukkanGames Port v0.8.4-dukkangames.2",
+            "prerelease": false,
+            "draft": false,
+            "html_url": format!("https://github.com/{repo}/releases/tag/v0.8.4-dukkangames.2"),
+            "assets": []
+        })
+        .to_string()
+        .into_bytes();
+        let stable_v1_obj = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "name": "DukkanGames Port v1.0.0",
+            "prerelease": false,
+            "draft": false,
+            "html_url": format!("https://github.com/{repo}/releases/tag/v1.0.0"),
+            "assets": [
+                { "name": ASSET_NAME, "browser_download_url": format!("{http_base}/stable/win64.zip"), "size": stable_zip.len() },
+                { "name": CHECKSUMS_NAME, "browser_download_url": format!("{http_base}/stable/SHA256SUMS.txt"), "size": stable_sums.len() },
+                { "name": CHECKSUMS_SIG_NAME, "browser_download_url": format!("{http_base}/stable/SHA256SUMS.txt.sig"), "size": stable_sig.len() }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let exp_list_bytes = serde_json::to_vec(&vec![exp_release_obj(&http_base)]).unwrap();
+
+        let promote_phase = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let promote_srv = Arc::clone(&promote_phase);
+        let stop_srv = Arc::clone(&stop_server);
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                    p if p.starts_with("/repos/") && p.contains("/releases?") => {
+                        ("200 OK", "application/json", exp_list_bytes.clone())
+                    }
+                    p if p.starts_with("/repos/") && p.ends_with("/releases/latest") => {
+                        if promote_srv.load(Ordering::Relaxed) {
+                            ("200 OK", "application/json", stable_v1_obj.clone())
+                        } else {
+                            ("200 OK", "application/json", stable_v084_obj.clone())
+                        }
+                    }
+                    "/exp/win64.zip" => ("200 OK", "application/zip", exp_zip.clone()),
+                    "/exp/SHA256SUMS.txt" => ("200 OK", "text/plain", exp_sums.clone()),
+                    "/exp/SHA256SUMS.txt.sig" => ("200 OK", "text/plain", exp_sig.clone()),
+                    "/stable/win64.zip" => ("200 OK", "application/zip", stable_zip.clone()),
+                    "/stable/SHA256SUMS.txt" => ("200 OK", "text/plain", stable_sums.clone()),
+                    "/stable/SHA256SUMS.txt.sig" => ("200 OK", "text/plain", stable_sig.clone()),
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let relaunch_log: Arc<Mutex<Vec<(PathBuf, Vec<String>)>>> = Arc::default();
+        let extra_data_dirs = vec![data_root.clone()];
+
+        // 1. Signed v0.8.4 -> v1.0.0-exp.1 upgrade via mock server
+        let exp_info = check_for_base_with_api(
+            &base,
+            repo,
+            "0.8.4-dukkangames.2",
+            &http_base,
+            true,
+            &pub_arr,
+        )
+        .unwrap();
+        assert!(exp_info.update_available);
+        assert_eq!(exp_info.latest_version, "1.0.0-exp.1");
+        {
+            let log_ref = Arc::clone(&relaunch_log);
+            let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+            let mut relaunch_rec = |target: &Path, args: &[&str]| -> Result<()> {
+                log_ref.lock().unwrap().push((
+                    target.to_path_buf(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(())
+            };
+            install_discovered_update_with_hooks(
+                &engine_exe,
+                &extra_data_dirs,
+                &base,
+                exp_info,
+                UpdateRestartHooks {
+                    current_exe: &port_exe,
+                    current_version: "0.8.4-dukkangames.2",
+                    allow_local_http: true,
+                    mirror_override: Some(&mirror),
+                    on_progress: &mut progress_noop,
+                    relaunch: &mut relaunch_rec,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read(&port_exe).unwrap(), b"v1exp1-port");
+        assert_eq!(fs::read(&engine_exe).unwrap(), b"v1exp1-engine");
+        assert!(install.join("DukkanGamesMods.exe").is_file());
+        assert!(install.join("ATTRIBUTION.md").is_file());
+        assert!(previous_update_status(&base).available);
+        assert_eq!(previous_update_status(&base).previous_version, "0.8.4-dukkangames.2");
+        assert_eq!(
+            crate::config::Config::load(&base).unwrap().update_channel,
+            "experimental"
+        );
+        assert!(dir_has_entries(&mirror));
+        assert!(dir_has_entries(&data_root.join("7952987A/save-backups")));
+        assert_eq!(
+            relaunch_log.lock().unwrap().last().unwrap(),
+            &(port_exe.clone(), vec!["--wait-ms".to_owned(), "450".to_owned()])
+        );
+
+        // Simulate Native generated files created after v1.0.0-exp.1 prep
+        fs::write(install.join("native/render.pack"), b"generated-pack").unwrap();
+        fs::write(install.join("native/tequila.exe"), b"generated-tequila").unwrap();
+        fs::write(install.join("native/prepared.txt"), b"ok").unwrap();
+
+        // 2. Offline rollback from v1.0.0-exp.1 -> v0.8.4 (major < 1 preserves native/*)
+        {
+            let log_ref = Arc::clone(&relaunch_log);
+            let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+            let mut relaunch_rec = |target: &Path, args: &[&str]| -> Result<()> {
+                log_ref.lock().unwrap().push((
+                    target.to_path_buf(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(())
+            };
+            let rb = rollback_to_previous_update_with_hooks(
+                &port_exe,
+                "1.0.0-exp.1",
+                &base,
+                &engine_exe,
+                &extra_data_dirs,
+                Some(&mirror),
+                &mut progress_noop,
+                &mut relaunch_rec,
+            )
+            .unwrap();
+            assert_eq!(rb.latest_version, "0.8.4-dukkangames.2");
+        }
+        assert_eq!(fs::read(&port_exe).unwrap(), b"v084-port");
+        assert_eq!(fs::read(&engine_exe).unwrap(), b"v084-engine");
+        assert!(!install.join("DukkanGamesMods.exe").exists());
+        assert!(!install.join("ATTRIBUTION.md").exists());
+        assert!(!previous_backup_dir(&base).exists());
+        assert!(!previous_update_status(&base).available);
+        assert_eq!(
+            fs::read(install.join("native/tequila_native.dll")).unwrap(),
+            b"v1exp1-native-dll"
+        );
+        assert_eq!(
+            fs::read(install.join("native/render.pack")).unwrap(),
+            b"generated-pack"
+        );
+        assert_eq!(
+            fs::read(install.join("native/tequila.exe")).unwrap(),
+            b"generated-tequila"
+        );
+        assert_eq!(
+            relaunch_log.lock().unwrap().last().unwrap(),
+            &(port_exe.clone(), vec!["--wait-ms".to_owned(), "450".to_owned()])
+        );
+        for (path, bytes) in &protected_files {
+            assert_eq!(fs::read(path).unwrap(), *bytes, "{}", path.display());
+        }
+
+        // 3. Re-upgrade v0.8.4 -> v1.0.0-exp.1, then promote experimental -> stable v1.0.0
+        let reexp_info = check_for_base_with_api(
+            &base,
+            repo,
+            "0.8.4-dukkangames.2",
+            &http_base,
+            true,
+            &pub_arr,
+        )
+        .unwrap();
+        {
+            let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+            let mut relaunch_noop = |_: &Path, _: &[&str]| -> Result<()> { Ok(()) };
+            install_discovered_update_with_hooks(
+                &engine_exe,
+                &extra_data_dirs,
+                &base,
+                reexp_info,
+                UpdateRestartHooks {
+                    current_exe: &port_exe,
+                    current_version: "0.8.4-dukkangames.2",
+                    allow_local_http: true,
+                    mirror_override: Some(&mirror),
+                    on_progress: &mut progress_noop,
+                    relaunch: &mut relaunch_noop,
+                },
+            )
+            .unwrap();
+        }
+        promote_phase.store(true, Ordering::Relaxed);
+        let promo_info =
+            check_for_base_with_api(&base, repo, "1.0.0-exp.1", &http_base, true, &pub_arr).unwrap();
+        assert!(promo_info.update_available);
+        assert_eq!(promo_info.latest_version, "1.0.0");
+        {
+            let log_ref = Arc::clone(&relaunch_log);
+            let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+            let mut relaunch_rec = |target: &Path, args: &[&str]| -> Result<()> {
+                log_ref.lock().unwrap().push((
+                    target.to_path_buf(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(())
+            };
+            install_discovered_update_with_hooks(
+                &engine_exe,
+                &extra_data_dirs,
+                &base,
+                promo_info,
+                UpdateRestartHooks {
+                    current_exe: &port_exe,
+                    current_version: "1.0.0-exp.1",
+                    allow_local_http: true,
+                    mirror_override: Some(&mirror),
+                    on_progress: &mut progress_noop,
+                    relaunch: &mut relaunch_rec,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read(&port_exe).unwrap(), b"v1stable-port");
+        assert_eq!(fs::read(&engine_exe).unwrap(), b"v1stable-engine");
+        assert!(install.join("docs/extra-v1-stable.md").is_file());
+        assert_eq!(
+            crate::config::Config::load(&base).unwrap().update_channel,
+            "stable"
+        );
+        assert_eq!(previous_update_status(&base).previous_version, "1.0.0-exp.1");
+        assert_eq!(
+            relaunch_log.lock().unwrap().last().unwrap(),
+            &(port_exe.clone(), vec!["--wait-ms".to_owned(), "450".to_owned()])
+        );
+
+        // 4. Offline rollback from v1.0.0 -> v1.0.0-exp.1 retires extra stable file & consumes snapshot
+        {
+            let log_ref = Arc::clone(&relaunch_log);
+            let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+            let mut relaunch_rec = |target: &Path, args: &[&str]| -> Result<()> {
+                log_ref.lock().unwrap().push((
+                    target.to_path_buf(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(())
+            };
+            let rb2 = rollback_to_previous_update_with_hooks(
+                &port_exe,
+                "1.0.0",
+                &base,
+                &engine_exe,
+                &extra_data_dirs,
+                Some(&mirror),
+                &mut progress_noop,
+                &mut relaunch_rec,
+            )
+            .unwrap();
+            assert_eq!(rb2.latest_version, "1.0.0-exp.1");
+        }
+        assert_eq!(fs::read(&port_exe).unwrap(), b"v1exp1-port");
+        assert_eq!(fs::read(&engine_exe).unwrap(), b"v1exp1-engine");
+        assert!(!install.join("docs/extra-v1-stable.md").exists());
+        assert!(!previous_backup_dir(&base).exists());
+        assert!(!previous_update_status(&base).available);
+        assert!(!classic_rollback_status(&base).available);
+        assert_eq!(
+            fs::read(install.join("native/render.pack")).unwrap(),
+            b"generated-pack"
+        );
+        for (path, bytes) in &protected_files {
+            assert_eq!(fs::read(path).unwrap(), *bytes, "{}", path.display());
+        }
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn v1_to_v084_rollback_restores_pre_v1_launcher_config_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        let mirror = dir.path().join("mirror");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&install).unwrap();
+
+        let port_exe = install.join("DukkanGamesPort.exe");
+        let engine_exe = install.join("DukkanGamesEngine.exe");
+        fs::write(&port_exe, b"v084-port").unwrap();
+        fs::write(&engine_exe, b"v084-engine").unwrap();
+        assert!(
+            capture_previous_update_snapshot(&base, &install, "0.8.4-dukkangames.2", "1.0.0-exp.1")
+                .unwrap()
+        );
+
+        let pre_v1_cfg = br#"{
+  "autoTuneMode": "dukkan-enhanced-2",
+  "launch": {
+    "streamBudget": 4096,
+    "keptMipsMb": 1024,
+    "dualsenseSpeaker": true
+  }
+}
+"#;
+        fs::write(
+            previous_backup_dir(&base).join("pre-v1-launcher-config.json"),
+            pre_v1_cfg,
+        )
+        .unwrap();
+
+        // Simulate v1.0.0-exp.1 install and v1 Config::load mutations
+        fs::write(&port_exe, b"v1-port").unwrap();
+        fs::write(&engine_exe, b"v1-engine").unwrap();
+        fs::write(
+            base.join("launcher-config.json"),
+            br#"{"engine":"native","autoTuneMode":"8gb-vram","launch":{"streamBudget":null}}"#,
+        )
+        .unwrap();
+
+        let mut progress_noop = |_: &str, _: String, _: u64, _: Option<u64>| {};
+        let mut relaunch_noop = |_: &Path, _: &[&str]| -> Result<()> { Ok(()) };
+        let rb = rollback_to_previous_update_with_hooks(
+            &port_exe,
+            "1.0.0-exp.1",
+            &base,
+            &engine_exe,
+            &[],
+            Some(&mirror),
+            &mut progress_noop,
+            &mut relaunch_noop,
+        )
+        .unwrap();
+
+        assert_eq!(rb.latest_version, "0.8.4-dukkangames.2");
+        assert_eq!(fs::read(&port_exe).unwrap(), b"v084-port");
+        assert_eq!(fs::read(&engine_exe).unwrap(), b"v084-engine");
+        assert_eq!(
+            fs::read(base.join("launcher-config.json")).unwrap(),
+            pre_v1_cfg
+        );
+        assert!(!previous_backup_dir(&base).exists());
+    }
+
+    #[test]
+    fn previous_update_status_empty_dir_uses_online_legacy_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = previous_update_status(dir.path());
+        assert!(!status.available);
+        assert_eq!(status.legacy_target_version, "0.8.4-dukkangames.3");
+        assert_eq!(status.switch_mode, "online_download");
+        assert!(!should_use_offline_rollback_for_legacy_v084(&status));
+    }
+
+    #[test]
+    fn switch_to_legacy_v084_skips_v1_snapshot_and_uses_online_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let install = dir.path().join("install");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&install).unwrap();
+
+        fs::write(install.join("DukkanGamesPort.exe"), b"v1-port").unwrap();
+        fs::write(install.join("DukkanGamesEngine.exe"), b"v1-engine").unwrap();
+        assert!(
+            capture_previous_update_snapshot(
+                &base,
+                &install,
+                "1.0.0-dukkangames.1",
+                "1.0.0-dukkangames.2",
+            )
+            .unwrap()
+        );
+
+        // Snapshot is valid for general rollback to v1.0.0-dukkangames.1,
+        // but MUST NOT be treated as an offline v0.8.4 rollback.
+        let v1_status = previous_update_status(&base);
+        assert!(v1_status.available);
+        assert_eq!(v1_status.previous_version, "1.0.0-dukkangames.1");
+        assert_eq!(v1_status.switch_mode, "online_download");
+        assert!(!should_use_offline_rollback_for_legacy_v084(&v1_status));
+        let chosen = dispatch_legacy_v084_switch(
+            &base,
+            || Ok("offline_rollback"),
+            || Ok("online_download"),
+        )
+        .unwrap();
+        assert_eq!(chosen, "online_download");
+
+        // Replacing snapshot with a true legacy < 1.0 backup enables offline v0.8.4 switching.
+        assert!(
+            capture_previous_update_snapshot(
+                &base,
+                &install,
+                "0.8.4-dukkangames.3",
+                "1.0.0-dukkangames.1",
+            )
+            .unwrap()
+        );
+        let legacy_status = previous_update_status(&base);
+        assert!(legacy_status.available);
+        assert_eq!(legacy_status.previous_version, "0.8.4-dukkangames.3");
+        assert_eq!(legacy_status.switch_mode, "offline_rollback");
+        assert!(should_use_offline_rollback_for_legacy_v084(&legacy_status));
+        let chosen_legacy = dispatch_legacy_v084_switch(
+            &base,
+            || Ok("offline_rollback"),
+            || Ok("online_download"),
+        )
+        .unwrap();
+        assert_eq!(chosen_legacy, "offline_rollback");
+
+        // Consuming stale v1.0+ previous-update-backup when switching online to v0.8.4
+        // prevents v0.8.4 from seeing a stale Rollback v1.x entry while keeping user files intact.
+        fs::write(base.join("launcher-config.json"), br#"{"ok":true}"#).unwrap();
+        assert!(
+            capture_previous_update_snapshot(
+                &base,
+                &install,
+                "1.0.0-dukkangames.1",
+                "1.0.0-dukkangames.2",
+            )
+            .unwrap()
+        );
+        assert!(previous_update_status(&base).available);
+        consume_previous_update_backup(&base);
+        assert!(!previous_update_status(&base).available);
+        assert!(!previous_backup_dir(&base).exists());
+        assert_eq!(fs::read(base.join("launcher-config.json")).unwrap(), br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn v1_stable_discovers_newer_v1_hotfix_while_v084_bridge_stays_latest() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_arr: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let repo = "Lhbsh12/dukkangames-port";
+        let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
+        let sums = format!(
+            "# DukkanGames Port {repo} v1.0.0-dukkangames.2\n{hash}  dukkangames-port-win64.zip\n"
+        );
+        let sig_hex: String = key
+            .sign(sums.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let latest_json = format!(
+            r#"{{"tag_name":"v0.8.4-dukkangames.3","draft":false,"prerelease":false,"html_url":"https://github.com/{repo}/releases/tag/v0.8.4-dukkangames.3","assets":[]}}"#
+        );
+        let list_json = format!(
+            r#"[
+              {{"tag_name":"v0.8.4-dukkangames.3","draft":false,"prerelease":false,"html_url":"https://github.com/{repo}/releases/tag/v0.8.4-dukkangames.3","assets":[]}},
+              {{"tag_name":"v1.0.0-dukkangames.2","draft":false,"prerelease":false,"html_url":"https://github.com/{repo}/releases/tag/v1.0.0-dukkangames.2","assets":[
+                {{"name":"dukkangames-port-win64.zip","browser_download_url":"{base_url}/v1.zip","size":1024}},
+                {{"name":"SHA256SUMS.txt","browser_download_url":"{base_url}/v1.sums","size":{}}},
+                {{"name":"SHA256SUMS.txt.sig","browser_download_url":"{base_url}/v1.sig","size":{}}}
+              ]}}
+            ]"#,
+            sums.len(),
+            sig_hex.len()
+        );
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (ct, body) = if path.contains("/releases/latest") {
+                    ("application/json", latest_json.as_bytes())
+                } else if path.contains("/releases?per_page=") {
+                    ("application/json", list_json.as_bytes())
+                } else if path == "/v1.sums" {
+                    ("text/plain", sums.as_bytes())
+                } else if path == "/v1.sig" {
+                    ("text/plain", sig_hex.as_bytes())
+                } else {
+                    ("text/plain", b"not found".as_slice())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let info = check_for_base_with_api(
+            dir.path(),
+            repo,
+            "1.0.0-dukkangames.1",
+            &base_url,
+            true,
+            &pub_arr,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "1.0.0-dukkangames.2");
+        assert_eq!(info.signed_digest.as_deref(), Some(hash));
     }
 }

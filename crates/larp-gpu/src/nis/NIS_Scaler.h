@@ -105,7 +105,7 @@
 //
 // Default NVSharpen shader constants:
 // [NIS_BLOCK_WIDTH, NIS_BLOCK_HEIGHT, NIS_THREAD_GROUP_SIZE] = [32, 32, 256]
-// 
+//
 // NIS_UNROLL: default [unroll]
 // NIS_UNROLL_INNER: default NIS_UNROLL, define in case of a compiler error for inner nested loops
 //---------------------------------------------------------------------------------
@@ -251,50 +251,19 @@
 #define NVCLAMP(x) (x)
 #endif
 
-NVB isFiniteNVF(NVF v)
-{
-#if NIS_HLSL
-    // Inspect IEEE-754 exponent bits directly so fxc without /Gis does not elide isnan() on sampled texels.
-    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
-#else
-    return !isnan(v) && !isinf(v);
-#endif
-}
-
-NVF sanitizeFiniteNonNeg(NVF v)
-{
-    return isFiniteNVF(v) ? clamp(v, NVF(0.0f), NVF(65504.0f)) : NVF(0.0f);
-}
-
-NVF sanitizeFiniteLinear(NVF v)
-{
-    return isFiniteNVF(v) ? clamp(v, NVF(-65504.0f), NVF(65504.0f)) : NVF(0.0f);
-}
-
-NVF sanitizeFiniteGain(NVF v)
-{
-    return isFiniteNVF(v) ? max(v, NVF(0.0f)) : NVF(1.0f);
-}
-
-NVF3 sanitizeLinearRGB(NVF3 rgba)
-{
-    return NVF3(sanitizeFiniteLinear(rgba.x), sanitizeFiniteLinear(rgba.y), sanitizeFiniteLinear(rgba.z));
-}
-
-NVF3 scaleAndClampLinearRGB(NVF3 rgba, NVF corr)
-{
-    return sanitizeLinearRGB(rgba * sanitizeFiniteGain(corr));
-}
-
 NVF getY(NVF3 rgba)
 {
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
-#elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-    rgba = sanitizeLinearRGB(rgba);
-    return sqrt(max(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z, NVF(0.0f))) * kHDRCompressionFactor;
 #else
-    return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
+    // Keep negative or non-finite luma out of the shared 5x5 neighborhood in SDR and linear HDR.
+    const NVF y = NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
+    const NVF safeY = isfinite(y) ? max(y, 0.0f) : 0.0f;
+#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+    return sqrt(safeY) * kHDRCompressionFactor;
+#else
+    return safeY;
+#endif
 #endif
 }
 
@@ -831,12 +800,13 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
 #endif
 
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-            op.xyz = sanitizeLinearRGB(op.xyz);
             const NVF kEps = 1e-4f;
             const NVF kNorm = 1.0f / (NIS_SCALE_FLOAT * kHDRCompressionFactor);
-            const NVF opYN = sanitizeFiniteNonNeg(opY) * kNorm;
-            const NVF corr = (opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), NVF(0.0f)) + kEps);
-            op.xyz = scaleAndClampLinearRGB(op.xyz, corr);
+            const NVF opYN = max(opY, 0.0f) * kNorm;
+            const NVF corr = (opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), 0.0f) + kEps);
+            op.x *= corr;
+            op.y *= corr;
+            op.z *= corr;
 #else
             const NVF corr = opY * (1.0f / NIS_SCALE_FLOAT) - y;
             op.x += corr;
@@ -1021,7 +991,7 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
 #if NIS_VIEWPORT_SUPPORT
         NVF2 coord = NVF2((dstX + kInputViewportOriginX + 0.5f) * kSrcNormX, (dstY + kInputViewportOriginY + 0.5f) * kSrcNormY);
         NVF2 dstCoord = NVF2(dstX + kOutputViewportOriginX, dstY + kOutputViewportOriginY);
-        if (!(NVU(dstX) > kOutputViewportWidth || NVU(dstY) > kOutputViewportHeight))
+        if (NVU(dstX) < kOutputViewportWidth && NVU(dstY) < kOutputViewportHeight)
 #else
         NVF2 coord = NVF2((dstX + 0.5f) * kSrcNormX, (dstY + 0.5f) * kSrcNormY);
         NVF2 dstCoord = NVF2(dstX, dstY);
@@ -1035,12 +1005,16 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
 #endif
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-            op.xyz = sanitizeLinearRGB(op.xyz);
             const NVF kEps = 1e-4f * kHDRCompressionFactor * kHDRCompressionFactor;
-            NVF newY = sanitizeFiniteNonNeg(p[2][2] + usmY);
-            const NVF oldY = sanitizeFiniteNonNeg(p[2][2]);
+            NVF newY = p[2][2] + usmY;
+            newY = max(newY, 0.0f);
+            const NVF oldY = p[2][2];
             const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
-            op.xyz = scaleAndClampLinearRGB(op.xyz, corr);
+            op.x *= corr;
+            op.y *= corr;
+            op.z *= corr;
+            // Keep the center sample finite too, including FP16 overshoot.
+            op.xyz = clamp(op.xyz, 0.0f, 65504.0f);
 #else
             op.x += usmY;
             op.y += usmY;

@@ -1,8 +1,33 @@
-use super::*;
+//! Power-of-two exponent bounds for f32 values (the `sound` proof of FLM3).
+//!
+//! GPL-3.0-or-later adaptation of `larp-more-better` v0.6.1
+//! (`crates/larp-shader/src/emit/bitcode/opt/flm_bounds.rs`), ported onto
+//! Tequila's `bitcode::Module` IR (three-operand `Op::Bin`, `Bin::ExactAdd` /
+//! `Bin::ExactMul`, no native `half`).
+//!
+//! Each f32 value (and each i32 holding f32 bits) gets an [`ExpBound`]: an
+//! exponent `pos` with `v <= 2^pos` for its positive values, an exponent `neg`
+//! with `-v <= 2^neg` for its negative values, and whether it may be NaN. Every
+//! value the program reads (shader inputs, buffers, textures, constant
+//! buffers, LDS) is unbounded: a bound only comes from constants and from
+//! operations whose result is bounded whatever their inputs are (`saturate`,
+//! `min`/`max` against a constant, integer conversions, `sin`/`cos`/`frac`).
+//! The forward fixpoint widens a join that keeps growing to unbounded, so a
+//! loop that doubles a value never passes for finite.
+//!
+//! Hardening against the reference: dx.op opcodes are recognised only on
+//! `dx.op.*` callees, and the cross-lane wave reads that sum or scan
+//! (`WaveActiveOp`, `WavePrefixOp`) stay unbounded.
 
+use super::{Bin, Cast, Module, Op, Ty, TypeDef, V};
+
+/// The side holds no value (every value is `<= 0` resp. `>= 0`).
 const ZERO: i16 = -256;
+/// The least exponent a side is clamped to (below the least f32 denormal).
 const LEAST: i16 = -150;
+/// The side may reach infinity.
 const UNBOUNDED: i16 = 128;
+/// A join growing more than this many times is widened to unbounded.
 const WIDEN_AFTER: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,7 +38,7 @@ pub(super) struct ExpBound {
 }
 
 impl ExpBound {
-    const TOP: Self = Self {
+    pub(super) const TOP: Self = Self {
         pos: UNBOUNDED,
         neg: UNBOUNDED,
         nan: true,
@@ -43,8 +68,14 @@ impl ExpBound {
         }
     }
 
+    /// Neither NaN nor an infinity, whatever the program reads.
     pub(super) fn finite(self) -> bool {
         !self.nan && self.pos < UNBOUNDED && self.neg < UNBOUNDED
+    }
+
+    /// `|v| <= 2^e` for a finite value (`None` when not [`Self::finite`]).
+    pub(super) fn magnitude_exp(self) -> Option<i16> {
+        self.finite().then(|| self.magnitude().max(LEAST))
     }
 
     fn infinite(self) -> bool {
@@ -107,6 +138,7 @@ impl ExpBound {
         }
     }
 
+    /// DXIL `FMin` (IEEE `minNum`: a NaN operand gives the other one).
     fn min(self, o: Self) -> Self {
         let pos = match (self.nan, o.nan) {
             (false, false) => self.pos.min(o.pos),
@@ -121,10 +153,12 @@ impl ExpBound {
         }
     }
 
+    /// DXIL `FMax` (IEEE `maxNum`).
     fn max(self, o: Self) -> Self {
         self.negated().min(o.negated()).negated()
     }
 
+    /// DXIL `Saturate`: `[0, 1]`, NaN gives 0.
     fn saturated(self) -> Self {
         let pos = if self.pos == ZERO {
             ZERO
@@ -193,6 +227,7 @@ fn side_shift(a: i16, by: i32) -> i16 {
     }
 }
 
+/// The least `e` with `m <= 2^e` (`m >= 0`).
 fn ceil_exp(m: f32) -> i16 {
     if m == 0.0 {
         return ZERO;
@@ -208,17 +243,36 @@ fn ceil_exp(m: f32) -> i16 {
     clamp_exp(field - 127 + i32::from(bits & 0x007f_ffff != 0))
 }
 
+/// The greatest `e` with `|m| >= 2^e`, for a normal `m`.
 fn floor_exp(m: f32) -> Option<i32> {
     m.is_normal()
         .then(|| ((m.abs().to_bits() >> 23) as i32) - 127)
 }
 
+/// The least `l` with `e <= 2^l` (`e >= 1`).
 fn ceil_log2(e: i16) -> i16 {
     let e = i32::from(e.max(1));
     (32 - (e - 1).leading_zeros()) as i16
 }
 
 impl Module {
+    /// The dx.op opcode of a call instruction and its operands after the opcode
+    /// (`None` for anything else, including calls of non-`dx.op` functions).
+    pub(super) fn flm_dx(&self, i: u32) -> Option<(u64, &[V])> {
+        let Op::Call(f, args) = &self.insts.get(i as usize)?.op else {
+            return None;
+        };
+        if !self.funcs.get(*f as usize)?.name.starts_with("dx.op.") {
+            return None;
+        }
+        let (_, code) = self.int_k(*args.first()?)?;
+        Some((code, &args[1..]))
+    }
+
+    pub(super) fn flm_is_f32(&self, ty: Ty) -> bool {
+        matches!(self.types.get(ty.0 as usize), Some(TypeDef::Float))
+    }
+
     fn const_bound(&self, v: V) -> ExpBound {
         if let Some(k) = self.float_k(v) {
             return ExpBound::of(k);
@@ -231,35 +285,47 @@ impl Module {
 
     fn bound_of(&self, v: V, st: &[Option<ExpBound>]) -> Option<ExpBound> {
         match v {
-            V::Inst(i) => st[i as usize],
+            V::Inst(i) => st.get(i as usize).copied().unwrap_or(Some(ExpBound::TOP)),
             V::Const(_) => Some(self.const_bound(v)),
             _ => Some(ExpBound::TOP),
         }
     }
 
+    /// The settled bound of `v` (unbounded when nothing is known).
+    pub(super) fn exp_bound(&self, v: V, st: &[Option<ExpBound>]) -> ExpBound {
+        self.bound_of(v, st).unwrap_or(ExpBound::TOP)
+    }
+
+    /// `v` is a finite f32 whatever the program reads.
     pub(super) fn bounded_finite(&self, v: V, st: &[Option<ExpBound>]) -> bool {
         match v {
-            V::Inst(i) => st[i as usize].is_some_and(ExpBound::finite),
+            V::Inst(i) => st
+                .get(i as usize)
+                .copied()
+                .flatten()
+                .is_some_and(ExpBound::finite),
             V::Const(_) => self.const_bound(v).finite(),
             _ => false,
         }
     }
 
+    /// The bound of an i32 holding f32 bits.
     fn bits_bound(&self, i: usize, st: &[Option<ExpBound>]) -> Option<ExpBound> {
         let get = |v: V| self.bound_of(v, st);
         let k = |v: V| self.int_k(v).map(|(_, x)| x);
         Some(match &self.insts[i].op {
-            Op::Cast(Cast::Bitcast, x) if self.is_f32(self.type_of(*x)) => get(*x)?,
-            Op::Bin(Bin::And, a, b, _) if k(*b) == Some(0x7fff_ffff) => get(*a)?.abs(),
-            Op::Bin(Bin::And, a, b, _) if k(*a) == Some(0x7fff_ffff) => get(*b)?.abs(),
-            Op::Bin(Bin::Xor, a, b, _) if k(*b) == Some(0x8000_0000) => get(*a)?.negated(),
-            Op::Bin(Bin::Xor, a, b, _) if k(*a) == Some(0x8000_0000) => get(*b)?.negated(),
-            Op::Bin(Bin::Or, a, b, _) if k(*b) == Some(0x8000_0000) => get(*a)?.abs().negated(),
-            Op::Bin(Bin::Or, a, b, _) if k(*a) == Some(0x8000_0000) => get(*b)?.abs().negated(),
-            Op::Bin(Bin::Xor | Bin::Or, a, b, _) if k(*b) == Some(0) => get(*a)?,
-            Op::Bin(Bin::Xor | Bin::Or, a, b, _) if k(*a) == Some(0) => get(*b)?,
-            Op::Call(_, args) => match (args.first().and_then(|&c| k(c)), &args[1..]) {
-                (Some(117 | 118 | 122 | 123), [x, ..])
+            Op::Cast(Cast::Bitcast, x) if self.flm_is_f32(self.type_of(*x)) => get(*x)?,
+            Op::Bin(Bin::And, a, b) if k(*b) == Some(0x7fff_ffff) => get(*a)?.abs(),
+            Op::Bin(Bin::And, a, b) if k(*a) == Some(0x7fff_ffff) => get(*b)?.abs(),
+            Op::Bin(Bin::Xor, a, b) if k(*b) == Some(0x8000_0000) => get(*a)?.negated(),
+            Op::Bin(Bin::Xor, a, b) if k(*a) == Some(0x8000_0000) => get(*b)?.negated(),
+            Op::Bin(Bin::Or, a, b) if k(*b) == Some(0x8000_0000) => get(*a)?.abs().negated(),
+            Op::Bin(Bin::Or, a, b) if k(*a) == Some(0x8000_0000) => get(*b)?.abs().negated(),
+            Op::Bin(Bin::Xor | Bin::Or, a, b) if k(*b) == Some(0) => get(*a)?,
+            Op::Bin(Bin::Xor | Bin::Or, a, b) if k(*a) == Some(0) => get(*b)?,
+            Op::Call(..) => match self.flm_dx(i as u32) {
+                // A lane's value read by another lane: bounded as every lane's is.
+                Some((117 | 118 | 122 | 123, [x, ..]))
                     if self.int_bits(self.type_of(*x)) == Some(32) =>
                 {
                     get(*x)?
@@ -273,10 +339,10 @@ impl Module {
     fn float_bound(&self, i: usize, st: &[Option<ExpBound>]) -> Option<ExpBound> {
         let get = |v: V| self.bound_of(v, st);
         Some(match &self.insts[i].op {
-            Op::Bin(Bin::Add, a, b, _) => get(*a)?.add(get(*b)?),
-            Op::Bin(Bin::Sub, a, b, _) => get(*a)?.add(get(*b)?.negated()),
-            Op::Bin(Bin::Mul, a, b, _) => get(*a)?.mul(get(*b)?),
-            Op::Bin(Bin::SDiv, a, b, _) => match self.float_k(*b).and_then(floor_exp) {
+            Op::Bin(Bin::Add | Bin::ExactAdd, a, b) => get(*a)?.add(get(*b)?),
+            Op::Bin(Bin::Sub, a, b) => get(*a)?.add(get(*b)?.negated()),
+            Op::Bin(Bin::Mul | Bin::ExactMul, a, b) => get(*a)?.mul(get(*b)?),
+            Op::Bin(Bin::SDiv, a, b) => match self.float_k(*b).and_then(floor_exp) {
                 Some(f) => {
                     let q = get(*a)?.sides(|s| side_shift(s, -f));
                     if self.float_k(*b).is_some_and(|k| k < 0.0) {
@@ -307,13 +373,16 @@ impl Module {
                 }
                 None => ExpBound::TOP,
             },
-            Op::Call(_, args) => {
-                let Some((_, code)) = args.first().and_then(|&c| self.int_k(c)) else {
+            Op::Call(..) => {
+                let Some((code, args)) = self.flm_dx(i as u32) else {
                     return Some(ExpBound::TOP);
                 };
-                match (code, &args[1..]) {
+                match (code, args) {
+                    // FAbs
                     (6, [x]) => get(*x)?.abs(),
+                    // Saturate
                     (7, [x]) => get(*x)?.saturated(),
+                    // Cos, Sin
                     (12 | 13, [x]) => {
                         let x = get(*x)?;
                         ExpBound {
@@ -322,6 +391,7 @@ impl Module {
                             nan: x.nan || x.infinite(),
                         }
                     }
+                    // Frc
                     (22, [x]) => {
                         let x = get(*x)?;
                         ExpBound {
@@ -330,7 +400,9 @@ impl Module {
                             nan: x.nan || x.infinite(),
                         }
                     }
+                    // Round_ne / _ni / _pi / _z
                     (26..=29, [x]) => get(*x)?.sides(|s| if s == ZERO { ZERO } else { s.max(0) }),
+                    // Exp (base 2)
                     (21, [x]) => {
                         let x = get(*x)?;
                         let pos = match x.pos {
@@ -345,6 +417,7 @@ impl Module {
                             nan: x.nan,
                         }
                     }
+                    // Log (base 2): log2(0) is -inf, a negative operand NaN.
                     (23, [x]) => {
                         let x = get(*x)?;
                         let pos = if x.pos == UNBOUNDED {
@@ -358,6 +431,7 @@ impl Module {
                             nan: x.nan || x.neg != ZERO,
                         }
                     }
+                    // Sqrt
                     (24, [x]) => {
                         let x = get(*x)?;
                         let pos = match x.pos {
@@ -370,6 +444,7 @@ impl Module {
                             nan: x.nan || x.neg != ZERO,
                         }
                     }
+                    // Rsqrt: rsqrt(0) is +inf.
                     (25, [x]) => {
                         let x = get(*x)?;
                         ExpBound {
@@ -380,27 +455,25 @@ impl Module {
                     }
                     (35, [a, b]) => get(*a)?.max(get(*b)?),
                     (36, [a, b]) => get(*a)?.min(get(*b)?),
+                    // FMad (fused or not: the bound holds for both roundings)
                     (46, [a, b, c]) => get(*a)?.mul(get(*b)?).add(get(*c)?),
+                    // Derivatives: a difference of two lanes' values.
                     (83..=86, [x, ..]) => {
                         let x = get(*x)?;
                         x.add(x.negated())
                     }
+                    // WaveReadLaneAt, WaveReadLaneFirst, QuadReadLaneAt, QuadOp
                     (117 | 118 | 122 | 123, [x, ..]) => get(*x)?,
                     _ => ExpBound::TOP,
                 }
             }
-            Op::Extract(..) => ExpBound::TOP,
             _ => ExpBound::TOP,
         })
     }
 
-    fn is_f32(&self, ty: Ty) -> bool {
-        matches!(self.types[ty.0 as usize], TypeDef::Float)
-    }
-
     fn inst_bound(&self, i: usize, st: &[Option<ExpBound>]) -> Option<ExpBound> {
         let ty = self.insts[i].ty;
-        let float = self.is_f32(ty);
+        let float = self.flm_is_f32(ty);
         if !float && self.int_bits(ty) != Some(32) {
             return Some(ExpBound::TOP);
         }
@@ -415,6 +488,10 @@ impl Module {
         }
     }
 
+    /// The forward fixpoint of [`ExpBound`]s over the reached blocks, in
+    /// reverse postorder. An instruction left `None` was never reached; one
+    /// that did not settle within the iteration budget makes every bound
+    /// unbounded.
     pub(super) fn exp_bounds(&self) -> Vec<Option<ExpBound>> {
         let n = self.insts.len();
         let mut st: Vec<Option<ExpBound>> = vec![None; n];
@@ -464,423 +541,552 @@ impl Module {
     }
 }
 
+/// Builders and a small float interpreter shared by the FLM3 tests.
 #[cfg(test)]
-mod tests {
-    use super::super::tests::run;
-    use super::*;
+pub(super) mod testkit {
+    use super::super::{Attr, Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V, pred};
 
-    struct Shader {
-        m: Module,
-        b: usize,
-        f32t: Ty,
-        i32t: Ty,
-        input: V,
-        bits: V,
-        sample: V,
-        output: V,
+    pub(crate) struct Kit {
+        pub(crate) m: Module,
+        pub(crate) b: usize,
+        pub(crate) f32t: Ty,
+        pub(crate) i32t: Ty,
+        void: Ty,
+        texel: Ty,
     }
 
-    impl Shader {
-        fn new() -> Self {
+    impl Kit {
+        pub(crate) fn new() -> Self {
             let mut m = Module::default();
             let i32t = m.int(32);
             let f32t = m.float();
             let void = m.void();
-            let in_ty = m.func_ty(f32t, vec![i32t, i32t]);
-            m.ptr(in_ty);
-            let input = m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
-            let bits_ty = m.func_ty(i32t, vec![i32t, i32t]);
-            m.ptr(bits_ty);
-            let bits = m.function("dx.op.loadInput.i32", bits_ty, Some(Attr::ReadNone), false);
             let texel = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
-            let sample_ty = m.func_ty(texel, vec![i32t, i32t]);
-            m.ptr(sample_ty);
-            let sample = m.function(
-                "dx.op.sampleLevel.f32",
-                sample_ty,
-                Some(Attr::ReadOnly),
-                false,
-            );
-            let out_ty = m.func_ty(void, vec![i32t, f32t]);
-            m.ptr(out_ty);
-            let output = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
             let main_ty = m.func_ty(void, vec![]);
             m.ptr(main_ty);
             m.function("main", main_ty, None, true);
+            m.set_fast_fp(true);
+            m.set_allow_fmad_contract(true);
             let b = m.new_block();
             Self {
                 m,
                 b,
                 f32t,
                 i32t,
-                input,
-                bits,
-                sample,
-                output,
+                void,
+                texel,
             }
         }
 
-        fn k(&mut self, x: f32) -> V {
+        pub(crate) fn k(&mut self, x: f32) -> V {
             self.m.f32(x.to_bits())
         }
 
-        fn input(&mut self, slot: u32) -> V {
-            let (code, slot) = (self.m.i32(4), self.m.i32(slot));
-            self.m.call(self.b, self.input, vec![code, slot])
-        }
-
-        fn input_bits(&mut self, slot: u32) -> V {
-            let (code, slot) = (self.m.i32(4), self.m.i32(slot));
-            let word = self.m.call(self.b, self.bits, vec![code, slot]);
-            self.m.cast(self.b, Cast::Bitcast, word, self.f32t)
-        }
-
-        fn output(&mut self, slot: u32, v: V) {
-            let slot = self.m.i32(slot);
-            self.m.call(self.b, self.output, vec![slot, v]);
-        }
-
-        fn texel(&mut self, slot: u32) -> V {
-            let (code, slot) = (self.m.i32(4), self.m.i32(slot));
-            let ret = self.m.call(self.b, self.sample, vec![code, slot]);
-            self.m.extract(self.b, ret, 0)
-        }
-
-        fn dx(&mut self, suffix: &str, code: u32, args: &[V]) -> V {
+        pub(crate) fn dx(&mut self, suffix: &str, code: u32, args: &[V]) -> V {
+            let f32t = self.f32t;
             self.m
-                .emit_dx_op(self.b, suffix, Attr::ReadNone, self.f32t, code, args)
+                .emit_dx_op(self.b, suffix, Attr::ReadNone, f32t, code, args)
         }
 
-        fn saturate(&mut self, x: V) -> V {
+        /// `dx.op.loadInput.f32`: an interpolated input, any f32 at all.
+        pub(crate) fn input(&mut self, slot: u32) -> V {
+            let (row, col) = (self.m.i32(0), self.m.i8(0));
+            let id = self.m.i32(slot);
+            let f32t = self.f32t;
+            self.m.emit_dx_op(
+                self.b,
+                "loadInput.f32",
+                Attr::ReadNone,
+                f32t,
+                4,
+                &[id, row, col],
+            )
+        }
+
+        /// The first channel of a `dx.op.bufferLoad.f32`: any f32 at all.
+        pub(crate) fn buffer(&mut self, slot: u32) -> V {
+            let id = self.m.i32(slot);
+            let ret = self.texel;
+            let r = self
+                .m
+                .emit_dx_op(self.b, "bufferLoad.f32", Attr::ReadOnly, ret, 68, &[id]);
+            self.m.extract(self.b, r, 0)
+        }
+
+        /// The first channel of a `dx.op.sampleLevel.f32`: any f32 at all.
+        pub(crate) fn texel(&mut self, slot: u32) -> V {
+            let id = self.m.i32(slot);
+            let ret = self.texel;
+            let r = self
+                .m
+                .emit_dx_op(self.b, "sampleLevel.f32", Attr::ReadOnly, ret, 62, &[id]);
+            self.m.extract(self.b, r, 0)
+        }
+
+        pub(crate) fn saturate(&mut self, x: V) -> V {
             self.dx("unary.f32", 7, &[x])
         }
 
-        fn fmin(&mut self, a: V, b: V) -> V {
-            self.dx("binary.f32", 36, &[a, b])
+        pub(crate) fn fabs(&mut self, x: V) -> V {
+            self.dx("unary.f32", 6, &[x])
         }
 
-        fn fmax(&mut self, a: V, b: V) -> V {
+        pub(crate) fn sqrt(&mut self, x: V) -> V {
+            self.dx("unary.f32", 24, &[x])
+        }
+
+        pub(crate) fn rsqrt(&mut self, x: V) -> V {
+            self.dx("unary.f32", 25, &[x])
+        }
+
+        pub(crate) fn fmax(&mut self, a: V, b: V) -> V {
             self.dx("binary.f32", 35, &[a, b])
         }
 
-        fn bin(&mut self, op: Bin, a: V, b: V) -> V {
+        pub(crate) fn fmin(&mut self, a: V, b: V) -> V {
+            self.dx("binary.f32", 36, &[a, b])
+        }
+
+        /// `min(max(x, lo), hi)`.
+        pub(crate) fn clamp(&mut self, x: V, lo: f32, hi: f32) -> V {
+            let (lo, hi) = (self.k(lo), self.k(hi));
+            let floor = self.fmax(x, lo);
+            self.fmin(floor, hi)
+        }
+
+        pub(crate) fn bin(&mut self, op: Bin, a: V, b: V) -> V {
             self.m.bin(self.b, op, a, b)
         }
 
-        fn legacy_mul(&mut self, a: V, b: V) -> V {
+        /// The legacy product as `Lower::legacy_product` makes it:
+        /// `select(a == 0 | b == 0, +0.0, a * b)`.
+        pub(crate) fn legacy(&mut self, a: V, b: V) -> V {
             let product = self.bin(Bin::Mul, a, b);
-            let (aa, bb) = (self.dx("unary.f32", 6, &[a]), self.dx("unary.f32", 6, &[b]));
-            let asked = self.fmin(aa, bb);
             let zero = self.k(0.0);
-            let is_zero = self.m.cmp(self.b, pred::OEQ, asked, zero);
-            let guarded = self.m.select(self.b, is_zero, zero, product);
-            self.m.mark_legacy_mul_guard(guarded);
-            guarded
+            let az = self.m.cmp(self.b, pred::OEQ, a, zero);
+            let bz = self.m.cmp(self.b, pred::OEQ, b, zero);
+            let either = self.bin(Bin::Or, az, bz);
+            self.m.select(self.b, either, zero, product)
         }
 
-        fn store(mut self, v: V) -> Module {
-            let slot = self.m.i32(0);
-            self.m.call(self.b, self.output, vec![slot, v]);
+        /// The one-compare legacy product: `select(tested == 0, +0.0, a * b)`.
+        pub(crate) fn legacy_one(&mut self, a: V, b: V, tested: V) -> V {
+            let product = self.bin(Bin::Mul, a, b);
+            let zero = self.k(0.0);
+            let z = self.m.cmp(self.b, pred::OEQ, tested, zero);
+            self.m.select(self.b, z, zero, product)
+        }
+
+        /// `dx.op.storeOutput.f32(5, slot, 0, 0, v)`.
+        pub(crate) fn output(&mut self, slot: u32, v: V) {
+            let (id, row, col) = (self.m.i32(slot), self.m.i32(0), self.m.i8(0));
+            let void = self.void;
+            self.m.emit_dx_op(
+                self.b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                void,
+                5,
+                &[id, row, col, v],
+            );
+        }
+
+        pub(crate) fn finish(mut self) -> Module {
             self.m.terminate(self.b, Term::Ret);
             self.m
         }
     }
 
-    fn guards(m: &Module) -> usize {
+    /// The `select(_, +0.0, x * y)` instructions in reached blocks.
+    pub(crate) fn guards(m: &Module) -> usize {
+        let reached = m.reached();
         m.blocks
             .iter()
-            .flat_map(|b| &b.body)
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(_, blk)| &blk.body)
             .filter(|&&i| match m.insts[i as usize].op {
-                Op::Select(_, z, _) => m.float_k(z) == Some(0.0),
+                Op::Select(_, z, V::Inst(p)) => {
+                    m.float_k(z).map(f32::to_bits) == Some(0)
+                        && matches!(m.insts[p as usize].op, Op::Bin(Bin::Mul, ..))
+                }
                 _ => false,
             })
             .count()
     }
 
-    fn optimised(mut m: Module, sound: bool) -> Module {
-        crate::emit::with_w14_finite_legacy_mul(false, || {
-            crate::emit::with_flm_fmad(sound, || m.optimise(ALL))
-        });
-        m
+    /// The `dx.op.tertiary.f32(46)` calls in reached blocks.
+    pub(crate) fn fmads(m: &Module) -> usize {
+        let reached = m.reached();
+        m.blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(_, blk)| &blk.body)
+            .filter(|&&i| m.flm_dx(i).is_some_and(|(code, _)| code == 46))
+            .count()
     }
 
-    fn stored(m: &Module, inputs: &[f32]) -> Vec<u32> {
-        let bits: Vec<u32> = inputs.iter().map(|x| x.to_bits()).collect();
-        run(m, &bits)
-            .into_iter()
-            .filter(|(name, _)| name == "dx.op.storeOutput.f32")
-            .map(|(_, a)| a[1] as u32)
-            .collect()
+    fn cmp_f32(p: u8, x: f32, y: f32) -> bool {
+        if x.is_nan() || y.is_nan() {
+            return p & 8 != 0;
+        }
+        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
     }
 
-    fn assert_kept(shape: fn() -> Module, inputs: &[f32]) {
-        let legacy = stored(&shape(), inputs);
+    /// Runs `m` (single function, no memory) on `inputs` (the bits read by
+    /// input / buffer / texture slot) and returns the bits each
+    /// `storeOutput` wrote, in order.
+    pub(crate) fn run(m: &Module, inputs: &[f32]) -> Vec<u32> {
+        let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
+        let mut out = Vec::new();
+        let eval = |vals: &[Option<u64>], v: V| -> u64 {
+            match v {
+                V::Inst(i) => vals[i as usize].expect("a value defined before its use"),
+                V::Const(c) => match &m.consts[c as usize].1 {
+                    Const::Int(x) => *x as u64 & 0xffff_ffff,
+                    Const::Float(bits) => u64::from(*bits),
+                    _ => 0,
+                },
+                _ => panic!("a global or function as a value"),
+            }
+        };
+        let f = |x: u64| f32::from_bits(x as u32);
+        let w = |x: f32| u64::from(x.to_bits());
+        let (mut b, mut from) = (0usize, usize::MAX);
+        for _ in 0..10_000 {
+            let blk = &m.blocks[b];
+            let joined: Vec<(u32, u64)> = blk
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &m.insts[p as usize].op else {
+                        panic!("a join")
+                    };
+                    let v = inc
+                        .iter()
+                        .find(|x| x.1 == from)
+                        .expect("a value for the edge");
+                    (p, eval(&vals, v.0))
+                })
+                .collect();
+            for (p, x) in joined {
+                vals[p as usize] = Some(x);
+            }
+            for &i in &blk.body {
+                let inst = &m.insts[i as usize];
+                let float = matches!(m.types[inst.ty.0 as usize], TypeDef::Float);
+                let r = match &inst.op {
+                    Op::Bin(op, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        if float {
+                            let (x, y) = (f(x), f(y));
+                            w(match op {
+                                Bin::Add | Bin::ExactAdd => x + y,
+                                Bin::Sub => x - y,
+                                Bin::Mul | Bin::ExactMul => x * y,
+                                Bin::SDiv => x / y,
+                                _ => panic!("float {op:?}"),
+                            })
+                        } else {
+                            match op {
+                                Bin::And => x & y,
+                                Bin::Or => x | y,
+                                Bin::Xor => x ^ y,
+                                Bin::Add => (x + y) & 0xffff_ffff,
+                                _ => panic!("integer {op:?}"),
+                            }
+                        }
+                    }
+                    Op::Cmp(p, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        let holds = if *p >= 32 {
+                            match *p {
+                                pred::EQ => x == y,
+                                pred::NE => x != y,
+                                pred::SLT => (x as i32) < (y as i32),
+                                _ => panic!("integer predicate {p}"),
+                            }
+                        } else {
+                            cmp_f32(*p, f(x), f(y))
+                        };
+                        u64::from(holds)
+                    }
+                    Op::Select(c, t, e) => {
+                        if eval(&vals, *c) & 1 != 0 {
+                            eval(&vals, *t)
+                        } else {
+                            eval(&vals, *e)
+                        }
+                    }
+                    Op::Cast(op, x) => {
+                        let x = eval(&vals, *x);
+                        match op {
+                            Cast::Bitcast => x,
+                            Cast::UiToFp => w(x as u32 as f32),
+                            Cast::SiToFp => w(x as u32 as i32 as f32),
+                            _ => panic!("cast {op:?}"),
+                        }
+                    }
+                    Op::Extract(agg, _) => eval(&vals, *agg),
+                    Op::Call(fi, args) => {
+                        let name = m.funcs[*fi as usize].name.as_str();
+                        let a: Vec<u64> = args.iter().map(|&v| eval(&vals, v)).collect();
+                        let slot = |s: u64| w(inputs[s as usize % inputs.len()]);
+                        match (name, a[0]) {
+                            ("dx.op.loadInput.f32", _) => slot(a[1]),
+                            ("dx.op.bufferLoad.f32" | "dx.op.sampleLevel.f32", _) => slot(a[1]),
+                            ("dx.op.storeOutput.f32", _) => {
+                                out.push(a[4] as u32);
+                                0
+                            }
+                            ("dx.op.unary.f32", 6) => w(f(a[1]).abs()),
+                            ("dx.op.unary.f32", 7) => {
+                                let x = f(a[1]);
+                                w(if x.is_nan() {
+                                    0.0
+                                } else if x <= 0.0 {
+                                    0.0
+                                } else {
+                                    x.min(1.0)
+                                })
+                            }
+                            ("dx.op.unary.f32", 21) => w(f(a[1]).exp2()),
+                            ("dx.op.unary.f32", 23) => w(f(a[1]).log2()),
+                            ("dx.op.unary.f32", 24) => w(f(a[1]).sqrt()),
+                            ("dx.op.unary.f32", 25) => w(1.0 / f(a[1]).sqrt()),
+                            ("dx.op.binary.f32", 35) => w(f(a[1]).max(f(a[2]))),
+                            ("dx.op.binary.f32", 36) => w(f(a[1]).min(f(a[2]))),
+                            // Unfused, as the console computes the separate instructions.
+                            ("dx.op.tertiary.f32", 46) => w(f(a[1]) * f(a[2]) + f(a[3])),
+                            _ => panic!("call {name}({})", a[0]),
+                        }
+                    }
+                    op => panic!("instruction {op:?}"),
+                };
+                vals[i as usize] = Some(r);
+            }
+            from = b;
+            b = match blk.term.expect("a terminator") {
+                Term::Ret => return out,
+                Term::Br(t) => t,
+                Term::CondBr(c, t, e) => {
+                    if eval(&vals, c) & 1 != 0 {
+                        t
+                    } else {
+                        e
+                    }
+                }
+            };
+        }
+        panic!("the program did not end");
+    }
+
+    /// Inputs that break any proof resting on what the program reads.
+    pub(crate) const HOSTILE: [f32; 10] = [
+        0.0,
+        -0.0,
+        1.0,
+        -3.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        1e-40,
+        3.0e38,
+        -3.0e38,
+    ];
+
+    /// Every ordered pair (and a third slot) of [`HOSTILE`] values.
+    pub(crate) fn hostile_cases() -> Vec<[f32; 3]> {
+        let mut cases = Vec::new();
+        for &x in &HOSTILE {
+            for &y in &HOSTILE {
+                cases.push([x, y, 0.75]);
+                cases.push([x, y, -0.0]);
+            }
+        }
+        cases
+    }
+
+    /// The outputs of `m` equal those of `reference` bit for bit on every case.
+    pub(crate) fn assert_same(m: &Module, reference: &Module) {
+        for case in hostile_cases() {
+            assert_eq!(run(m, &case), run(reference, &case), "inputs {case:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::Kit;
+    use super::*;
+    use crate::emit::bitcode::Term;
+
+    fn bound(m: &Module, v: V) -> ExpBound {
+        m.exp_bound(v, &m.exp_bounds())
+    }
+
+    #[test]
+    fn lattice_tracks_sides_overflow_and_nan() {
+        let one = ExpBound::of(1.0);
+        assert!(one.finite());
+        assert_eq!(one.magnitude_exp(), Some(0));
+        let neg = ExpBound::of(-3.0);
+        assert_eq!((neg.pos, neg.neg), (ZERO, 2));
+        assert!(!ExpBound::of(f32::INFINITY).finite());
+        assert!(!ExpBound::of(f32::NAN).finite());
+        // -0.0 holds no negative value.
         assert_eq!(
-            legacy,
-            vec![0],
-            "the legacy product of an overflow and a zero is +0"
+            ExpBound::of(-0.0),
+            ExpBound {
+                pos: ZERO,
+                neg: ZERO,
+                nan: false
+            }
         );
-        let m = optimised(shape(), true);
-        assert_eq!(guards(&m), 1, "sound mode keeps the guard");
-        assert_eq!(stored(&m, inputs), legacy);
+        let big = ExpBound::of(f32::from_bits(0x7f00_0000));
+        assert!(!big.add(big).finite(), "2^127 + 2^127 overflows");
+        assert!(!big.mul(ExpBound::of(2.0)).finite());
+        assert!(big.mul(ExpBound::of(0.5)).finite());
+        // An infinity times anything may be NaN (inf * 0).
+        assert!(ExpBound::TOP.mul(one).nan);
+        // saturate(NaN) = 0 and min against a number drops the NaN.
+        assert!(ExpBound::TOP.saturated().finite());
+        assert!(!ExpBound::TOP.min(one).nan);
+        assert!(
+            ExpBound::TOP.min(one).neg == UNBOUNDED,
+            "min bounds only the top"
+        );
+        assert!(
+            ExpBound::TOP
+                .max(ExpBound::of(-8.0))
+                .min(ExpBound::of(8.0))
+                .finite()
+        );
     }
 
-    fn assert_stripped(shape: fn() -> Module, cases: &[&[f32]]) {
-        let m = optimised(shape(), true);
+    #[test]
+    fn exponent_helpers_are_exact_at_powers_of_two() {
+        assert_eq!(ceil_exp(1.0), 0);
+        assert_eq!(ceil_exp(1.5), 1);
+        assert_eq!(ceil_exp(0.5), -1);
+        assert_eq!(ceil_exp(f32::from_bits(1)), -126);
+        assert_eq!(ceil_exp(f32::MAX), UNBOUNDED);
+        assert_eq!(floor_exp(3.0), Some(1));
+        assert_eq!(floor_exp(f32::from_bits(1)), None);
+        assert_eq!(ceil_log2(1), 0);
+        assert_eq!(ceil_log2(5), 3);
+        assert_eq!(ceil_log2(8), 3);
+    }
+
+    #[test]
+    fn values_the_program_reads_are_unbounded() {
+        let mut s = Kit::new();
+        let (i, t, b) = (s.input(0), s.texel(1), s.buffer(2));
+        let sum = s.bin(Bin::Add, i, t);
+        s.output(0, sum);
+        s.output(1, b);
+        let m = s.finish();
+        for v in [i, t, b, sum] {
+            assert!(!m.bounded_finite(v, &m.exp_bounds()), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn clamps_and_saturates_are_finite_but_products_may_overflow() {
+        let mut s = Kit::new();
+        let x = s.input(0);
+        let sat = s.saturate(x);
+        let c = s.clamp(x, -8.0, 8.0);
+        let scale = s.k(1e15);
+        let big = s.bin(Bin::Mul, sat, scale);
+        let sq = s.bin(Bin::Mul, big, big);
+        let cube = s.bin(Bin::Mul, sq, big);
+        let quotient_k = s.k(0.25);
+        let q = s.bin(Bin::SDiv, c, quotient_k);
+        s.output(0, cube);
+        s.output(1, q);
+        let m = s.finish();
+        let st = m.exp_bounds();
+        assert!(m.bounded_finite(sat, &st));
+        assert!(m.bounded_finite(c, &st));
+        assert!(m.bounded_finite(big, &st));
+        assert!(m.bounded_finite(sq, &st), "1e30 still fits");
+        assert!(!m.bounded_finite(cube, &st), "1e45 overflows");
+        assert!(m.bounded_finite(q, &st));
         assert_eq!(
-            guards(&m),
-            0,
-            "sound mode strips a guard over finite operands"
+            m.exp_bound(q, &st).magnitude_exp(),
+            Some(5),
+            "|c / 0.25| <= 32"
         );
-        for inputs in cases {
+    }
+
+    #[test]
+    fn square_root_of_a_signed_value_may_be_nan() {
+        let mut s = Kit::new();
+        let x = s.input(0);
+        let c = s.clamp(x, -1.0, 4.0);
+        let r = s.sqrt(c);
+        let sat = s.saturate(x);
+        let ok = s.sqrt(sat);
+        s.output(0, r);
+        s.output(1, ok);
+        let m = s.finish();
+        assert!(bound(&m, r).nan);
+        assert!(bound(&m, ok).finite());
+    }
+
+    #[test]
+    fn a_join_that_keeps_growing_is_widened_and_one_that_settles_is_not() {
+        for (scale, finite) in [(2.0f32, false), (0.5, true)] {
+            let mut s = Kit::new();
+            let x = s.input(0);
+            let start = s.saturate(x);
+            let (entry, body, exit) = (s.b, s.m.new_block(), s.m.new_block());
+            s.m.terminate(entry, Term::Br(body));
+            s.b = body;
+            let acc = s.m.phi(body, s.f32t);
+            let n = s.m.phi(body, s.i32t);
+            let k = s.k(scale);
+            let next = s.bin(Bin::Mul, acc, k);
+            let one = s.m.i32(1);
+            let n1 = s.bin(Bin::Add, n, one);
+            let limit = s.m.i32(500);
+            let more = s.m.cmp(body, crate::emit::bitcode::pred::SLT, n1, limit);
+            s.m.terminate(body, Term::CondBr(more, body, exit));
+            let zero = s.m.i32(0);
+            s.m.set_phi(acc, vec![(start, entry), (next, body)]);
+            s.m.set_phi(n, vec![(zero, entry), (n1, body)]);
+            s.b = exit;
+            s.output(0, next);
+            let m = s.finish();
             assert_eq!(
-                stored(&m, inputs),
-                stored(&shape(), inputs),
-                "inputs {inputs:?}"
+                m.bounded_finite(next, &m.exp_bounds()),
+                finite,
+                "scale {scale}"
             );
         }
     }
 
     #[test]
-    fn half_extension_propagates_overflow_into_the_legacy_zero_guard() {
-        for (bits, tainted) in [(None, true), (Some(0x7c00), true), (Some(0x3c00), false)] {
-            let mut s = Shader::new();
-            let x = s.input(0);
-            let y = s.saturate(x);
-            let half = s.m.half();
-            let h = match bits {
-                Some(bits) => s.m.f16(bits),
-                None => {
-                    let overflow = s.k(131072.0);
-                    s.m.cast(s.b, Cast::FpTrunc, overflow, half)
-                }
-            };
-            let back = s.m.cast(s.b, Cast::FpExt, h, s.f32t);
-            assert_eq!(s.m.may_produce_nonfinite(back, 64, None), tainted);
-            let product = s.legacy_mul(y, back);
-            let mut m = s.store(product);
-            m.simplify_legacy_mul_guards(false, false);
-            assert_eq!(guards(&m), usize::from(tainted), "{bits:?}");
-        }
-    }
-
-    fn corona() -> Module {
-        let mut s = Shader::new();
-        let (a, b, c) = (s.input(0), s.input(1), s.input(2));
-        let p = s.legacy_mul(a, b);
-        let sum = s.bin(Bin::Add, p, c);
-        s.output(1, sum);
-        let cap = s.k(65000.0);
-        let capped = s.fmin(cap, sum);
-        s.store(capped)
-    }
-
-    const CORONA_OVERFLOW: [f32; 3] = [f32::INFINITY, 0.0, 0.0];
-
-    fn signed_finite() -> Module {
-        let mut s = Shader::new();
-        let (a, b) = (s.input(0), s.input(1));
-        let neg = s.k(-3.0);
-        let sa = s.saturate(a);
-        let x = s.bin(Bin::Mul, sa, neg);
-        let y = s.saturate(b);
-        let r = s.legacy_mul(x, y);
-        s.store(r)
-    }
-
-    const NEGATIVE_TIMES_ZERO: [f32; 2] = [1.0, 0.0];
-
-    #[test]
-    fn zero_sign_keeps_plus_zero_for_finite_factors_of_either_sign() {
-        assert_eq!(stored(&signed_finite(), &NEGATIVE_TIMES_ZERO), vec![0]);
-        for sound in [false, true] {
-            let m = crate::emit::with_legacy_mul_zero_sign(true, || optimised(signed_finite(), sound));
-            assert_eq!(guards(&m), 1, "sound={sound}");
-            assert_eq!(stored(&m, &NEGATIVE_TIMES_ZERO), vec![0], "sound={sound}");
-        }
-    }
-
-    #[test]
-    fn without_zero_sign_finite_factors_give_the_plain_product_and_its_sign() {
-        for sound in [false, true] {
-            let m = crate::emit::with_legacy_mul_zero_sign(false, || optimised(signed_finite(), sound));
-            assert_eq!(guards(&m), 0, "sound={sound}");
-            assert_eq!(stored(&m, &NEGATIVE_TIMES_ZERO), vec![0x8000_0000], "sound={sound}");
-        }
-    }
-
-    #[test]
-    fn sound_mode_keeps_the_guard_under_a_capped_sum_of_inputs() {
-        let legacy = stored(&corona(), &CORONA_OVERFLOW);
-        assert_eq!(
-            legacy,
-            vec![0, 0],
-            "the legacy sum and its cap are +0, not NaN and 65000"
-        );
-        let m = optimised(corona(), true);
-        assert_eq!(guards(&m), 1);
-        assert_eq!(stored(&m, &CORONA_OVERFLOW), legacy);
-    }
-
-    fn add_overflow() -> Module {
-        let mut s = Shader::new();
-        let (a, b, c) = (s.input(0), s.input(1), s.input(2));
-        let big = s.k(f32::from_bits(0x7f00_0000));
-        let (sa, sb) = (s.saturate(a), s.saturate(b));
-        let (x, y) = (s.bin(Bin::Mul, sa, big), s.bin(Bin::Mul, sb, big));
-        let sum = s.bin(Bin::Add, x, y);
-        let weight = s.saturate(c);
-        let r = s.legacy_mul(sum, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn a_sum_of_two_halves_of_the_range_may_overflow() {
-        assert_kept(add_overflow, &[1.0, 1.0, 0.0]);
-    }
-
-    fn mul_overflow() -> Module {
-        let mut s = Shader::new();
-        let (a, c) = (s.input(0), s.input(1));
-        let scale = s.k(1e15);
-        let sa = s.saturate(a);
-        let x = s.bin(Bin::Mul, sa, scale);
-        let x2 = s.bin(Bin::Mul, x, x);
-        let x3 = s.bin(Bin::Mul, x2, x);
-        let weight = s.saturate(c);
-        let r = s.legacy_mul(x3, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn a_cube_of_a_bounded_value_may_overflow() {
-        assert_kept(mul_overflow, &[1.0, 0.0]);
-    }
-
-    fn doubling_loop() -> Module {
-        let mut s = Shader::new();
-        let (a, c) = (s.input(0), s.input(1));
-        let scale = s.k(1e15);
-        let sa = s.saturate(a);
-        let start = s.bin(Bin::Mul, sa, scale);
-        let (entry, body, exit) = (s.b, s.m.new_block(), s.m.new_block());
-        s.m.terminate(entry, Term::Br(body));
-        s.b = body;
-        let acc = s.m.phi(body, s.f32t);
-        let n = s.m.phi(body, s.i32t);
-        let half = s.k(0.5);
-        let next = s.bin(Bin::SDiv, acc, half);
-        let one = s.m.i32(1);
-        let n1 = s.bin(Bin::Add, n, one);
-        let limit = s.m.i32(200);
-        let more = s.m.cmp(body, pred::SLT, n1, limit);
-        s.m.terminate(body, Term::CondBr(more, body, exit));
-        let zero = s.m.i32(0);
-        s.m.set_phi(acc, vec![(start, entry), (next, body)]);
-        s.m.set_phi(n, vec![(zero, entry), (n1, body)]);
-        s.b = exit;
-        let weight = s.saturate(c);
-        let r = s.legacy_mul(next, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn a_join_that_keeps_growing_is_widened_to_unbounded() {
-        assert_kept(doubling_loop, &[1.0, 0.0]);
-    }
-
-    fn capped_input() -> Module {
-        let mut s = Shader::new();
-        let (a, c) = (s.input_bits(0), s.input(1));
-        let cap = s.k(65000.0);
-        let capped = s.fmin(cap, a);
-        let weight = s.saturate(c);
-        let r = s.legacy_mul(capped, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn a_min_with_a_constant_bounds_only_the_top() {
-        assert_kept(capped_input, &[f32::NEG_INFINITY, 0.0]);
-    }
-
-    fn texture_read() -> Module {
-        let mut s = Shader::new();
-        let (t, c) = (s.texel(0), s.input(1));
-        let weight = s.saturate(c);
-        let r = s.legacy_mul(t, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn a_texel_of_an_unknown_format_is_unbounded() {
-        assert_kept(texture_read, &[f32::INFINITY, 0.0]);
-    }
-
-    fn clamped_operands() -> Module {
-        let mut s = Shader::new();
-        let (a, b) = (s.input(0), s.input(1));
-        let (four, one, lo, hi) = (s.k(4.0), s.k(1.0), s.k(-8.0), s.k(8.0));
-        let sa = s.saturate(a);
-        let scaled = s.bin(Bin::Mul, sa, four);
-        let x = s.bin(Bin::Add, scaled, one);
-        let floor = s.fmax(b, lo);
-        let y = s.fmin(floor, hi);
-        let r = s.legacy_mul(x, y);
-        s.store(r)
-    }
-
-    #[test]
-    fn sound_mode_strips_a_guard_over_clamped_operands() {
-        let inf = f32::INFINITY;
-        assert_stripped(
-            clamped_operands,
-            &[
-                &[0.5, 3.0],
-                &[f32::NAN, inf],
-                &[inf, -inf],
-                &[2.0, 0.0],
-                &[-3.0, f32::NAN],
-                &[1e30, -1e30],
-            ],
-        );
-    }
-
-    fn bounded_loop() -> Module {
-        let mut s = Shader::new();
-        let (a, c) = (s.input(0), s.input(1));
-        let start = s.saturate(a);
-        let (entry, body, exit) = (s.b, s.m.new_block(), s.m.new_block());
-        s.m.terminate(entry, Term::Br(body));
-        s.b = body;
-        let acc = s.m.phi(body, s.f32t);
-        let n = s.m.phi(body, s.i32t);
-        let (half, quarter) = (s.k(0.5), s.k(0.25));
-        let decayed = s.bin(Bin::Mul, acc, half);
-        let fed = s.bin(Bin::Add, decayed, quarter);
-        let next = s.saturate(fed);
-        let one = s.m.i32(1);
-        let n1 = s.bin(Bin::Add, n, one);
-        let limit = s.m.i32(20);
-        let more = s.m.cmp(body, pred::SLT, n1, limit);
-        s.m.terminate(body, Term::CondBr(more, body, exit));
-        let zero = s.m.i32(0);
-        s.m.set_phi(acc, vec![(start, entry), (next, body)]);
-        s.m.set_phi(n, vec![(zero, entry), (n1, body)]);
-        s.b = exit;
-        let lo = s.k(-2.0);
-        let floor = s.fmax(c, lo);
-        let weight = s.fmin(floor, half);
-        let r = s.legacy_mul(next, weight);
-        s.store(r)
-    }
-
-    #[test]
-    fn sound_mode_strips_a_guard_over_a_join_that_settles() {
-        let inf = f32::INFINITY;
-        assert_stripped(
-            bounded_loop,
-            &[&[0.3, 0.4], &[inf, -inf], &[f32::NAN, inf], &[-1.0, 0.0]],
-        );
+    fn sign_masks_on_float_bits_keep_the_bound() {
+        let mut s = Kit::new();
+        let x = s.input(0);
+        let c = s.clamp(x, -2.0, 2.0);
+        let i32t = s.i32t;
+        let bits = s.m.cast(s.b, Cast::Bitcast, c, i32t);
+        let mask = s.m.i32(0x7fff_ffff);
+        let abs = s.bin(Bin::And, bits, mask);
+        let f32t = s.f32t;
+        let back = s.m.cast(s.b, Cast::Bitcast, abs, f32t);
+        let raw = s.m.i32(0x7f80_0000);
+        let inf = s.m.cast(s.b, Cast::Bitcast, raw, f32t);
+        s.output(0, back);
+        s.output(1, inf);
+        let m = s.finish();
+        let b = bound(&m, back);
+        assert!(b.finite());
+        assert_eq!(b.neg, ZERO, "the sign bit is clear");
+        assert!(!bound(&m, inf).finite());
     }
 }

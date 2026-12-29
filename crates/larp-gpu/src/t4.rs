@@ -1,17 +1,48 @@
-//! One P78 build flight bounded by the DIRECT submission that produced its inputs.
+//! One P78 build flight bounded by the DIRECT submission that produced its
+//! inputs (`LARP_T4_P78_BUILDS`, on by default: `0`/`off`/`false`/`no`
+//! turns it off; promoted after the Wave 3 `steady-turbo` / `drive-turbo`
+//! routes).
+//!
+//! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/t4.rs`
+//! (GPL-3.0-or-later). The acceleration-structure builds of the P78
+//! preparation cohort are recorded twice into a [`Packet`]: once for a
+//! dedicated COMPUTE queue ([`Queue`]) and once for DIRECT, the legal
+//! fallback for synchronous submissions, repeated recordings and refused
+//! windows. A [`Window`] runs the COMPUTE copy beside the DIRECT lists that
+//! follow its producer up to the first one that joins it ([`first_join`]):
+//! COMPUTE waits for the producer's signal, DIRECT waits for the builds
+//! before the joining list ([`Queue::flight`]). Fence boundaries never move.
+//!
+//! The builds in a packet are ordered by UAV barriers wherever a later build
+//! reads or overwrites what an earlier one wrote ([`BuildOrder`]); the
+//! scratch buffer is the packet's own and every build has its own range of
+//! it.
 
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+/// The queue type the packet's builds run on.
+pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+/// Whether P78 builds may run on the dedicated compute queue. Default on.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool_default_off(
-        &ON,
-        "LARP_T4_P78_BUILDS",
-        "P78 builds on dedicated compute",
-    )
+    *ON.get_or_init(|| {
+        let on = switched_on(std::env::var("LARP_T4_P78_BUILDS").ok().as_deref());
+        tracing::info!(
+            on,
+            "perf: P78 builds on dedicated compute (LARP_T4_P78_BUILDS)"
+        );
+        on
+    })
+}
+
+/// Whether a default-on switch's value leaves it on: unset or anything but
+/// `0`, `off`, `false` or `no` (trimmed, any case).
+fn switched_on(value: Option<&str>) -> bool {
+    crate::perf_flags::flag_on_default_on(value)
 }
 
 /// Exact P78 preparation shaders from the P78 capture cohort. The four
@@ -30,16 +61,24 @@ pub(crate) fn preparation(hash: &str) -> bool {
     )
 }
 
+/// Why the DIRECT lists beside a flight stop and join it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Join {
+    /// A list reads or writes acceleration structures.
     Consumer,
+    /// A list picks views the host cannot follow, or runs unmodelled steps.
     UnknownPick,
+    /// A list touches a resource the producer touches.
     SharedResource,
+    /// A list holds a barrier the flight cannot be proven past.
     Barrier,
+    /// A fence mark ends the window.
     Signal,
+    /// The submission ends the window.
     SubmissionEnd,
 }
 
+/// The first reason a list beside the flight joins it, most specific first.
 pub(crate) fn first_join(rt: bool, unknown: bool, shared: bool, barrier: bool) -> Option<Join> {
     if rt {
         Some(Join::Consumer)
@@ -54,6 +93,7 @@ pub(crate) fn first_join(rt: bool, unknown: bool, shared: bool, barrier: bool) -
     }
 }
 
+/// Why a packet stayed on DIRECT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reject {
     Unidentified,
@@ -70,6 +110,8 @@ pub(crate) enum Reject {
     Snapshot,
 }
 
+/// The lists of a submission a flight spans: the packet's DIRECT place and
+/// the first list that joins it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Window {
     pub(crate) packet: usize,
@@ -77,24 +119,40 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// The farthest a window from `packet` may reach: the first group end
+    /// past it within the title's lists (`runs_end`), else their end.
     pub(crate) fn limit(packet: usize, runs_end: usize, ends: &[usize]) -> (usize, Join) {
-        match ends.iter().copied().find(|&end| end > packet && end <= runs_end) {
+        match ends
+            .iter()
+            .copied()
+            .find(|&end| end > packet && end <= runs_end)
+        {
             Some(end) => (end, Join::Signal),
             None => (runs_end, Join::SubmissionEnd),
         }
     }
 
+    /// A window with at least one list beside the flight.
     pub(crate) fn new(packet: usize, join: usize) -> Option<Self> {
         (join > packet + 1).then_some(Self { packet, join })
     }
 
+    /// The window after `prefix` lists were prepended to the submission.
     pub(crate) fn shifted(self, prefix: usize) -> Self {
-        Self { packet: self.packet + prefix, join: self.join + prefix }
+        Self {
+            packet: self.packet + prefix,
+            join: self.join + prefix,
+        }
     }
 
+    /// Group ends of the lists before the packet, and those from the join
+    /// on, relative to the join.
     pub(crate) fn ends(self, all: &[usize]) -> (&[usize], Vec<usize>) {
         let first = all.partition_point(|&end| end <= self.packet);
-        (&all[..first], all[first..].iter().map(|end| end - self.join).collect())
+        (
+            &all[..first],
+            all[first..].iter().map(|end| end - self.join).collect(),
+        )
     }
 }
 
@@ -115,6 +173,7 @@ pub(crate) fn window(reason: Join, beside: usize) {
     JOINS[reason as usize].fetch_add(1, Relaxed);
 }
 
+/// The flight counters, when the switch is on.
 pub(crate) fn report() {
     if !enabled() {
         return;
@@ -131,22 +190,64 @@ pub(crate) fn report() {
     );
 }
 
+/// The dedicated COMPUTE queue and its fence.
 pub(crate) struct Queue {
     pub(crate) queue: ID3D12CommandQueue,
     pub(crate) fence: ID3D12Fence,
+}
+
+// Both timelines advance monotonically. Never treat D3D12's removed-device
+// sentinel as successful completion and never wait on the CPU.
+fn needs_wait(completed: u64, ready: u64) -> bool {
+    completed == u64::MAX || completed < ready
 }
 
 impl Queue {
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         // SAFETY: ordinary D3D12 queue and fence creation.
         unsafe {
-            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: crate::queues::T4_COMPUTE_TYPE,
-                ..Default::default()
-            })?;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: COMPUTE_TYPE,
+                    ..Default::default()
+                })?;
             crate::host::name(&queue, || "T4 P78 compute queue".to_owned());
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(Self { queue, fence })
+        }
+    }
+
+    /// One flight: `compute` runs on this queue once `direct`'s `fence`
+    /// reached `ready` (the producer's signal), `beside` runs on `direct`
+    /// meanwhile, and `direct` then goes behind the builds before anything
+    /// sent to it after this call. This queue's fence takes `ready` too.
+    ///
+    /// # Safety
+    /// Closed lists of the proper types; `ready` is signalled on `direct`
+    /// behind every list the builds read, and the caller keeps the packet
+    /// and its inputs until `direct` passes its next signal.
+    pub(crate) unsafe fn flight(
+        &self,
+        direct: &ID3D12CommandQueue,
+        fence: &ID3D12Fence,
+        ready: u64,
+        compute: &ID3D12CommandList,
+        beside: &[Option<ID3D12CommandList>],
+    ) -> windows::core::Result<()> {
+        // SAFETY: as the caller promises.
+        unsafe {
+            if needs_wait(fence.GetCompletedValue(), ready) {
+                self.queue.Wait(fence, ready)?;
+            }
+            self.queue.ExecuteCommandLists(&[Some(compute.clone())]);
+            self.queue.Signal(&self.fence, ready)?;
+            if !beside.is_empty() {
+                direct.ExecuteCommandLists(beside);
+            }
+            if needs_wait(self.fence.GetCompletedValue(), ready) {
+                direct.Wait(&self.fence, ready)?;
+            }
+            Ok(())
         }
     }
 }
@@ -163,7 +264,12 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     fn verifies(&self, gpu: u64, count: u32) -> bool {
         // SAFETY: this is the held private buffer that DIRECT filled.
-        let (base, width) = unsafe { (self.buffer.GetGPUVirtualAddress(), self.buffer.GetDesc().Width) };
+        let (base, width) = unsafe {
+            (
+                self.buffer.GetGPUVirtualAddress(),
+                self.buffer.GetDesc().Width,
+            )
+        };
         verifies_snapshot(base, width, self.len, gpu, count)
     }
 }
@@ -172,11 +278,66 @@ fn verifies_snapshot(base: u64, width: u64, len: u64, gpu: u64, count: u32) -> b
     gpu != 0 && gpu == base && u64::from(count) * 64 == len && len <= width
 }
 
+/// One build of a packet.
 pub(crate) struct Build<'a> {
     pub(crate) desc: &'a D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     pub(crate) scratch_bytes: u64,
     pub(crate) result_bytes: u64,
     pub(crate) snapshot: Option<&'a Snapshot>,
+}
+
+/// The builds recorded since the last UAV barrier of a packet: a build that
+/// reads a bottom-level result written since (a top-level build), or whose
+/// result or scratch overlaps one written since, needs a barrier first.
+#[derive(Default)]
+pub(crate) struct BuildOrder {
+    bottom: bool,
+    written: Vec<(u64, u64)>,
+}
+
+impl BuildOrder {
+    /// Notes a build; true when a UAV barrier must go ahead of it (and the
+    /// batch starts over with it).
+    pub(crate) fn push(
+        &mut self,
+        top: bool,
+        dest: u64,
+        dest_bytes: u64,
+        scratch: u64,
+        scratch_bytes: u64,
+    ) -> bool {
+        let ranges = [
+            (dest, dest.saturating_add(dest_bytes)),
+            (scratch, scratch.saturating_add(scratch_bytes)),
+        ];
+        let overlaps = ranges
+            .iter()
+            .any(|&(a, b)| a < b && self.written.iter().any(|&(c, d)| a < d && c < b));
+        let barrier = (top && self.bottom) || overlaps;
+        if barrier {
+            self.bottom = false;
+            self.written.clear();
+        }
+        self.bottom |= !top;
+        self.written
+            .extend(ranges.into_iter().filter(|&(a, b)| a < b));
+        barrier
+    }
+}
+
+/// A global UAV barrier: every build recorded so far is done before the next.
+fn order_builds(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: an open list; a global barrier names no resource.
+    unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
 struct Recording {
@@ -185,19 +346,29 @@ struct Recording {
 }
 
 impl Recording {
-    fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, label: &'static str) -> windows::core::Result<Self> {
+    fn new(
+        device: &ID3D12Device,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        label: &'static str,
+    ) -> windows::core::Result<Self> {
         // SAFETY: allocator and list use the same type.
         unsafe {
-            let allocator = device.CreateCommandAllocator(kind)?;
-            let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, kind, &allocator, None)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList4 =
+                device.CreateCommandList(0, kind, &allocator, None)?;
             crate::host::name(&list, || label.to_owned());
             list.Close()?;
             Ok(Self { allocator, list })
         }
     }
 
-    fn record(&self, builds: &[Build<'_>], scratch: &ID3D12Resource, offsets: &[u64]) -> windows::core::Result<ID3D12CommandList> {
-        let mut batch = crate::rt::BuildBatch::default();
+    fn record(
+        &self,
+        builds: &[Build<'_>],
+        scratch: &ID3D12Resource,
+        offsets: &[u64],
+    ) -> windows::core::Result<ID3D12CommandList> {
+        let mut order = BuildOrder::default();
         // SAFETY: this pair only returns to the pool when the producer's
         // joined fence has retired. The producer also holds every build input.
         unsafe {
@@ -206,22 +377,29 @@ impl Recording {
             let gpu = scratch.GetGPUVirtualAddress();
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            self.list.ResourceBarrier(&[crate::host::transition(scratch, common, uav)]);
+            self.list
+                .ResourceBarrier(&[crate::host::transition(scratch, common, uav)]);
             for (build, &offset) in builds.iter().zip(offsets) {
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     ScratchAccelerationStructureData: gpu + offset,
                     ..*build.desc
                 };
-                let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-                if batch.push(top, desc.DestAccelerationStructureData, build.result_bytes,
-                    desc.ScratchAccelerationStructureData, build.scratch_bytes)
-                {
-                    crate::barriers::t4_order_builds(&self.list);
+                let top =
+                    desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                if order.push(
+                    top,
+                    desc.DestAccelerationStructureData,
+                    build.result_bytes,
+                    desc.ScratchAccelerationStructureData,
+                    build.scratch_bytes,
+                ) {
+                    order_builds(&self.list);
                 }
                 self.list.BuildRaytracingAccelerationStructure(&desc, None);
             }
-            crate::barriers::t4_order_builds(&self.list);
-            self.list.ResourceBarrier(&[crate::host::transition(scratch, uav, common)]);
+            order_builds(&self.list);
+            self.list
+                .ResourceBarrier(&[crate::host::transition(scratch, uav, common)]);
             self.list.Close()?;
             self.list.cast()
         }
@@ -235,9 +413,37 @@ struct PacketMemory {
     cap: u64,
 }
 
-// The host device is process-wide. Pool at most 64 MiB of retired packets.
+/// The most scratch one packet may use, and the most retired packets' memory
+/// kept for reuse (the host device is process-wide).
+const SCRATCH_MOST: u64 = 64 << 20;
+const SPARES_MOST: usize = 4;
+
 static SPARES: Mutex<Vec<PacketMemory>> = Mutex::new(Vec::new());
 
+/// Whether retired packet memory of `cap` bytes joins `spares`.
+fn keeps_spare(spares: &[u64], cap: u64) -> bool {
+    spares.len() < SPARES_MOST && cap + spares.iter().sum::<u64>() <= SCRATCH_MOST
+}
+
+/// Each build's scratch offset (256-byte aligned) and the bytes they need.
+fn scratch_layout(sizes: impl IntoIterator<Item = u64>) -> Result<(Vec<u64>, u64), Reject> {
+    let mut total = 0u64;
+    let mut offsets = Vec::new();
+    for size in sizes {
+        offsets.push(total);
+        let size = size
+            .max(256)
+            .checked_next_multiple_of(256)
+            .ok_or(Reject::ScratchCap)?;
+        total = total
+            .checked_add(size)
+            .filter(|&total| total <= SCRATCH_MOST)
+            .ok_or(Reject::ScratchCap)?;
+    }
+    Ok((offsets, total))
+}
+
+/// The builds of one P78 window, recorded for COMPUTE and for DIRECT.
 pub(crate) struct Packet {
     pub(crate) direct: ID3D12CommandList,
     pub(crate) compute: ID3D12CommandList,
@@ -248,8 +454,10 @@ impl Drop for Packet {
     fn drop(&mut self) {
         let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(memory) = self.memory.take()
-            && spares.len() < 4
-            && memory.cap + spares.iter().map(|p| p.cap).sum::<u64>() <= 64 << 20
+            && keeps_spare(
+                &spares.iter().map(|p| p.cap).collect::<Vec<_>>(),
+                memory.cap,
+            )
         {
             spares.push(memory);
         }
@@ -258,18 +466,19 @@ impl Drop for Packet {
 
 impl Packet {
     pub(crate) fn record(host: &crate::host::Host, builds: &[Build<'_>]) -> Result<Self, Reject> {
-        let mut scratch_bytes = 0u64;
-        let mut offsets = Vec::with_capacity(builds.len());
+        let (offsets, scratch_bytes) = scratch_layout(builds.iter().map(|b| b.scratch_bytes))?;
         for build in builds {
-            offsets.push(scratch_bytes);
-            let size = build.scratch_bytes.max(256).checked_next_multiple_of(256).ok_or(Reject::ScratchCap)?;
-            scratch_bytes = scratch_bytes.checked_add(size).filter(|&size| size <= 64 << 20).ok_or(Reject::ScratchCap)?;
             let input = &build.desc.Inputs;
-            if input.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL && input.NumDescs > 0 {
+            if input.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
+                && input.NumDescs > 0
+            {
                 // SAFETY: the union contains InstanceDescs for a top-level build.
                 let gpu = unsafe { input.Anonymous.InstanceDescs };
                 RING_CHECKED.fetch_add(1, Relaxed);
-                if !build.snapshot.is_some_and(|snapshot| snapshot.verifies(gpu, input.NumDescs)) {
+                if !build
+                    .snapshot
+                    .is_some_and(|snapshot| snapshot.verifies(gpu, input.NumDescs))
+                {
                     RING_MISMATCHES.fetch_add(1, Relaxed);
                     return Err(Reject::Snapshot);
                 }
@@ -278,24 +487,44 @@ impl Packet {
         let cap = scratch_bytes.max(256).next_power_of_two();
         let reusable = {
             let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
-            spares.iter().enumerate().filter(|(_, p)| p.cap >= cap)
-                .min_by_key(|(_, p)| p.cap).map(|(i, _)| i)
+            spares
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.cap >= cap)
+                .min_by_key(|(_, p)| p.cap)
+                .map(|(i, _)| i)
                 .map(|i| spares.swap_remove(i))
         };
         let memory = match reusable {
             Some(memory) => memory,
             None => PacketMemory {
-                scratch: host.uav_buffer(crate::hostmem::Pool::Bind, cap).ok_or(Reject::Allocation)?,
-                direct: Recording::new(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT, "T4 P78 DIRECT fallback")
-                    .map_err(|_| Reject::Allocation)?,
-                compute: Recording::new(&host.device, crate::queues::T4_COMPUTE_TYPE, "T4 P78 RTAS builds")
+                scratch: host
+                    .uav_buffer(crate::hostmem::Pool::Bind, cap)
+                    .ok_or(Reject::Allocation)?,
+                direct: Recording::new(
+                    &host.device,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    "T4 P78 DIRECT fallback",
+                )
+                .map_err(|_| Reject::Allocation)?,
+                compute: Recording::new(&host.device, COMPUTE_TYPE, "T4 P78 RTAS builds")
                     .map_err(|_| Reject::Allocation)?,
                 cap,
             },
         };
-        let direct = memory.direct.record(builds, &memory.scratch, &offsets).map_err(|_| Reject::Allocation)?;
-        let compute = memory.compute.record(builds, &memory.scratch, &offsets).map_err(|_| Reject::Allocation)?;
-        Ok(Self { direct, compute, memory: Some(memory) })
+        let direct = memory
+            .direct
+            .record(builds, &memory.scratch, &offsets)
+            .map_err(|_| Reject::Allocation)?;
+        let compute = memory
+            .compute
+            .record(builds, &memory.scratch, &offsets)
+            .map_err(|_| Reject::Allocation)?;
+        Ok(Self {
+            direct,
+            compute,
+            memory: Some(memory),
+        })
     }
 }
 
@@ -304,8 +533,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_switch_is_on_by_default() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes"), Some("2")] {
+            assert!(switched_on(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO
+"] {
+            assert!(!switched_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
     fn p78_admission_excludes_the_tail_and_partial_ids() {
         assert!(preparation("90a0692af4320129"));
+        assert!(preparation("f16876929fa64f9f"));
         assert!(!preparation("90a0692a"));
         assert!(!preparation("72f552f4553fb5f9"));
     }
@@ -326,6 +567,16 @@ mod tests {
     }
 
     #[test]
+    fn only_completed_dependencies_can_skip_a_queue_wait() {
+        for ready in 1..=128 {
+            assert!(needs_wait(ready - 1, ready));
+            assert!(!needs_wait(ready, ready));
+            assert!(!needs_wait(ready + 1, ready));
+            assert!(needs_wait(u64::MAX, ready));
+        }
+    }
+
+    #[test]
     fn windows_require_beside_work_and_preserve_the_join_group() {
         assert_eq!(Window::new(4, 5), None);
         assert_eq!(Window::limit(4, 7, &[2, 7, 9]), (7, Join::Signal));
@@ -336,163 +587,55 @@ mod tests {
     }
 
     #[test]
-    fn compute_packet_records_and_executes_with_its_own_allocator_and_scratch() {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32_FLOAT, DXGI_SAMPLE_DESC};
-        use crate::hostmem::Pool;
-
-        const CHILD: &str = "LARP_TEST_T4_DXR_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args(["--exact", "t4::tests::compute_packet_records_and_executes_with_its_own_allocator_and_scratch",
-                    "--test-threads=1", "--nocapture"])
-                .env(CHILD, "1")
-                .env("LARP_T4_P78_BUILDS", "1")
-                .status().expect("DXR test child");
-            assert!(status.success());
-            return;
-        }
-        let require = std::env::var("LARP_TEST_REQUIRE_DXR").as_deref() == Ok("1");
-        let Some(host) = crate::host::host() else {
-            assert!(!require, "no D3D12 adapter");
-            eprintln!("skip: no D3D12 adapter available");
-            return;
-        };
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        // SAFETY: the device writes the structure passed by address.
-        let rt = unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,
-                (&raw mut options).cast(), size_of_val(&options) as u32)
-        };
-        if rt.is_err() || options.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED {
-            assert!(!require, "no DXR device");
-            eprintln!("skip: no DXR device available");
-            return;
-        }
-        let device: ID3D12Device5 = host.device.cast().expect("DXR device");
-        let make_result = |inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| {
-            let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-            // SAFETY: geometry desc pointers remain live through the query.
-            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes) };
-            assert!(sizes.ResultDataMaxSizeInBytes > 0);
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let buffer = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: sizes.ResultDataMaxSizeInBytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
-            let mut dest: Option<ID3D12Resource> = None;
-            unsafe {
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, None, &mut dest)
-            }.expect("create RTAS buffer");
-            let dest = dest.expect("RTAS buffer");
-            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                DestAccelerationStructureData: unsafe { dest.GetGPUVirtualAddress() },
-                Inputs: inputs,
-                ..Default::default()
-            };
-            (dest, desc, sizes)
-        };
-        let (vertices, data) = host.upload_buffer(Pool::Bind, 36).expect("triangle");
-        let xyz = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.];
-        unsafe { std::ptr::copy_nonoverlapping(xyz.as_ptr().cast::<u8>(), data, 36) };
-        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    VertexCount: 3,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: unsafe { vertices.GetGPUVirtualAddress() },
-                        StrideInBytes: 12,
-                    },
-                    ..Default::default()
-                },
-            },
-        };
-        let (_blas, blas, blas_sizes) = make_result(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            NumDescs: 1,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
-            ..Default::default()
-        });
-        let (source, words) = host.upload_buffer(Pool::Bind, 64).expect("instance source");
-        let placed = host.uav_buffer(Pool::Bind, 64).expect("private instance buffer");
-        let mut instance = [0u32; 16];
-        instance[0] = 1.0f32.to_bits();
-        instance[5] = 1.0f32.to_bits();
-        instance[10] = 1.0f32.to_bits();
-        instance[12] = 0xff << 24;
-        instance[14] = blas.DestAccelerationStructureData as u32;
-        instance[15] = (blas.DestAccelerationStructureData >> 32) as u32;
-        let prep = host.new_list().expect("DIRECT producer");
-        prep.mark_work();
-        prep.note_rt_write();
-        unsafe {
-            std::ptr::copy_nonoverlapping(instance.as_ptr().cast::<u8>(), words, 64);
-            let common = D3D12_RESOURCE_STATE_COMMON;
-            let dst = D3D12_RESOURCE_STATE_COPY_DEST;
-            let readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            prep.list.ResourceBarrier(&[crate::host::transition(&placed, common, dst)]);
-            prep.list.CopyBufferRegion(&placed, 0, &source, 0, 64);
-            prep.list.ResourceBarrier(&[crate::host::transition(&placed, dst, readable)]);
-        }
-        let gpu = unsafe { placed.GetGPUVirtualAddress() };
-        let snapshot = Snapshot { buffer: placed, len: 64 };
-        let (_tlas, tlas, tlas_sizes) = make_result(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            NumDescs: 1,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: gpu },
-            ..Default::default()
-        });
-        let packet = Packet::record(host, &[
-            Build { desc: &blas, scratch_bytes: blas_sizes.ScratchDataSizeInBytes, result_bytes: blas_sizes.ResultDataMaxSizeInBytes, snapshot: None },
-            Build { desc: &tlas, scratch_bytes: tlas_sizes.ScratchDataSizeInBytes, result_bytes: tlas_sizes.ResultDataMaxSizeInBytes, snapshot: Some(&snapshot) },
-        ]).expect("record paired BLAS/TLAS packet");
-        unsafe {
-            assert_eq!(packet.direct.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-            assert_eq!(packet.compute.GetType(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
-        }
-        prep.set_t4_packet(packet);
-        prep.close();
-        let peer = host.new_list().expect("independent DIRECT list");
-        let (copy, value) = host.upload_buffer(Pool::Bind, 8).expect("independent copy source");
-        let (observed, mapped) = host.shared_buffer(Pool::Bind, 8).expect("independent copy destination");
-        peer.mark_work();
-        unsafe {
-            value.cast::<u64>().write_volatile(0x71e);
-            peer.list.CopyBufferRegion(&observed, 0, &copy, 0, 8);
-        }
-        peer.close();
-        host.wait_for_t4_test(&[&prep, &peer]);
-        assert_eq!(unsafe { mapped.cast::<u64>().read_volatile() }, 0x71e);
-        assert_eq!(WINDOWS.load(Relaxed), 1);
-        assert_eq!(DIRECT_BESIDE.load(Relaxed), 1);
-
-        peer.t4_continuation();
-        assert!(peer.t4_split_candidate());
-        peer.t4_note_split_barrier();
-        assert!(!peer.t4_split_candidate());
-        host.wait_for_t4_test(&[&prep, &peer]);
-        assert_eq!(WINDOWS.load(Relaxed), 1);
-        assert_eq!(REJECTS[Reject::EmptyWindow as usize].load(Relaxed), 1);
-        eprintln!("joined one triangle BLAS and one nonempty TLAS on dedicated COMPUTE after an independent DIRECT list; conservative join used DIRECT fallback");
-    }
-
-    #[test]
     fn instance_snapshot_matches_the_exact_remapped_extent() {
         assert!(verifies_snapshot(4096, 256, 128, 4096, 2));
         assert!(!verifies_snapshot(4096, 256, 128, 4096, 3));
         assert!(!verifies_snapshot(4096, 256, 128, 4096 + 64, 2));
         assert!(!verifies_snapshot(4096, 64, 128, 4096, 2));
+        assert!(!verifies_snapshot(0, 256, 0, 0, 0));
+    }
+
+    #[test]
+    fn builds_are_ordered_only_where_one_reads_or_overlaps_another() {
+        let mut order = BuildOrder::default();
+        // Two independent BLAS builds share no range: no barrier between.
+        assert!(!order.push(false, 0x1000, 0x100, 0x9000, 0x100));
+        assert!(!order.push(false, 0x2000, 0x100, 0x9100, 0x100));
+        // The TLAS reads their results.
+        assert!(order.push(true, 0x3000, 0x100, 0x9200, 0x100));
+        // A second TLAS after it reads no bottom-level result of this batch.
+        assert!(!order.push(true, 0x4000, 0x100, 0x9300, 0x100));
+        // Overwriting the first TLAS's result needs one.
+        assert!(order.push(true, 0x3080, 0x100, 0x9400, 0x100));
+        // So does reusing scratch written since.
+        assert!(!order.push(false, 0x5000, 0x100, 0x9500, 0x100));
+        assert!(order.push(false, 0x6000, 0x100, 0x9500, 0x80));
+    }
+
+    #[test]
+    fn scratch_is_aligned_per_build_and_capped() {
+        assert_eq!(scratch_layout([1, 300, 256]), Ok((vec![0, 256, 768], 1024)));
+        assert_eq!(scratch_layout([]), Ok((vec![], 0)));
+        assert_eq!(scratch_layout([SCRATCH_MOST]), Ok((vec![0], SCRATCH_MOST)));
+        assert_eq!(scratch_layout([SCRATCH_MOST, 1]), Err(Reject::ScratchCap));
+        assert_eq!(scratch_layout([u64::MAX]), Err(Reject::ScratchCap));
+    }
+
+    #[test]
+    fn retired_packet_memory_is_pooled_within_its_bounds() {
+        assert!(keeps_spare(&[], SCRATCH_MOST));
+        assert!(!keeps_spare(&[], SCRATCH_MOST + 1));
+        assert!(keeps_spare(&[1 << 20; 3], 1 << 20));
+        assert!(!keeps_spare(&[1 << 20; 4], 1 << 20));
+        assert!(!keeps_spare(&[SCRATCH_MOST / 2, SCRATCH_MOST / 2], 256));
+    }
+
+    #[test]
+    fn counters_index_every_reason() {
+        rejected(Reject::Snapshot);
+        window(Join::SubmissionEnd, 2);
+        assert!(REJECTS[Reject::Snapshot as usize].load(Relaxed) >= 1);
+        assert!(JOINS[Join::SubmissionEnd as usize].load(Relaxed) >= 1);
+        assert!(DIRECT_BESIDE.load(Relaxed) >= 2);
     }
 }

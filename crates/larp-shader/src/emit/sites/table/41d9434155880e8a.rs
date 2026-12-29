@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 41d9434155880e8a (wave32, 64-bit node test), the
 // ray-traced reflections' V-buffer without the far structure: the walks of

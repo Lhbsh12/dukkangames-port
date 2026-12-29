@@ -53,6 +53,19 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    map(prepared, dir)?.finish()
+}
+
+/// An image at its place in memory, with the OS's TLS index, whose code is
+/// not changed for this process yet: nothing of it may run before
+/// [`MappedImage::finish`].
+#[must_use]
+pub struct MappedImage(LoadedImage);
+
+/// The first part of [`load`]. The rest goes through all of the image's
+/// code (about 1.5 s for the title), so a caller can start other work in
+/// between.
+pub fn map(prepared: &PreparedImage, dir: &Path) -> Result<MappedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(prepared.file_name());
@@ -74,24 +87,33 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
-    let loaded = LoadedImage {
+    Ok(MappedImage(LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
-    };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
-    if !loaded.info.is_dll() {
+    }))
+}
+
+impl MappedImage {
+    /// The rest of [`load`].
+    pub fn finish(self) -> Result<LoadedImage> {
+        let loaded = self.0;
+        // A DLL indexes its TLS properly; only an exe assumes index 0.
+        if !loaded.info.is_dll() {
+            // SAFETY: just mapped, and no title code has run.
+            unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        }
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+        tracing::debug!(
+            base = format_args!("{:#x}", loaded.base()),
+            preferred = format_args!("{:#x}", loaded.info.image_base),
+            path = %loaded.path.display(),
+            "image mapped"
+        );
+        crate::threads::mapped(&loaded);
+        Ok(loaded)
     }
-    tracing::debug!(
-        base = format_args!("{:#x}", loaded.base()),
-        preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
-    );
-    crate::threads::mapped(&loaded);
-    Ok(loaded)
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -398,24 +420,6 @@ impl LoadedImage {
         unsafe { self.tls_callbacks(reason, std::ptr::null_mut()) }
     }
 
-    /// Invokes a single TLS callback matching `target_rva` iff it is listed in
-    /// the image's TLS directory (`LARP_TLS_ELIDE=1` CRT `__dyn_tls_init` only).
-    ///
-    /// # Safety
-    /// See [`Self::run_tls_callbacks`].
-    unsafe fn run_single_tls_callback(&self, target_rva: u32, reason: u32) -> bool {
-        let Some(tls) = &self.info.tls else { return false };
-        if !tls.callback_rvas.contains(&target_rva) {
-            return false;
-        }
-        type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
-        // SAFETY: `target_rva` is verified present in `tls.callback_rvas`.
-        let callback: TlsCallback = unsafe { std::mem::transmute(self.base() + target_rva as usize) };
-        // SAFETY: caller guarantees imports are bound.
-        unsafe { callback(self.module, reason, std::ptr::null_mut()) };
-        true
-    }
-
     /// # Safety
     /// See [`Self::run_tls_callbacks`].
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
@@ -514,19 +518,6 @@ impl LoadedImage {
                 }
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
-                // Only when `LARP_TLS_ELIDE=1` actually elided guards: eagerly run
-                // ONLY the single verified CRT `__dyn_tls_init` callback (DLL_THREAD_ATTACH = 2)
-                // on `title-main` before `threads::attached`. Every guest worker thread spawned
-                // after `threads::attached(self.base())` automatically receives `DLL_THREAD_ATTACH`
-                // on all TLS callbacks (including `__dyn_tls_init`) via `.CRT$XLAV` `threads::on_thread`
-                // before entering its thread start routine, with zero double-attach on non-CRT callbacks.
-                if !self.info.is_dll()
-                    && crate::tls::elide_enabled()
-                    && let Some(target_rva) = crate::tls::dyn_tls_init_target_rva()
-                {
-                    // SAFETY: verified CRT `__dyn_tls_init` callback from TLS directory.
-                    unsafe { self.run_single_tls_callback(target_rva, 2) };
-                }
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.

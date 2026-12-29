@@ -4,24 +4,11 @@
 //! dry (a crackle). Adds up to `(this - title_buffer)` ms of latency when
 //! the title keeps its buffer full (GPL-3.0-or-later)
 //! (`IAudioClient::Initialize` hook only).
-//!
-//! Observe the host interfaces discovered from the default render endpoint.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE};
-use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioClient, IAudioSessionControl, IAudioSessionControl2,
-    IAudioSessionManager, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, eMultimedia, eRender,
-};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::core::{GUID, Interface, PCWSTR};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-
-#[path = "spatial.rs"]
-mod spatial;
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::E_FAIL;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,12 +19,24 @@ struct Guid {
     d4: [u8; 8],
 }
 
-const CLSID_MM_DEVICE_ENUMERATOR: Guid =
-    Guid { d1: 0xBCDE_0395, d2: 0xE52F, d3: 0x467C, d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] };
-const IID_MM_DEVICE_ENUMERATOR: Guid =
-    Guid { d1: 0xA956_64D2, d2: 0x9614, d3: 0x4F35, d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] };
-const IID_AUDIO_CLIENT: Guid =
-    Guid { d1: 0x1CB9_AD4C, d2: 0xDBFA, d3: 0x4C32, d4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] };
+const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+    d1: 0xBCDE_0395,
+    d2: 0xE52F,
+    d3: 0x467C,
+    d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+};
+const IID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+    d1: 0xA956_64D2,
+    d2: 0x9614,
+    d3: 0x4F35,
+    d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+const IID_AUDIO_CLIENT: Guid = Guid {
+    d1: 0x1CB9_AD4C,
+    d2: 0xDBFA,
+    d3: 0x4C32,
+    d4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+};
 
 type Obj = *mut c_void;
 type ReleaseFn = unsafe extern "system" fn(Obj) -> u32;
@@ -81,7 +80,9 @@ fn parse_device_ms(value: Option<&str>) -> i64 {
 /// `LARP_AUDIO_DEVICE_MS`, in 100 ns units (`0`: off).
 fn raise_to() -> i64 {
     static AT: OnceLock<i64> = OnceLock::new();
-    *AT.get_or_init(|| parse_device_ms(std::env::var("LARP_AUDIO_DEVICE_MS").ok().as_deref()) * HNS_PER_MS)
+    *AT.get_or_init(|| {
+        parse_device_ms(std::env::var("LARP_AUDIO_DEVICE_MS").ok().as_deref()) * HNS_PER_MS
+    })
 }
 
 /// The buffer duration to ask: `raise` for a shared-mode stream (`mode == 0`)
@@ -113,10 +114,6 @@ unsafe extern "system" fn h_initialize(
         // SAFETY: fallback to the exact arguments asked by the title.
         hr = unsafe { f(this, mode, flags, duration, period, format, session) };
     }
-    if hr >= 0 {
-        // SAFETY: `this` is a successfully initialized live `IAudioClient` COM object.
-        unsafe { apply_session_identity(this) };
-    }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
@@ -128,143 +125,6 @@ unsafe extern "system" fn h_initialize(
         );
     }
     hr
-}
-
-unsafe fn apply_session_identity_control(session: &IAudioSessionControl) {
-    let name: Vec<u16> = larp_core::title_identity::display_name()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let event_context = GUID::zeroed();
-    // SAFETY: `name` is NUL-terminated UTF-16 and `event_context` is valid for the call.
-    if let Err(err) = unsafe { session.SetDisplayName(PCWSTR(name.as_ptr()), &event_context) } {
-        tracing::debug!(error = %err, "WASAPI session SetDisplayName skipped");
-    }
-    if let Some(icon_spec) = larp_core::title_identity::icon_resource_spec() {
-        let icon_wide: Vec<u16> = icon_spec
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `icon_wide` is NUL-terminated UTF-16 and `event_context` is valid for the call.
-        if let Err(err) = unsafe { session.SetIconPath(PCWSTR(icon_wide.as_ptr()), &event_context) } {
-            tracing::debug!(error = %err, "WASAPI session SetIconPath skipped");
-        }
-    }
-}
-
-unsafe fn apply_session_identity(client_ptr: Obj) {
-    // SAFETY: `client_ptr` is a live `IAudioClient` pointer; `from_raw_borrowed` does not take ownership.
-    let Some(client) = (unsafe { IAudioClient::from_raw_borrowed(&client_ptr) }) else {
-        return;
-    };
-    // SAFETY: querying `IAudioSessionControl` on a successfully initialized `IAudioClient`.
-    let Ok(session) = (unsafe { client.GetService::<IAudioSessionControl>() }) else {
-        return;
-    };
-    // SAFETY: `session` is a live `IAudioSessionControl` COM object.
-    unsafe { apply_session_identity_control(&session) };
-}
-
-/// Applies the title display name & icon to the current process's WASAPI audio
-/// session on `device`. Returns `true` when at least one active session belonging
-/// to this process was found in the session enumerator; `allow_default_fallback`
-/// binds the process default session only on `IMMDevice` endpoints explicitly
-/// used by the title (`ISpatialAudioClient` / default multimedia device) so we do
-/// not instantiate ghost mixer sessions on unused HDMI/virtual outputs.
-pub(super) unsafe fn apply_device_session_identity(device: &IMMDevice) -> bool {
-    unsafe { apply_device_session_identity_inner(device, true) }
-}
-
-unsafe fn apply_device_session_identity_inner(
-    device: &IMMDevice,
-    allow_default_fallback: bool,
-) -> bool {
-    let pid = unsafe { GetCurrentProcessId() };
-    match unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
-        Ok(mgr2) => {
-            let mut matched = false;
-            if let Ok(enumerator) = unsafe { mgr2.GetSessionEnumerator() }
-                && let Ok(count) = unsafe { enumerator.GetCount() }
-            {
-                for idx in 0..count {
-                    let ctl = match unsafe { enumerator.GetSession(idx) } {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    };
-                    let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
-                        continue;
-                    };
-                    if unsafe { ctl2.GetProcessId() }.ok() == Some(pid) {
-                        unsafe { apply_session_identity_control(&ctl) };
-                        matched = true;
-                    }
-                }
-            }
-            if !matched && allow_default_fallback
-                && let Ok(session) = unsafe { mgr2.GetAudioSessionControl(None, 0) }
-            {
-                unsafe { apply_session_identity_control(&session) };
-                matched = true;
-            }
-            matched
-        }
-        Err(err) if err.code() == E_NOINTERFACE && allow_default_fallback => {
-            if let Ok(mgr) = unsafe { device.Activate::<IAudioSessionManager>(CLSCTX_ALL, None) }
-                && let Ok(session) = unsafe { mgr.GetAudioSessionControl(None, 0) }
-            {
-                unsafe { apply_session_identity_control(&session) };
-                return true;
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
-
-/// Refreshes WASAPI session display name and icon across active render
-/// endpoints after `ISpatialAudioClient::ActivateSpatialAudioStream` succeeds.
-pub(super) unsafe fn apply_spatial_session_identity() {
-    let enumerator = match unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-    } {
-        Ok(e) => e,
-        Err(err) => {
-            tracing::debug!(error = %err, "WASAPI spatial session identity skipped");
-            return;
-        }
-    };
-    let mut default_id: Option<String> = None;
-    let mut matched_any = false;
-    if let Ok(default_dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) } {
-        if let Ok(id_ptr) = unsafe { default_dev.GetId() } {
-            default_id = unsafe { id_ptr.to_string() }.ok();
-            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(id_ptr.as_ptr().cast())) };
-        }
-        matched_any = unsafe { apply_device_session_identity_inner(&default_dev, true) };
-    }
-    if !matched_any
-        && let Ok(endpoints) = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-        && let Ok(count) = unsafe { endpoints.GetCount() }
-    {
-        for idx in 0..count {
-            let dev = match unsafe { endpoints.Item(idx) } {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            if let Some(ref def_id) = default_id
-                && let Ok(id_ptr) = unsafe { dev.GetId() }
-            {
-                let cur_id = unsafe { id_ptr.to_string() }.ok();
-                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(id_ptr.as_ptr().cast())) };
-                if cur_id.as_deref() == Some(def_id.as_str()) {
-                    continue;
-                }
-            }
-            if unsafe { apply_device_session_identity_inner(&dev, false) } {
-                break;
-            }
-        }
-    }
 }
 
 /// Original methods are published before the slot changes; only
@@ -287,7 +147,9 @@ impl Hook {
     }
 
     fn install(&self, table: *mut usize, slot: usize, ours: usize) -> bool {
-        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Memory::{
+            PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect,
+        };
         static PATCH: Mutex<()> = Mutex::new(());
         let _guard = PATCH.lock().unwrap_or_else(|e| e.into_inner());
         if self.0.iter().filter_map(OnceLock::get).any(|(key, _)| *key == table as usize) {
@@ -352,7 +214,9 @@ fn pin(address: usize) -> bool {
 }
 
 fn ole(name: &[u8]) -> usize {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     let dll: Vec<u16> = "ole32.dll".encode_utf16().chain([0]).collect();
     // SAFETY: a system DLL loaded from System32; NUL-terminated names.
     unsafe {
@@ -364,18 +228,25 @@ fn ole(name: &[u8]) -> usize {
     }
 }
 
-/// Discover vtables in a separate COM apartment, once.
+/// Discover `IAudioClient` vtable in a separate COM apartment, once, when
+/// `LARP_AUDIO_DEVICE_MS` requests a non-zero buffer floor.
 pub(super) fn install() {
+    if raise_to() == 0 {
+        return;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let spawned = std::thread::Builder::new().name("larp audio device hook".into()).spawn(|| {
-            match probe() {
-                Ok(()) => tracing::info!(buffer_floor_ms = raise_to() / HNS_PER_MS, "audio device diagnostics ready"),
-                Err(why) => tracing::info!(%why, "audio device diagnostics unavailable"),
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("larp audio device hook".into())
+            .spawn(|| match probe() {
+                Ok(()) => tracing::info!(
+                    buffer_floor_ms = raise_to() / HNS_PER_MS,
+                    "audio device buffer floor ready (LARP_AUDIO_DEVICE_MS)"
+                ),
+                Err(why) => tracing::info!(%why, "audio device buffer floor unavailable"),
+            });
         if let Err(error) = spawned {
-            tracing::warn!(%error, "audio device diagnostics thread unavailable");
+            tracing::warn!(%error, "audio device hook thread unavailable");
         }
     });
 }
@@ -386,7 +257,11 @@ fn probe() -> Result<(), String> {
     type CoCreate = unsafe extern "system" fn(*const Guid, Obj, u32, *const Guid, *mut Obj) -> i32;
     type CoUninit = unsafe extern "system" fn();
     const CLSCTX_ALL: u32 = 0x17;
-    let (init, create, uninit) = (ole(b"CoInitializeEx\0"), ole(b"CoCreateInstance\0"), ole(b"CoUninitialize\0"));
+    let (init, create, uninit) = (
+        ole(b"CoInitializeEx\0"),
+        ole(b"CoCreateInstance\0"),
+        ole(b"CoUninitialize\0"),
+    );
     if init == 0 || create == 0 || uninit == 0 {
         return Err("ole32's COM entry points not found".into());
     }
@@ -414,12 +289,16 @@ fn probe() -> Result<(), String> {
             if hr < 0 {
                 return Err(format!("no device enumerator ({hr:#x})"));
             }
-            let hr = std::mem::transmute::<usize, GetDefaultFn>(*table(enumerator).add(4))(enumerator, 0, 0, &mut device);
+            let hr = std::mem::transmute::<usize, GetDefaultFn>(*table(enumerator).add(4))(
+                enumerator,
+                0,
+                0,
+                &mut device,
+            );
             if hr < 0 {
                 return Err(format!("no default render device ({hr:#x})"));
             }
             let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(3));
-            let spatial = spatial::install(device);
             let hr = activate(
                 device,
                 &IID_AUDIO_CLIENT,
@@ -427,13 +306,14 @@ fn probe() -> Result<(), String> {
                 std::ptr::null(),
                 &mut client,
             );
-            let wasapi = hr >= 0 && !client.is_null()
+            let wasapi = hr >= 0
+                && !client.is_null()
                 && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
-            if spatial || wasapi {
-                tracing::info!(spatial, wasapi, "audio endpoint hooks");
+            if wasapi {
+                tracing::info!(wasapi, "audio endpoint hook installed");
                 Ok(())
             } else {
-                Err(format!("endpoint hooks unavailable (WASAPI {hr:#x})"))
+                Err(format!("endpoint hook unavailable (WASAPI {hr:#x})"))
             }
         })();
         release(client);

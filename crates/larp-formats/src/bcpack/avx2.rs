@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! The lanes stepped 16 at a time with AVX2: one round of the schedule
 //! without a branch on the data. The scalar steps ([`Lanes::run_scalar`])
 //! branch on every lane whether it reads, decodes, takes a byte or delivers,
@@ -6,7 +8,7 @@
 //! lanes through one shuffle. Fragment headers and ends (a few per thousand
 //! rounds) go through the scalar code.
 
-use super::{Error, LOW, Lanes, RECORD_SLACK, ROUND_BYTES, STUCK, Tables};
+use super::{BAD_END, Error, LOW, Lanes, RECORD_SLACK, ROUND_BYTES, STUCK, Tables, legal_end};
 
 /// Whether this processor runs [`run`].
 pub(super) fn usable() -> bool {
@@ -332,7 +334,6 @@ mod x86 {
                 left = load(&l.left);
             }
             // Payload steps: take the latched byte while below 2^24 ...
-            let x0 = x;
             let below = each!(_mm256_cmpeq_epi32, each!(_mm256_srli_epi32::<24>, x), zero);
             let read_v = each!(_mm256_and_si256, below, mask(pl & latched));
             let read = bits(read_v);
@@ -358,14 +359,23 @@ mod x86 {
             need = (need & !pl) | (pl & !drained & !latched);
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
-            let ends = pl & !decoded & drained;
+            let last = l.final_chunk && pos + 1 == positions;
+            let draining = if last { done } else { 0 };
+            if decoded & draining != 0 {
+                return Err(BAD_END);
+            }
+            let mut ends = pl & !decoded & drained & !draining;
+            if ends & read != 0 {
+                // A short refill needs another cycle before requesting a header.
+                let at_low = bits(each!(_mm256_cmpeq_epi32, x1, splat(LOW)));
+                ends &= !read | at_low;
+            }
             if ends != 0 {
-                // The fragment ends; a byte read in this step does not reach the carried state.
-                store(&mut l.x, x0);
+                store(&mut l.x, x);
                 scalar!({
                     let mut e = ends;
                     while e != 0 {
-                        l.end(e.trailing_zeros() as usize);
+                        l.end(e.trailing_zeros() as usize)?;
                         e &= e - 1;
                     }
                 });
@@ -377,13 +387,8 @@ mod x86 {
             let asking = need & !waiting & live;
             let fetch = lowest(asking, (src.len() - next).min(ROUND_BYTES) as u32);
             let taken = fetch.count_ones();
-            // Lanes past the 8th byte that ask wait for the next round.
-            let late = if taken as usize == ROUND_BYTES {
-                !((2u32 << (31 - fetch.leading_zeros())) - 1)
-            } else {
-                0
-            };
-            stalled = (need & late) | waiting;
+            // A lane with no grant must also stall at EOF.
+            stalled = (asking & !fetch) | waiting;
             if fetch != 0 {
                 let mut bytes = [0u8; 16];
                 let ahead = &src[next..];
@@ -418,7 +423,13 @@ mod x86 {
                 holding &= !deliver;
                 done |= deliver;
             }
-            if done == live {
+            if done == live && (!last || drained & live == live) {
+                if last {
+                    store(&mut l.x, x);
+                    if l.x[..n].iter().any(|&state| !legal_end(state)) {
+                        return Err(BAD_END);
+                    }
+                }
                 let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(
                     symbols.0, symbols.1,
                 ));

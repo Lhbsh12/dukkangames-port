@@ -1,12 +1,58 @@
-#![cfg_attr(not(test), allow(dead_code))]
+﻿//! Unified group / wave / divergent uniformity analysis
+//! ([`UniformAnalysis`]) and the wave-operation folding built on it
+//! ([`Module::fold_analysed_wave_ops`]).
+//!
+//! Ported from larp-more-better v0.6.3
+//! (`crates/larp-shader/src/emit/bitcode/uniform_analysis.rs`),
+//! GPL-3.0-or-later. Adapted to this fork's IR (two-operand `Op::Bin`, no
+//! half types), with the solution cache ([`UniformityCache`]) held by the
+//! caller instead of the module, without LMB's test-only legacy oracle, and
+//! gated on `LARP_UNIFORM_ANALYSIS` ([`uniform_analysis_on`]).
+//!
+//! Hardened against LMB in two places, both only ever lowering a level:
+//! - `undef` is divergent (each lane may see its own value), except as the
+//!   unused offset operand of a raw buffer read.
+//! - a group-shared load is divergent: lanes of one wave need not read it at
+//!   one time under independent thread scheduling.
+//!
+//! Each value gets the lowest level that holds of it:
+//! - [`Level::Group`]: the same in every lane of the thread group;
+//! - [`Level::Wave`]: the same in every lane of a host wave that runs it
+//!   together;
+//! - [`Level::Divergent`]: anything else.
+//!
+//! A value read outside a loop it was made in may come from a different
+//! iteration in each lane when the lanes leave that loop apart (temporal
+//! divergence): [`UniformAnalysis::at`] gives the level where it is read, and
+//! a phi at a join of a divergent branch, or at the header of a loop that a
+//! divergent branch sends round by different latches, takes that branch's
+//! level.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::det::HashMap;
+use super::d2::OptContext;
+use super::opt::{Effect, Tree, map_operands, resolve};
+use super::reuse::is_host_table_handle;
+use super::{Const, FxHashMap, Module, Op, Term, TypeDef, V, for_each_operand, successors};
 
-use super::opt::{OptContext, Tree, resolve};
-use super::{Const, Module, Op, Term, TypeDef, V, for_each_operand, successors};
+/// `LARP_UNIFORM_ANALYSIS` (default on; `0`, `off` or `false` turns it off):
+/// fold wave operations on values [`UniformAnalysis`] proves wave-uniform
+/// ([`Module::fold_analysed_wave_ops`], [`Module::read_lane_elim`]).
+pub(crate) fn uniform_analysis_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_UNIFORM_ANALYSIS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests force [`uniform_analysis_on`] either way.
+    pub(crate) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Level {
@@ -15,20 +61,26 @@ pub(super) enum Level {
     Divergent,
 }
 
+/// What the analysis may assume of the program it runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
+    /// Reads of the host's slot tables are group-uniform at a uniform
+    /// address whatever the program stores.
     pub(super) host_tables: bool,
+    /// The thread group is one wave: what is wave-uniform is group-uniform.
     pub(super) wave_is_group: bool,
 }
 
 impl Scope {
+    /// Any program.
     pub(super) fn plain() -> Self {
         Self {
-            host_tables: crate::emit::e3_uniform_viewid_enabled(),
+            host_tables: true,
             wave_is_group: false,
         }
     }
 
+    /// Any program, with the host's slot tables read-only.
     pub(super) fn tables() -> Self {
         Self {
             host_tables: true,
@@ -36,19 +88,25 @@ impl Scope {
         }
     }
 
+    /// A program run as `ctx` says: a compute group of no more threads than
+    /// the fewest lanes a wave has is one wave.
     pub(super) fn of_context(ctx: &OptContext) -> Self {
         let threads = ctx
             .threads
             .map(|t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
             .unwrap_or(0);
-        let wave = ctx.wave_size.unwrap_or(32).min(ctx.host_wave.max(32));
+        let wave = ctx
+            .wave_size
+            .unwrap_or(if ctx.host_wave_min != 0 { ctx.host_wave_min } else { 4 });
         Self {
             host_tables: true,
-            wave_is_group: ctx.is_compute && threads > 0 && threads <= wave,
+            wave_is_group: ctx.is_compute && !ctx.is_mesh && threads > 0 && threads <= wave,
         }
     }
 }
 
+/// Solutions of [`UniformAnalysis`] for one module, by scope, while the
+/// module stays as it was when they were solved.
 #[derive(Default)]
 pub(super) struct UniformityCache(RefCell<Solutions>);
 
@@ -56,13 +114,7 @@ pub(super) struct UniformityCache(RefCell<Solutions>);
 struct Solutions {
     image: Vec<u64>,
     probe: Vec<u64>,
-    solved: Vec<Solved>,
-}
-
-struct Solved {
-    scope: Scope,
-    analysis: Arc<UniformAnalysis>,
-    wave: Option<Vec<bool>>,
+    solved: Vec<(Scope, Arc<UniformAnalysis>)>,
 }
 
 impl Solutions {
@@ -74,6 +126,20 @@ impl Solutions {
             std::mem::swap(&mut self.image, &mut probe);
         }
         self.probe = probe;
+    }
+}
+
+impl UniformityCache {
+    /// The analysis of `m` in `scope`, solved again only if `m` changed.
+    pub(super) fn get(&self, m: &Module, scope: Scope) -> Arc<UniformAnalysis> {
+        let mut solutions = self.0.borrow_mut();
+        solutions.sync(m);
+        if let Some((_, hit)) = solutions.solved.iter().find(|(s, _)| *s == scope) {
+            return Arc::clone(hit);
+        }
+        let analysis = Arc::new(UniformAnalysis::new(m, scope));
+        solutions.solved.push((scope, Arc::clone(&analysis)));
+        analysis
     }
 }
 
@@ -101,6 +167,8 @@ fn push_values(out: &mut Vec<u64>, values: &[V]) {
 }
 
 impl Module {
+    /// Everything the analysis reads of the module, as words: equal images,
+    /// equal analyses.
     fn image(&self, out: &mut Vec<u64>) {
         out.clear();
         out.push(self.types.len() as u64);
@@ -110,7 +178,6 @@ impl Module {
                 TypeDef::Int(bits) => out.extend([1, u64::from(*bits)]),
                 TypeDef::Float => out.push(2),
                 TypeDef::Double => out.push(3),
-                TypeDef::Half => out.push(4),
                 TypeDef::Ptr(to, space) => out.extend([5, u64::from(to.0), u64::from(*space)]),
                 TypeDef::Struct(name, fields) => {
                     out.push(6);
@@ -137,7 +204,6 @@ impl Module {
             out.push(u64::from(ty.0));
             match value {
                 Const::Int(x) => out.extend([0, *x as u64]),
-                Const::Half(x) => out.extend([1, u64::from(*x)]),
                 Const::Float(x) => out.extend([2, u64::from(*x)]),
                 Const::Undef => out.push(3),
                 Const::Aggregate(parts) => {
@@ -154,6 +220,7 @@ impl Module {
                 u64::from(global.ptr.0),
                 u64::from(global.space),
                 global.init.map_or(0, |init| u64::from(init) + 1),
+                u64::from(global.private),
             ]);
         }
         out.push(self.funcs.len() as u64);
@@ -169,9 +236,7 @@ impl Module {
         for inst in &self.insts {
             out.push(u64::from(inst.ty.0));
             match &inst.op {
-                Op::Bin(op, a, b, flags) => {
-                    out.extend([*op as u64 | u64::from(*flags) << 8, value_word(*a), value_word(*b)]);
-                }
+                Op::Bin(op, a, b) => out.extend([*op as u64, value_word(*a), value_word(*b)]),
                 Op::Cast(op, v) => out.extend([1 << 32 | *op as u64, value_word(*v)]),
                 Op::Cmp(pred, a, b) => {
                     out.extend([2 << 32 | u64::from(*pred), value_word(*a), value_word(*b)]);
@@ -219,52 +284,184 @@ impl Module {
         }
     }
 
-    pub(super) fn uniform_analysis(&self, scope: Scope) -> Arc<UniformAnalysis> {
-        let mut solutions = self.uniform_solutions.0.borrow_mut();
-        solutions.sync(self);
-        if let Some(hit) = solutions.solved.iter().find(|s| s.scope == scope) {
-            let analysis = Arc::clone(&hit.analysis);
-            drop(solutions);
-            if super::pass::verifying() {
-                assert!(*analysis == UniformAnalysis::new(self, scope), "stale uniformity analysis");
+    /// Whether any reached call may write a buffer or texture the program
+    /// can also read (outputs, discards and barriers write none).
+    fn writes_resources(&self) -> bool {
+        let effects = self.effects();
+        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            let Op::Call(f, _) = &self.insts[i as usize].op else {
+                return false;
+            };
+            if effects[*f as usize] != Effect::Writes {
+                return false;
             }
-            return analysis;
-        }
-        drop(solutions);
-        let analysis = Arc::new(UniformAnalysis::new(self, scope));
-        self.uniform_solutions.0.borrow_mut().solved.push(Solved {
-            scope,
-            analysis: Arc::clone(&analysis),
-            wave: None,
-        });
-        analysis
+            let name = self.funcs[*f as usize].name.as_str();
+            let Some(name) = name.strip_prefix("dx.op.") else {
+                return true;
+            };
+            !matches!(
+                name.split('.').next().unwrap_or(name),
+                "storeOutput"
+                    | "storeVertexOutput"
+                    | "storePrimitiveOutput"
+                    | "storePatchConstant"
+                    | "emitIndices"
+                    | "setMeshOutputCounts"
+                    | "emitStream"
+                    | "cutStream"
+                    | "emitThenCutStream"
+                    | "discard"
+                    | "barrier"
+            )
+        })
     }
 
-    pub(super) fn wave_uniformity(
-        &self,
-        scope: Scope,
-        derive: impl Fn(&Self, &UniformAnalysis) -> Vec<bool>,
-    ) -> (Arc<UniformAnalysis>, Vec<bool>) {
-        let analysis = self.uniform_analysis(scope);
-        let known = self
-            .uniform_solutions
-            .0
-            .borrow()
-            .solved
-            .iter()
-            .find(|s| s.scope == scope)
-            .and_then(|s| s.wave.clone());
-        if let Some(wave) = known {
-            if super::pass::verifying() {
-                assert!(wave == derive(self, &analysis), "stale wave-uniform set");
+    /// A pointer into a constant table: an initialised global nothing writes.
+    fn is_const_global_ptr(&self, mut ptr: V) -> bool {
+        for _ in 0..8 {
+            match ptr {
+                V::Global(g) => {
+                    return self
+                        .globals
+                        .get(g as usize)
+                        .is_some_and(|g| g.init.is_some() && !g.private);
+                }
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return false,
+                },
+                _ => return false,
             }
-            return (analysis, wave);
         }
-        let wave = derive(self, &analysis);
-        if let Some(entry) = self.uniform_solutions.0.borrow_mut().solved.iter_mut().find(|s| s.scope == scope) {
-            entry.wave = Some(wave.clone());
+        false
+    }
+
+    /// A UAV, or a handle whose annotation is unknown.
+    fn is_uav_handle(&self, h: V) -> bool {
+        let kind = (|| {
+            let V::Inst(i) = h else { return None };
+            let Op::Call(f, args) = &self.insts.get(i as usize)?.op else {
+                return None;
+            };
+            if self.funcs.get(*f as usize)?.name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *args.get(2)? else {
+                return None;
+            };
+            let (_, Const::Aggregate(fields)) = self.consts.get(props as usize)? else {
+                return None;
+            };
+            match &self.consts.get(*fields.first()? as usize)?.1 {
+                Const::Int(kind) => Some(*kind),
+                _ => None,
+            }
+        })();
+        kind.is_none_or(|kind| kind & 0x1000 != 0)
+    }
+
+    /// Whether a call [`Self::fold_analysed_wave_ops`] may fold is in a
+    /// block (only first-lane reads with `broadcasts` off).
+    fn has_foldable_wave_ops(&self, broadcasts: bool) -> bool {
+        let foldable: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let Some(short) = f.name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                match short.split('.').next().unwrap_or(short) {
+                    "waveReadLaneFirst" => true,
+                    "waveReadLaneAt" | "waveAnyTrue" | "waveAllTrue" | "waveActiveBit"
+                    | "waveActiveOp" | "waveActiveAllEqual" => broadcasts,
+                    _ => false,
+                }
+            })
+            .collect();
+        foldable.contains(&true)
+            && self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, _) if foldable[*f as usize])
+            })
+    }
+
+    /// Folds wave operations on values the unified analysis proves
+    /// wave-uniform where they are read: `waveReadLaneFirst(x)` gives `x`;
+    /// outside pixel programs also `waveReadLaneAt(x, _)`, `waveAnyTrue(x)`,
+    /// `waveAllTrue(x)`, `waveActiveBit(and|or, x)` and
+    /// `waveActiveOp(min|max, x)` give `x` and `waveActiveAllEqual(x)` gives
+    /// `true`.
+    pub(super) fn fold_analysed_wave_ops(&mut self, cache: &UniformityCache, scope: Scope) -> bool {
+        // Helper lanes and the exchange of a wave64 program's halves make
+        // pixel broadcasts a matter for `fold_uniform_wave_reads` alone.
+        let broadcasts = !self.pixel_stage;
+        if self.blocks.is_empty() || !self.has_foldable_wave_ops(broadcasts) {
+            return false;
         }
-        (analysis, wave)
+        let ua = cache.get(self, scope);
+        let n = self.insts.len();
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut substituted = Vec::new();
+        let mut all_equal = Vec::new();
+        for &b in &ua.order {
+            for &i in &self.blocks[b].body {
+                let inst = &self.insts[i as usize];
+                let Op::Call(f, args) = &inst.op else { continue };
+                let Some(short) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+                    continue;
+                };
+                let code = args.first().and_then(|&op| self.int_k(op)).map(|(_, k)| k);
+                let lit = |k: usize| args.get(k).and_then(|&v| self.int_k(v)).map(|(_, x)| x);
+                let Some(&x) = args.get(1) else { continue };
+                if !ua.is_wave_at(x, b) {
+                    continue;
+                }
+                let family = short.split('.').next().unwrap_or(short);
+                let same = match (family, code) {
+                    ("waveReadLaneFirst", Some(118)) => args.len() == 2,
+                    _ if !broadcasts => false,
+                    ("waveReadLaneAt", Some(117)) => args.len() == 3,
+                    ("waveAnyTrue", Some(113)) | ("waveAllTrue", Some(114)) => args.len() == 2,
+                    ("waveActiveBit", Some(120)) => args.len() == 3 && matches!(lit(2), Some(0 | 1)),
+                    ("waveActiveOp", Some(119)) => args.len() == 4 && matches!(lit(2), Some(2 | 3)),
+                    ("waveActiveAllEqual", Some(115)) => {
+                        if args.len() == 2 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1)) {
+                            all_equal.push(i);
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                if same && self.type_of(x) == inst.ty {
+                    repl[i as usize] = Some(x);
+                    substituted.push(i);
+                }
+            }
+        }
+        ua.keep_uniform_substitutions(&mut repl, &substituted);
+        if !all_equal.is_empty() {
+            let yes = self.bool(true);
+            for i in all_equal {
+                repl[i as usize] = Some(yes);
+            }
+        }
+        if repl.iter().all(Option::is_none) {
+            return false;
+        }
+        for b in 0..self.blocks.len() {
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+            }
+            for k in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+            }
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+            self.blocks[b].body.retain(|&i| repl[i as usize].is_none());
+        }
+        true
     }
 }
 
@@ -334,8 +531,7 @@ fn classify(m: &Module, f: u32, args: &[V]) -> Class {
 }
 
 fn table_handle(m: &Module, args: &[V]) -> bool {
-    args.get(1)
-        .is_some_and(|&h| m.is_host_table_handle(h) || m.is_uniform_slot_table_handle(h))
+    args.get(1).is_some_and(|&h| is_host_table_handle(m, h))
 }
 
 fn lane_op(m: &Module, args: &[V]) -> Option<u64> {
@@ -412,37 +608,57 @@ fn find_cycles(m: &Module, tree: &Tree) -> (Vec<Cycle>, Vec<Option<usize>>) {
     (cycles, innermost)
 }
 
+/// The levels of every value of a module (see the module documentation).
 #[derive(PartialEq)]
 pub(super) struct UniformAnalysis {
     scope: Scope,
     store_free: bool,
     reducible: bool,
+    /// Reached blocks, each after the blocks dominating it.
     order: Vec<usize>,
     rank: Vec<usize>,
     preds: Vec<Vec<usize>>,
+    /// By instruction: its reached block (`usize::MAX`: none).
     owner: Vec<usize>,
+    /// By constant: `undef`, or made with one.
+    undef: Vec<bool>,
+    /// By instruction: its level where it is made.
     def: Vec<Level>,
+    /// By instruction: its highest level where it is read.
     uses: Vec<Level>,
+    /// By instruction: the outermost cycle whose iterations can change it.
     vary: Vec<Option<usize>>,
     cycles: Vec<Cycle>,
     innermost: Vec<Option<usize>>,
     exit_level: Vec<Level>,
     join_level: Vec<Level>,
-    spreads: HashMap<Fork, Spread>,
+    spreads: FxHashMap<Fork, Spread>,
 }
 
 impl UniformAnalysis {
     pub(super) fn new(m: &Module, scope: Scope) -> Self {
         let blocks = m.blocks.len();
         let insts = m.insts.len();
+        let mut undef = vec![false; m.consts.len()];
+        for (i, (_, c)) in m.consts.iter().enumerate() {
+            undef[i] = match c {
+                Const::Undef => true,
+                // Aggregates name earlier constants.
+                Const::Aggregate(parts) => parts
+                    .iter()
+                    .any(|&p| undef.get(p as usize).copied().unwrap_or(true)),
+                _ => false,
+            };
+        }
         let mut ua = Self {
             scope,
-            store_free: !m.has_any_buffer_stores(),
+            store_free: !m.writes_resources(),
             reducible: true,
             order: Vec::new(),
             rank: vec![usize::MAX; blocks],
             preds: vec![Vec::new(); blocks],
             owner: vec![usize::MAX; insts],
+            undef,
             def: vec![Level::Group; insts],
             uses: vec![Level::Group; insts],
             vary: vec![None; insts],
@@ -450,7 +666,7 @@ impl UniformAnalysis {
             innermost: vec![None; blocks],
             exit_level: Vec::new(),
             join_level: vec![Level::Group; blocks],
-            spreads: HashMap::default(),
+            spreads: FxHashMap::default(),
         };
         if blocks == 0 {
             return ua;
@@ -499,6 +715,12 @@ impl UniformAnalysis {
         self.scope.host_tables && table_handle(m, args)
     }
 
+    fn is_undef(&self, v: V) -> bool {
+        matches!(v, V::Const(c) if self.undef.get(c as usize).copied().unwrap_or(true))
+    }
+
+    /// Whether instruction `i` gives the same result for the same operands
+    /// whenever it runs (its value changes only with theirs).
     fn steady(&self, m: &Module, i: u32, b: usize) -> bool {
         match &m.insts[i as usize].op {
             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
@@ -507,7 +729,7 @@ impl UniformAnalysis {
             Op::Load(p) => m.is_const_global_ptr(*p),
             Op::Call(f, args) => match classify(m, *f, args) {
                 Class::Pure | Class::Uniform => true,
-                Class::RawLoad => self.store_free || table_handle(m, args),
+                Class::RawLoad => self.store_free || self.table_load(m, args),
                 Class::Copy | Class::LaneAt => self.passes_through(args, b),
                 Class::Reduce => matches!(lane_op(m, args), Some(2 | 3)) && self.passes_through(args, b),
                 Class::Bits => matches!(lane_op(m, args), Some(0 | 1)) && self.passes_through(args, b),
@@ -553,10 +775,11 @@ impl UniformAnalysis {
     }
 
     fn at_raw(&self, v: V, block: usize) -> Level {
-        let V::Inst(k) = v else {
-            return Level::Group;
+        let k = match v {
+            V::Inst(k) => k as usize,
+            _ if self.is_undef(v) => return Level::Divergent,
+            _ => return Level::Group,
         };
-        let k = k as usize;
         let home = self.owner[k];
         if home == usize::MAX {
             return Level::Divergent;
@@ -638,15 +861,9 @@ impl UniformAnalysis {
                     at(*c).max(at(*t)).max(at(*f))
                 }
             }
-            Op::Load(p) => {
-                if m.is_const_global_ptr(*p) {
-                    at(*p)
-                } else if matches!(m.types[m.type_of(*p).0 as usize], TypeDef::Ptr(_, 3)) {
-                    at(*p).max(Level::Wave)
-                } else {
-                    Level::Divergent
-                }
-            }
+            // Group-shared memory may change between the lanes' reads.
+            Op::Load(p) if m.is_const_global_ptr(*p) => at(*p),
+            Op::Load(_) => Level::Divergent,
             Op::Phi(incoming) => self.merge(incoming, b),
             Op::Call(f, args) => self.call(m, *f, args, b),
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Level::Divergent,
@@ -698,9 +915,11 @@ impl UniformAnalysis {
                 let Some(&handle) = args.get(1) else {
                     return Level::Divergent;
                 };
+                // The unused offset of a raw read is `undef`.
                 let addr = args
                     .iter()
                     .skip(1)
+                    .filter(|&&v| !self.is_undef(v))
                     .fold(Level::Group, |l, &v| l.max(self.at_raw(v, b)));
                 if self.store_free || self.table_load(m, args) {
                     addr
@@ -756,6 +975,8 @@ impl UniformAnalysis {
         &self.spreads[&fork]
     }
 
+    /// Where the lanes a fork parts can meet again: the joins after it, the
+    /// cycles they can leave apart and the headers they can go round apart.
     fn spread(&self, m: &Module, fork: Fork) -> Spread {
         let n = m.blocks.len();
         let (starts, mut candidate) = match fork {
@@ -769,7 +990,7 @@ impl UniformAnalysis {
         };
         let none = u32::MAX;
         let mut label = vec![none; n];
-        let mut into: HashMap<usize, Vec<u32>> = HashMap::default();
+        let mut into: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
         let mut low = usize::MAX;
         for (k, &(s, x)) in starts.iter().enumerate() {
             low = low.min(self.rank[s]);
@@ -883,6 +1104,7 @@ impl UniformAnalysis {
         self.reducible
     }
 
+    /// Whether `v` is a constant or made in a reached block.
     pub(super) fn reached(&self, v: V) -> bool {
         match v {
             V::Inst(k) => self.owner.get(k as usize).is_some_and(|&b| b != usize::MAX),
@@ -890,14 +1112,17 @@ impl UniformAnalysis {
         }
     }
 
+    /// The level of `v` in its own block.
     pub(super) fn defined_level(&self, v: V) -> Level {
         match v {
             V::Inst(_) if !self.reached(v) => Level::Divergent,
             V::Inst(k) => self.map(self.def[k as usize]),
+            _ if self.is_undef(v) => Level::Divergent,
             _ => Level::Group,
         }
     }
 
+    /// The level of `v` where `block` reads it.
     pub(super) fn at(&self, v: V, block: usize) -> Level {
         if block >= self.rank.len() {
             return Level::Divergent;
@@ -905,10 +1130,12 @@ impl UniformAnalysis {
         self.map(self.at_raw(v, block))
     }
 
+    /// The level of `v` wherever it is read.
     pub(super) fn level(&self, v: V) -> Level {
         match v {
             V::Inst(_) if !self.reached(v) => Level::Divergent,
             V::Inst(k) => self.map(self.uses[k as usize]),
+            _ if self.is_undef(v) => Level::Divergent,
             _ => Level::Group,
         }
     }
@@ -930,9 +1157,14 @@ impl UniformAnalysis {
     }
 
     fn holds_at(&self, value: V, block: usize, level: Level) -> bool {
-        !matches!(value, V::Inst(_)) || (self.reached(value) && self.at(value, block) <= level)
+        match value {
+            V::Inst(_) => self.reached(value) && self.at(value, block) <= level,
+            _ => !self.is_undef(value) || level == Level::Divergent,
+        }
     }
 
+    /// Whether `v`, after the replacements `repl`, still holds `level` in
+    /// `block` (and every replacement on the way at its own home).
     pub(super) fn resolves_at(&self, repl: &[Option<V>], v: V, block: usize, level: Level) -> bool {
         let value = resolve(repl, v);
         let mut link = v;
@@ -948,6 +1180,8 @@ impl UniformAnalysis {
         self.holds_at(value, block, level)
     }
 
+    /// Drops the substitutions (of `substituted`) whose final value is not
+    /// wave-uniform where the substituted instruction was.
     pub(super) fn keep_uniform_substitutions(&self, repl: &mut [Option<V>], substituted: &[u32]) {
         loop {
             let mut dropped = false;
@@ -968,7 +1202,8 @@ impl UniformAnalysis {
         }
     }
 
-    fn header_exit(&self, block: usize) -> Option<Level> {
+    /// The level at which the lanes leave the loop headed by `block`.
+    pub(super) fn header_exit(&self, block: usize) -> Option<Level> {
         let c = self.innermost.get(block).copied().flatten()?;
         (self.cycles[c].header == block).then(|| self.exit_level[c])
     }
@@ -980,664 +1215,6 @@ fn raise(spread: &Spread, level: Level, joins: &mut [Level], exits: &mut [Level]
     }
     for &c in &spread.cycles {
         exits[c] = exits[c].max(level);
-    }
-}
-
-#[cfg(test)]
-pub(super) mod oracle {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::fmt::Write;
-
-    use super::super::uniformity::uniform;
-    use super::super::{Const, Module, Op, TypeDef, V, for_each_operand};
-    use super::{Level, Scope, UniformAnalysis, rlf_source};
-
-    const LEGACY_EXAMPLES: usize = 200;
-    const FAMILY_EXAMPLES: usize = 12;
-
-    #[derive(Default, Clone, Debug)]
-    pub(crate) struct Row {
-        pub(crate) level: Option<Level>,
-        pub(crate) evaluations: u64,
-        pub(crate) shaders: u64,
-        pub(crate) compared: u64,
-        pub(crate) both: u64,
-        pub(crate) neither: u64,
-        pub(crate) legacy_only: u64,
-        pub(crate) legacy_only_roots: u64,
-        pub(crate) legacy_only_causes: BTreeMap<String, u64>,
-        pub(crate) legacy_cause_examples: BTreeMap<String, Vec<String>>,
-        pub(crate) temporal: u64,
-        pub(crate) new_only: u64,
-        pub(crate) new_only_everywhere: u64,
-        pub(crate) new_only_propagated: u64,
-        pub(crate) new_only_roots: BTreeMap<String, u64>,
-        pub(crate) unreached_claims: u64,
-        pub(crate) legacy_examples: Vec<String>,
-        pub(crate) legacy_all: Vec<String>,
-        pub(crate) temporal_examples: Vec<String>,
-        pub(crate) new_examples: BTreeMap<String, Vec<String>>,
-        seen_in: Option<String>,
-    }
-
-    #[derive(Default, Debug)]
-    pub(crate) struct Tally {
-        pub(crate) shader: String,
-        pub(crate) rows: BTreeMap<String, Row>,
-        pub(crate) analyses: u64,
-        pub(crate) irreducible: u64,
-        pub(crate) levels: [u64; 3],
-    }
-
-    thread_local! {
-        static SINK: RefCell<Option<Tally>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn arm(shader: &str) {
-        SINK.with(|s| {
-            *s.borrow_mut() = Some(Tally {
-                shader: shader.to_string(),
-                ..Tally::default()
-            })
-        });
-    }
-
-    pub(crate) fn take() -> Option<Tally> {
-        SINK.with(|s| s.borrow_mut().take())
-    }
-
-    pub(in crate::emit::bitcode) fn armed() -> bool {
-        SINK.with(|s| s.borrow().is_some())
-    }
-
-    fn push_unique(list: &mut Vec<String>, cap: usize, item: String) {
-        if list.len() < cap && !list.contains(&item) {
-            list.push(item);
-        }
-    }
-
-    impl Tally {
-        pub(crate) fn merge(&mut self, other: Tally) {
-            self.analyses += other.analyses;
-            self.irreducible += other.irreducible;
-            for (a, b) in self.levels.iter_mut().zip(other.levels) {
-                *a += b;
-            }
-            for (name, row) in other.rows {
-                let mine = self.rows.entry(name).or_default();
-                mine.level = mine.level.or(row.level);
-                mine.evaluations += row.evaluations;
-                mine.shaders += row.shaders;
-                mine.compared += row.compared;
-                mine.both += row.both;
-                mine.neither += row.neither;
-                mine.legacy_only += row.legacy_only;
-                mine.legacy_only_roots += row.legacy_only_roots;
-                mine.temporal += row.temporal;
-                mine.new_only += row.new_only;
-                mine.new_only_everywhere += row.new_only_everywhere;
-                mine.new_only_propagated += row.new_only_propagated;
-                mine.unreached_claims += row.unreached_claims;
-                for (family, count) in row.new_only_roots {
-                    *mine.new_only_roots.entry(family).or_default() += count;
-                }
-                for (cause, count) in row.legacy_only_causes {
-                    *mine.legacy_only_causes.entry(cause).or_default() += count;
-                }
-                for (cause, list) in row.legacy_cause_examples {
-                    let dst = mine.legacy_cause_examples.entry(cause).or_default();
-                    for e in list {
-                        push_unique(dst, FAMILY_EXAMPLES, e);
-                    }
-                }
-                for e in row.legacy_examples {
-                    push_unique(&mut mine.legacy_examples, LEGACY_EXAMPLES, e);
-                }
-                mine.legacy_all.extend(row.legacy_all);
-                for e in row.temporal_examples {
-                    push_unique(&mut mine.temporal_examples, LEGACY_EXAMPLES, e);
-                }
-                for (family, list) in row.new_examples {
-                    let dst = mine.new_examples.entry(family).or_default();
-                    for e in list {
-                        push_unique(dst, FAMILY_EXAMPLES, e);
-                    }
-                }
-            }
-        }
-
-        pub(crate) fn legacy_table(&self) -> String {
-            let mut out = String::from("routine\tshader\tblock\tvalue\tkind\trole\tcause\tinstruction\n");
-            for (name, r) in &self.rows {
-                let mut all = r.legacy_all.clone();
-                all.sort();
-                for e in all {
-                    let _ = writeln!(out, "{name}\t{e}");
-                }
-            }
-            out
-        }
-
-        pub(crate) fn render(&self) -> String {
-            let mut out = String::new();
-            let _ = writeln!(
-                out,
-                "analyses={} irreducible={} levels(group/wave/divergent)={:?}",
-                self.analyses, self.irreducible, self.levels
-            );
-            let _ = writeln!(
-                out,
-                "| routine | claim | shaders | evaluations | compared | both | neither | legacy-only (roots) | temporal | new-only (roots/propagated) | new-only at every use |"
-            );
-            let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|---|");
-            for (name, r) in &self.rows {
-                let roots: u64 = r.new_only_roots.values().sum();
-                let _ = writeln!(
-                    out,
-                    "| {name} | {:?} | {} | {} | {} | {} | {} | {} ({}) | {} | {} ({}/{}) | {} |",
-                    r.level.unwrap_or(Level::Group),
-                    r.shaders,
-                    r.evaluations,
-                    r.compared,
-                    r.both,
-                    r.neither,
-                    r.legacy_only,
-                    r.legacy_only_roots,
-                    r.temporal,
-                    r.new_only,
-                    roots,
-                    r.new_only_propagated,
-                    r.new_only_everywhere
-                );
-            }
-            for (name, r) in &self.rows {
-                let _ = writeln!(out, "\n## {name}");
-                let _ = writeln!(out, "new-only root families: {:?}", r.new_only_roots);
-                let _ = writeln!(out, "legacy-only root causes: {:?}", r.legacy_only_causes);
-                for (cause, list) in &r.legacy_cause_examples {
-                    for e in list {
-                        let _ = writeln!(out, "LEGACY-ROOT [{cause}] {e}");
-                    }
-                }
-                if r.unreached_claims > 0 {
-                    let _ = writeln!(out, "claims on unreached values (excluded): {}", r.unreached_claims);
-                }
-                for e in &r.legacy_examples {
-                    let _ = writeln!(out, "LEGACY-ONLY {e}");
-                }
-                for e in r.temporal_examples.iter().take(50) {
-                    let _ = writeln!(out, "TEMPORAL {e}");
-                }
-                let mut picked = 0;
-                let mut round = 0;
-                while picked < 50 {
-                    let mut any = false;
-                    for (family, list) in &r.new_examples {
-                        if let Some(e) = list.get(round) {
-                            any = true;
-                            if picked < 50 {
-                                let _ = writeln!(out, "NEW-ONLY [{family}] {e}");
-                                picked += 1;
-                            }
-                        }
-                    }
-                    if !any {
-                        break;
-                    }
-                    round += 1;
-                }
-            }
-            out
-        }
-    }
-
-    fn valued(m: &Module, i: usize) -> bool {
-        !matches!(m.types[m.insts[i].ty.0 as usize], TypeDef::Void)
-            && !matches!(m.insts[i].op, Op::Store(..))
-    }
-
-    fn operands(m: &Module, i: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        for_each_operand(&m.insts[i].op, |v| {
-            if let V::Inst(k) = v {
-                out.push(k as usize);
-            }
-        });
-        out
-    }
-
-    fn describe(m: &Module, i: usize) -> String {
-        match &m.insts[i].op {
-            Op::Call(f, args) => format!("%{i} = call {}{:?}", m.funcs[*f as usize].name, args),
-            op => format!("%{i} = {op:?}"),
-        }
-    }
-
-    fn family(m: &Module, ua: &UniformAnalysis, i: usize) -> String {
-        let op = &m.insts[i].op;
-        let mut name = match op {
-            Op::Phi(incoming) => {
-                let b = ua.owner[i];
-                let first = incoming.first().map(|x| x.0);
-                if incoming.iter().all(|x| Some(x.0) == first) {
-                    "phi.same".to_string()
-                } else {
-                    match ua.header_exit(b) {
-                        Some(Level::Group) => "phi.header".to_string(),
-                        Some(_) => "phi.header.divergent-exit".to_string(),
-                        None => "phi.join".to_string(),
-                    }
-                }
-            }
-            Op::Call(f, args) => {
-                let full = m.funcs[*f as usize].name.as_str();
-                let short = full.strip_prefix("dx.op.").unwrap_or(full);
-                let fam = short.split('.').next().unwrap_or(short);
-                if fam == "rawBufferLoad" {
-                    let kind = if ua.table_load(m, args) {
-                        "table"
-                    } else if ua.store_free {
-                        "store-free"
-                    } else if args.get(1).is_some_and(|&h| m.is_uav_handle(h)) {
-                        "uav"
-                    } else {
-                        "srv"
-                    };
-                    format!("rawBufferLoad.{kind}")
-                } else {
-                    fam.to_string()
-                }
-            }
-            Op::Load(p) if m.is_const_global_ptr(*p) => "load.const".to_string(),
-            Op::Load(_) => "load.lds".to_string(),
-            Op::Select(_, t, f) if t == f => "select.same".to_string(),
-            Op::Select(_, t, f)
-                if rlf_source(m, *t) == Some(*f) || rlf_source(m, *f) == Some(*t) =>
-            {
-                "select.rlf".to_string()
-            }
-            Op::Select(..) => "select".to_string(),
-            Op::Bin(..) => "bin".to_string(),
-            Op::Cast(..) => "cast".to_string(),
-            Op::Cmp(..) => "cmp".to_string(),
-            Op::Extract(..) => "extract".to_string(),
-            Op::Gep(..) => "gep".to_string(),
-            _ => "other".to_string(),
-        };
-        let mut undef = false;
-        let mut global = false;
-        for_each_operand(op, |v| match v {
-            V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef) => undef = true,
-            V::Global(_) => global = true,
-            _ => {}
-        });
-        if undef {
-            name.push_str("+undef");
-        }
-        if global {
-            name.push_str("+global");
-        }
-        name
-    }
-
-    fn cause(m: &Module, ua: &UniformAnalysis, i: usize, level: Level, claims: &[bool]) -> (String, String) {
-        let b = ua.owner[i];
-        let op = &m.insts[i].op;
-        let mut temporal = None;
-        for_each_operand(op, |v| {
-            if temporal.is_none() && ua.defined_level(v) <= level && ua.at(v, b) > level {
-                temporal = Some(v);
-            }
-        });
-        if let Some(V::Inst(k)) = temporal {
-            let k = k as usize;
-            let source = vary_source(m, ua, k);
-            let mut kind = format!(
-                "{}:{}",
-                if matches!(op, Op::Phi(_)) { "phi.temporal-incoming" } else { "temporal-operand" },
-                family(m, ua, source)
-            );
-            if let Op::Call(..) = &m.insts[source].op
-                && kind.contains("rawBufferLoad")
-            {
-                let home = ua.owner[source];
-                let mut varies = false;
-                for_each_operand(&m.insts[source].op, |v| {
-                    if let V::Inst(o) = v
-                        && ua.owner[o as usize] != usize::MAX
-                        && ua.lift(ua.vary[o as usize], home).is_some_and(|c| !ua.cycles[c].member[b])
-                    {
-                        varies = true;
-                    }
-                });
-                kind.push_str(if varies { ":address-varies" } else { ":address-steady" });
-            }
-            let mut via = format!(
-                " [via %{k} in b{} def {:?} at use {:?}: {}",
-                ua.owner[k],
-                ua.defined_level(V::Inst(k as u32)),
-                ua.at(V::Inst(k as u32), b),
-                describe(m, k)
-            );
-            for_each_operand(&m.insts[k].op, |v| {
-                if let V::Inst(o) = v {
-                    let o = o as usize;
-                    let _ = write!(via, " | %{o} b{} {:?}: {}", ua.owner[o], ua.defined_level(v), describe(m, o));
-                }
-            });
-            let mut cycle = ua.innermost[ua.owner[k]];
-            while let Some(c) = cycle {
-                let cy = &ua.cycles[c];
-                if cy.member[b] {
-                    break;
-                }
-                let _ = write!(via, " | loop b{} depth {} exit {:?}", cy.header, cy.depth, ua.map(ua.exit_level[c]));
-                cycle = cy.parent;
-            }
-            let _ = write!(via, " | varies at %{source}: {}", describe(m, source));
-            via.push(']');
-            return (kind, via);
-        }
-        if matches!(op, Op::Phi(_)) && ua.map(ua.join_level[b]) > level {
-            let mut kind = match ua.header_exit(b) {
-                Some(_) => "phi.header-join",
-                None => "phi.join",
-            }
-            .to_string();
-            let mut via = format!(" [join {:?}", ua.map(ua.join_level[b]));
-            let mut on_claim = false;
-            for &d in &ua.order {
-                let Some(super::super::Term::CondBr(c, t, f)) = m.blocks[d].term else {
-                    continue;
-                };
-                if t == f || ua.at(c, d) <= level {
-                    continue;
-                }
-                if ua.spread(m, super::Fork::Branch(d)).joins.contains(&b) {
-                    let legacy = match c {
-                        V::Inst(x) => claims.get(x as usize).copied().unwrap_or(false),
-                        _ => true,
-                    };
-                    let text = match c {
-                        V::Inst(x) => describe(m, x as usize),
-                        other => format!("{other:?}"),
-                    };
-                    on_claim |= legacy;
-                    let _ = write!(via, " | fork b{d} cond {:?} legacy {legacy}: {text}", ua.at(c, d));
-                }
-            }
-            for (c, cy) in ua.cycles.iter().enumerate() {
-                if ua.map(ua.exit_level[c]) > level && ua.spread(m, super::Fork::Exit(c)).joins.contains(&b) {
-                    let _ = write!(via, " | exits of loop b{} {:?}", cy.header, ua.map(ua.exit_level[c]));
-                }
-            }
-            if on_claim {
-                kind.push_str(":fork-on-legacy-claim");
-            }
-            via.push(']');
-            return (kind, via);
-        }
-        let mut seen = Vec::new();
-        for_each_operand(op, |v| {
-            if let V::Inst(k) = v {
-                seen.push(format!("%{k}:{:?}", ua.defined_level(v)));
-            }
-        });
-        (
-            format!("rule:{}", family(m, ua, i)),
-            format!(" [new {:?}; operands {}]", ua.defined_level(V::Inst(i as u32)), seen.join(" ")),
-        )
-    }
-
-    fn vary_source(m: &Module, ua: &UniformAnalysis, mut k: usize) -> usize {
-        loop {
-            let b = ua.owner[k];
-            if b == usize::MAX || !ua.steady(m, k as u32, b) {
-                return k;
-            }
-            let Some(target) = ua.vary[k] else {
-                return k;
-            };
-            let mut next = None;
-            for_each_operand(&m.insts[k].op, |v| {
-                if let V::Inst(o) = v
-                    && next.is_none()
-                    && ua.owner[o as usize] != usize::MAX
-                    && ua.lift(ua.vary[o as usize], b) == Some(target)
-                {
-                    next = Some(o as usize);
-                }
-            });
-            match next {
-                Some(o) => k = o,
-                None => return k,
-            }
-        }
-    }
-
-    fn with_tally(f: impl FnOnce(&mut Tally)) {
-        SINK.with(|s| {
-            if let Some(t) = s.borrow_mut().as_mut() {
-                f(t);
-            }
-        });
-    }
-
-    fn row_of<'a>(t: &'a mut Tally, name: &str, level: Level) -> &'a mut Row {
-        let shader = t.shader.clone();
-        let row = t.rows.entry(name.to_string()).or_default();
-        row.level = Some(level);
-        row.evaluations += 1;
-        if row.seen_in.as_deref() != Some(shader.as_str()) {
-            row.seen_in = Some(shader);
-            row.shaders += 1;
-        }
-        row
-    }
-
-    fn note_analysis(t: &mut Tally, m: &Module, ua: &UniformAnalysis) {
-        t.analyses += 1;
-        if !ua.reducible() {
-            t.irreducible += 1;
-        }
-        for i in 0..m.insts.len() {
-            if valued(m, i) && ua.reached(V::Inst(i as u32)) {
-                t.levels[ua.defined_level(V::Inst(i as u32)) as usize] += 1;
-            }
-        }
-    }
-
-    pub(in crate::emit::bitcode) fn values(m: &Module, scope: Scope, rows: &[(&str, Level, &[bool])]) {
-        if !armed() {
-            return;
-        }
-        let ua = UniformAnalysis::new(m, scope);
-        with_tally(|t| {
-            note_analysis(t, m, &ua);
-            let shader = t.shader.clone();
-            for &(name, level, claims) in rows {
-                let row = row_of(t, name, level);
-                let n = m.insts.len();
-                let mut legacy_only = vec![false; n];
-                let mut new_only = vec![false; n];
-                for i in 0..n {
-                    if !valued(m, i) {
-                        continue;
-                    }
-                    let v = V::Inst(i as u32);
-                    let legacy = claims.get(i).copied().unwrap_or(false);
-                    if !ua.reached(v) {
-                        row.unreached_claims += u64::from(legacy);
-                        continue;
-                    }
-                    let new = ua.defined_level(v) <= level;
-                    row.compared += 1;
-                    match (legacy, new) {
-                        (true, true) => row.both += 1,
-                        (false, false) => row.neither += 1,
-                        (true, false) => {
-                            row.legacy_only += 1;
-                            legacy_only[i] = true;
-                        }
-                        (false, true) => {
-                            row.new_only += 1;
-                            row.new_only_everywhere += u64::from(ua.level(v) <= level);
-                            new_only[i] = true;
-                        }
-                    }
-                    if legacy && new && ua.level(v) > level {
-                        row.temporal += 1;
-                        let e = format!(
-                            "{shader} b{} {} [def {:?}, all-uses {:?}]",
-                            ua.owner[i],
-                            describe(m, i),
-                            ua.defined_level(v),
-                            ua.level(v)
-                        );
-                        push_unique(&mut row.temporal_examples, LEGACY_EXAMPLES, e);
-                    }
-                }
-                for i in 0..n {
-                    if legacy_only[i] {
-                        let root = !operands(m, i).iter().any(|&k| legacy_only[k]);
-                        row.legacy_only_roots += u64::from(root);
-                        let mut why = String::from("-");
-                        if root {
-                            let (w, via) = cause(m, &ua, i, level, claims);
-                            why = w.clone();
-                            *row.legacy_only_causes.entry(w.clone()).or_default() += 1;
-                            let e = format!("{shader} b{} {}{via}", ua.owner[i], describe(m, i));
-                            push_unique(row.legacy_cause_examples.entry(w).or_default(), FAMILY_EXAMPLES, e);
-                        }
-                        row.legacy_all.push(format!(
-                            "{shader}\tb{}\t%{i}\t{}\t{}\t{why}\t{}",
-                            ua.owner[i],
-                            family(m, &ua, i),
-                            if root { "root" } else { "propagated" },
-                            describe(m, i)
-                        ));
-                        let e = format!(
-                            "{shader} b{} {} [{} new {:?}]",
-                            ua.owner[i],
-                            describe(m, i),
-                            if root { "root" } else { "propagated" },
-                            ua.defined_level(V::Inst(i as u32))
-                        );
-                        push_unique(&mut row.legacy_examples, LEGACY_EXAMPLES, e);
-                    }
-                    if new_only[i] {
-                        if operands(m, i).iter().any(|&k| new_only[k]) {
-                            row.new_only_propagated += 1;
-                            continue;
-                        }
-                        let fam = family(m, &ua, i);
-                        *row.new_only_roots.entry(fam.clone()).or_default() += 1;
-                        let e = format!(
-                            "{shader} b{} {} [new {:?}]",
-                            ua.owner[i],
-                            describe(m, i),
-                            ua.defined_level(V::Inst(i as u32))
-                        );
-                        push_unique(row.new_examples.entry(fam).or_default(), FAMILY_EXAMPLES, e);
-                    }
-                }
-            }
-        });
-    }
-
-    pub(in crate::emit::bitcode) fn sites(
-        m: &Module,
-        scope: Scope,
-        name: &str,
-        level: Level,
-        sites: &[(V, usize, bool)],
-    ) {
-        if !armed() {
-            return;
-        }
-        let ua = UniformAnalysis::new(m, scope);
-        with_tally(|t| {
-            let shader = t.shader.clone();
-            let row = row_of(t, name, level);
-            for &(v, b, legacy) in sites {
-                if !ua.reached(v) || ua.rank.get(b).is_none_or(|&r| r == usize::MAX) {
-                    row.unreached_claims += u64::from(legacy);
-                    continue;
-                }
-                let new = ua.at(v, b) <= level;
-                row.compared += 1;
-                let text = match v {
-                    V::Inst(i) => describe(m, i as usize),
-                    other => format!("{other:?}"),
-                };
-                match (legacy, new) {
-                    (true, true) => row.both += 1,
-                    (false, false) => row.neither += 1,
-                    (true, false) => {
-                        row.legacy_only += 1;
-                        row.legacy_only_roots += 1;
-                        let e = format!("{shader} use b{b} {text} [new {:?}]", ua.at(v, b));
-                        push_unique(&mut row.legacy_examples, LEGACY_EXAMPLES, e);
-                        row.legacy_all.push(format!("{shader}\tuse b{b}\t{v:?}\tsite\troot\t-\t{text}"));
-                    }
-                    (false, true) => {
-                        row.new_only += 1;
-                        row.new_only_everywhere += 1;
-                        let fam = match v {
-                            V::Inst(i) => family(m, &ua, i as usize),
-                            _ => "constant".to_string(),
-                        };
-                        *row.new_only_roots.entry(fam.clone()).or_default() += 1;
-                        let e = format!("{shader} use b{b} {text} [new {:?}]", ua.at(v, b));
-                        push_unique(row.new_examples.entry(fam).or_default(), FAMILY_EXAMPLES, e);
-                    }
-                }
-            }
-        });
-    }
-
-    pub(in crate::emit::bitcode) fn static_uniform(m: &Module, name: &str, depth: u32, seed: &[Option<bool>]) {
-        if !armed() {
-            return;
-        }
-        let mut memo = seed.to_vec();
-        memo.resize(m.insts.len(), None);
-        let reached = m.reached();
-        let mut claims = vec![false; m.insts.len()];
-        for (b, blk) in m.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                claims[i as usize] = uniform(m, V::Inst(i), &mut memo, depth);
-            }
-        }
-        values(m, Scope::plain(), &[(name, Level::Group, claims.as_slice())]);
-    }
-
-    pub(in crate::emit::bitcode) fn fold(m: &Module, uni: &[bool], local: &[u32]) {
-        if !armed() {
-            return;
-        }
-        let mut claims = uni.to_vec();
-        claims.resize(m.insts.len(), false);
-        for &i in local {
-            claims[i as usize] = true;
-        }
-        values(m, Scope::plain(), &[("fold_uniform_wave_reads", Level::Wave, claims.as_slice())]);
-    }
-
-    pub(in crate::emit::bitcode) fn d2(m: &Module, ctx: &super::OptContext, group: &[bool], wave: &[bool]) {
-        values(
-            m,
-            Scope::of_context(ctx),
-            &[("d2.uniformity.group", Level::Group, group), ("d2.uniformity.wave", Level::Wave, wave)],
-        );
-    }
-
-    pub(in crate::emit::bitcode) fn lds_preload(m: &Module, claims: &[bool]) {
-        values(m, Scope::tables(), &[("lds_preload", Level::Group, claims)]);
     }
 }
 
@@ -1732,11 +1309,13 @@ mod tests {
         assert_eq!(ua.level(uniform.counter), Level::Group);
         assert_eq!(ua.level(uniform.bound), Level::Group);
         assert!(ua.is_group(uniform.counter));
+        assert!(ua.reducible());
 
         let divergent_exit = counted_loop(true, false);
         let ua = analyse(&divergent_exit.m);
         assert_eq!(ua.defined_level(divergent_exit.counter), Level::Group);
         assert_eq!(ua.at(divergent_exit.counter, divergent_exit.latch), Level::Group);
+        assert_eq!(ua.header_exit(1), Some(Level::Divergent));
 
         let stepped = counted_loop(false, true);
         let ua = analyse(&stepped.m);
@@ -1867,6 +1446,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn divergent_latches_make_the_header_divergent() {
+        // header: p = phi [0, entry], [1, a], [2, b]; br tid==0 ? a : b;
+        // a, b -> header (two latches the lanes take apart); exit on group.
+        let mut m = module();
+        let i32t = m.int(32);
+        let entry = m.new_block();
+        let header = m.new_block();
+        let body = m.new_block();
+        let a = m.new_block();
+        let b = m.new_block();
+        let exit = m.new_block();
+        let tid = thread(&mut m, entry);
+        let g = group(&mut m, entry);
+        m.terminate(entry, Term::Br(header));
+        let p = m.phi(header, i32t);
+        let zero = m.i32(0);
+        let more = m.cmp(header, pred::NE, g, zero);
+        m.terminate(header, Term::CondBr(more, body, exit));
+        let split = m.cmp(body, pred::EQ, tid, zero);
+        m.terminate(body, Term::CondBr(split, a, b));
+        m.terminate(a, Term::Br(header));
+        m.terminate(b, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        m.set_phi(p, vec![(zero, entry), (one, a), (two, b)]);
+        let ua = analyse(&m);
+        assert_eq!(ua.defined_level(p), Level::Divergent);
+    }
+
     fn bind_table(m: &mut Module, b: usize, register: u32) -> V {
         use crate::emit::shader::ROOT_CBV_SPACE;
         let i32t = m.int(32);
@@ -1900,7 +1510,11 @@ mod tests {
         let void = m.void();
         let undef = m.undef(i32t);
         let word = m.extract(b, load, 0);
-        dx(m, b, "dx.op.rawBufferStore.i32", void, 140, &[handle, index, undef, word]);
+        let handle_ty = m.type_of(handle);
+        let fty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t]);
+        let f = m.function("dx.op.rawBufferStore.i32", fty, None, false);
+        let op = m.i32(140);
+        m.call(b, f, vec![op, handle, index, undef, word]);
     }
 
     fn table_module(register: u32) -> (Module, V) {
@@ -1915,45 +1529,27 @@ mod tests {
     }
 
     #[test]
-    fn slot_table_load_gated_by_its_flag() {
+    fn slot_table_loads_are_group_uniform_despite_stores() {
         use crate::emit::shader::SLOT_TABLES;
-        use crate::emit::with_e3_uniform_viewid;
         let (m, load) = table_module(SLOT_TABLES as u32);
-        let legacy = |on: bool| {
-            with_e3_uniform_viewid(on, || {
-                let mut memo = vec![None; m.insts.len()];
-                super::super::uniformity::uniform(&m, load, &mut memo, 16)
-            })
-        };
-        let plain = |on: bool| with_e3_uniform_viewid(on, || UniformAnalysis::new(&m, Scope::plain()).defined_level(load));
-        assert!(!legacy(false));
-        assert!(legacy(true));
-        assert_eq!(plain(false), Level::Wave);
-        assert_eq!(plain(true), Level::Group);
         assert_eq!(analyse(&m).defined_level(load), Level::Group);
-
+        // Another root view in the same space: an SRV (kind 11) read beside
+        // the program's own stores is only wave-uniform.
         let (m, load) = table_module(SLOT_TABLES as u32 + 7);
-        for on in [false, true] {
-            assert_eq!(
-                with_e3_uniform_viewid(on, || UniformAnalysis::new(&m, Scope::plain()).defined_level(load)),
-                Level::Wave
-            );
-        }
+        assert_eq!(analyse(&m).defined_level(load), Level::Wave);
     }
 
     #[test]
-    fn table_load_stays_steady_across_a_divergent_exit_with_its_flag_off() {
+    fn table_load_stays_steady_across_a_divergent_exit() {
         use crate::emit::shader::SLOT_TABLES;
-        use crate::emit::with_e3_uniform_viewid;
-        for (register, outside) in [(SLOT_TABLES as u32, Level::Wave), (SLOT_TABLES as u32 + 7, Level::Divergent)] {
+        for (register, outside) in [(SLOT_TABLES as u32, Level::Group), (SLOT_TABLES as u32 + 7, Level::Divergent)] {
             let Counted { mut m, exit, .. } = counted_loop(true, false);
             let header = 1;
             let handle = bind_table(&mut m, 0, register);
             let index = group(&mut m, 0);
             let load = raw_load(&mut m, header, handle, index);
             raw_store(&mut m, exit, handle, index, load);
-            let ua = with_e3_uniform_viewid(false, || UniformAnalysis::new(&m, Scope::plain()));
-            assert_eq!(ua.defined_level(load), Level::Wave);
+            let ua = analyse(&m);
             assert_eq!(ua.at(load, exit), outside);
         }
     }
@@ -1975,6 +1571,27 @@ mod tests {
     }
 
     #[test]
+    fn scope_of_context_knows_one_wave_compute_groups() {
+        let ctx = |is_compute: bool, threads: [u32; 3], wave_size: Option<u32>| OptContext {
+            is_compute,
+            is_mesh: false,
+            threads: Some(threads),
+            wave_size,
+            host_wave_min: 32,
+            host_wave_max: 32,
+        };
+        assert!(Scope::of_context(&ctx(true, [32, 1, 1], None)).wave_is_group);
+        assert!(Scope::of_context(&ctx(true, [8, 4, 1], None)).wave_is_group);
+        assert!(!Scope::of_context(&ctx(true, [64, 1, 1], None)).wave_is_group);
+        assert!(Scope::of_context(&ctx(true, [64, 1, 1], Some(64))).wave_is_group);
+        assert!(!Scope::of_context(&ctx(false, [32, 1, 1], None)).wave_is_group);
+        let mut unknown = ctx(true, [32, 1, 1], None);
+        unknown.threads = None;
+        assert!(!Scope::of_context(&unknown).wave_is_group);
+        assert_eq!(Scope::plain(), Scope::tables());
+    }
+
+    #[test]
     fn select_between_value_and_its_first_lane() {
         let mut m = module();
         let b = m.new_block();
@@ -1992,6 +1609,24 @@ mod tests {
         assert_eq!(ua.level(kept), Level::Group);
         assert_eq!(ua.level(mixed), Level::Divergent);
         assert_eq!(ua.level(plain), Level::Divergent);
+    }
+
+    #[test]
+    fn undef_and_shared_loads_are_divergent() {
+        let mut m = module();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let undef = m.undef(i32t);
+        let g = group(&mut m, b);
+        let sum = m.bin(b, Bin::Add, g, undef);
+        let shared = m.global("lds", i32t, 3);
+        let read = m.load(b, shared);
+        m.terminate(b, Term::Ret);
+        let ua = analyse(&m);
+        assert_eq!(ua.level(undef), Level::Divergent);
+        assert_eq!(ua.defined_level(sum), Level::Divergent);
+        assert_eq!(ua.defined_level(read), Level::Divergent);
+        assert_eq!(ua.defined_level(g), Level::Group);
     }
 
     #[test]
@@ -2019,64 +1654,132 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn corpus_oracle() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::path::PathBuf;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let Ok(dir) = std::env::var("LARP_UNIFORM_ORACLE_CORPUS") else {
-            return;
+    fn cache_reuses_until_the_module_changes() {
+        let Counted { mut m, counter, .. } = counted_loop(false, false);
+        let cache = UniformityCache::default();
+        let a = cache.get(&m, Scope::plain());
+        let b = cache.get(&m, Scope::plain());
+        assert!(Arc::ptr_eq(&a, &b));
+        let narrow = Scope {
+            host_tables: true,
+            wave_is_group: true,
         };
-        let out = PathBuf::from(std::env::var("LARP_UNIFORM_ORACLE_OUT").expect("LARP_UNIFORM_ORACLE_OUT"));
-        let threads: usize = std::env::var("LARP_UNIFORM_ORACLE_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(8);
-        crate::emit::set_host_max_wave(32);
-        crate::emit::set_host_nvidia(true);
-        crate::emit::set_host_blackwell(true);
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("dxbc"))
-            .collect();
-        files.sort();
-        let next = AtomicUsize::new(0);
-        let total = Mutex::new(oracle::Tally::default());
-        let lines = Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                std::thread::Builder::new()
-                    .stack_size(256 << 20)
-                    .spawn_scoped(s, || {
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(path) = files.get(i) else { break };
-                            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-                            let bytes = std::fs::read(path).unwrap();
-                            oracle::arm(&stem);
-                            let result = catch_unwind(AssertUnwindSafe(|| crate::emit::translate(&bytes)));
-                            let tally = oracle::take().unwrap_or_default();
-                            let line = match result {
-                                Ok(Ok(o)) => format!("{stem}\tOK\t{}\t{}", o.dxil.len(), blake3::hash(&o.dxil).to_hex()),
-                                Ok(Err(e)) => format!("{stem}\tERR\t0\t{e}"),
-                                Err(_) => format!("{stem}\tPANIC\t0\t-"),
-                            };
-                            total.lock().unwrap().merge(tally);
-                            lines.lock().unwrap().push(line);
-                        }
-                    })
-                    .unwrap();
+        assert!(!Arc::ptr_eq(&a, &cache.get(&m, narrow)));
+        let one = m.i32(1);
+        m.bin(3, Bin::Add, counter, one);
+        let c = cache.get(&m, Scope::plain());
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(*c == UniformAnalysis::new(&m, Scope::plain()));
+    }
+
+    fn sink(m: &mut Module, b: usize, v: V) {
+        let ty = m.type_of(v);
+        let ptr = m.global("out", ty, 3);
+        m.store(b, ptr, v);
+    }
+
+    fn stored(m: &Module, b: usize) -> Vec<V> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folds_wave_ops_on_wave_uniform_values() {
+        let mut m = module();
+        let b = m.new_block();
+        let i1 = m.int(1);
+        let i32t = m.int(32);
+        let tid = thread(&mut m, b);
+        let g = group(&mut m, b);
+        let zero = m.i32(0);
+        let first = first_lane(&mut m, b, tid);
+        // `first` is wave-uniform: reading it again changes nothing.
+        let again = first_lane(&mut m, b, first);
+        let flag = m.cmp(b, pred::EQ, g, zero);
+        let any = dx(&mut m, b, "dx.op.waveAnyTrue", i1, 113, &[flag]);
+        let all = dx(&mut m, b, "dx.op.waveAllTrue", i1, 114, &[flag]);
+        let eq = dx(&mut m, b, "dx.op.waveActiveAllEqual.i32", i1, 115, &[g]);
+        let three = m.i32(3);
+        let unsigned = m.i8(1);
+        let max = dx(&mut m, b, "dx.op.waveActiveOp.i32", i32t, 119, &[first, three, unsigned]);
+        let sum_op = m.i32(0);
+        let sum = dx(&mut m, b, "dx.op.waveActiveOp.i32", i32t, 119, &[first, sum_op, unsigned]);
+        let lane = m.i32(5);
+        let at = dx(&mut m, b, "dx.op.waveReadLaneAt.i32", i32t, 117, &[g, lane]);
+        let varying = first_lane(&mut m, b, tid);
+        for v in [again, any, all, eq, max, sum, at, varying] {
+            sink(&mut m, b, v);
+        }
+        m.terminate(b, Term::Ret);
+        let cache = UniformityCache::default();
+        assert!(m.fold_analysed_wave_ops(&cache, Scope::plain()));
+        let yes = m.bool(true);
+        assert_eq!(stored(&m, b), vec![first, flag, flag, yes, first, sum, g, varying]);
+        assert!(!m.fold_analysed_wave_ops(&cache, Scope::plain()));
+    }
+
+    #[test]
+    fn pixel_programs_fold_only_first_lane_reads() {
+        let mut m = module();
+        m.pixel_stage = true;
+        let b = m.new_block();
+        let i1 = m.int(1);
+        let g = group(&mut m, b);
+        let zero = m.i32(0);
+        let first = first_lane(&mut m, b, g);
+        let flag = m.cmp(b, pred::EQ, g, zero);
+        let any = dx(&mut m, b, "dx.op.waveAnyTrue", i1, 113, &[flag]);
+        sink(&mut m, b, first);
+        sink(&mut m, b, any);
+        m.terminate(b, Term::Ret);
+        assert!(m.fold_analysed_wave_ops(&UniformityCache::default(), Scope::plain()));
+        assert_eq!(stored(&m, b), vec![g, any]);
+    }
+
+    #[test]
+    fn wave_value_after_a_divergent_exit_is_not_folded() {
+        let Counted {
+            mut m, exit, latch, ..
+        } = counted_loop(true, false);
+        let header = 1;
+        let tid = thread(&mut m, header);
+        let inside = first_lane(&mut m, header, tid);
+        let in_loop = first_lane(&mut m, latch, inside);
+        sink(&mut m, latch, in_loop);
+        let after = first_lane(&mut m, exit, inside);
+        sink(&mut m, exit, after);
+        assert!(m.fold_analysed_wave_ops(&UniformityCache::default(), Scope::plain()));
+        assert_eq!(stored(&m, latch), vec![inside]);
+        assert_eq!(stored(&m, exit), vec![after]);
+    }
+
+    #[test]
+    fn switch_gates_the_pipeline_fold() {
+        for on in [true, false] {
+            FORCE.with(|f| f.set(Some(on)));
+            let mut m = module();
+            let b = m.new_block();
+            let g = group(&mut m, b);
+            let one = m.i32(1);
+            let x = m.bin(b, Bin::Add, g, one);
+            let first = first_lane(&mut m, b, x);
+            let i32t = m.int(32);
+            let ptr = m.global("out", i32t, 3);
+            m.store(b, ptr, first);
+            m.terminate(b, Term::Ret);
+            m.set_wave_uniform(false, false);
+            m.optimise(super::super::opt::FOLD | super::super::opt::DEAD);
+            let stored = stored(&m, b)[0];
+            if on {
+                assert_eq!(stored, x);
             }
-        });
-        let mut lines = lines.into_inner().unwrap();
-        lines.sort();
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join("hashes.tsv"), lines.join("\n") + "\n").unwrap();
-        let total = total.into_inner().unwrap();
-        std::fs::write(out.join("oracle.md"), total.render()).unwrap();
-        std::fs::write(out.join("legacy-only.tsv"), total.legacy_table()).unwrap();
-        eprintln!("ORACLE shaders={} analyses={}", lines.len(), total.analyses);
+        }
+        FORCE.with(|f| f.set(None));
     }
 }

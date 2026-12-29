@@ -57,18 +57,18 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// 1: enabled (HDR10 when `hdr` / `LARP_HDR` is `on` or `renodx` and the Windows display is in HDR),
+/// 2: disabled (SDR), also once the swap chain refused HDR10.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+    if let Some([min, max, max_full]) = larp_gpu::hdr::title_display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
             unsafe {
-                let out = info.cast::<[f32; 3]>();
-                out.write([min, max, max_full]);
+                info.cast::<[f32; 3]>().write([min, max, max_full]);
             }
         }
-        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        tracing::info!(preference, min, max, max_full, renodx = larp_gpu::hdr::is_renodx(), "HDR mode: enabled (HDR10)");
         return 1;
     }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
@@ -133,13 +133,58 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshotResult` (252 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Screenshot {
+    local_id: [u8; 250],
+    formats: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<Screenshot>() == 252);
+
+impl Screenshot {
+    fn new(id: &str) -> Self {
+        let mut local_id = [0u8; 250];
+        let bytes = id.as_bytes();
+        let len = bytes.len().min(local_id.len() - 1);
+        local_id[..len].copy_from_slice(&bytes[..len]);
+        Self {
+            local_id,
+            formats: 1, // XAppCaptureScreenshotFormatFlag::SDR
+        }
+    }
+}
+
+fn screenshots_folder() -> std::path::PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) }
+        .ok()
+        .and_then(|raw| {
+            let s = unsafe { raw.to_string() }.ok();
+            unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+            s.map(std::path::PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Pictures")))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    pictures.join("Grand Theft Auto VI")
+}
+
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    let now = unsafe {
+        let mut st = std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    };
+    let id = format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
+    );
+    let path = screenshots_folder().join(format!("{id}.png"));
+    tracing::info!(path = %path.display(), "screenshot: capturing next frame");
+    larp_gpu::capture::shoot(path);
+    put(result.cast(), Screenshot::new(&id))
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -159,11 +204,37 @@ static SHELL_VTABLE: Methods<6> = Methods([
     close_deferral as *const (),   // 0x28
 ]);
 
-static CAPTURE_VTABLE: Methods<6> = Methods([
+static CAPTURE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     missing::<3> as *const (),    // 0x18 diagnostic screenshot
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
+    missing::<6> as *const (),
+    missing::<7> as *const (),
+    missing::<8> as *const (),
+    missing::<9> as *const (),
+    missing::<10> as *const (),
+    missing::<11> as *const (),
+    missing::<12> as *const (),
+    missing::<13> as *const (),
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_result_stores_nul_terminated_id_and_sdr_flag() {
+        let s = Screenshot::new("2026-12-22_12-34-56-789");
+        assert_eq!(std::mem::size_of::<Screenshot>(), 252);
+        assert_eq!(&s.local_id[..23], b"2026-12-22_12-34-56-789");
+        assert_eq!(s.local_id[23], 0);
+        assert_eq!(s.formats, 1);
+        let long = "x".repeat(300);
+        let truncated = Screenshot::new(&long);
+        assert_eq!(truncated.local_id[249], 0);
+        assert!(truncated.local_id[..249].iter().all(|&b| b == b'x'));
+    }
+}

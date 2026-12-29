@@ -14,6 +14,8 @@
 //! image before placing an entry hook at `0x144e4e010`. When a push would take
 //! live bytes past `0xff00`, the oldest live records are killed down to `0x8000`
 //! via the title's own kill (`0x144e4e790`) and compacted (`0x145296600`).
+//!
+//! Adapted from larp-more-better v0.6.3 (`af6892c`, GPL-3.0-or-later).
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -226,7 +228,15 @@ pub(crate) fn records(h: &Head, rd: impl Fn(u64) -> [u8; 16]) -> Option<Vec<(u64
     (pos == end).then_some(v)
 }
 
-/// Returns the oldest live records to kill so live bytes drop to `<= keep`.
+/// The one record type the title keeps any number of; of the others
+/// compaction keeps one for each key.
+const UNLIMITED: u8 = 0x1a;
+
+/// Returns the live records to kill so live bytes drop to `<= keep`: the
+/// oldest of type [`UNLIMITED`], which are what fills a set, and only if
+/// those are not enough the oldest of any other. Another type's record is
+/// its key's only value. One set once and still in use is the oldest of all;
+/// killed, whoever reads the key gets its default until it is set again.
 pub(crate) fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
     let mut live: u32 = recs
         .iter()
@@ -234,13 +244,15 @@ pub(crate) fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u3
         .map(|r| u32::from(r.1))
         .sum();
     let mut kill = Vec::new();
-    for &(at, size, ty) in recs.iter().rev() {
-        if live <= keep {
-            break;
-        }
-        if ty != 0 {
-            kill.push(at);
-            live -= u32::from(size);
+    for unlimited in [true, false] {
+        for &(at, size, ty) in recs.iter().rev() {
+            if live <= keep {
+                break;
+            }
+            if ty != 0 && (ty == UNLIMITED) == unlimited {
+                kill.push(at);
+                live -= u32::from(size);
+            }
         }
     }
     (kill, live)
@@ -586,6 +598,23 @@ mod tests {
         assert!(left <= KEEP && left + 0x30 > KEEP);
         assert_eq!(kill[0], recs.last().unwrap().0);
         assert_eq!(kill.len() + (left / 0x30) as usize, 1364);
+    }
+
+    #[test]
+    fn a_keys_only_value_outlives_older_unlimited_records() {
+        // Newest first, as the walk gives them; the oldest is another type's.
+        let mut recs: Vec<(u64, u8, u8)> = (0..1000).map(|n| (n * 0x30, 0x30, UNLIMITED)).collect();
+        recs.insert(500, (0x50_0000, 0x20, 0));
+        recs.push((0x60_0000, 0x20, 0x05));
+        let (kill, left) = oldest_to_kill(&recs, KEEP);
+        assert!(left <= KEEP);
+        assert_eq!(kill[0], 999 * 0x30);
+        assert!(!kill.contains(&0x50_0000) && !kill.contains(&0x60_0000));
+        // Only other types left: the oldest of them go.
+        let others: Vec<(u64, u8, u8)> = (0..1000).map(|n| (n * 0x30, 0x30, 0x05)).collect();
+        let (kill, left) = oldest_to_kill(&others, KEEP);
+        assert!(left <= KEEP && left + 0x30 > KEEP);
+        assert_eq!(kill[0], 999 * 0x30);
     }
 
     #[test]

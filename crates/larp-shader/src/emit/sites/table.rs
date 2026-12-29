@@ -1,6 +1,18 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // The entries of `sites::TABLE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
+//
+// Completeness (wave 5K, the glasses/elevator stall hunt): `LARP_SITES_DERIVE=1 tequila
+// translate --list <game>/shaders.rpf` over the whole GTA VI corpus (26,503 containers, 26,084
+// programs) finds a node test (`image_bvh64_intersect_ray` / `image_bvh_intersect_ray`) in
+// exactly these 64 programs and in no other: no program walks a BVH in software for want of
+// an entry. 58 are substituted as host ray queries; the other six, which `host_bindings`
+// refuses (the five `shadowmask:CS_TraceShadowRays_*` with a heap-selected structure, and
+// `GpuParticleCollision:CS_CollisionRaytraced` with own-lane reads), and every one of the
+// 64 besides, ship a hardware-RT replacement (`shaders/replace/<hash>.compute.views`; see
+// `builtin_parameters_and_host_bindings`). None of them is a glass, mirror or transparency
+// pass. A new entry belongs here only for a program that scan reports unlisted.
 &[
     include!("table/f607780aa8e502d0.rs"),
     include!("table/0873f80dd84a3c5c.rs"),

@@ -1,6 +1,8 @@
 //! The flags of the title's file opens (`CreateFileW`, `CreateFileA`,
 //! `CreateFile2`), outside DirectStorage.
 //!
+//! Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+//!
 //! `LARP_FILES_BUFFERED` (on by default; `0` or `off` turns it off): the
 //! title's opens for reading (read access, no write access) lose
 //! `FILE_FLAG_NO_BUFFERING` and gain `FILE_FLAG_SEQUENTIAL_SCAN` unless

@@ -23,6 +23,9 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    // SampleHairScreenSpace siblings (WaveWide in whole.rs; NEAT v0.2.0 0a8b11c, GPL-3.0-or-later).
+    0x888af37a584acf98, // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace
+    0x2889c21328c69e58, // CS_GenerateShadowMasks_SampleHairScreenSpace
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): the read of LDS[0] at
     //   0x6324, whose address v1 is set to 0 at 0x631c under the EXEC of 0x6318 only.
@@ -49,26 +52,30 @@
     0x55679a0547649d0b, // CS_Tree_BatchCull
     0x647443e8b7b68415, // CS_GeneratePowerOfTwoMips
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR
+    0xfd8393c7f4e0e3da, // CS_RayPrePass_Opaque (NEAT v0.2.0 039aec7)
     0x78c04f8d197a2904, // CS_AmbientMapSkyClassified32
     0x7c4002c5baa28f33, // CS_GenerateNonPowerOfTwoAlongYMips
     0x89d08e561897d4e5, // CS_Tree_BatchCull_ImposterOnly
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
+    0xedb8e66237fc38e6, // CS_RayPrePass_Alpha_SSR (NEAT v0.2.0 039aec7)
+    0x049459e0c78e0d50, // CS_RayPrePass_Water (NEAT v0.2.0 039aec7)
+    0x11276d0c8bbe180a, // CS_RayPrePass_Water_SSR (NEAT v0.2.0 039aec7)
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
-    // Reads seen out of the group's memory on a host (an LDS fault in an Aftermath capture),
-    // each from lanes outside EXEC:
-    // - CS_CullWaterPatchesUsingCalmingInfo, and the plane-shot program (a read past the
-    //   group's 131 dwords).
-    // - TemporalResolve1_Alpha: a read of the group's uint[385] followed by a select that keeps
-    //   the value only in the lanes that run.
-    // - CS_CalcRTClassificationListCounts: the same form on the group's uint[929], in two
-    //   captures; its raster sibling eae3498e6553afa8 is above.
-    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
-    0xbad01f53f53248e5, // plane-shot
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531 / #2404)
+    0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
+    // TemporalResolve1_Alpha and CS_CalcRTClassificationListCounts: a group-memory read from
+    // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // TemporalResolve1 siblings: the same EXEC-guarded cache reads as 71883e40620a567a and
+    // 34992f2b65a789a5. Adapted from NEAT v0.2.0
+    // (clemthohere/NEAT-Xbox-compatibility-layer, 0a8b11c), GPL-3.0-or-later.
+    0x0ffd3b911e35e7d0, // CS_TemporalResolve1_Opaque_FrameStatistics
+    0x6547aeeef562cc81, // CS_TemporalResolve1_Opaque
+    0xcdaa46da629ca631, // CS_TemporalResolve1_Water
 ]

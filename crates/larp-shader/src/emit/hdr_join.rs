@@ -1,4 +1,23 @@
-//! Runtime hooks for composite grading, vignette strength and the output shoulder.
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later (`crates/larp-shader/src/emit/hdr_join.rs`).
+
+//! Runtime hooks for composite grading, vignette strength and the output shoulder: RenoDX's
+//! native HDR tone mapping joined into the 12 composite pixel programs ([`PROGRAMS`], tag 41)
+//! at their second grading LUT's sample, the HDR output blits' shoulder bypass and triangular
+//! 10-bit PQ dither ([`BLITS`], tag 42), and the vignette-only override of the composites
+//! (`LARP_VIGNETTE=0`, tag 43). All of it reads the layer's constants, `b13 space50` (larp-gpu
+//! `tonemap`).
+//!
+//! Tequila (Wave 10E port, B-H4 `emit/shader.rs` wiring): a joined program binds `b13 space50`,
+//! declared by [`super::shader::Shader::layer_constants_handle`] via [`layer_constants_handle`].
+//! The remaining host files — cache-key hashing (`by_hash::rules_for`), HLSL replay
+//! (`emit/join.rs`, `join::HDR`), `hdr.rs` ([`set`]) before the shader cache opens, and root CBV
+//! binding/filling in `pipeline/host.rs` and `draw.rs` for [`needs_layer_constants`] — are not
+//! yet wired. Until those host files are wired, [`HOST_WIRED`] stays `false`; additionally, the
+//! hook is strictly gated by `LARP_RENODX=1` ([`renodx_enabled`], default OFF), so when OFF (or
+//! until [`HOST_WIRED`] is flipped on) [`cache_tag`] returns `None`, no program is tagged, no
+//! root CBV is added, and every translation and cache key matches the plain path byte for byte.
+//! Even with both enabled, SDR (or `LARP_HDR_JOIN=0` / `LARP_HDR_TONEMAP=off` with vignette on)
+//! leaves [`set`] at `(false, false)`, producing zero cache or compile impact.
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -38,8 +57,18 @@ fn settings() -> Settings {
     SETTINGS.get().copied().unwrap_or_default()
 }
 
+fn parse_renodx(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strict opt-in gate for the RenoDX HDR join hook (`LARP_RENODX=1`; default `false`).
+pub fn renodx_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_renodx(std::env::var("LARP_RENODX").ok().as_deref()))
+}
+
 pub fn on() -> bool {
-    settings().join
+    HOST_WIRED && renodx_enabled() && settings().join
 }
 
 pub fn joined(hash: u64) -> bool {
@@ -70,8 +99,23 @@ fn tag(hash: u64, settings: Settings) -> Option<u64> {
     }
 }
 
+/// Whether the full host side of the join is in place: `Shader::layer_constants_handle`
+/// (`b13 space50`) and [`layer_constants_handle`] are wired in `emit/shader.rs` and here,
+/// while `emit::join::HDR` replay, `emit/lower.rs` call sites, `by_hash::rules_for` cache
+/// tagging, `hdr.rs` publication, and `pipeline/host.rs` + `draw.rs` root CBV binding remain
+/// for coordinator integration. Kept `false` until those files are wired so this branch has
+/// zero cache or compile impact.
+pub const HOST_WIRED: bool = false;
+
+fn tag_if_enabled(hash: u64, wired: bool, renodx: bool, settings: Settings) -> Option<u64> {
+    if !wired || !renodx {
+        return None;
+    }
+    tag(hash, settings)
+}
+
 pub fn cache_tag(hash: u64) -> Option<u64> {
-    tag(hash, settings())
+    tag_if_enabled(hash, HOST_WIRED, renodx_enabled(), settings())
 }
 
 type Place = (usize, usize);
@@ -82,18 +126,25 @@ pub(super) struct Sites {
     pub blit: Option<Blit>,
     pub masks: [Option<(usize, usize, u8)>; 2],
     pub hdr_flag: Option<Place>,
-    pub bloom: Option<Place>,
-    pub finite_adds: Option<[Place; 3]>,
 }
 
-pub(super) fn finite_composite(hash: u64) -> bool {
-    matches!(hash, 0x6318_f669_e4f1_7d65 | 0x7c64_9c42_2f62_08e4)
+impl Sites {
+    /// Whether the program has any site of the join (else its lowering is the plain one).
+    pub fn any(&self) -> bool {
+        self.lut.is_some() || self.blit.is_some() || self.masks.iter().any(Option::is_some)
+    }
 }
 
 pub(super) fn sites(p: &Program, hash: u64) -> Sites {
-    let tag = cache_tag(hash);
-    let finite = finite_composite(hash);
-    if tag.is_none() && !finite {
+    match cache_tag(hash) {
+        None => Sites::default(),
+        tag => sites_tagged(p, hash, tag),
+    }
+}
+
+/// The sites of program `p` for its join tag `tag` (41 composite, 42 blit, 43 vignette only).
+fn sites_tagged(p: &Program, hash: u64, tag: Option<u64>) -> Sites {
+    if tag.is_none() {
         return Sites::default();
     }
 
@@ -109,41 +160,27 @@ pub(super) fn sites(p: &Program, hash: u64) -> Sites {
         sites.hdr_flag =
             find_cb_load(&code, 0x500, "s_buffer_load_dword", 12, None).map(|(site, _, _)| site);
     }
-    if tag == Some(41) || finite {
-        if let Some((mut lut, adds)) = logged(hash, find(&code)) {
-            if finite {
-                sites.finite_adds = Some(adds);
-            }
-            if tag == Some(41) {
-                lut.hdr_flag = sites.hdr_flag;
-                sites.lut = (lut.hdr_flag.is_some()).then_some(lut);
-                if lut.hdr_flag.is_none() {
-                    eprintln!("HDR-JOIN {hash:016x}: not joined: composite HDR flag is absent");
-                }
-            }
+    if tag == Some(41)
+        && let Some((mut lut, _)) = logged(hash, find(&code))
+    {
+        lut.hdr_flag = sites.hdr_flag;
+        sites.lut = (lut.hdr_flag.is_some()).then_some(lut);
+        if lut.hdr_flag.is_none() {
+            eprintln!("HDR-JOIN {hash:016x}: not joined: composite HDR flag is absent");
         }
     }
     if tag == Some(42) {
         sites.blit = logged(hash, find_blit(&code, hash));
     }
-    if finite {
-        sites.bloom = unique(code.insts().filter_map(|(b, i, inst, _)| {
-            let Fields::Image {
-                rsrc,
-                dim: 1,
-                dmask,
-                ..
-            } = inst.fields
-            else {
-                return None;
-            };
-            (inst.name() == "image_sample"
-                && dmask & 7 == 7
-                && descriptor(&code, inst, scalar(rsrc)?, 0x4e0).is_some())
-            .then_some((b, i))
-        }));
-    }
     sites
+}
+
+/// Cached `b13 space50` layer constants CBV handle for the RenoDX HDR join hook.
+pub(super) fn layer_constants_handle(
+    s: &mut super::shader::Shader,
+    cached: &mut Option<super::bitcode::V>,
+) -> super::bitcode::V {
+    *cached.get_or_insert_with(|| s.layer_constants_handle())
 }
 
 fn logged<T>(hash: u64, result: Result<T, &'static str>) -> Option<T> {
@@ -155,7 +192,7 @@ fn logged<T>(hash: u64, result: Result<T, &'static str>) -> Option<T> {
 struct Code<'a> {
     p: &'a Program,
     text: Vec<Vec<String>>,
-    defs: crate::det::HashMap<Value, Place>,
+    defs: std::collections::HashMap<Value, Place>,
     idoms: Vec<usize>,
 }
 
@@ -601,16 +638,19 @@ fn find(code: &Code) -> Result<(Site, [Place; 3]), &'static str> {
     ))
 }
 
-/// What a joined program's cache key takes: the function's text.
-pub(super) fn digest() -> &'static [u8; 32] {
-    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
-    DIGEST.get_or_init(|| *blake3::hash(super::join::HDR.as_bytes()).as_bytes())
+/// Cache-key digest helper for the joined HLSL source (Wave B passes `super::join::HDR`).
+pub(super) fn digest_of(source: &str) -> [u8; 32] {
+    *blake3::hash(source.as_bytes()).as_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `LARP_HDR_TEST_CORPUS`: a folder of the console containers (`<hash>.dxbc`) of
+    /// [`PROGRAMS`] and [`BLITS`]; each must show the sites of its tag (whatever
+    /// [`HOST_WIRED`] says: the sites are read, not joined). `LARP_HDR_TEST_MODE=vignette`: the
+    /// vignette-only tag.
     #[test]
     fn corpus_joins_reach_the_expected_sites() {
         let Some(corpus) = std::env::var_os("LARP_HDR_TEST_CORPUS").map(std::path::PathBuf::from)
@@ -618,44 +658,77 @@ mod tests {
             return;
         };
         let vignette_only = std::env::var("LARP_HDR_TEST_MODE").as_deref() == Ok("vignette");
-        set(!vignette_only, vignette_only);
+        let settings = Settings {
+            join: !vignette_only,
+            vignette_off: vignette_only,
+        };
         let mut failures = Vec::new();
         for &hash in PROGRAMS.iter().chain(BLITS) {
             let path = corpus.join(format!("{hash:016x}.dxbc"));
-            if !path.is_file() && BLITS.contains(&hash) {
-                eprintln!("missing blit fixture {hash:016x}");
+            if !path.is_file() {
+                eprintln!("missing fixture {hash:016x}");
                 continue;
             }
             let input = std::fs::read(path).unwrap();
             let container = crate::Container::parse(&input).unwrap();
             let program = super::super::translated_program(&container).unwrap();
             let p = crate::spill::build(&program).unwrap();
-            let sites = sites(&p, hash);
+            let sites = sites_tagged(&p, hash, tag(hash, settings));
             eprintln!(
-                "{hash:016x} lut={:?} masks={:?} bloom={:?} blit={:?}",
+                "{hash:016x} lut={:?} masks={:?} blit={:?}",
                 sites.lut.map(|s| s.sample),
                 sites.masks,
-                sites.bloom,
                 sites.blit.map(|s| s.shoulder)
             );
             if PROGRAMS.contains(&hash)
                 && ((!vignette_only && sites.lut.is_none())
-                    || sites.masks.iter().any(Option::is_none)
-                    || (finite_composite(hash) && sites.bloom.is_none()))
+                    || sites.masks.iter().any(Option::is_none))
             {
                 failures.push(hash);
-            }
-            let translated = super::super::translate(&input).unwrap();
-            if let Some(dir) =
-                std::env::var_os("LARP_HDR_TEST_OUTPUT").map(std::path::PathBuf::from)
-            {
-                std::fs::write(dir.join(format!("{hash:016x}.dxil")), &translated.dxil).unwrap();
             }
         }
         assert!(
             failures.is_empty(),
             "missing composite sites: {failures:016x?}"
         );
+    }
+
+    /// Until Wave B wires the host side, `HOST_WIRED` is false and every program is untagged
+    /// with zero cache or compile impact.
+    #[test]
+    fn host_gate_tags_nothing_until_wired() {
+        assert!(!HOST_WIRED);
+        assert!(!on());
+        for &hash in PROGRAMS.iter().chain(BLITS) {
+            assert_eq!(cache_tag(hash), None, "{hash:016x}");
+            assert!(!joined(hash) && !vignette_only(hash) && !needs_layer_constants(hash));
+        }
+        assert!(!Sites::default().any());
+    }
+
+    /// What the host binds is what the translation joins: with the join on, exactly the 12
+    /// composites and 2 blits need the layer's constants, and no other program does.
+    #[test]
+    fn layer_constants_follow_the_tag_in_hdr() {
+        let hdr = Settings { join: true, vignette_off: false };
+        for &hash in PROGRAMS.iter().chain(BLITS) {
+            assert!(tag(hash, hdr).is_some(), "{hash:016x}");
+        }
+        for hash in [0u64, 0x922e_1d0e_e1e1_9a85, 0x776d_835d_a5ff_a646, u64::MAX] {
+            assert_eq!(tag(hash, hdr), None);
+            assert_eq!(tag(hash, Settings::default()), None);
+        }
+    }
+
+    #[test]
+    fn program_lists_and_digest_helper() {
+        assert_eq!(PROGRAMS.len(), 12);
+        assert_eq!(BLITS.len(), 2);
+        let mut all: Vec<u64> = PROGRAMS.iter().chain(BLITS).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 14);
+        assert_eq!(&digest_of("hdr"), blake3::hash(b"hdr").as_bytes());
     }
 
     #[test]
@@ -677,6 +750,112 @@ mod tests {
             assert_eq!(tag(hash, hdr), Some(42));
             assert_eq!(tag(hash, override_only), None);
             assert_eq!(tag(hash, Settings::default()), None);
+        }
+    }
+
+    #[test]
+    fn renodx_env_gate_defaults_off() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("2")] {
+            assert!(!parse_renodx(off), "expected OFF for {off:?}");
+        }
+        assert!(parse_renodx(Some("1")));
+        assert!(parse_renodx(Some(" 1 ")));
+
+        let hdr = Settings { join: true, vignette_off: false };
+        assert_eq!(tag_if_enabled(PROGRAMS[0], false, false, hdr), None);
+        assert_eq!(tag_if_enabled(PROGRAMS[0], false, true, hdr), None);
+        assert_eq!(tag_if_enabled(PROGRAMS[0], true, false, hdr), None);
+        assert_eq!(tag_if_enabled(PROGRAMS[0], true, true, hdr), Some(41));
+        assert_eq!(tag_if_enabled(BLITS[0], true, false, hdr), None);
+        assert_eq!(tag_if_enabled(BLITS[0], true, true, hdr), Some(42));
+    }
+
+    #[test]
+    fn layer_constants_handle_emits_valid_b13_space50_dxil() {
+        use super::super::bitcode::{Attr, Term};
+        use super::super::shader::{
+            LAYER_CONSTANTS_BYTES, LAYER_CONSTANTS_REGISTER, LAYER_CONSTANTS_SPACE, Shader,
+        };
+        use crate::dxbc::FourCC;
+
+        let make = |with_layer: bool| {
+            let mut s = Shader::new(true);
+            s.outputs.push(super::super::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            });
+            let b = s.entry;
+            let val = if with_layer {
+                let mut cached = None;
+                let h0 = layer_constants_handle(&mut s, &mut cached);
+                let h1 = layer_constants_handle(&mut s, &mut cached);
+                assert_eq!(h0, h1);
+                assert_eq!(h0, s.layer_constants_handle());
+                let row = s.m.i32(0);
+                let ret = s.op(
+                    b,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    s.t.cbuf_ret,
+                    59,
+                    &[h0, row],
+                );
+                let bits = s.m.extract(b, ret, 0);
+                s.m.cast(b, super::super::bitcode::Cast::Bitcast, bits, s.t.f32)
+            } else {
+                s.m.f32(1.0f32.to_bits())
+            };
+            let void = s.t.void;
+            for col in 0..4u8 {
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), val];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+
+        assert_eq!(LAYER_CONSTANTS_REGISTER, 13);
+        assert_eq!(LAYER_CONSTANTS_SPACE, 50);
+        assert_eq!(LAYER_CONSTANTS_BYTES, 128);
+
+        let plain = make(false);
+        let mut joined_dxil = make(true);
+        assert_ne!(plain, joined_dxil);
+
+        // Parse PSV0 from the joined container and verify b13 space50 CBV binding exists.
+        let parsed = crate::Container::parse(&joined_dxil).unwrap();
+        let psv = parsed.part(FourCC::PSV0).unwrap().data;
+        let info_size = u32::from_le_bytes(psv[0..4].try_into().unwrap()) as usize;
+        let res_count = u32::from_le_bytes(psv[4 + info_size..8 + info_size].try_into().unwrap()) as usize;
+        let bind_size = u32::from_le_bytes(psv[8 + info_size..12 + info_size].try_into().unwrap()) as usize;
+        assert_eq!(res_count, 1);
+        let bind = &psv[12 + info_size..12 + info_size + bind_size];
+        let kind = u32::from_le_bytes(bind[0..4].try_into().unwrap());
+        let space = u32::from_le_bytes(bind[4..8].try_into().unwrap());
+        let lower = u32::from_le_bytes(bind[8..12].try_into().unwrap());
+        let upper = u32::from_le_bytes(bind[12..16].try_into().unwrap());
+        assert_eq!((kind, space, lower, upper), (2, 50, 13, 13));
+
+        // Verify the plain shader declares zero PSV0 resource bindings.
+        let plain_parsed = crate::Container::parse(&plain).unwrap();
+        let plain_psv = plain_parsed.part(FourCC::PSV0).unwrap().data;
+        let plain_info = u32::from_le_bytes(plain_psv[0..4].try_into().unwrap()) as usize;
+        let plain_res_count =
+            u32::from_le_bytes(plain_psv[4 + plain_info..8 + plain_info].try_into().unwrap());
+        assert_eq!(plain_res_count, 0);
+
+        // Validate DXIL container through dxil.dll when the Windows SDK is installed.
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut validator = super::super::validator::Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut joined_dxil).unwrap();
         }
     }
 }

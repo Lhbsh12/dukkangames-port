@@ -136,8 +136,79 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dsHaptics',
-    label: 'DualSense Haptics (USB)',
-    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
+    label: 'DualSense Haptics',
+    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators over USB audio or Bluetooth (0x32).',
+    control: 'toggle',
+  },
+  {
+    key: 'dsSpeaker',
+    label: 'DualSense Speaker',
+    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker over USB or Bluetooth (when no headphones are plugged in).',
+    control: 'toggle',
+  },
+  {
+    key: 'dsPoliceRadio',
+    label: 'DualSense Police Radio',
+    description: 'Routes police dispatch radio audio through the DualSense built-in speaker over USB or Bluetooth.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsPs5Feel',
+    label: 'DualSense PS5 Feel',
+    description: 'Uses the PS5 build\'s haptic gain, vehicle engine haptics table, and pad-shake levels.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (with PlayStation pad)'],
+      ['on', 'Always on'],
+      ['off', 'Off'],
+    ],
+  },
+  {
+    key: 'dsHapticsGainDb',
+    label: 'Haptics Gain',
+    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (0 dB with PS5 feel, +8 dB without).',
+    control: 'integer',
+    placeholder: 'Auto',
+    unit: 'dB',
+    min: -24,
+    max: 24,
+  },
+  {
+    key: 'dsSpeakerGainDb',
+    label: 'Speaker Gain',
+    description: 'Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.',
+    control: 'integer',
+    placeholder: '0',
+    unit: 'dB',
+    min: -24,
+    max: 24,
+  },
+  {
+    key: 'dsHapticsLog',
+    label: 'Haptics Diagnostic Log',
+    description: 'Writes DualSense haptics, speaker, and police radio mixing levels and frame counts to the log.',
+    control: 'toggle',
+  },
+  {
+    key: 'xboxLed',
+    label: 'Other Controllers LED (Xbox / GameSir)',
+    description: 'Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights by WaterFB. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (off if DualSense connected)'],
+      ['dynamic', 'Dynamic (always on)'],
+      ['off', 'Off'],
+      ['blue', 'Blue'],
+      ['red', 'Red'],
+      ['amber', 'Amber'],
+      ['magenta', 'Magenta'],
+      ['white', 'White'],
+    ],
+  },
+  {
+    key: 'keyboardMouse',
+    label: 'Keyboard and mouse',
+    description: 'Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.',
     control: 'toggle',
   },
   {
@@ -192,9 +263,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssPreset',
     label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
+    description: 'Transformer / CNN render preset for DLSS Super Resolution. Default requests Preset M (RTX 20/30: K) and falls back cleanly on older DLSS runtimes.',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Default (M · RTX 20/30: K)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
@@ -217,24 +288,6 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
     control: 'decimal',
     placeholder: 'Auto',
-  },
-  {
-    key: 'streamBudget',
-    label: 'Stream Budget',
-    description: 'Caps texture and geometry streaming memory requested by the title.',
-    control: 'integer',
-    min: 1,
-    placeholder: 'Default',
-    unit: 'MB',
-  },
-  {
-    key: 'cardBudget',
-    label: 'Card VRAM Budget',
-    description: 'Caps the VRAM allocation budget used by the compatibility layer.',
-    control: 'integer',
-    min: 1,
-    placeholder: 'Default',
-    unit: 'MB',
   },
   {
     key: 'dstorageCacheGb',
@@ -341,12 +394,6 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MiB',
   },
   {
-    key: 'dualsenseSpeaker',
-    label: 'DualSense Controller Speaker (USB)',
-    description: 'Routes DualSense speaker audio output over USB instead of muting the controller speaker.',
-    control: 'toggle',
-  },
-  {
     key: 'shaderReplaceMode',
     label: 'Shader Replacement Mode',
     description: 'Auto uses built-in shaders unless external DXIL files exist; Native forces built-in Dukkan Engine shaders; Pack enforces external DXIL replacements.',
@@ -389,13 +436,14 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'overlayLegacy',
     label: 'Legacy Text Overlay',
-    description: 'Uses the classic monospaced text telemetry overlay instead of the compact D3D12 HUD.',
+    description: 'Uses the legacy monospaced text telemetry overlay instead of the compact D3D12 HUD.',
     control: 'toggle',
   },
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
+  { id: 'hdr', label: 'HDR' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
@@ -473,6 +521,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
       { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
       { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
+      { key: 'Walk', label: 'Walk (Optional)', pad: 'Walk', description: 'Hold to walk slowly on foot (unbound by default; speed set by Walk Speed below).' },
       { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).' },
     ],
   },
@@ -519,20 +568,14 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
-  'hdr',
-  'hdr_peak_brightness',
-  'hdr_black_level',
-  'hdr_brightness',
-  'hdr_paper_white',
-  'hdr_tonemap',
   'resolution',
   'ultrawide',
   'allowTearing',
   'vsync',
   'frame_rate',
   'texture_detail',
-  'vram_limit',
   'gamma',
+  'color_temperature',
   'perfOverlay',
   'panel_scale',
   'perf_alerts',
@@ -544,7 +587,12 @@ export const hdrSliderFields: string[] = [
   'hdr_black_level',
   'hdr_brightness',
   'hdr_paper_white',
+  'hdr_brightness_multiplier',
+  'hdr_peak_nits',
 ]
+
+/** Dedicated HDR tab fields (HDR10 switch + calibration sliders). */
+export const hdrTabFields: string[] = ['hdr', ...hdrSliderFields]
 
 /** DualSense options shown on the Controls page. */
 export const autoPadLayoutControl = {
@@ -553,7 +601,26 @@ export const autoPadLayoutControl = {
   description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
 } as const
 
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dualsenseSpeaker']
+export const walkScaleControl = {
+  key: 'walkScale',
+  label: 'Walk Speed',
+  description: 'Movement speed scale when holding the Walk key on foot (5% to 100%, default 40%).',
+} as const
+
+export const dualsenseFields: string[] = [
+  'dsInput',
+  'dsTriggers',
+  'dsTriggerStrength',
+  'dsLightbar',
+  'xboxLed',
+  'dsHaptics',
+  'dsHapticsGainDb',
+  'dsSpeaker',
+  'dsSpeakerGainDb',
+  'dsPoliceRadio',
+  'dsPs5Feel',
+  'dsHapticsLog',
+]
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
@@ -574,11 +641,15 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
-  'rr_mode',
+  'beer_rr',
   'rr_preset',
   'dlssInt8',
+  'neural_rendering',
+  'neural_rendering_scale',
+  'nr_passes',
+  'nr_color_tone',
   'upscaler_sharpening',
-  'texture_bias',
+  'upscaler_sharpener',
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -603,8 +674,6 @@ export const advancedEngineFields: string[] = [
   'hidePipelineBanner',
   'subrenderWorkers',
   'mipBias',
-  'streamBudget',
-  'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
@@ -632,12 +701,8 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_mode: 'Auto selects Quality on Series S (1280×720 at 1080p) and Performance on Series X. Native / DLAA renders at full resolution (supported on Series X and on Series S up to 2560×1440 with NVIDIA DLSS).',
   perf_alerts: 'Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off disables alerts.',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
-  rr_mode: 'Render scale used when DLSS Ray Reconstruction is active (defaults to your Upscaler Mode).',
   rr_preset: 'DLSS Ray Reconstruction transformer model preset (D, E, F, or NVIDIA Auto).',
   upscaler_sharpening: 'Post-upscale sharpening strength (NVIDIA Image Scaling for DLSS, built-in RCAS for FSR).',
-  texture_bias: 'Upscaler mip LOD bias offset (Auto adjusts by render scale; 0 uses raw title bias).',
-  vram_limit: 'Holds the layer to a percentage of your GPU VRAM (50% to 90%) so texture pools stay under it.',
-  hdr_tonemap: 'HDR tone mapping and grading before the HUD (RenoDRT reference, ACES, DICE, RenoDX, or Off).',
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
   frame_warp: 'Experimental Reflex 2 camera warp before display. Requires NVIDIA RTX, nvngx_latewarp.dll, and an upscaler (not supported with FSR or XeSS Frame Gen).',
   frame_warp_reach: 'Limits how far Frame Warp can rotate each frame (1.9° default matches NGX cleanly).',
@@ -698,12 +763,18 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
     { value: 'dlss', label: 'DLSS' },
-    { value: 'dlss-rr', label: 'DLSS + RR' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
-    { value: 'dittosr', label: 'DittoSR' },
+  ],
+  upscaler_sharpener: [
+    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
+    { value: 'cas', label: 'CAS' },
   ],
   ray_reconstruction: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  beer_rr: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
@@ -757,19 +828,10 @@ export function outputSize(profile: string, resolution: string): string {
 export function fitBadges(key: string, launch: LaunchOptions): string[] {
   switch (key) {
     case 'ray_reconstruction':
-      return ['Experimental', 'Heavy VRAM']
     case 'frame_warp':
       return ['Experimental']
     case 'dlssPreset':
       return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
-    case 'frame_generation':
-      return ['Heavy VRAM']
-    case 'console':
-      return launch.console === 'series-x' ? ['Heavy VRAM'] : []
-    case 'resolution': {
-      const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
-      return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
-    }
     default:
       return []
   }
@@ -884,6 +946,7 @@ export const icons = {
   runtimes: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 13.5 5 8 8 2.5 5 8 2Z"/><path d="M2.5 8 8 11l5.5-3"/><path d="M2.5 11 8 14l5.5-3"/></svg>`,
   mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 2.5h3v1.6a1.4 1.4 0 0 0 2.4 1v3h1.6v3h-1.6v2.4H2.5V5.1h4V2.5Z"/></svg>`,
   console: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M4.8 6.4 7 8.4l-2.2 2M8.4 10.4h2.8"/></svg>`,
+  keyboard: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="3.5" width="13" height="9" rx="1.6"/><path d="M4 6.5h1M7 6.5h1M10 6.5h1M12 6.5h.5M4 9.5h8"/></svg>`,
   search: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5"/><path d="m10.8 10.8 2.8 2.8"/></svg>`,
   revert: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5H10a3.5 3.5 0 1 1 0 7H6.5"/><path d="M6.2 3.2 3.8 5.5l2.4 2.3"/></svg>`,
   folder: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z"/></svg>`,

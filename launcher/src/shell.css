@@ -38,7 +38,7 @@
   --radius-xs: var(--r-in);
   --radius-sm: var(--r);
   --radius-md: 14px;
-  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --rail-width: 236px;
   --titlebar-height: 34px;
   --footer-height: 52px;
@@ -46,13 +46,14 @@
 
   /* derived surfaces: frame (darkest) / page / raised controls */
   --frame: var(--bg);
-  --page: color-mix(in oklab, var(--bg-elevated) 84%, var(--surface));
+  --page: color-mix(in oklab, var(--bg-elevated) 82%, var(--surface));
   --raise: var(--surface);
   --raise-hi: var(--surface-hover);
   --well: var(--bg);
-  --line: color-mix(in oklab, var(--fg) 10%, transparent);
+  --line: color-mix(in oklab, var(--fg) 11%, transparent);
   --accent-hi: color-mix(in oklab, var(--accent) 82%, #ffffff);
-  --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
+  --accent-soft: color-mix(in oklab, var(--accent) 16%, transparent);
+  --vice-soft: color-mix(in oklab, var(--vice-rose) 14%, transparent);
 }
 
 html,
@@ -105,20 +106,39 @@ select:disabled {
 
 .titlebar {
   height: var(--titlebar-height);
-  padding: 0 0 0 12px;
+  padding-inline: 12px 6px;
   justify-content: space-between;
   background: var(--frame);
   border: 0;
 }
 
 .win-btn {
-  width: 46px;
+  width: 32px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   color: var(--fg-subtle);
 }
 
 .win-btn:hover {
   background: var(--raise);
+  border-color: var(--border);
   color: var(--fg);
+}
+
+.win-btn:active {
+  transform: scale(0.95);
+}
+
+.win-btn.close:hover {
+  background: #c42b1c;
+  border-color: #e04f42;
+  color: #ffffff;
+}
+
+.win-btn:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 1px;
 }
 
 .shell {
@@ -150,6 +170,7 @@ select:disabled {
 }
 
 .nav-item {
+  position: relative;
   min-block-size: 42px;
   height: auto;
   padding: 6px 12px;
@@ -160,11 +181,11 @@ select:disabled {
   font-weight: 600;
   color: var(--fg-muted);
   transition:
-    background 170ms var(--ease),
-    border-color 170ms var(--ease),
-    color 170ms var(--ease),
-    box-shadow 170ms var(--ease),
-    transform 170ms var(--ease);
+    background 180ms var(--ease),
+    border-color 180ms var(--ease),
+    color 180ms var(--ease),
+    box-shadow 180ms var(--ease),
+    transform 180ms var(--ease);
 }
 
 .nav-item > svg {
@@ -173,8 +194,8 @@ select:disabled {
 }
 
 .nav-item:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fg) 5%, var(--bg-elevated));
-  border-color: color-mix(in srgb, var(--border-strong) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--vice-rose) 34%, var(--border));
   color: var(--fg);
 }
 
@@ -183,15 +204,32 @@ select:disabled {
 }
 
 .nav-item[aria-selected="true"] {
-  background: var(--raise);
-  border-color: var(--border);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 18%, var(--raise)), color-mix(in srgb, var(--vice-rose) 12%, var(--raise)));
+  border-color: var(--border-strong);
   color: var(--fg);
   font-weight: 650;
-  box-shadow: var(--glass-highlight);
+  box-shadow: var(--glass-highlight), 0 0 0 1px rgba(244, 63, 142, 0.14);
 }
 
 .nav-item[aria-selected="true"]::before {
-  display: none;
+  content: "";
+  position: absolute;
+  inset-inline-start: 3px;
+  inset-block: 8px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--vice-gradient);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-item,
+  .underline-tab {
+    transition: none;
+  }
+
+  .nav-item:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 .nav-pill {
@@ -1060,6 +1098,11 @@ select:disabled {
   font-weight: 600;
   color: var(--fg-subtle);
   white-space: nowrap;
+  transition: color 180ms var(--ease);
+}
+
+.underline-tab:hover:not(:disabled) {
+  color: var(--fg);
 }
 
 .underline-tab[aria-selected="true"] {
@@ -1069,6 +1112,7 @@ select:disabled {
 .underline-tab[aria-selected="true"]::after {
   left: 9px;
   right: 9px;
+  background: var(--vice-gradient);
 }
 
 .settings-header-right {
@@ -1441,12 +1485,21 @@ select:disabled {
 }
 
 .section-jump-bar {
-  top: 42px;
-  z-index: 10;
+  top: 44px;
+  z-index: 11;
+  background: #0a101f;
+  border-top: 0;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  margin-top: -6px;
 }
 
 .adv-toolbar {
-  top: 42px;
+  top: 44px;
+  z-index: 11;
+  background: #0a101f;
+  border-top: 0;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  margin-top: -6px;
   flex-direction: column;
   align-items: stretch;
   gap: 8px;

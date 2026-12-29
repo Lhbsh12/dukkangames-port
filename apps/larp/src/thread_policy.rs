@@ -1,4 +1,20 @@
-//! Opt-in SMT policy setup and SysDependency render-half spin budget.
+//! SysDependency job-system policy (ported from larp-more-better v0.6.3,
+//! GPL-3.0-or-later), for the user-space futex that replaces the title's
+//! worker events (`crate::hooks` `install_sysdep_futex`, `LARP_JOB_FUTEX`):
+//!
+//! - `LARP_PHASE_AWARE_SPIN` (default on): a sleeping worker spins 128
+//!   iterations before `WaitOnAddress` in the update half and none while the
+//!   render half runs (`larp_core::phase::in_run_phases`), where its core is
+//!   wanted by the recording threads.
+//! - `LARP_SYSDEP_EXACT_WAKE` (default on): a wake claims exactly the
+//!   sleepers it needs (`ask` minus those awake), behind a Dekker fence
+//!   that pairs with the sleeper's own store, so no queued job is left with
+//!   every worker asleep.
+//! - `LARP_SYSDEP_LINKED_RECHECK` (default on): before it sleeps, a worker
+//!   looks once more at the pool its pool is linked to, so a job pushed
+//!   there is not stranded until the next wake.
+//! - `LARP_SYSDEP_RENDER_PARK` (opt-in): no spin in the render half even
+//!   with the phase-aware spin off.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
@@ -22,7 +38,7 @@ fn parse_render_park(raw: Option<&str>) -> bool {
     })
 }
 
-fn parse_default_on(raw: Option<&str>) -> bool {
+pub(crate) fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
@@ -142,8 +158,9 @@ pub(crate) fn wake_exact<'a>(
     Some(woken)
 }
 
+/// Logs the policy and turns on render-phase tracking when the spin needs
+/// it. Call once before the title runs (after `larp_core::thread_policy::init`).
 pub(crate) fn start() {
-    larp_core::thread_policy::init();
     let phase_aware = phase_aware_enabled();
     let render_park = render_park_enabled();
     if phase_aware || render_park {

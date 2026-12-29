@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // a41f0b553a07e79d (wave32, 32-bit node tests: the top level
 // walked by the whole wave together, the bottom level per lane), the sun shadows of the far

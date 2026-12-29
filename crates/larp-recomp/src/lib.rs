@@ -1,11 +1,14 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/lib.rs), GPL-3.0-or-later.
 //! Surgical recompilation of hot title functions in native Rust
 //! (`LARP_RECOMP=1|2`, a module list such as `LARP_RECOMP=lookup,spatial`,
 //! or per-subsystem overrides such as `LARP_RECOMP_SYNC=1`). Off by default.
 //!
 //! Instead of lifting the entire x86-64 PE image to C/IR (the binary is already
 //! native x86-64), this module replaces selected hot graphics/allocator/sync
-//! functions whole with clean-room Rust implementations compiled into
-//! `larp-loader`, wired directly into `larp-gpu`'s tracking structures:
+//! functions whole with clean-room Rust implementations. In Tequila the loader
+//! owns this crate (`larp_loader::recomp`) and installs it through
+//! `larp_loader::install_recomp` once every host hook is placed; the loader
+//! publishes the title TLS slot here first ([`set_title_tls_index`]):
 //!
 //! - [`tables`] (5 functions): replaces `vic_FillGraphicsDescriptorTable`
 //!   (`+0x4d9efd0`), `vic_FillComputeDescriptorTable` (`+0x4eec8e0`), and the
@@ -60,7 +63,29 @@ pub mod tables;
 pub mod tupdate;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// The title image's static TLS slot (`u32::MAX`: none).
+///
+/// Upstream reads `larp_loader::title_tls_index()` directly; here the loader
+/// depends on this crate, so it publishes the slot instead, before
+/// [`apply_asked`] builds its detour pool.
+static TITLE_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Publishes the title's static TLS slot (`larp_loader::title_tls_index()`)
+/// for the replacements that read the title's thread-local block. Call it
+/// before [`apply_asked`]; with `None` every TLS-dependent target fails
+/// closed and is left untouched.
+pub fn set_title_tls_index(index: Option<u32>) {
+    TITLE_TLS_INDEX.store(index.unwrap_or(u32::MAX), Relaxed);
+}
+
+/// The slot published by [`set_title_tls_index`], if any.
+#[inline(always)]
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_TLS_INDEX.load(Relaxed);
+    (index != u32::MAX).then_some(index)
+}
 
 /// What became of replacing one title function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +170,13 @@ impl Config {
         skip_same_env: Option<&str>,
     ) -> Self {
         let mut cfg = Self::default();
-        if let Some(spec) = master {
+        // Strictly opt-in (default OFF): only enable when `LARP_RECOMP` or a
+        // per-subsystem override is explicitly set.
+        let effective_master = match master {
+            Some(s) if !s.trim().is_empty() => Some(s),
+            _ => None,
+        };
+        if let Some(spec) = effective_master {
             for part in spec.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
                 match part.to_ascii_lowercase().as_str() {
                     "1" | "on" | "all" | "true" => {
@@ -461,7 +492,7 @@ pub(crate) struct DetourPool {
 #[cfg(windows)]
 impl DetourPool {
     pub(crate) fn new(near_addr: usize) -> Option<Self> {
-        Some(Self { base: near_exec(near_addr)?, used: 0, title_tls_index: larp_loader::title_tls_index() })
+        Some(Self { base: near_exec(near_addr)?, used: 0, title_tls_index: title_tls_index() })
     }
 
     /// Allocates 16-byte-aligned stub space and writes a `tail_jump_stub` to
@@ -903,12 +934,12 @@ mod tests {
         let config = |master: Option<&str>| {
             Config::from_vars(|k| master.filter(|_| k == "LARP_RECOMP").map(str::to_owned))
         };
-        assert_eq!(config(None), Config::default());
-        assert_eq!(config(None), config(Some("0")));
         let cpu = Config {
             sync: true, lookup: true, alloc: true, lod: true, spatial: true,
             core_rt: true, jobs: true, stream_gc: true, ..Config::default()
         };
+        assert_eq!(config(None), Config::default());
+        assert_eq!(config(Some("0")), Config::default());
         assert_eq!(config(Some("1")), cpu);
         assert_eq!(config(Some("2")), Config { tables: true, ring: true, readback: 2, render: true, ..cpu });
         let list = Config { lookup: true, spatial: true, ..Config::default() };
@@ -952,22 +983,12 @@ mod tests {
     #[test]
     fn config_parsing() {
         assert_eq!(
+            Config::parse(Some("0"), None, None, None, None, None, None, None, None, None, None, None, None, None),
+            Config::default()
+        );
+        assert_eq!(
             Config::parse(None, None, None, None, None, None, None, None, None, None, None, None, None, None),
-            Config {
-                tables: false,
-                ring: false,
-                readback: 0,
-                sync: false,
-                render: false,
-                lookup: false,
-                alloc: false,
-                lod: false,
-                spatial: false,
-                core_rt: false,
-                jobs: false,
-                stream_gc: false,
-                skip_same: false,
-            }
+            Config::default()
         );
         assert_eq!(
             Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None, None, None, None),

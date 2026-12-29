@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! The sites of a program found from its code, without the table: the first stage of reading the
 //! walks by rule in place of listing them by hand (`LARP_SITES_DERIVE=1`: one `RT-DERIVE` line a
 //! site in the log, for every program with a node test; nothing is substituted from it yet).
@@ -161,6 +162,9 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
         .filter(|(b, _)| reached[*b])
         .flat_map(|(b, block)| block.insts.iter().filter(|i| node_test(i)).map(move |i| (b, i.machine.offset, i.name() == "image_bvh64_intersect_ray")))
         .collect();
+    if tests.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     // The view loads, each with the values its descriptor reaches.
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut views: Vec<(usize, HashSet<super::Value>)> = Vec::new();
@@ -1575,6 +1579,8 @@ thread_local! {
 /// program (the checker's own proof, no assertion).
 pub(super) fn report(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<String> {
     let lines = report_all(hash, native, p);
+    super::FOUND.with(|f| f.set(None));
+    UNROLLED.with(|u| u.set(&[]));
     // The entry, where the checker accepts it, to a file of the folder `LARP_SITES_WRITE` names
     // ([`super::local`]): with what it asserts said in the file.
     // (a program the table lists has its entry there: written only where `LARP_SITES_WRITE_LISTED=1`)
@@ -2249,7 +2255,7 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
     lines
 }
 
-/// An entry as the text of [`super::TABLE`]'s file.
+/// An entry as the text of [`super::ENTRIES`]'s file.
 pub(super) fn rust(entry: &super::Entry) -> String {
     use std::fmt::Write;
     let pairs = |l: &[(u8, super::Meaning)]| l.iter().map(|(r, m)| format!("({r}, Meaning::{m:?})")).collect::<Vec<_>>().join(", ");
@@ -2406,4 +2412,34 @@ fn rays(p: &Program, f: &Found) -> [u16; 7] {
 /// Whether the walk writes `v<reg>` with `v_writelane_b32` (its wave stack: [`super::Meaning::Stack`]).
 fn stack(p: &Program, f: &Found, reg: u8) -> bool {
     (0..p.blocks.len()).filter(|&b| f.walk[b]).flat_map(|b| p.blocks[b].insts.iter()).any(|i| i.name() == "v_writelane_b32" && i.write(Reg::V(reg)).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(words: &[u32]) -> Program {
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 128).unwrap()
+    }
+
+    #[test]
+    fn derives_a_loop_and_its_ray_without_a_table_entry() {
+        // Jump into a one-block loop with image_bvh64_intersect_ray
+        // v[16:19], v[0:11], s[8:11]. The first two inputs are the node pointer.
+        let p = program(&[0xbf82_0000, 0xf19c_0f01, 0x0002_1000, 0xbf89_fffd, 0xbf81_0000]);
+        let (found, lost) = find(&p);
+        assert!(lost.is_empty());
+        let [site] = &found[..] else { panic!("{found:?}") };
+        assert_eq!((site.entry, site.exit, site.test, site.bottom), (4, 16, 4, None));
+        assert_eq!(site.ray, [2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(site.view, None);
+    }
+
+    #[test]
+    fn distinguishes_a_missing_walk_from_a_non_rt_program() {
+        let p = program(&[0xf19c_0f01, 0x0002_1000, 0xbf81_0000]);
+        assert_eq!(find(&p), (vec![], vec![0]));
+        assert_eq!(find(&program(&[0xbf81_0000])), (vec![], vec![]));
+    }
 }

@@ -1,3 +1,26 @@
+﻿//! Wave 4 CPU/draw levers, each a runtime switch read once.
+//!
+//! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/w4.rs`
+//! (GPL-3.0-or-later; Copyright (C) the larp-more-better contributors).
+//!
+//! - `LARP_W4_STAGE_ELIDE` (default on): a view table whose list still
+//!   stands at a bind is not walked again (`crate::draw`, the standing
+//!   check ahead of `State::stand`).
+//! - `LARP_W4_PLACED_SRV_CACHE` (default on): a view of per-frame memory a
+//!   recording thread creates again in its set keeps its staging slot
+//!   (`crate::descriptor::stage`, `Mine::kept`).
+//! - `LARP_W4_GUEST_READ_FAST` (default on): the fast routine for copies of
+//!   title memory in place, for `crate::safecopy`.
+//! - `LARP_W4_MEMO_V2` (default off, `1` turns it on): larp-more-better's
+//!   second transient table memo. Tequila's own transient table memo
+//!   (`LARP_TRANSIENT_TABLE_CACHE`) does that work here; the lever is kept
+//!   so the two can be told apart in a run's switches.
+//! - `LARP_W4_STATS` (default off, `1`): the counts below, a line each
+//!   meter period ([`line`]).
+//!
+//! A default-on lever is off only for `0`, `off`, `false` or `no`; a
+//! default-off lever is on only for `1`.
+
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 const UNREAD: u8 = 0;
@@ -10,18 +33,19 @@ struct Gate {
     state: AtomicU8,
 }
 
+/// A default-on switch's value: off only when explicitly disabled.
+fn flag_on_default_on(value: Option<&str>) -> bool {
+    value.is_none_or(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 impl Gate {
     const fn new(var: &'static str, default_on: bool) -> Self {
-        Self {
-            var,
-            default_on,
-            state: AtomicU8::new(UNREAD),
-        }
+        Self { var, default_on, state: AtomicU8::new(UNREAD) }
     }
 
     fn parse(&self, value: Option<&str>) -> bool {
         if self.default_on {
-            crate::perf_flags::flag_on_default_on(value)
+            flag_on_default_on(value)
         } else {
             value.is_some_and(|value| value.trim() == "1")
         }
@@ -41,7 +65,7 @@ impl Gate {
     fn read(&self) -> bool {
         let on = self.parse(std::env::var(self.var).ok().as_deref());
         self.state.store(if on { ON } else { OFF }, Relaxed);
-        if on {
+        if on != self.default_on {
             tracing::info!(on, "perf: wave 4 lever ({})", self.var);
         }
         on
@@ -60,35 +84,6 @@ static STAGE_ELIDE_GATE: Gate = Gate::new("LARP_W4_STAGE_ELIDE", true);
 static PLACED_SRV_CACHE_GATE: Gate = Gate::new("LARP_W4_PLACED_SRV_CACHE", true);
 static GUEST_READ_FAST_GATE: Gate = Gate::new("LARP_W4_GUEST_READ_FAST", true);
 static STATS_GATE: Gate = Gate::new("LARP_W4_STATS", false);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_on_gates_allow_explicit_disable() {
-        for gate in [&STAGE_ELIDE_GATE, &PLACED_SRV_CACHE_GATE, &GUEST_READ_FAST_GATE] {
-            assert!(gate.parse(None));
-            for value in ["0", " FaLsE ", "\tOFF\n", "no"] {
-                assert!(!gate.parse(Some(value)), "{value:?}");
-            }
-            for value in ["1", "true", "on", "yes", "", "maybe"] {
-                assert!(gate.parse(Some(value)), "{value:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn default_off_gates_still_require_one() {
-        for gate in [&MEMO_V2_GATE, &STATS_GATE] {
-            assert!(!gate.parse(None));
-            assert!(gate.parse(Some(" 1 ")));
-            for value in ["0", "true", "on", "yes", "", "maybe"] {
-                assert!(!gate.parse(Some(value)), "{value:?}");
-            }
-        }
-    }
-}
 
 #[inline(always)]
 pub(crate) fn memo_v2() -> bool {
@@ -130,6 +125,7 @@ pub(crate) fn set_guest_read_fast(on: bool) -> bool {
     GUEST_READ_FAST_GATE.set(on)
 }
 
+/// Held by tests that flip the levers, so they do not race each other.
 #[cfg(test)]
 pub(crate) static TEST_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -190,6 +186,7 @@ pub(crate) fn counted(what: Count) -> u64 {
     TOTALS[what as usize].load(Relaxed)
 }
 
+/// The counts per frame since the last line, with `LARP_W4_STATS=1`.
 pub(crate) fn line(frames: f64) {
     if !STATS_GATE.on() {
         return;
@@ -216,4 +213,79 @@ pub(crate) fn line(frames: f64) {
         per_frame(Count::GuestReadsUnder256),
         per_frame(Count::GuestReadBytes) / 1024.0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_on_gates_allow_explicit_disable() {
+        for gate in [&STAGE_ELIDE_GATE, &PLACED_SRV_CACHE_GATE, &GUEST_READ_FAST_GATE] {
+            assert!(gate.default_on);
+            assert!(gate.parse(None));
+            for value in ["0", " FaLsE ", "\tOFF\n", "no"] {
+                assert!(!gate.parse(Some(value)), "{value:?}");
+            }
+            for value in ["1", "true", "on", "yes", "", "maybe"] {
+                assert!(gate.parse(Some(value)), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_off_gates_still_require_one() {
+        for gate in [&MEMO_V2_GATE, &STATS_GATE] {
+            assert!(!gate.default_on);
+            assert!(!gate.parse(None));
+            assert!(gate.parse(Some(" 1 ")));
+            for value in ["0", "true", "on", "yes", "", "maybe"] {
+                assert!(!gate.parse(Some(value)), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gates_read_their_registered_switches() {
+        let names = [&MEMO_V2_GATE, &STAGE_ELIDE_GATE, &PLACED_SRV_CACHE_GATE, &GUEST_READ_FAST_GATE, &STATS_GATE]
+            .map(|g| g.var);
+        assert_eq!(
+            names,
+            ["LARP_W4_MEMO_V2", "LARP_W4_STAGE_ELIDE", "LARP_W4_PLACED_SRV_CACHE", "LARP_W4_GUEST_READ_FAST", "LARP_W4_STATS"]
+        );
+    }
+
+    #[test]
+    fn set_overrides_and_returns_the_previous_value() {
+        let _guard = TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = set_memo_v2(true);
+        assert!(memo_v2());
+        assert!(set_memo_v2(false));
+        assert!(!memo_v2());
+        set_memo_v2(was);
+        let was = set_guest_read_fast(false);
+        assert!(!guest_read_fast());
+        set_guest_read_fast(was);
+    }
+
+    #[test]
+    fn counts_only_with_stats_on() {
+        let _guard = TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = set_stats(false);
+        let before = counted(Count::MemoSorted);
+        count(Count::MemoSorted);
+        assert_eq!(counted(Count::MemoSorted), before);
+        set_stats(true);
+        count(Count::MemoSorted);
+        assert_eq!(counted(Count::MemoSorted), before + 1);
+        let reads = counted(Count::GuestReads);
+        let small = counted(Count::GuestReadsUnder64);
+        let mid = counted(Count::GuestReadsUnder256);
+        guest_read(10, true);
+        guest_read(100, false);
+        assert_eq!(counted(Count::GuestReads), reads + 2);
+        assert_eq!(counted(Count::GuestReadsUnder64), small + 1);
+        assert_eq!(counted(Count::GuestReadsUnder256), mid + 1);
+        set_stats(was);
+    }
 }

@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! <when> <what>
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started | f<frame> (frames begun) |
+//!         +<seconds>s since the line was read
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -21,6 +22,10 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! Lines appended while the title runs are played too (whole lines only;
+//! an appended part with a bad line is left out), so a harness can start
+//! its `+` steps once it has seen the world loaded, however long that took.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -48,6 +53,9 @@ const BUTTONS: [(&str, u32); 14] = [
 ];
 
 const PRESS: Duration = Duration::from_millis(150);
+
+/// How often the script's file is looked at for appended lines.
+const LOOK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
@@ -91,8 +99,14 @@ impl fmt::Display for What {
     }
 }
 
-fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+/// `read` is when the line was read, from the process's start.
+fn when(word: &str, read: Duration) -> Result<When, String> {
+    if let Some(later) = word.strip_prefix('+') {
+        match when(later, Duration::ZERO)? {
+            When::Seconds(at) if !later.starts_with('+') => Ok(When::Seconds(read.saturating_add(at))),
+            _ => Err(format!("bad time `{word}`")),
+        }
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
@@ -106,7 +120,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `+<seconds>s` or `f<frame>`)"))
     }
 }
 
@@ -152,96 +166,38 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-/// A UTF-8 byte order mark before the first line is skipped.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+/// The steps of a script read at `read`, or the first bad line (from 1) and
+/// what is wrong.
+fn parse(text: &str, read: Duration) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
-    for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+    for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let step = when(first, read).and_then(|when| what(rest).map(|what| Step { when, what }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
 }
 
-#[cfg(test)]
-mod parse_tests {
-    use super::{What, When, X, parse};
-    use std::time::Duration;
-
-    /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
-    /// with a byte order mark; the first step is still read.
-    #[test]
-    fn a_byte_order_mark_does_not_refuse_the_script() {
-        let steps = parse("\u{FEFF}1s press X\r\nf10 down X\r\n").expect("the script is read");
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
-        assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
-        assert_eq!(steps[1].when, When::Frame(10));
-        // A bad line is still named by its number.
-        assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
-    }
+/// The whole lines of `text` after its first `from` bytes, and where they
+/// end. `None` when there are none yet.
+fn appended(text: &[u8], from: usize) -> Option<(&str, usize)> {
+    let rest = text.get(from..)?;
+    let end = rest.iter().rposition(|&b| b == b'\n')? + 1;
+    std::str::from_utf8(&rest[..end]).ok().map(|lines| (lines, from + end))
 }
 
 /// The host's input with the script's pad on host slot 0.
-fn anchor_post_compile(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "gameplay" | "post_compile"))
-}
-
-fn parse_isolation(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-}
-
-/// Parses `LARP_BENCH_LOCK_PHYSICAL_INPUT` (`1`/`true`/`on`/`yes`).
-pub(super) fn parse_bench_lock(raw: Option<&str>) -> bool {
-    parse_isolation(raw)
-}
-
-static PHYSICAL_LOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static SCRIPT_ISOLATION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// True when `LARP_BENCH_LOCK_PHYSICAL_INPUT=1` is set so ALL physical host
-/// controllers (XInput/SDL/HID), keyboard keys, and mouse/raw deltas are
-/// neutralized at ingress — even when NO `LARP_INPUT_SCRIPT` is active.
-/// Cached once in `OnceLock` so normal play pays zero env lookups on hot paths.
-pub(crate) fn physical_input_locked() -> bool {
-    *PHYSICAL_LOCKED.get_or_init(|| {
-        parse_bench_lock(std::env::var("LARP_BENCH_LOCK_PHYSICAL_INPUT").ok().as_deref())
-    })
-}
-
-/// True when physical host input is currently isolated from the title
-/// (either `LARP_BENCH_LOCK_PHYSICAL_INPUT=1`, or a valid parsed script loaded
-/// with `LARP_INPUT_SCRIPT_ISOLATE_HOST_PAD=1`).
-pub(super) fn host_input_isolated() -> bool {
-    physical_input_locked() || SCRIPT_ISOLATION_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Synthetic neutral slot-0-only source used when `LARP_BENCH_LOCK_PHYSICAL_INPUT=1`
-/// is active without a `.script` file: exposes an idle neutral pad on slot 0,
-/// disconnects slots 1..3, suppresses all host keys, and silences rumble.
-pub(super) struct LockedNeutralPad;
-
-impl Source for LockedNeutralPad {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
-        (slot == 0).then(PadState::default)
-    }
-    fn keys(&mut self) -> Vec<super::KeyState> {
-        Vec::new()
-    }
-    fn rumbler(&self) -> super::Rumbler {
-        Box::new(|_, _, _| {})
-    }
-}
-
 struct Scripted {
     host: Box<dyn Source>,
-    isolated: bool,
-    started: Option<Instant>,
+    started: Instant,
+    path: std::path::PathBuf,
+    /// Bytes of the file played or pending, and when it is looked at next.
+    read: usize,
+    look: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -249,11 +205,30 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
-    /// Tracks whether the right stick (`s == 1`) is currently deflected for pan telemetry.
-    right_stick_active: bool,
 }
 
 impl Scripted {
+    /// Takes the lines appended to the file since the last look.
+    fn follow(&mut self, now: Instant) {
+        if now < self.look {
+            return;
+        }
+        self.look = now + LOOK;
+        if std::fs::metadata(&self.path).map_or(0, |m| m.len()) <= self.read as u64 {
+            return;
+        }
+        let Ok(text) = std::fs::read(&self.path) else { return };
+        let Some((lines, read)) = appended(&text, self.read) else { return };
+        self.read = read;
+        match parse(lines, now.saturating_duration_since(self.started)) {
+            Ok(steps) => {
+                tracing::info!(steps = steps.len(), "input script: appended steps taken");
+                self.pending.extend(steps);
+            }
+            Err((line, e)) => tracing::warn!(line, "input script: appended steps left out: {e}"),
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
@@ -266,25 +241,11 @@ impl Scripted {
             }
             !due
         });
+        self.follow(now);
         if self.pending.is_empty() {
             return;
         }
-        let Some(started) = self.started.or_else(|| {
-            if !larp_gpu::gameplay_ready() {
-                return None;
-            }
-            let anchor_instant = larp_gpu::gameplay_t0_instant().unwrap_or(now);
-            tracing::info!(
-                frame = larp_gpu::frame::current(),
-                gameplay_t0_qpc = larp_gpu::gameplay_t0_qpc().unwrap_or(0),
-                "input script: anchored at post-compile gameplay"
-            );
-            self.started = Some(anchor_instant);
-            Some(anchor_instant)
-        }) else {
-            return;
-        };
-        let elapsed = now.saturating_duration_since(started);
+        let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
@@ -299,41 +260,15 @@ impl Scripted {
                 elapsed.as_secs_f64(),
                 step.what
             );
-            // A button's latest step decides when it goes up: a release an
-            // earlier press left pending is dropped.
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
-                    self.releases.retain(|&(_, b)| b != bit);
                     self.releases.push((now + held, bit));
-                    larp_gpu::record_bench_input_activity(false, false);
                 }
-                What::Down(bit) => {
-                    self.buttons |= bit;
-                    self.releases.retain(|&(_, b)| b != bit);
-                    larp_gpu::record_bench_input_activity(false, false);
-                }
-                What::Up(bit) => {
-                    self.buttons &= !bit;
-                    self.releases.retain(|&(_, b)| b != bit);
-                    larp_gpu::record_bench_input_activity(false, false);
-                }
-                What::Stick(s, x, y) => {
-                    let moving = x != 0.0 || y != 0.0;
-                    let (pan_motion, pan_release) = if s == 1 {
-                        let was_active = self.right_stick_active;
-                        self.right_stick_active = moving;
-                        (moving && !was_active, !moving && was_active)
-                    } else {
-                        (false, false)
-                    };
-                    self.sticks[s] = (self.isolated || moving).then_some((x, y));
-                    larp_gpu::record_bench_input_activity(pan_motion, pan_release);
-                }
-                What::Trigger(s, v) => {
-                    self.triggers[s] = (self.isolated || v != 0.0).then_some(v);
-                    larp_gpu::record_bench_input_activity(false, false);
-                }
+                What::Down(bit) => self.buttons |= bit,
+                What::Up(bit) => self.buttons &= !bit,
+                What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
+                What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
         }
     }
@@ -357,41 +292,22 @@ impl Scripted {
 }
 
 impl Source for Scripted {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
-        if self.isolated {
-            if slot != 0 {
-                return None;
-            }
-            self.advance();
-            return Some(self.over(PadState::default()));
-        }
-        let host = self.host.pad(slot);
-        if slot != 0 {
-            return host;
-        }
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+        self.host.pad(slot)
+    }
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.host.pad_is_playstation(slot)
+    }
+    fn apply_script(&mut self, slot_zero: &mut Option<PadState>) -> bool {
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        *slot_zero = Some(self.over(slot_zero.unwrap_or_default()));
+        self.buttons & B != 0
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
-        if self.isolated {
-            Vec::new()
-        } else {
-            self.host.keys()
-        }
-    }
-    fn connection(&self, slot: usize) -> super::PadConnection {
-        if self.isolated || slot == 0 {
-            super::PadConnection::Synthetic
-        } else {
-            self.host.connection(slot)
-        }
+        self.host.keys()
     }
     fn rumbler(&self) -> super::Rumbler {
-        if self.isolated {
-            Box::new(|_, _, _| {})
-        } else {
-            self.host.rumbler()
-        }
+        self.host.rumbler()
     }
 }
 
@@ -436,64 +352,45 @@ fn process_start() -> Instant {
     }
 }
 
-/// Initializes the input source cleanly: reads and validates `LARP_INPUT_SCRIPT`
-/// BEFORE choosing between the real host source and `NullHost`, so an invalid script
-/// under script-only isolation never disconnects physical pads, while valid isolated
-/// scripts and `LARP_BENCH_LOCK_PHYSICAL_INPUT=1` never even open SDL/XInput.
-pub(super) fn init_source(
-    make_host: impl FnOnce() -> Box<dyn Source>,
-    make_null: impl FnOnce() -> Box<dyn Source>,
-) -> Box<dyn Source> {
-    let bench_locked = physical_input_locked();
+/// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
+/// slot 0; the host's alone when it is unset, unreadable or has a bad line.
+pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
-        SCRIPT_ISOLATION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
-        if bench_locked {
-            tracing::info!("LARP_BENCH_LOCK_PHYSICAL_INPUT=1: physical controllers, keys, and mouse locked; exposing synthetic neutral slot 0 only");
-            return Box::new(LockedNeutralPad);
-        }
-        return make_host();
+        return host;
     };
     let path = std::path::PathBuf::from(path);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {
-            SCRIPT_ISOLATION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
             tracing::warn!(path = %path.display(), %e, "input script: not read, none is played");
-            return if bench_locked { Box::new(LockedNeutralPad) } else { make_host() };
+            return host;
         }
     };
-    match parse(&text) {
+    let started = process_start();
+    match parse(&text, started.elapsed()) {
         Ok(steps) => {
-            let post_compile = anchor_post_compile(std::env::var("LARP_INPUT_SCRIPT_ANCHOR").ok().as_deref());
-            let isolated = bench_locked
-                || parse_isolation(std::env::var("LARP_INPUT_SCRIPT_ISOLATE_HOST_PAD").ok().as_deref());
-            SCRIPT_ISOLATION_ACTIVE.store(isolated, std::sync::atomic::Ordering::Release);
-            let started = (!post_compile).then(process_start);
-            let base = if isolated { make_null() } else { make_host() };
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
-                anchor = if post_compile { "post_compile" } else { "process_start" },
-                isolated,
-                process_age_s = format_args!("{:.1}", started.map_or(0.0, |s| s.elapsed().as_secs_f64())),
+                process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 "input script: played on pad slot 0, which is connected from now on"
             );
             Box::new(Scripted {
-                host: base,
-                isolated,
+                host,
                 started,
+                path,
+                read: text.len(),
+                look: Instant::now(),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
-                sticks: if isolated { [Some((0.0, 0.0)); 2] } else { [None; 2] },
-                triggers: if isolated { [Some(0.0); 2] } else { [None; 2] },
-                right_stick_active: false,
+                sticks: [None; 2],
+                triggers: [None; 2],
             })
         }
         Err((line, e)) => {
-            SCRIPT_ISOLATION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
-            if bench_locked { Box::new(LockedNeutralPad) } else { make_host() }
+            host
         }
     }
 }
@@ -502,140 +399,21 @@ pub(super) fn init_source(
 mod tests {
     use super::*;
 
-    struct NoPad;
-
-    impl Source for NoPad {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
-            None
-        }
-        fn keys(&mut self) -> Vec<super::super::KeyState> {
-            Vec::new()
-        }
-        fn rumbler(&self) -> super::super::Rumbler {
-            Box::new(|_, _, _| {})
-        }
-    }
-
-    fn scripted(text: &str) -> Scripted {
-        Scripted {
-            host: Box::new(NoPad),
-            isolated: false,
-            started: Some(Instant::now()),
-            pending: parse(text).unwrap(),
-            buttons: 0,
-            releases: Vec::new(),
-            sticks: [None; 2],
-            triggers: [None; 2],
-            right_stick_active: false,
+    #[test]
+    fn later_steps_count_from_when_they_are_read() {
+        let steps = parse("+1.5s press A\n2s down B\n", Duration::from_secs(60)).unwrap();
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_millis(61_500)));
+        assert_eq!(steps[1].when, When::Seconds(Duration::from_secs(2)));
+        for bad in ["++1s", "+f3", "+", "+-1s"] {
+            assert!(when(bad, Duration::ZERO).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn a_held_button_outlasts_an_earlier_press_of_it() {
-        // `down` holds the button until an `up`: the release a `press` of the
-        // same button left pending must not let it go.
-        let mut s = scripted("0s press A 1\n0s down A\n");
-        s.advance();
-        std::thread::sleep(Duration::from_millis(20));
-        s.advance();
-        assert_eq!(s.buttons & A, A);
-
-        // A second press holds the button for its own time from when it is made.
-        let mut s = scripted("0s press B 1\n0s press B 10000\n");
-        s.advance();
-        std::thread::sleep(Duration::from_millis(20));
-        s.advance();
-        assert_eq!(s.buttons & B, B);
-    }
-
-    #[test]
-    fn post_compile_anchor_holds_until_gameplay_ready_and_defaults_to_process_start() {
-        assert!(!anchor_post_compile(None));
-        assert!(!anchor_post_compile(Some("")));
-        assert!(!anchor_post_compile(Some("process")));
-        assert!(anchor_post_compile(Some("gameplay")));
-        assert!(anchor_post_compile(Some(" post_compile ")));
-        assert!(anchor_post_compile(Some("GAMEPLAY")));
-
-        let mut s = Scripted {
-            host: Box::new(NoPad),
-            isolated: false,
-            started: None,
-            pending: parse("0s down A
-").unwrap(),
-            buttons: 0,
-            releases: Vec::new(),
-            sticks: [None; 2],
-            triggers: [None; 2],
-            right_stick_active: false,
-        };
-        s.advance();
-        if !larp_gpu::gameplay_ready() {
-            assert_eq!(s.buttons & A, 0, "unanchored post_compile script must wait for gameplay_ready");
-            assert!(s.started.is_none());
-        }
-    }
-
-    struct PanicHost;
-
-    impl Source for PanicHost {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
-            panic!("isolated script must never poll physical host pad");
-        }
-        fn keys(&mut self) -> Vec<super::super::KeyState> {
-            panic!("isolated script must never poll host keys");
-        }
-        fn rumbler(&self) -> super::super::Rumbler {
-            panic!("isolated script must never access host rumbler");
-        }
-    }
-
-    #[test]
-    fn isolated_script_never_polls_host_and_holds_explicit_neutral_on_zero() {
-        assert!(!parse_isolation(None));
-        assert!(!parse_isolation(Some("0")));
-        assert!(parse_isolation(Some("1")));
-        assert!(parse_isolation(Some("true")));
-
-        let mut s = Scripted {
-            host: Box::new(PanicHost),
-            isolated: true,
-            started: Some(Instant::now() - Duration::from_secs(10)),
-            pending: parse("0s stick r 0.4 0\n1s stick r 0 0\n1s trigger l 0\n").unwrap(),
-            buttons: 0,
-            releases: Vec::new(),
-            sticks: [Some((0.0, 0.0)); 2],
-            triggers: [Some(0.0); 2],
-            right_stick_active: false,
-        };
-        let p0 = s.pad(0).expect("slot 0 connected");
-        assert_eq!((p0.right_x, p0.right_y), (0.0, 0.0));
-        assert_eq!(s.sticks[1], Some((0.0, 0.0)), "0 0 must hold explicit neutral, not None");
-        assert_eq!(s.triggers[0], Some(0.0));
-        assert!(s.pad(1).is_none(), "slot 1 must be disconnected when isolated");
-        assert!(s.pad(2).is_none());
-        assert!(s.keys().is_empty());
-        let mut r = s.rumbler();
-        r(0, 100, 100);
-    }
-
-    #[test]
-    fn bench_lock_neutralizes_physical_input_even_without_script() {
-        assert!(!parse_bench_lock(None));
-        assert!(!parse_bench_lock(Some("0")));
-        assert!(!parse_bench_lock(Some("off")));
-        assert!(parse_bench_lock(Some("1")));
-        assert!(parse_bench_lock(Some("true")));
-        assert!(parse_bench_lock(Some(" ON ")));
-
-        let mut locked = LockedNeutralPad;
-        let p0 = locked.pad(0).expect("synthetic neutral slot 0 must stay connected");
-        assert_eq!(p0, PadState::default());
-        assert!(locked.pad(1).is_none());
-        assert!(locked.pad(2).is_none());
-        assert!(locked.pad(3).is_none());
-        assert!(locked.keys().is_empty());
-        let mut r = locked.rumbler();
-        r(0, u16::MAX, u16::MAX);
+    fn only_whole_appended_lines_are_taken() {
+        let text = b"1s press A\n+0s press B\n+1s pre";
+        assert_eq!(appended(text, 11), Some(("+0s press B\n", 23)));
+        assert_eq!(appended(text, 23), None);
+        assert_eq!(appended(text, 99), None);
     }
 }

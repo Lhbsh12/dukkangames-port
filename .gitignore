@@ -1,4 +1,5 @@
 /target/
+/native/target/
 /dist/
 /Run-Bench.ps1
 node_modules/
@@ -14,6 +15,7 @@ node_modules/
 !presets/standard-mods/xinput1_4.dll
 !presets/standard-mods/companions/vise-host/ViceHook.dll
 !presets/standard-mods/companions/vise-host/vise_core.dll
+!presets/native-controls/native_input.dll
 *.exe
 *.pdb
 *.dmp

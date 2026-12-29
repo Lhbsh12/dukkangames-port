@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // be1e7049f0bd75d0 (wave64, 64-bit node tests): c446's code (the programs differ only
 // in the two salt words at 0x0 and 0xc), and so its site.

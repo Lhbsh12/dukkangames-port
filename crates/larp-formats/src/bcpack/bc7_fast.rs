@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! Reconstructs BC7 using packed indices and precomputed control-word layouts.
 
 use std::arch::x86_64::*;
@@ -237,8 +239,7 @@ pub(super) fn decode_block(
     if three {
         // In three-subset modes the first two rows have only RGB.
         let raw = [s[20], s[21], s[10], s[11], s[18], s[19], 0, 0];
-        ep.rows[2] =
-            reconstruct_row(raw, base.rows[if common == 3 { 2 } else { 0 }], scale, mask);
+        ep.rows[2] = reconstruct_row(raw, base.rows[if common == 3 { 2 } else { 0 }], scale, mask);
     }
     let rx = &pick(i, ix_ref, history, dictionary, &zero).ix;
     let ix = std::array::from_fn(|set| {

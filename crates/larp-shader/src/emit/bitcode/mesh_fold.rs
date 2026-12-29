@@ -1,42 +1,94 @@
-//! `W14-MESH-WORKGROUP-FOLD` (`Gitea#5441` / `5a5ba4452d`, cache tag `(8, 65)`):
-//! Folds a `32 * passes`-thread (`64`, `96`, or `128` lanes) mesh shader whose lanes
-//! never interact (no LDS, no barriers, no quad ops, no cross-lane wave ops other than
-//! `waveReadLaneFirst`, no memory writes, constant `setMeshOutputCounts`) into a single
-//! 32-lane host warp (`[32, 1, 1]`) executing `passes` iterations (`flat = lane + iter * 32`).
+//! W14 mesh workgroup fold. Adapted from larp-more-better v0.6.1
+//! (mesh_fold.rs, GPL-3.0-or-later) for Tequila's DXIL IR.
+//! Every original slot stays owned by the same virtual thread, including
+//! spare primitive clears at flat + k * group_size.
 
-use crate::det::HashSet;
+use std::collections::BTreeSet;
 
-use super::{
-    Attr, Bin, Module, Op, Term, Ty, V, for_each_operand, map_operands, opt, pred, successors,
-};
+use super::{Attr, Bin, Module, Op, Term, Ty, V, for_each_operand, map_operands, opt, pred};
+use crate::emit::shader::Shader;
 
-impl Module {
-    /// Every reachable return goes through this block and no execution
-    /// can revisit it. A watchdog bypass counts as a real return here.
-    fn mesh_once(&self, tree: &opt::Tree, block: usize) -> bool {
-        let mut saw_return = false;
-        for &b in &tree.order {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                saw_return = true;
-                if !tree.dominates(block, b) {
-                    return false;
-                }
-            }
+pub(super) fn enabled() -> bool {
+    crate::emit::lower::env_switch_on("LARP_MESH_FOLD")
+}
+
+impl Shader {
+    /// Call before emitting mesh metadata and PSV. Only change both declarations
+    /// of the group size when the IR actually folded.
+    #[allow(dead_code)]
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        let Some([n @ (64 | 96 | 128), 1, 1]) = self.threads else {
+            return false;
+        };
+        if passes & opt::FOLD == 0
+            || self.entry != 0
+            || self.pixel
+            || self.geometry.is_some()
+            || !self.mesh.is_some_and(|m| m.topology == 2)
+            || self.lds_dwords != 0
+            || self.wave_size.is_some_and(|w| w != 32)
+            || !crate::emit::host_uses_wave32()
+            || !self.m.run_mesh_fold_passes(n / 32, self.t.i32)
+        {
+            return false;
         }
-        let mut seen = vec![false; self.blocks.len()];
-        let mut todo = successors(self.blocks[block].term).to_vec();
-        while let Some(b) = todo.pop() {
-            if b == block {
+        self.threads = Some([32, 1, 1]);
+        true
+    }
+}
+
+struct MeshCfg {
+    order: Vec<usize>,
+    preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+}
+
+impl MeshCfg {
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        while a != b {
+            if b == 0 {
                 return false;
             }
-            if !std::mem::replace(&mut seen[b], true) {
-                todo.extend_from_slice(&successors(self.blocks[b].term));
-            }
+            b = self.idom[b];
         }
-        saw_return
+        true
+    }
+}
+
+struct Fold {
+    cfg: MeshCfg,
+    tids: BTreeSet<u32>,
+    cut: usize,
+    counts: u32,
+    setup: BTreeSet<u32>,
+}
+
+impl Module {
+    // Only accept acyclic guest control flow. This rules out re-entering
+    // the count call, infinite bypasses, and folding an already folded loop.
+    fn mesh_cfg(&self) -> Option<MeshCfg> {
+        if !self.blocks.first()?.phis.is_empty() {
+            return None;
+        }
+        let (order, preds, idom) = self.analyze();
+        let mut seen = vec![false; self.blocks.len()];
+        for &b in &order {
+            self.blocks[b].term?;
+            if preds[b].iter().any(|&p| !seen[p]) {
+                return None;
+            }
+            seen[b] = true;
+        }
+        Some(MeshCfg { order, preds, idom })
     }
 
-    fn mesh_calls(&self, tree: &opt::Tree, name: &str) -> Vec<(usize, u32)> {
+    fn mesh_once(&self, tree: &MeshCfg, block: usize) -> bool {
+        tree.order
+            .iter()
+            .all(|&b| !matches!(self.blocks[b].term, Some(Term::Ret)) || tree.dominates(block, b))
+    }
+
+    fn mesh_calls(&self, tree: &MeshCfg, name: &str) -> Vec<(usize, u32)> {
         let mut calls = Vec::new();
         for &b in &tree.order {
             for &id in &self.blocks[b].body {
@@ -50,161 +102,74 @@ impl Module {
         calls
     }
 
-    /// Move only the integer suffix of an existing exact all-lane call.
-    /// The two broadcasts stay in place. Group agreement follows from
-    /// the original call's contract: identical dynamic lanes, identical
-    /// SSA values and no new executions, even across divergent work.
-    pub(crate) fn early_mesh_counts(&mut self) -> bool {
-        let tree = self.dominator_tree();
-        let calls = self.mesh_calls(&tree, "dx.op.setMeshOutputCounts");
-        let &[(late, call)] = calls.as_slice() else { return false };
-        let Op::Call(_, args) = &self.insts[call as usize].op else { return false };
-        if args.len() != 3 || !self.mesh_once(&tree, late) {
+    /// The two preclears can be removed if the last writer is guaranteed
+    /// to execute for exactly those same lanes. Keep the last call in place
+    /// so even corner values local to its arm remain available.
+    fn single_mesh_export(&mut self, tree: &MeshCfg) -> bool {
+        let calls = self.mesh_calls(tree, "dx.op.emitIndices");
+        let &[(clear, a), (zero, b), (last, c)] = calls.as_slice() else {
             return false;
-        }
-        let mut needed = HashSet::from_iter([args[1], args[2]]);
-        let mut moving = vec![call];
-        let body = &self.blocks[late].body;
-        let pos = body.iter().position(|&i| i == call).unwrap();
-        for &id in body[..pos].iter().rev() {
-            if !needed.remove(&V::Inst(id)) {
-                continue;
-            }
-            let op = &self.insts[id as usize].op;
-            if !matches!(op, Op::Cmp(32..=41, ..) | Op::Bin(Bin::Or, _, _, 0) | Op::Select(..))
-                || self.int_bits(self.insts[id as usize].ty).is_none()
-            {
-                return false;
-            }
-            moving.push(id);
-            for_each_operand(op, |v| {
-                if self.int_k(v).is_none() {
-                    needed.insert(v);
-                }
-            });
-        }
-        if needed.len() != 2 {
-            return false;
-        }
-        let waves = self.mesh_calls(&tree, "dx.op.waveReadLaneFirst.i32");
-        let roots: Vec<_> = waves.into_iter().filter(|&(_, id)| needed.contains(&V::Inst(id))).collect();
-        let &[(early, _), (other, _)] = roots.as_slice() else { return false };
-        if early != other || early == late || !tree.dominates(early, late)
-            || !self.mesh_once(&tree, early)
-        {
-            return false;
-        }
-        // The suffix has no side effects. Every use remains dominated
-        // because its old definition was in late, dominated by early.
-        self.blocks[late].body.retain(|id| !moving.contains(id));
-        self.blocks[early].body.extend(moving.into_iter().rev());
-        debug_assert!(self.well_formed().is_ok());
-        true
-    }
-
-    /// Recognize the exact-count preclear and two guest exports to the
-    /// same owned slot. All three are guarded by the same SSA predicate.
-    /// At the join, only the last writer can contribute nonzero indices.
-    #[cfg(test)]
-    pub(crate) fn single_mesh_export(&mut self) -> bool {
-        let tree = self.dominator_tree();
-        let calls = self.mesh_calls(&tree, "dx.op.emitIndices");
-        let &[(clear, a), (zero, b), (last, c)] = calls.as_slice() else { return false };
-        let Some(Term::Br(join)) = self.blocks[last].term else { return false };
-        let [start] = *tree.preds[clear].as_slice() else { return false };
-        let Some(Term::CondBr(guard, yes, skip)) = self.blocks[start].term else { return false };
-        if clear == zero || clear == last || zero == last
-            || yes != clear || skip == clear || !matches!(self.blocks[clear].term, Some(Term::Br(t)) if t == skip)
-            || !tree.dominates(start, join) || !self.mesh_once(&tree, join)
-            || !self.mesh_once(&tree, start) || self.blocks[last].body.last() != Some(&c)
-        {
-            return false;
-        }
-        let Op::Call(_, args) = &self.insts[c as usize].op else { return false };
-        let &[_, slot, x, y, z] = args.as_slice() else { return false };
-        let V::Inst(flat) = slot else { return false };
-        let Op::Call(f, _) = self.insts[flat as usize].op else { return false };
-        if self.funcs[f as usize].name != "dx.op.flattenedThreadIdInGroup.i32"
-            || !tree.order.iter().any(|&b| {
-                tree.dominates(b, start) && self.blocks[b].body.contains(&flat)
-            })
-        {
-            return false;
-        }
+        };
+        let mut key = None;
         for &(block, id) in &calls {
-            let [from] = *tree.preds[block].as_slice() else { return false };
-            let Some(Term::CondBr(g, t, f)) = self.blocks[from].term else { return false };
-            let Op::Call(_, args) = &self.insts[id as usize].op else { return false };
-            if g != guard || t != block || f == block || args.len() != 5 || args[1] != slot
-                || (id != c && !args[2..].iter().all(|&v| self.int_k(v) == Some((32, 0))))
+            let [from] = *tree.preds[block].as_slice() else {
+                return false;
+            };
+            let Some(Term::CondBr(guard, t, skip)) = self.blocks[from].term else {
+                return false;
+            };
+            let Op::Call(_, args) = &self.insts[id as usize].op else {
+                return false;
+            };
+            let &[_, slot, x, y, z] = args.as_slice() else {
+                return false;
+            };
+            if t != block
+                || !matches!(self.blocks[block].term, Some(Term::Br(to)) if to == skip)
+                || !self.mesh_once(tree, from)
+                || key
+                    .replace((guard, slot))
+                    .is_some_and(|k| k != (guard, slot))
+                || (id != c && ![x, y, z].iter().all(|&v| self.int_k(v) == Some((32, 0))))
             {
                 return false;
             }
         }
-        // Single-entry, acyclic region with a single exit. Reject barriers,
-        // unrelated effects and spare-index programs. The last write jumps
-        // directly to the exit, so neither zero can follow it.
-        let effects = self.effects();
-        let mut seen = vec![false; self.blocks.len()];
-        let mut todo = vec![start];
-        while let Some(block) = todo.pop() {
-            if block == join || std::mem::replace(&mut seen[block], true) {
-                continue;
-            }
-            if block != start && self.blocks[block].body.iter().any(|&id| {
-                ![a, b, c].contains(&id) && self.has_effect(&effects, id)
-            }) {
-                return false;
-            }
-            let succs = successors(self.blocks[block].term);
-            if succs.is_empty() || succs.iter().any(|&s| tree.rpo[s] <= tree.rpo[block]) {
-                return false;
-            }
-            todo.extend_from_slice(&succs);
-        }
-        if !seen[clear] || !seen[zero] || !seen[last] {
+        if clear == zero || zero == last {
             return false;
         }
-        let mut indices = [x, y, z];
-        let nil = self.i32(0);
-        for value in &mut indices {
-            let phi = self.phi(join, self.type_of(*value));
-            self.set_phi(phi, tree.preds[join].iter().map(|&p| {
-                (if p == last { *value } else { nil }, p)
-            }).collect());
-            *value = phi;
-        }
-        for &(block, id) in &calls {
-            self.blocks[block].body.retain(|&i| i != id);
-        }
-        let write = self.new_block();
-        let tail = self.split_tail(join, 0);
-        self.terminate(join, Term::CondBr(guard, write, tail));
-        let Op::Call(_, args) = &mut self.insts[c as usize].op else { unreachable!() };
-        args[2..].copy_from_slice(&indices);
-        self.blocks[write].body.push(c);
-        self.terminate(write, Term::Br(tail));
-        debug_assert!(self.well_formed().is_ok());
+        self.blocks[clear].body.retain(|&i| i != a);
+        self.blocks[zero].body.retain(|&i| i != b);
         true
     }
 
     fn output_slot(&self, id: u32) -> Option<V> {
-        let Op::Call(f, args) = &self.insts[id as usize].op else { return None };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
         let name = self.funcs[*f as usize].name.as_str();
-        (name.starts_with("dx.op.storeVertexOutput") || name.starts_with("dx.op.storePrimitiveOutput"))
-            .then(|| args.get(5).copied())
-            .flatten()
+        (name.starts_with("dx.op.storeVertexOutput")
+            || name.starts_with("dx.op.storePrimitiveOutput"))
+        .then(|| args.get(5).copied())
+        .flatten()
     }
 
-    fn store_diamond(&self, tree: &opt::Tree, head: usize) -> Option<(V, usize, usize, V)> {
-        let Some(Term::CondBr(guard, arm, join)) = self.blocks[head].term else { return None };
-        let slot = self.blocks[arm].body.iter().find_map(|&id| self.output_slot(id))?;
-        (arm != join && tree.preds[arm] == [head] && self.blocks[arm].phis.is_empty()
+    fn store_diamond(&self, tree: &MeshCfg, head: usize) -> Option<(V, usize, usize, V)> {
+        let Some(Term::CondBr(guard, arm, join)) = self.blocks[head].term else {
+            return None;
+        };
+        let slot = self.blocks[arm]
+            .body
+            .iter()
+            .find_map(|&id| self.output_slot(id))?;
+        (arm != join
+            && tree.preds[arm] == [head]
+            && self.blocks[arm].phis.is_empty()
             && matches!(self.blocks[arm].term, Some(Term::Br(to)) if to == join))
-            .then_some((guard, arm, join, slot))
+        .then_some((guard, arm, join, slot))
     }
 
-    fn escaping_blocks(&self, tree: &opt::Tree) -> Vec<bool> {
+    fn escaping_blocks(&self, tree: &MeshCfg) -> Vec<bool> {
         let mut home = vec![usize::MAX; self.insts.len()];
         for &b in &tree.order {
             for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -231,30 +196,51 @@ impl Module {
         escapes
     }
 
-    fn mergeable_arm(&self, effects: &[opt::Effect], escapes: &[bool], arm: usize, slot: V) -> bool {
+    fn mergeable_arm(
+        &self,
+        effects: &[opt::Effect],
+        escapes: &[bool],
+        arm: usize,
+        slot: V,
+    ) -> bool {
         !escapes[arm]
-            && self.blocks[arm].body.iter().all(|&id| match self.output_slot(id) {
-                Some(at) => at == slot,
-                None => self.class(effects, id) == opt::Effect::Pure,
-            })
+            && self.blocks[arm]
+                .body
+                .iter()
+                .all(|&id| match self.output_slot(id) {
+                    Some(at) => at == slot,
+                    None => match self.insts[id as usize].op {
+                        Op::Call(f, _) => {
+                            effects[f as usize] == opt::Effect::Pure
+                                && !matches!(self.dx_code(id), Some(95 | 96))
+                        }
+                        Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..) => true,
+                        _ => false,
+                    },
+                })
     }
 
-    pub(crate) fn merge_mesh_guards(&mut self) -> bool {
-        let tree = self.dominator_tree();
+    fn merge_mesh_guards(&mut self, tree: &MeshCfg) -> bool {
         let effects = self.effects();
-        let escapes = self.escaping_blocks(&tree);
+        let escapes = self.escaping_blocks(tree);
         let mut bridged = vec![false; self.blocks.len()];
         let mut runs = Vec::new();
         for &head in &tree.order {
             if bridged[head] {
                 continue;
             }
-            let Some((guard, arm, mut join, slot)) = self.store_diamond(&tree, head) else { continue };
+            let Some((guard, arm, mut join, slot)) = self.store_diamond(tree, head) else {
+                continue;
+            };
             if !self.mergeable_arm(&effects, &escapes, arm, slot) {
                 continue;
             }
             let mut arms = vec![arm];
-            while let Some((next_guard, next, after, _)) = self.store_diamond(&tree, join)
+            while let Some((next_guard, next, after, _)) = self.store_diamond(tree, join)
                 && next_guard == guard
                 && self.blocks[join].phis.is_empty()
                 && self.blocks[join].body.is_empty()
@@ -292,55 +278,271 @@ impl Module {
                 }
             }
         }
-        debug_assert!(self.well_formed().is_ok());
         !runs.is_empty()
     }
 
-    /// Folds a `32 * passes`-thread mesh shader (`passes in 2..=4`) into a single 32-lane
-    /// warp (`[32, 1, 1]`) executing `passes` iterations (`flat = lane + iter * 32`),
-    /// hoisting `setMeshOutputCounts`, `lane`, and loop-invariant pure setup/handles out
-    /// of the loop into entry block `0`.
-    ///
-    /// Safety preconditions verified strictly before mutating `self`:
-    /// - Zero uninitialized globals (no LDS / TGSM or mutable scratch arrays).
-    /// - Entry block `0` has no phis and no reachable predecessors.
-    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
-    ///   zero `discard`, zero UAV stores or atomics, zero non-mesh-output `Effect::Writes`
-    ///   intrinsics (strict whitelist: `setMeshOutputCounts`, `emitIndices`,
-    ///   `storeVertexOutput*`, `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane
-    ///   `wave*` ops other than `waveReadLaneFirst` (118, already per-32-lane host warp on
-    ///   Wave32), zero `threadId` (93), and zero non-x `threadIdInGroup` (95).
-    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with
-    ///   integer constant vertex and primitive counts.
-    /// - At least one reachable `Term::Ret` and at least one thread-id use (`95(0)` or `96`).
-    ///
-    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
-    /// Folds a `32 * passes`-thread mesh shader (`passes in 2..=4`) into a single 32-lane
-    /// warp (`[32, 1, 1]`), returning `Some((preheader, loop_header))` on success.
-    /// When `E3-MESH-FOLD-DYN` is active, reconciles `LARP_MESH_EXACT=Live` by splitting
-    /// any single-entry acyclic uniform prologue `0..=cut_blk`, hoisting the pure uniform
-    /// backward slice of dynamic `setMeshOutputCounts(v, p)` into `cut_blk`, and capping
-    /// loop iterations to `trips = (umin(umax(v, p), passes * 32) + 31) >> 5` (0 trips on
-    /// culled `(0, 0)` meshlets) whenever all mesh output indices are `tid`-indexed.
-    pub(crate) fn fold_mesh_wave32_ex(
-        &mut self,
-        passes: u32,
-        i32t: Ty,
-    ) -> Option<(usize, usize, usize)> {
-        if crate::emit::mesh_fold_dyn() {
-            self.fold_mesh_wave32_dyn(passes, i32t)
-        } else if self.fold_mesh_wave32_legacy(passes, i32t) {
-            let header = match self.blocks[0].term {
-                Some(Term::Br(h)) => h,
-                _ => return None,
-            };
-            let latch = (1..self.blocks.len()).find(|&b| {
-                matches!(self.blocks[b].term, Some(Term::CondBr(_, back, _)) if back == header)
-            })?;
-            Some((0, header, latch))
-        } else {
-            None
+    // DXIL ReadNone includes derivatives and some lane operations. Match the
+    // opcode as well as its class so neither those nor new effects slip in.
+    pub(super) fn mesh_local_call(&self, id: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let func = &self.funcs[*f as usize];
+        let Some(name) = func.name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        let base = name.split('.').next().unwrap_or_default();
+        let Some(code) = self.dx_code(id) else {
+            return false;
+        };
+        match (base, code) {
+            ("unary", 6..=7 | 12..=30)
+            | ("unaryBits", 31..=34)
+            | ("isSpecialFloat", 8..=11)
+            | ("binary", 35..=41)
+            | ("binaryWithTwoOuts", 41..=46)
+            | ("tertiary", 46..=52)
+            | ("quaternary", 53)
+            | ("dot2", 54)
+            | ("dot3", 55)
+            | ("dot4", 56)
+            | ("makeDouble", 101)
+            | ("splitDouble", 102)
+            | ("legacyF32ToF16", 130)
+            | ("legacyF16ToF32", 131)
+            | ("groupId", 94)
+            | ("createHandleFromBinding", 217)
+            | ("createHandleFromHeap", 218)
+            | ("annotateHandle", 216) => func.attr == Some(Attr::ReadNone),
+            ("cbufferLoadLegacy", 59)
+            | ("getDimensions", 72)
+            | ("bufferLoad", 68)
+            | ("rawBufferLoad", 139)
+            | ("textureLoad", 66)
+            | ("sampleLevel", 62)
+            | ("sampleGrad", 63)
+            | ("sampleCmpLevelZero", 65) => {
+                func.attr == Some(Attr::ReadOnly)
+                    && args.get(1).is_some_and(|&h| self.mesh_readonly_handle(h))
+            }
+            _ => false,
         }
+    }
+
+    fn owned_mesh_slot(&self, slot: V, tids: &BTreeSet<u32>, lanes: u32) -> bool {
+        let tid = |v| matches!(v, V::Inst(i) if tids.contains(&i));
+        if tid(slot) {
+            return true;
+        }
+        // Lower::mesh_pre_cull clears the excess of the declared output
+        // over the guest group size. Never change that stride to 32.
+        let V::Inst(i) = slot else { return false };
+        let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else {
+            return false;
+        };
+        [(a, b), (b, a)].into_iter().any(|(v, k)| {
+            tid(v) && matches!(self.int_k(k), Some((32,n)) if n < 256 && n % u64::from(lanes) == 0)
+        })
+    }
+
+    /// Prove the whole fold before changing even a constant or declaration.
+    fn plan_mesh_fold(&self, passes: u32, i32t: Ty) -> Option<Fold> {
+        if !(2..=4).contains(&passes)
+            || self.ty_i32 != Some(i32t)
+            || self.pixel_stage
+            || self
+                .globals
+                .iter()
+                .any(|g| g.space != 0 || g.init.is_none() || g.private)
+        {
+            return None;
+        }
+        let cfg = self.mesh_cfg()?;
+        let uniform = self.mesh_uniform_values(&cfg.order);
+        let mut tids = BTreeSet::new();
+        let mut count = None;
+        let mut writes = Vec::new();
+        for &b in &cfg.order {
+            for &id in &self.blocks[b].body {
+                let inst = &self.insts[id as usize];
+                let (f, args) = match &inst.op {
+                    Op::Call(f, args) => (&self.funcs[*f as usize], args),
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => {
+                        return None;
+                    }
+                    Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Select(..)
+                    | Op::Cmp(..)
+                    | Op::Gep(..)
+                    | Op::Load(_)
+                    | Op::Extract(..) => continue,
+                };
+                let name = f.name.as_str();
+                match (name, self.dx_code(id)?, args.as_slice()) {
+                    ("dx.op.flattenedThreadIdInGroup.i32", 96, [_])
+                    | ("dx.op.threadIdInGroup.i32", 95, [_, _])
+                        if inst.ty == i32t
+                            && f.attr == Some(Attr::ReadNone)
+                            && (args.len() == 1 || self.int_k(args[1]) == Some((32, 0))) =>
+                    {
+                        tids.insert(id);
+                    }
+                    ("dx.op.setMeshOutputCounts", 168, [_, v, p]) => {
+                        if count.is_some()
+                            || !self.is_void(inst.ty)
+                            || [*v, *p].iter().any(|&x| {
+                                self.type_of(x) != i32t
+                                    || !matches!(x, V::Inst(d) if uniform[d as usize])
+                                        && !matches!(self.int_k(x), Some((32, 0..=256)))
+                            })
+                        {
+                            return None;
+                        }
+                        count = Some((b, id));
+                    }
+                    ("dx.op.emitIndices", 169, [_, slot, _, _, _])
+                    | (
+                        "dx.op.storeVertexOutput.f32" | "dx.op.storeVertexOutput.i32",
+                        171,
+                        [_, _, _, _, _, slot],
+                    )
+                    | (
+                        "dx.op.storePrimitiveOutput.f32" | "dx.op.storePrimitiveOutput.i32",
+                        172,
+                        [_, _, _, _, _, slot],
+                    ) => {
+                        if count.is_none() || !self.is_void(inst.ty) {
+                            return None;
+                        }
+                        writes.push((b, *slot));
+                    }
+                    // A broadcast of a proven group-uniform input is an identity.
+                    (
+                        "dx.op.waveReadLaneFirst.i32" | "dx.op.waveReadLaneFirst.f32",
+                        118,
+                        [_, _],
+                    ) if uniform[id as usize] => {}
+                    _ if self.mesh_local_call(id) => {}
+                    _ => return None,
+                }
+            }
+        }
+        let (late, counts) = count?;
+        if tids.is_empty()
+            || writes.is_empty()
+            || !self.mesh_once(&cfg, late)
+            || writes.iter().any(|&(b, slot)| {
+                !cfg.dominates(late, b) || !self.owned_mesh_slot(slot, &tids, passes * 32)
+            })
+        {
+            return None;
+        }
+
+        // Preserve a uniform prologue (including its control-dependent phis).
+        // A tid call itself can disappear, but no user may stay outside the loop.
+        let mut cut = 0;
+        for &b in &cfg.order {
+            let block = &self.blocks[b];
+            if block.phis.iter().any(|&i| !uniform[i as usize]) {
+                break;
+            }
+            if cfg.dominates(b, late) {
+                cut = b;
+            }
+            if b == late
+                || block
+                    .body
+                    .iter()
+                    .any(|i| !tids.contains(i) && !uniform[*i as usize])
+                || matches!(block.term, Some(Term::CondBr(V::Inst(i), ..)) if !uniform[i as usize])
+            {
+                break;
+            }
+        }
+
+        // Work backwards through the count operands. In SSA each definition
+        // must dominate its use. Only lift mandatory, uniform instructions,
+        // never a phi selected by divergent control.
+        let mut setup = BTreeSet::from([counts]);
+        for &b in cfg.order.iter().rev() {
+            let block = &self.blocks[b];
+            for &id in block.body.iter().rev() {
+                if !setup.contains(&id) {
+                    continue;
+                }
+                if !cfg.dominates(b, late) || (id != counts && !uniform[id as usize]) {
+                    return None;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        setup.insert(d);
+                    }
+                });
+            }
+            if b == cut {
+                break;
+            }
+            if block.phis.iter().any(|i| setup.contains(i)) {
+                return None;
+            }
+        }
+        // Keep pure, slice-independent entry setup in the preheader.
+        // Resource reads (including CBVs) compete for the V2 budget.
+        let mut available = uniform;
+        for &id in &self.blocks[cut].body {
+            if !available[id as usize] || setup.contains(&id) {
+                continue;
+            }
+            let mut ready = !matches!(self.dx_code(id), Some(59 | 68 | 118 | 139));
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(i) = v {
+                    ready &= available[i as usize];
+                }
+            });
+            available[id as usize] = ready;
+            if ready {
+                setup.insert(id);
+            }
+        }
+        Some(Fold {
+            cfg,
+            tids,
+            cut,
+            counts,
+            setup,
+        })
+    }
+
+    /// Retain the exact original count arguments and their definition order.
+    /// Move the required slice to the end of the uniform prologue.
+    fn early_mesh_counts(&mut self, plan: &Fold) {
+        let mut setup = Vec::new();
+        for &b in plan.cfg.order.iter().skip_while(|&&b| b != plan.cut) {
+            self.blocks[b].body.retain(|id| {
+                if !plan.setup.contains(id) {
+                    return true;
+                }
+                if *id != plan.counts {
+                    setup.push(*id);
+                }
+                false
+            });
+        }
+        setup.push(plan.counts);
+        self.blocks[plan.cut].body.extend(setup);
+    }
+
+    /// Here passes is the number of 32-lane slices, not the optimizer mask.
+    /// The caller supplies a Wave32 mesh shader with [32 * passes, 1, 1]
+    /// and must set its declared size to [32, 1, 1] on success.
+    #[allow(dead_code)]
+    pub(crate) fn run_mesh_fold_passes(&mut self, passes: u32, i32t: Ty) -> bool {
+        let Some((preheader, header, latch)) = self.fold_mesh_wave32_ex(passes, i32t) else {
+            return false;
+        };
+        self.hoist_folded_mesh_reads_at(preheader, header, latch);
+        true
     }
 
     #[allow(dead_code)]
@@ -348,815 +550,94 @@ impl Module {
         self.fold_mesh_wave32_ex(passes, i32t).is_some()
     }
 
-    fn fold_mesh_wave32_dyn(&mut self, passes: u32, i32t: Ty) -> Option<(usize, usize, usize)> {
-        use std::collections::VecDeque;
-use crate::det::HashMap;
-
-        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+    pub(crate) fn fold_mesh_wave32_ex(
+        &mut self,
+        passes: u32,
+        i32t: Ty,
+    ) -> Option<(usize, usize, usize)> {
+        if !enabled() {
             return None;
         }
-        if self.globals.iter().any(|g| g.init.is_none()) {
-            return None;
-        }
-        if !self.blocks[0].phis.is_empty() {
-            return None;
-        }
-        let old_n = self.blocks.len();
-        let reached = self.reached();
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if successors(self.blocks[b].term).contains(&0) {
-                return None;
-            }
-        }
+        let plan = self.plan_mesh_fold(passes, i32t)?;
+        self.early_mesh_counts(&plan);
+        self.single_mesh_export(&plan.cfg);
+        self.merge_mesh_guards(&plan.cfg);
 
-        let effects = self.effects();
-        let mut counts_info: Option<(usize, u32, V, V)> = None;
-        let mut tid_insts: HashSet<u32> = HashSet::default();
-        let mut mesh_write_insts: HashSet<u32> = HashSet::default();
-        let mut mesh_write_indices: Vec<V> = Vec::new();
-        let mut wave_insts: HashSet<u32> = HashSet::default();
-        let mut owner = vec![usize::MAX; self.insts.len()];
-        let mut ret_count = 0usize;
-
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
-            }
-            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                owner[i as usize] = b;
-                match &self.insts[i as usize].op {
-                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return None,
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                        let code = args.first().and_then(|&a| self.int_value(a));
-                        if code == Some(80)
-                            || short == "barrier"
-                            || short == "discard"
-                            || short.starts_with("bufferStore")
-                            || short.starts_with("rawBufferStore")
-                            || short.starts_with("textureStore")
-                            || short.starts_with("atomic")
-                        {
-                            return None;
-                        }
-                        if short.starts_with("quad")
-                            || (short.starts_with("wave") && code != Some(118))
-                        {
-                            return None;
-                        }
-                        if code == Some(118) {
-                            wave_insts.insert(i);
-                        }
-                        if self.class(&effects, i) == opt::Effect::Writes {
-                            let allowed_mesh_write = code == Some(168)
-                                || code == Some(169)
-                                || short.starts_with("storeVertexOutput")
-                                || short.starts_with("storePrimitiveOutput");
-                            if !allowed_mesh_write {
-                                return None;
-                            }
-                            if code != Some(168) {
-                                mesh_write_insts.insert(i);
-                                if code == Some(169) {
-                                    if let Some(&idx) = args.get(1) {
-                                        mesh_write_indices.push(idx);
-                                    } else {
-                                        return None;
-                                    }
-                                } else if short.starts_with("storeVertexOutput")
-                                    || short.starts_with("storePrimitiveOutput")
-                                {
-                                    if let Some(&idx) = args.get(5) {
-                                        mesh_write_indices.push(idx);
-                                    } else {
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        if code == Some(93) {
-                            return None;
-                        }
-                        if code == Some(95) {
-                            let comp = args.get(1).and_then(|&a| self.int_value(a));
-                            if comp != Some(0) {
-                                return None;
-                            }
-                            tid_insts.insert(i);
-                        } else if code == Some(96) {
-                            tid_insts.insert(i);
-                        } else if code == Some(168) {
-                            if counts_info.is_some() || args.len() != 3 {
-                                return None;
-                            }
-                            counts_info = Some((b, i, args[1], args[2]));
-                        }
-                    }
-                    _ => {}
-                }
+        let Fold {
+            cfg,
+            tids,
+            cut,
+            setup,
+            ..
+        } = plan;
+        let body = self.new_block();
+        let header = self.new_block();
+        let latch = self.new_block();
+        let exit = self.new_block();
+        self.blocks[body].term = self.blocks[cut].term.take();
+        for id in std::mem::take(&mut self.blocks[cut].body) {
+            if setup.contains(&id) {
+                self.blocks[cut].body.push(id);
+            } else if !tids.contains(&id) {
+                self.blocks[body].body.push(id);
             }
         }
-
-        let (counts_blk, counts_inst, v_arg, p_arg) = counts_info?;
-        if ret_count == 0 || tid_insts.is_empty() {
-            return None;
-        }
-
-        // 1. Propagate tid-taint across reachable SSA instructions (data dependence).
-        let mut tid_tainted = vec![false; self.insts.len()];
-        for &t in &tid_insts {
-            tid_tainted[t as usize] = true;
-        }
-        loop {
-            let mut changed = false;
-            for b in (0..old_n).filter(|&b| reached[b]) {
-                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                    if tid_tainted[i as usize] {
-                        continue;
-                    }
-                    let mut dep_tid = false;
-                    for_each_operand(&self.insts[i as usize].op, |v| {
-                        if let V::Inst(d) = v && tid_tainted[d as usize] {
-                            dep_tid = true;
-                        }
-                    });
-                    if dep_tid {
-                        tid_tainted[i as usize] = true;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // 2. Discover the single-entry, single-exit acyclic uniform prologue U starting from 0.
-        let mut u_interior: HashSet<usize> = HashSet::default();
-        let mut cut_candidates: HashSet<usize> = HashSet::default();
-        let mut visited: HashSet<usize> = HashSet::default();
-        let mut bfs: VecDeque<usize> = VecDeque::new();
-        bfs.push_back(0);
-        while let Some(b) = bfs.pop_front() {
-            if !visited.insert(b) {
-                continue;
-            }
-            let has_mesh_write = self.blocks[b]
-                .body
-                .iter()
-                .any(|id| mesh_write_insts.contains(id));
-            if b == counts_blk || has_mesh_write {
-                cut_candidates.insert(b);
-                continue;
-            }
-            match self.blocks[b].term {
-                Some(Term::Br(dst)) => {
-                    u_interior.insert(b);
-                    bfs.push_back(dst);
-                }
-                Some(Term::CondBr(cond, t, f)) => {
-                    let cond_tainted = matches!(cond, V::Inst(ci) if tid_tainted[ci as usize]);
-                    if cond_tainted {
-                        cut_candidates.insert(b);
-                    } else {
-                        u_interior.insert(b);
-                        bfs.push_back(t);
-                        bfs.push_back(f);
-                    }
-                }
-                _ => {
-                    cut_candidates.insert(b);
-                }
-            }
-        }
-        if cut_candidates.len() != 1 {
-            return None;
-        }
-        let cut_blk = *cut_candidates.iter().next().unwrap();
-        let mut u_all: HashSet<usize> = u_interior.clone();
-        u_all.insert(cut_blk);
-
-        // P1 fix: reject any outgoing edge from `cut_blk` that loops back into `U` (including self-loop).
-        for &s in successors(self.blocks[cut_blk].term).iter() {
-            if u_all.contains(&s) {
-                return None;
-            }
-        }
-
-        // Verify acyclicity inside U (edges from u_interior only; cut_blk's outgoing edges exit U).
-        {
-            let mut indeg: HashMap<usize, usize> = u_all.iter().map(|&b| (b, 0)).collect();
-            for &b in &u_interior {
-                for &s in successors(self.blocks[b].term).iter() {
-                    if let Some(d) = indeg.get_mut(&s) {
-                        *d += 1;
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            let mut q: VecDeque<usize> = indeg
-                .iter()
-                .filter_map(|(&b, &d)| (d == 0).then_some(b))
-                .collect();
-            let mut seen_topo = 0usize;
-            while let Some(b) = q.pop_front() {
-                seen_topo += 1;
-                if u_interior.contains(&b) {
-                    for &s in successors(self.blocks[b].term).iter() {
-                        if let Some(d) = indeg.get_mut(&s) {
-                            *d -= 1;
-                            if *d == 0 {
-                                q.push_back(s);
-                            }
-                        }
-                    }
-                }
-            }
-            if seen_topo != u_all.len() {
-                return None;
-            }
-        }
-
-        // Verify no reachable edge from outside U enters any block in U (single entry at 0),
-        // and no block in U \ {0, cut_blk} defines or uses any tid-tainted value or mesh write.
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if !u_all.contains(&b) {
-                for &s in successors(self.blocks[b].term).iter() {
-                    if u_all.contains(&s) {
-                        return None;
-                    }
-                }
-            } else if b != 0 && b != cut_blk {
-                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                    if tid_tainted[i as usize] || mesh_write_insts.contains(&i) {
-                        return None;
-                    }
-                    let mut uses_tid = false;
-                    for_each_operand(&self.insts[i as usize].op, |v| {
-                        if let V::Inst(d) = v && tid_tainted[d as usize] {
-                            uses_tid = true;
-                        }
-                    });
-                    if uses_tid {
-                        return None;
-                    }
-                }
-            }
-        }
-
-        // Verify counts_blk is either cut_blk or outside U (in which case cut_blk dominates it).
-        if counts_blk != cut_blk && u_all.contains(&counts_blk) {
-            return None;
-        }
-        // Verify no phi in cut_blk is tid-tainted.
-        for &p in &self.blocks[cut_blk].phis {
-            if tid_tainted[p as usize] {
-                return None;
-            }
-        }
-
-        // 3. Collect backward data slice S of (v_arg, p_arg) and verify it is 100% uniform
-        //    and every instruction in S \ U is pure, non-phi, non-wave, and hoistable to cut_blk.
-        let tree = self.dominator_tree();
-        if !tree.dominates(cut_blk, counts_blk) {
-            return None;
-        }
-        // P1 fix: dominance does not make `SetMeshOutputCounts` inevitable (e.g. early return
-        // bypassing the call). Require `counts_blk` to post-dominate `cut_blk` before hoisting.
-        if counts_blk != cut_blk {
-            let mut visited = vec![false; old_n];
-            let mut work = VecDeque::from([cut_blk]);
-            visited[cut_blk] = true;
-            while let Some(cur) = work.pop_front() {
-                if cur == counts_blk {
-                    continue;
-                }
-                let succs = successors(self.blocks[cur].term);
-                if succs.is_empty() {
-                    // Reached a return/exit from `cut_blk` without executing `counts_blk`.
-                    return None;
-                }
-                for &s in succs.iter() {
-                    if s < old_n && !visited[s] {
-                        visited[s] = true;
-                        work.push_back(s);
-                    }
-                }
-            }
-        }
-        let mut slice_set: HashSet<u32> = HashSet::default();
-        let mut work: Vec<V> = vec![v_arg, p_arg];
-        while let Some(v) = work.pop() {
-            let V::Inst(i) = v else { continue };
-            if !slice_set.insert(i) {
-                continue;
-            }
-            if tid_tainted[i as usize] || mesh_write_insts.contains(&i) {
-                return None;
-            }
-            let ob = owner[i as usize];
-            if ob == usize::MAX || !reached[ob] {
-                return None;
-            }
-            if !u_all.contains(&ob) {
-                // Must be pure, non-phi, non-wave so hoisting to cut_blk is unconditionally safe.
-                if matches!(self.insts[i as usize].op, Op::Phi(_))
-                    || wave_insts.contains(&i)
-                    || self.class(&effects, i) != opt::Effect::Pure
-                {
-                    return None;
-                }
-            }
-            for_each_operand(&self.insts[i as usize].op, |op_v| {
-                work.push(op_v);
-            });
-        }
-
-        // Topologically sort instructions in S \ U so they can be hoisted cleanly into cut_blk.
-        let hoist_outside: HashSet<u32> = slice_set
-            .iter()
-            .copied()
-            .filter(|&i| !u_all.contains(&owner[i as usize]))
-            .collect();
-        let mut hoist_order: Vec<u32> = Vec::with_capacity(hoist_outside.len());
-        {
-            let mut visited_h: HashSet<u32> = HashSet::default();
-            let mut stack: Vec<(u32, bool)> = hoist_outside.iter().map(|&i| (i, false)).collect();
-            stack.sort_unstable();
-            while let Some((i, post)) = stack.pop() {
-                if post {
-                    hoist_order.push(i);
-                    continue;
-                }
-                if !visited_h.insert(i) {
-                    continue;
-                }
-                stack.push((i, true));
-                let mut deps = Vec::new();
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(d) = v && hoist_outside.contains(&d) {
-                        deps.push(d);
-                    }
-                });
-                deps.sort_unstable();
-                for d in deps {
-                    if !visited_h.contains(&d) {
-                        stack.push((d, false));
-                    }
-                }
-            }
-        }
-        // Check that every non-hoisted operand of a hoisted inst dominates cut_blk.
-        for &i in &hoist_order {
-            let mut dom_ok = true;
-            for_each_operand(&self.insts[i as usize].op, |v| {
-                if let V::Inst(d) = v && !hoist_outside.contains(&d) {
-                    let ob = owner[d as usize];
-                    if ob == usize::MAX || !tree.dominates(ob, cut_blk) {
-                        dom_ok = false;
-                    }
-                }
-            });
-            if !dom_ok {
-                return None;
-            }
-        }
-
-        // 4. Determine whether dynamic trip-count capping is provably sound:
-        //    every mesh output write index must be directly a `tid_inst`.
-        let dynamic_trips = !mesh_write_indices.is_empty()
-            && mesh_write_indices
-                .iter()
-                .all(|v| matches!(v, V::Inst(id) if tid_insts.contains(id)));
-
-        // 5. Partition block 0 and cut_blk into prologue (`keep_*`) vs loop body (`move_*`).
-        //    In block 0 (when cut_blk == 0) we also keep waveReadLaneFirst inside body if
-        //    it's not in slice_set, matching legacy V1's `wave_in_b0 == false` invariant.
-        let mut move_to_body: Vec<u32> = Vec::new();
-        let mut is_moved = vec![false; self.insts.len()];
-
-        if cut_blk != 0 {
-            let b0 = std::mem::take(&mut self.blocks[0].body);
-            let mut keep_0 = Vec::with_capacity(b0.len());
-            for id in b0 {
-                if id == counts_inst || tid_insts.contains(&id) {
-                    continue;
-                }
-                let mut dep_moved = false;
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(d) = v && is_moved[d as usize] {
-                        dep_moved = true;
-                    }
-                });
-                if tid_tainted[id as usize] || mesh_write_insts.contains(&id) || dep_moved {
-                    move_to_body.push(id);
-                    is_moved[id as usize] = true;
-                } else {
-                    keep_0.push(id);
-                }
-            }
-            self.blocks[0].body = keep_0;
-        }
-
-        let cut_old_body = std::mem::take(&mut self.blocks[cut_blk].body);
-        let cut_old_term = self.blocks[cut_blk].term.take();
-        let mut keep_cut = Vec::with_capacity(cut_old_body.len() + hoist_order.len() + 8);
-        for id in cut_old_body {
-            if id == counts_inst || tid_insts.contains(&id) {
-                continue;
-            }
-            let mut dep_moved = false;
-            for_each_operand(&self.insts[id as usize].op, |v| {
-                if let V::Inst(d) = v && is_moved[d as usize] {
-                    dep_moved = true;
-                }
-            });
-            let force_body = tid_tainted[id as usize]
-                || mesh_write_insts.contains(&id)
-                || dep_moved
-                || (cut_blk == 0 && wave_insts.contains(&id) && !slice_set.contains(&id));
-            if force_body {
-                move_to_body.push(id);
-                is_moved[id as usize] = true;
-            } else {
-                keep_cut.push(id);
-            }
-        }
-        // Remove hoisted S \ U instructions and counts_inst from their original blocks outside U.
-        if !hoist_outside.is_empty() || counts_blk != cut_blk {
-            for b in (0..old_n).filter(|&b| reached[b] && !u_all.contains(&b)) {
-                self.blocks[b]
-                    .body
-                    .retain(|id| *id != counts_inst && !hoist_outside.contains(id));
-            }
-        }
-        keep_cut.extend(hoist_order);
-        keep_cut.push(counts_inst);
-        self.blocks[cut_blk].body = keep_cut;
-
-        // 6. Allocate body_entry, loop_header, loop_latch, exit_block.
-        // When `cut_blk` branches conditionally on dynamic `has_work`, allocate a dedicated
-        // `taken_preheader` on the non-zero-trip edge so 0-trip culled meshlets skip hoisted reads.
-        let body_entry = self.new_block();
-        let loop_header = self.new_block();
-        let loop_latch = self.new_block();
-        let exit_block = self.new_block();
-
-        // Rewrite original phis outside U referencing `cut_blk` -> `body_entry`.
-        for b in (0..old_n).filter(|&b| reached[b] && !u_all.contains(&b)) {
-            for &pid in &self.blocks[b].phis {
-                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
-                    for (_, from) in inc.iter_mut() {
-                        if *from == cut_blk {
-                            *from = body_entry;
-                        }
-                    }
-                }
-            }
-        }
-        self.blocks[body_entry].body = move_to_body;
-        self.blocks[body_entry].term = cut_old_term;
-
-        // 7. Emit `lane` and trip count in `cut_blk` (`outer_entry` preheader).
         let fty = self.func_ty(i32t, vec![i32t]);
         self.ptr(fty);
-        let flat_fn = self.function(
+        let f = self.function(
             "dx.op.flattenedThreadIdInGroup.i32",
             fty,
             Some(Attr::ReadNone),
             false,
         );
-        let op96 = self.i32(96);
-        let lane = self.call(cut_blk, flat_fn, vec![op96]);
+        let opcode = self.i32(96);
+        let lane = self.call(cut, f, vec![opcode]);
+        self.terminate(cut, Term::Br(header));
 
-        let (trips, preheader) = if dynamic_trips {
-            let max_lanes = passes * 32;
-            if let (Some(vc), Some(pc)) = (self.int_value(v_arg), self.int_value(p_arg)) {
-                let m = (vc.max(pc) as u32).min(max_lanes);
-                let t = (m + 31) >> 5;
-                if t == 0 {
-                    self.terminate(cut_blk, Term::Br(exit_block));
-                } else {
-                    self.terminate(cut_blk, Term::Br(loop_header));
-                }
-                (self.i32(t), cut_blk)
-            } else {
-                let taken_preheader = self.new_block();
-                self.terminate(taken_preheader, Term::Br(loop_header));
-                let v_gt_p = self.cmp(cut_blk, pred::IUGT, v_arg, p_arg);
-                let max_vp = self.select(cut_blk, v_gt_p, v_arg, p_arg);
-                let max_l = self.i32(max_lanes);
-                let in_cap = self.cmp(cut_blk, pred::IULT, max_vp, max_l);
-                let clamped = self.select(cut_blk, in_cap, max_vp, max_l);
-                let k31 = self.i32(31);
-                let plus31 = self.bin(cut_blk, Bin::Add, clamped, k31);
-                let k5 = self.i32(5);
-                let t = self.bin(cut_blk, Bin::LShr, plus31, k5);
-                let zero = self.i32(0);
-                let has_work = self.cmp(cut_blk, pred::NE, t, zero);
-                self.terminate(cut_blk, Term::CondBr(has_work, taken_preheader, exit_block));
-                (t, taken_preheader)
-            }
-        } else {
-            self.terminate(cut_blk, Term::Br(loop_header));
-            (self.i32(passes), cut_blk)
-        };
-
-        // 8. Build loop_header, loop_latch, exit_block.
-        let iter = self.phi(loop_header, i32t);
+        let iter = self.phi(header, i32t);
         let five = self.i32(5);
-        let base = self.bin(loop_header, Bin::Shl, iter, five);
-        let flat = self.bin(loop_header, Bin::Add, lane, base);
-        self.terminate(loop_header, Term::Br(body_entry));
+        let base = self.bin(header, Bin::Shl, iter, five);
+        let flat = self.bin(header, Bin::Add, lane, base);
+        self.terminate(header, Term::Br(body));
 
+        // Always run every original slice, even for zero or partial counts.
+        // This keeps all original guards and spare-index clears intact.
         let one = self.i32(1);
-        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
-        let cont = self.cmp(loop_latch, pred::IULT, next_iter, trips);
-        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
-        self.terminate(exit_block, Term::Ret);
-
-        let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, preheader), (next_iter, loop_latch)]);
-
-        // 9. Clean unreachable blocks and rewrite tid uses + Ret in body blocks.
-        for b in 0..old_n {
-            if !reached[b] {
-                self.blocks[b].phis.clear();
-                self.blocks[b].body.clear();
-                self.blocks[b].term = Some(Term::Ret);
-                continue;
-            }
-            if !u_all.contains(&b) {
-                self.blocks[b].body.retain(|id| !tid_insts.contains(id));
-            }
-        }
-        for b in (0..old_n)
-            .filter(|&b| reached[b] && !u_all.contains(&b))
-            .chain(std::iter::once(body_entry))
-        {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                self.blocks[b].term = Some(Term::Br(loop_latch));
-            }
-            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
-                && let V::Inst(id) = *c
-                && tid_insts.contains(&id)
-            {
-                *c = flat;
-            }
-            let ids: Vec<u32> = self.blocks[b]
-                .phis
-                .iter()
-                .chain(&self.blocks[b].body)
-                .copied()
-                .collect();
-            for id in ids {
-                map_operands(&mut self.insts[id as usize].op, |v| {
-                    if let V::Inst(orig) = *v && tid_insts.contains(&orig) {
-                        *v = flat;
-                    }
-                });
-            }
-        }
-        debug_assert!(
-            self.well_formed().is_ok(),
-            "fold_mesh_wave32_dyn produced malformed SSA: {:?}",
-            self.well_formed().err()
-        );
-        Some((preheader, loop_header, loop_latch))
-    }
-
-    fn fold_mesh_wave32_legacy(&mut self, passes: u32, i32t: Ty) -> bool {
-        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
-            return false;
-        }
-        if self.globals.iter().any(|g| g.init.is_none()) {
-            return false;
-        }
-        if !self.blocks[0].phis.is_empty() {
-            return false;
-        }
-        let old_n = self.blocks.len();
-        let reached = self.reached();
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if successors(self.blocks[b].term).contains(&0) {
-                return false;
-            }
-        }
-
-        let effects = self.effects();
-        let mut counts_inst: Option<u32> = None;
-        let mut tid_insts: HashSet<u32> = HashSet::default();
-        let mut ret_count = 0usize;
-
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
-            }
-            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                match &self.insts[i as usize].op {
-                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                        let code = args.first().and_then(|&a| self.int_value(a));
-                        if code == Some(80)
-                            || short == "barrier"
-                            || short == "discard"
-                            || short.starts_with("bufferStore")
-                            || short.starts_with("rawBufferStore")
-                            || short.starts_with("textureStore")
-                            || short.starts_with("atomic")
-                        {
-                            return false;
-                        }
-                        if short.starts_with("quad")
-                            || (short.starts_with("wave") && code != Some(118))
-                        {
-                            return false;
-                        }
-                        if self.class(&effects, i) == opt::Effect::Writes {
-                            let allowed_mesh_write = code == Some(168)
-                                || code == Some(169)
-                                || short.starts_with("storeVertexOutput")
-                                || short.starts_with("storePrimitiveOutput");
-                            if !allowed_mesh_write {
-                                return false;
-                            }
-                        }
-                        if code == Some(93) {
-                            return false;
-                        }
-                        if code == Some(95) {
-                            let comp = args.get(1).and_then(|&a| self.int_value(a));
-                            if comp != Some(0) {
-                                return false;
-                            }
-                            tid_insts.insert(i);
-                        } else if code == Some(96) {
-                            tid_insts.insert(i);
-                        } else if code == Some(168) {
-                            if b != 0 || counts_inst.is_some() || args.len() != 3 {
-                                return false;
-                            }
-                            let v_const = args.get(1).and_then(|&a| self.int_value(a)).is_some();
-                            let p_const = args.get(2).and_then(|&a| self.int_value(a)).is_some();
-                            if !v_const || !p_const {
-                                return false;
-                            }
-                            counts_inst = Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some(counts_inst) = counts_inst else {
-            return false;
-        };
-        if ret_count == 0 || tid_insts.is_empty() {
-            return false;
-        }
-
-        // 1. Move original block 0's body/term out and allocate `old_entry`.
-        let old_body = std::mem::take(&mut self.blocks[0].body);
-        let old_term = self.blocks[0].term.take();
-        let old_entry = self.new_block();
-
-        // 2. Rewrite original phis referencing predecessor block 0 to `old_entry`
-        //    before creating `loop_header`'s `iter` phi that references block 0.
-        for b in (1..old_n).filter(|&b| reached[b]) {
-            for &pid in &self.blocks[b].phis {
-                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
-                    for (_, from) in inc.iter_mut() {
-                        if *from == 0 {
-                            *from = old_entry;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
-        //    and hoisted loop-invariant pure setup instructions from original block 0.
-        self.blocks[0].body.push(counts_inst);
-        let fty = self.func_ty(i32t, vec![i32t]);
-        self.ptr(fty);
-        let flat_fn = self.function(
-            "dx.op.flattenedThreadIdInGroup.i32",
-            fty,
-            Some(Attr::ReadNone),
-            false,
-        );
-        let op96 = self.i32(96);
-        let lane = self.call(0, flat_fn, vec![op96]);
-
-        let mut hoisted: HashSet<u32> = HashSet::default();
-        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
-        for inst_id in old_body {
-            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
-                continue;
-            }
-            let is_wave_call = matches!(
-                &self.insts[inst_id as usize].op,
-                Op::Call(f, _) if self.funcs[*f as usize]
-                    .name
-                    .strip_prefix("dx.op.")
-                    .unwrap_or(&self.funcs[*f as usize].name)
-                    .starts_with("wave")
-            );
-            let mut deps_ok = !is_wave_call && self.class(&effects, inst_id) == opt::Effect::Pure;
-            if deps_ok {
-                for_each_operand(&self.insts[inst_id as usize].op, |v| {
-                    if let V::Inst(dep) = v
-                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
-                    {
-                        deps_ok = false;
-                    }
-                });
-            }
-            if deps_ok {
-                self.blocks[0].body.push(inst_id);
-                hoisted.insert(inst_id);
-            } else {
-                old_entry_body.push(inst_id);
-            }
-        }
-        self.blocks[old_entry].body = old_entry_body;
-        self.blocks[old_entry].term = old_term;
-
-        // 4. Create outer single-warp loop:
-        //    outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
-        let loop_header = self.new_block();
-        let loop_latch = self.new_block();
-        let exit_block = self.new_block();
-
-        self.terminate(0, Term::Br(loop_header));
-
-        let iter = self.phi(loop_header, i32t);
-        let five = self.i32(5);
-        let base = self.bin(loop_header, Bin::Shl, iter, five);
-        let flat = self.bin(loop_header, Bin::Add, lane, base);
-        self.terminate(loop_header, Term::Br(old_entry));
-
-        let one = self.i32(1);
-        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let next = self.bin(latch, Bin::Add, iter, one);
         let limit = self.i32(passes);
-        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
-        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
-
-        self.terminate(exit_block, Term::Ret);
-
+        let more = self.cmp(latch, pred::IULT, next, limit);
+        self.terminate(latch, Term::CondBr(more, header, exit));
+        self.terminate(exit, Term::Ret);
         let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+        self.set_phi(iter, vec![(zero, cut), (next, latch)]);
 
-        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
-        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
-        //    unreachable legacy blocks.
-        for b in 1..old_n {
-            if !reached[b] {
-                self.blocks[b].phis.clear();
-                self.blocks[b].body.clear();
-                self.blocks[b].term = Some(Term::Ret);
-                continue;
+        let replace = |v: &mut V| {
+            if matches!(*v, V::Inst(i) if tids.contains(&i)) {
+                *v = flat;
             }
-            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
-        }
-        for b in (1..old_n)
-            .filter(|&b| reached[b])
-            .chain(std::iter::once(old_entry))
-        {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                self.blocks[b].term = Some(Term::Br(loop_latch));
-            }
-            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
-                && let V::Inst(id) = *c
-                && tid_insts.contains(&id)
-            {
-                *c = flat;
-            }
-            let ids: Vec<u32> = self.blocks[b]
-                .phis
-                .iter()
-                .chain(&self.blocks[b].body)
-                .copied()
-                .collect();
-            for id in ids {
-                map_operands(&mut self.insts[id as usize].op, |v| {
-                    if let V::Inst(orig) = *v
-                        && tid_insts.contains(&orig)
-                    {
-                        *v = flat;
+        };
+        for b in cfg.order.into_iter().chain([body]) {
+            let block = &mut self.blocks[b];
+            block.body.retain(|i| !tids.contains(i));
+            for &id in block.phis.iter().chain(&block.body) {
+                let op = &mut self.insts[id as usize].op;
+                if let Op::Phi(incoming) = op {
+                    for (_, from) in incoming {
+                        if *from == cut {
+                            *from = body;
+                        }
                     }
-                });
+                }
+                map_operands(op, replace);
+            }
+            match &mut block.term {
+                Some(Term::Ret) => block.term = Some(Term::Br(latch)),
+                Some(Term::CondBr(cond, ..)) => replace(cond),
+                _ => {}
             }
         }
-        debug_assert!(self.well_formed().is_ok(), "fold_mesh_wave32 produced malformed SSA");
-        true
+        Some((cut, header, latch))
     }
-
     #[cfg(test)]
     pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize, bool) {
         let reached = self.reached();
@@ -1195,41 +676,59 @@ use crate::det::HashMap;
         (counts_b0, counts_all, flat_calls, n_reached, wave_in_b0)
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use super::super::{Attr, Term};
-    use crate::emit::bitcode::opt::FOLD;
-    use crate::emit::container::SigElement;
-    use crate::emit::shader::{Mesh, Shader};
-    use crate::emit::with_w14_mesh_workgroup_fold;
+    use super::*;
+    use crate::emit::{lower::TEST_HOST_WAVE32, shader::Mesh};
+    use crate::with_translation_setting;
 
-    #[test]
-    fn count_motion_keeps_wave_calls_and_refuses_bypass_or_reentry() {
-        use super::pred;
-        for kind in 0..3 {
-            let mut s = Shader::new(false);
-            let e = s.entry;
-            let work = s.m.new_block();
-            let late = s.m.new_block();
-            let exit = s.m.new_block();
-            let z = s.m.i32(0);
-            let k = s.m.i32(8);
-            let v = s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[k]);
-            let p = s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[z]);
-            let cond = s.m.cmp(e, pred::EQ, p, z);
-            s.m.terminate(e, Term::CondBr(cond, work, late));
-            s.m.terminate(work, Term::Br([late, exit, e][kind]));
-            let local = s.m.cmp(late, pred::EQ, p, z);
-            let v = s.m.select(late, local, v, p);
-            s.op(late, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[v, p]);
-            s.m.terminate(late, Term::Br(exit));
-            s.m.terminate(exit, Term::Ret);
-            assert_eq!(s.m.early_mesh_counts(), kind == 0);
-            let tree = s.m.dominator_tree();
-            assert_eq!(s.m.mesh_calls(&tree, "dx.op.setMeshOutputCounts")[0].0,
-                if kind == 0 { e } else { late });
-            assert!(s.m.mesh_calls(&tree, "dx.op.waveReadLaneFirst.i32").iter().all(|v| v.0 == e));
+    // Tequila's lane-pair verifier is private to that pass. Check the same
+    // placement, edge and dominance properties on each transformed fixture.
+    fn check_ssa(m: &Module) {
+        let (order, preds, idom) = m.analyze();
+        let tree = MeshCfg { order, preds, idom };
+        let mut defs = vec![None; m.insts.len()];
+        for &b in &tree.order {
+            let block = &m.blocks[b];
+            for (pos, &i) in block.phis.iter().chain(&block.body).enumerate() {
+                assert!(defs[i as usize].replace((b, pos)).is_none());
+            }
+        }
+        let check = |v, b, pos| {
+            if let V::Inst(i) = v {
+                let (from, at) = defs[i as usize].unwrap();
+                assert!(if from == b {
+                    at < pos
+                } else {
+                    tree.dominates(from, b)
+                });
+            }
+        };
+        for &b in &tree.order {
+            let block = &m.blocks[b];
+            for &i in &block.phis {
+                let Op::Phi(inc) = &m.insts[i as usize].op else {
+                    panic!()
+                };
+                let mut edges: Vec<_> = inc.iter().map(|&(_, from)| from).collect();
+                let mut want = tree.preds[b].clone();
+                edges.sort_unstable();
+                want.sort_unstable();
+                want.dedup();
+                assert_eq!(edges, want);
+                for &(v, from) in inc {
+                    assert_eq!(m.type_of(v), m.insts[i as usize].ty);
+                    check(v, from, usize::MAX);
+                }
+            }
+            for (pos, &id) in block.body.iter().enumerate() {
+                for_each_operand(&m.insts[id as usize].op, |v| {
+                    check(v, b, pos + block.phis.len())
+                });
+            }
+            if let Term::CondBr(v, ..) = block.term.unwrap() {
+                check(v, b, usize::MAX);
+            }
         }
     }
 
@@ -1241,8 +740,22 @@ mod tests {
             let e = s.entry;
             let z = s.m.i32(0);
             let k = s.m.i32(8);
-            let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
-            s.op(e, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[k, k]);
+            let flat = s.op(
+                e,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                s.t.i32,
+                96,
+                &[],
+            );
+            s.op(
+                e,
+                "setMeshOutputCounts",
+                Attr::NoUnwind,
+                s.t.void,
+                168,
+                &[k, k],
+            );
             let inside = s.m.cmp(e, pred::IULT, flat, k);
             let other = s.m.cmp(e, pred::EQ, flat, z);
             let mut from = e;
@@ -1254,16 +767,29 @@ mod tests {
                 let slot = if kind == 2 && i == 1 { z } else { flat };
                 s.m.terminate(from, Term::CondBr(guard, body, next));
                 let v = if i == 2 { flat } else { z };
-                s.op(body, "emitIndices", Attr::NoUnwind, s.t.void, 169, &[slot, v, z, z]);
-                s.m.terminate(body, Term::Br(if kind == 3 && i == 1 { exit } else { next }));
+                s.op(
+                    body,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    s.t.void,
+                    169,
+                    &[slot, v, z, z],
+                );
+                s.m.terminate(
+                    body,
+                    Term::Br(if kind == 3 && i == 1 { exit } else { next }),
+                );
                 from = next;
             }
             s.m.terminate(from, Term::Br(exit));
             s.m.terminate(exit, Term::Ret);
-            assert_eq!(s.m.single_mesh_export(), kind == 0);
-            assert_eq!(s.m.mesh_calls(&s.m.dominator_tree(), "dx.op.emitIndices").len(),
-                if kind == 0 { 1 } else { 3 });
-            assert!(s.m.well_formed().is_ok());
+            assert_eq!(s.m.single_mesh_export(&s.m.mesh_cfg().unwrap()), kind == 0);
+            assert_eq!(
+                s.m.mesh_calls(&s.m.mesh_cfg().unwrap(), "dx.op.emitIndices")
+                    .len(),
+                if kind == 0 { 1 } else { 3 }
+            );
+            check_ssa(&s.m);
         }
     }
 
@@ -1285,7 +811,14 @@ mod tests {
         use super::pred;
         let mut s = Shader::new(false);
         let (e, void, i1, i32t, f32t) = (s.entry, s.t.void, s.t.i1, s.t.i32, s.t.f32);
-        let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let flat = s.op(
+            e,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            i32t,
+            96,
+            &[],
+        );
         let (z, k) = (s.m.i32(0), s.m.i32(8));
         let guard = s.m.cmp(e, pred::IULT, flat, k);
         let other = s.m.cmp(e, pred::EQ, flat, z);
@@ -1294,15 +827,41 @@ mod tests {
         let (mut head, mut first_bridge) = (start, exit);
         for row in 0..rows {
             let arm = s.m.new_block();
-            let join = if row + 1 == rows { exit } else { s.m.new_block() };
-            let g = if fault == Fault::Guard && row == 1 { other } else { guard };
+            let join = if row + 1 == rows {
+                exit
+            } else {
+                s.m.new_block()
+            };
+            let g = if fault == Fault::Guard && row == 1 {
+                other
+            } else {
+                guard
+            };
             s.m.terminate(head, Term::CondBr(g, arm, join));
             let x = s.m.cast(arm, Cast::Bitcast, flat, f32t);
-            let slot = if fault == Fault::Slot && row == 1 { z } else { flat };
+            let slot = if fault == Fault::Slot && row == 1 {
+                z
+            } else {
+                flat
+            };
             let (id, col) = (s.m.i32(row), s.m.i8(0));
-            s.op(arm, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id, z, col, x, slot]);
+            s.op(
+                arm,
+                "storeVertexOutput.f32",
+                Attr::NoUnwind,
+                void,
+                171,
+                &[id, z, col, x, slot],
+            );
             if fault == Fault::Wave && row == 1 {
-                s.op(arm, "waveActiveAllEqual.i32", Attr::NoUnwind, i1, 115, &[flat]);
+                s.op(
+                    arm,
+                    "waveActiveAllEqual.i32",
+                    Attr::NoUnwind,
+                    i1,
+                    115,
+                    &[flat],
+                );
             }
             if fault == Fault::Barrier && row == 1 {
                 let mode = s.m.i32(9);
@@ -1326,16 +885,28 @@ mod tests {
             }
             head = join;
         }
-        let into = if fault == Fault::Competitor { Term::CondBr(other, start, first_bridge) } else { Term::Br(start) };
+        let into = if fault == Fault::Competitor {
+            Term::CondBr(other, start, first_bridge)
+        } else {
+            Term::Br(start)
+        };
         s.m.terminate(e, into);
         s.m.terminate(exit, Term::Ret);
         (s, start)
     }
 
     fn store_blocks(s: &Shader) -> Vec<Vec<u32>> {
-        let tree = s.m.dominator_tree();
-        tree.order.iter()
-            .map(|&b| s.m.blocks[b].body.iter().copied().filter(|&id| s.m.output_slot(id).is_some()).collect::<Vec<_>>())
+        let tree = s.m.mesh_cfg().unwrap();
+        tree.order
+            .iter()
+            .map(|&b| {
+                s.m.blocks[b]
+                    .body
+                    .iter()
+                    .copied()
+                    .filter(|&id| s.m.output_slot(id).is_some())
+                    .collect::<Vec<_>>()
+            })
             .filter(|stores| !stores.is_empty())
             .collect()
     }
@@ -1345,14 +916,16 @@ mod tests {
         let (mut s, start) = guarded_rows(4, Fault::Clean);
         let before: Vec<u32> = store_blocks(&s).concat();
         assert_eq!(store_blocks(&s).len(), 4);
-        assert!(s.m.merge_mesh_guards());
+        assert!(s.m.merge_mesh_guards(&s.m.mesh_cfg().unwrap()));
         assert_eq!(store_blocks(&s), vec![before]);
-        let Some(Term::CondBr(_, arm, exit)) = s.m.blocks[start].term else { panic!("no guard") };
+        let Some(Term::CondBr(_, arm, exit)) = s.m.blocks[start].term else {
+            panic!("no guard")
+        };
         assert!(matches!(s.m.blocks[arm].term, Some(Term::Br(to)) if to == exit));
         assert!(matches!(s.m.blocks[exit].term, Some(Term::Ret)));
-        assert!(s.m.verify().is_ok());
-        s.m.optimise_cleanup(FOLD | crate::emit::bitcode::opt::DEAD);
-        assert!(s.m.verify().is_ok());
+        check_ssa(&s.m);
+        s.m.optimise(opt::FOLD | opt::DEAD);
+        check_ssa(&s.m);
         assert_eq!(store_blocks(&s).len(), 1);
     }
 
@@ -1360,26 +933,43 @@ mod tests {
     fn a_merged_run_moves_the_exit_phi_onto_the_merged_edges() {
         use super::super::{Op, V};
         let (mut s, start) = guarded_rows(3, Fault::Clean);
-        let tree = s.m.dominator_tree();
-        let exit = tree.order.iter().copied().find(|&b| matches!(s.m.blocks[b].term, Some(Term::Ret))).expect("exit");
-        let skip = tree.preds[exit].iter().copied().find(|&b| matches!(s.m.blocks[b].term, Some(Term::CondBr(..)))).expect("skip");
-        let last = tree.preds[exit].iter().copied().find(|&b| b != skip).expect("last arm");
+        let tree = s.m.mesh_cfg().unwrap();
+        let exit = tree
+            .order
+            .iter()
+            .copied()
+            .find(|&b| matches!(s.m.blocks[b].term, Some(Term::Ret)))
+            .expect("exit");
+        let skip = tree.preds[exit]
+            .iter()
+            .copied()
+            .find(|&b| matches!(s.m.blocks[b].term, Some(Term::CondBr(..))))
+            .expect("skip");
+        let last = tree.preds[exit]
+            .iter()
+            .copied()
+            .find(|&b| b != skip)
+            .expect("last arm");
         let (taken, skipped) = (s.m.i32(1), s.m.i32(2));
         let i32t = s.t.i32;
         let phi = s.m.phi(exit, i32t);
         s.m.set_phi(phi, vec![(taken, last), (skipped, skip)]);
-        assert!(s.m.merge_mesh_guards());
-        let Some(Term::CondBr(_, arm, _)) = s.m.blocks[start].term else { panic!("no guard") };
+        assert!(s.m.merge_mesh_guards(&s.m.mesh_cfg().unwrap()));
+        let Some(Term::CondBr(_, arm, _)) = s.m.blocks[start].term else {
+            panic!("no guard")
+        };
         let V::Inst(id) = phi else { panic!("no phi") };
-        let Op::Phi(incoming) = &s.m.insts[id as usize].op else { panic!("no phi") };
+        let Op::Phi(incoming) = &s.m.insts[id as usize].op else {
+            panic!("no phi")
+        };
         assert_eq!(incoming, &vec![(taken, arm), (skipped, start)]);
-        assert!(s.m.verify().is_ok());
+        check_ssa(&s.m);
     }
 
     fn refused(fault: Fault) {
         let (mut s, _) = guarded_rows(2, fault);
         let before = store_blocks(&s);
-        assert!(!s.m.merge_mesh_guards());
+        assert!(!s.m.merge_mesh_guards(&s.m.mesh_cfg().unwrap()));
         assert_eq!(store_blocks(&s), before);
     }
 
@@ -1419,256 +1009,426 @@ mod tests {
         refused(Fault::Barrier);
     }
 
-    fn make_mesh(
-        threads: u32,
-        out_rows: u32,
-        with_lds: bool,
-        with_barrier: bool,
-        with_quad: bool,
-        with_uav_store: bool,
-        dynamic_counts: bool,
-    ) -> Shader {
+    fn mesh(n: u32) -> (Shader, V) {
         let mut s = Shader::new(false);
-        s.threads = Some([threads, 1, 1]);
+        s.threads = Some([n, 1, 1]);
         s.mesh = Some(Mesh {
-            max_vertices: threads,
-            max_primitives: threads,
+            max_vertices: n,
+            max_primitives: 2 * n,
             topology: 2,
         });
-        for row in 0..out_rows {
-            s.outputs.push(SigElement {
-                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
-                index: if row == 0 { 0 } else { row - 1 },
-                kind: if row == 0 { 3 } else { 0 },
-                comp: 9,
-                interp: 0,
-                row: Some(row),
-                col: 0,
-                cols: 4,
-                usage: 0xF,
-                half: false,
-            });
-        }
-        if with_lds {
-            s.lds_dwords = 16;
-            let _ = s.lds();
-        }
-        let b = s.entry;
-        let void = s.t.void;
-        let i32t = s.t.i32;
-        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-        let c_cnt = if dynamic_counts { tid } else { s.m.i32(threads) };
-        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c_cnt, c_cnt]);
-        if with_barrier {
-            let m9 = s.m.i32(9);
-            s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
-        }
-        if with_quad {
-            let lane0 = s.m.i32(0);
-            let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
-        }
-        if with_uav_store {
-            let uav = s.root_uav_handle(0);
-            let zero = s.m.i32(0);
-            let undef = s.m.undef(i32t);
-            let mask = s.m.i8(1);
-            let align = s.m.i32(4);
-            s.op(
-                b,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &[uav, zero, undef, tid, undef, undef, undef, mask, align],
-            );
-        }
-        let z = s.m.i32(0);
-        s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
-        s.m.terminate(b, Term::Ret);
+        let tid = s.op(
+            0,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            s.t.i32,
+            96,
+            &[],
+        );
+        (s, tid)
+    }
+
+    fn independent(n: u32) -> Shader {
+        let (mut s, tid) = mesh(n);
+        let (z, col, v, p) = (s.m.i32(0), s.m.i8(0), s.m.i32(n), s.m.i32(2 * n));
+        let x = s.op(0, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[z]);
+        s.op(
+            0,
+            "setMeshOutputCounts",
+            Attr::NoUnwind,
+            s.t.void,
+            168,
+            &[v, p],
+        );
+        let spare = s.m.bin(0, Bin::Add, tid, v);
+        s.op(
+            0,
+            "emitIndices",
+            Attr::NoUnwind,
+            s.t.void,
+            169,
+            &[spare, z, z, z],
+        );
+        let last = s.m.i32(n - 1);
+        let rev = s.m.bin(0, Bin::Sub, last, tid);
+        s.op(
+            0,
+            "storeVertexOutput.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            171,
+            &[z, z, col, rev, tid],
+        );
+        s.op(
+            0,
+            "storePrimitiveOutput.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            172,
+            &[z, z, col, tid, x],
+        );
+        s.op(
+            0,
+            "emitIndices",
+            Attr::NoUnwind,
+            s.t.void,
+            169,
+            &[x, tid, rev, z],
+        );
+        s.m.terminate(0, Term::Ret);
         s
     }
 
-    #[test]
-    fn w14_mesh_fold_gating_conflicts_and_safety_preconditions() {
-        use crate::emit::lower::TEST_HOST_WAVE32;
-        struct ResetWave(Option<bool>);
-        impl Drop for ResetWave {
-            fn drop(&mut self) {
-                TEST_HOST_WAVE32.set(self.0);
+    // Execute the integer subset used by the fixtures, including the actual
+    // loop branch and phi, and collect the ordered exports of a physical lane.
+    fn trace(m: &Module, lane: u32, group: u32) -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut values = vec![None; m.insts.len()];
+        let (mut prev, mut b) = (usize::MAX, 0);
+        for _ in 0..100 {
+            let block = &m.blocks[b];
+            for &id in block.phis.iter().chain(&block.body) {
+                let val = |v: V| match v {
+                    V::Inst(i) => values[i as usize].expect("undefined"),
+                    _ => m.int_k(v).unwrap().1 as u32,
+                };
+                let x = match &m.insts[id as usize].op {
+                    Op::Phi(inc) => val(inc.iter().find(|(_, from)| *from == prev).unwrap().0),
+                    Op::Bin(Bin::Shl, a, k) => val(*a) << val(*k),
+                    Op::Bin(Bin::Add, a, k) => val(*a) + val(*k),
+                    Op::Bin(Bin::Sub, a, k) => val(*a) - val(*k),
+                    Op::Cmp(pred::IULT, a, k) => u32::from(val(*a) < val(*k)),
+                    Op::Select(c, t, f) => val(if val(*c) != 0 { *t } else { *f }),
+                    Op::Call(_, args) => match val(args[0]) {
+                        95 | 96 => lane,
+                        94 => group,
+                        118 => val(args[1]),
+                        168 | 169 | 171 | 172 => {
+                            out.push(args.iter().copied().map(val).collect());
+                            continue;
+                        }
+                        _ => panic!(),
+                    },
+                    op => panic!("{op:?}"),
+                };
+                values[id as usize] = Some(x);
             }
+            prev = b;
+            b = match block.term.unwrap() {
+                Term::Br(t) => t,
+                Term::CondBr(V::Inst(i), t, f) => {
+                    if values[i as usize].unwrap() != 0 {
+                        t
+                    } else {
+                        f
+                    }
+                }
+                Term::Ret => return out,
+                _ => panic!(),
+            };
         }
-        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        panic!("loop did not terminate")
+    }
 
-        // Default OFF leaves threads untouched.
-        let mut s_off = make_mesh(128, 1, false, false, false, false, false);
-        assert!(!with_w14_mesh_workgroup_fold(false, || s_off.try_fold_mesh_wave32(FOLD)));
-        assert_eq!(s_off.threads, Some([128, 1, 1]));
+    #[test]
+    fn all_virtual_lanes_keep_exact_counts_slots_and_corners() {
+        with_translation_setting(&TEST_HOST_WAVE32, Some(true), || {
+            for n in [64, 96, 128] {
+                let mut s = independent(n);
+                let original: Vec<_> = (0..n).map(|i| trace(&s.m, i, 0)).collect();
+                assert!(s.try_fold_mesh_wave32(opt::FOLD));
+                assert_eq!(s.host_threads(), Some([32, 1, 1]));
+                assert_eq!(s.m.mesh_fold_summary(), (1, 1, 1, 5, false));
+                check_ssa(&s.m);
+                for lane in 0..32 {
+                    let mut expected = vec![vec![168, n, n * 2]];
+                    for i in (lane..n).step_by(32) {
+                        expected.extend_from_slice(&original[i as usize][1..]);
+                    }
+                    assert_eq!(trace(&s.m, lane, 0), expected);
+                }
+                assert!(!s.try_fold_mesh_wave32(opt::FOLD));
+                assert!(!s.m.fold_mesh_wave32(n / 32, s.t.i32));
+            }
+        });
+    }
 
-        // OPT=0 leaves threads untouched even when toggle is ON.
-        let mut s_opt0 = make_mesh(128, 1, false, false, false, false, false);
-        assert!(!with_w14_mesh_workgroup_fold(true, || s_opt0.try_fold_mesh_wave32(0)));
-        assert_eq!(s_opt0.threads, Some([128, 1, 1]));
+    fn snapshot(s: &Shader) -> String {
+        let m = &s.m;
+        format!(
+            "{:?}{:?}{:?}{:?}{:?}{}{}",
+            s.threads,
+            m.blocks,
+            m.insts,
+            m.types,
+            m.consts,
+            m.funcs.len(),
+            m.globals.len()
+        )
+    }
 
-        // Wave64 host leaves threads untouched.
-        TEST_HOST_WAVE32.set(Some(false));
-        let mut s_w64 = make_mesh(128, 1, false, false, false, false, false);
-        assert!(!with_w14_mesh_workgroup_fold(true, || s_w64.try_fold_mesh_wave32(FOLD)));
-        assert_eq!(s_w64.threads, Some([128, 1, 1]));
-        TEST_HOST_WAVE32.set(Some(true));
+    fn rejected(mut s: Shader) {
+        let before = snapshot(&s);
+        assert!(!s.m.run_mesh_fold_passes(2, s.t.i32));
+        assert_eq!(snapshot(&s), before);
+    }
 
-        // Non-wave32/conflict guards verified below.
-
-        // Valid 64 / 96 / 128 thread mesh shaders fold cleanly to [32, 1, 1] with well-formed SSA.
-        for threads in [64, 96, 128] {
-            let mut s = make_mesh(threads, 4, false, false, false, false, false);
-            assert!(
-                with_w14_mesh_workgroup_fold(true, || s.try_fold_mesh_wave32(FOLD)),
-                "threads={threads}"
-            );
-            assert_eq!(s.threads, Some([32, 1, 1]));
-            assert!(s.m.well_formed().is_ok());
-            let (cb0, call, flat, reached, wave_b0) = s.m.mesh_fold_summary();
-            assert_eq!((cb0, call, flat, wave_b0), (1, 1, 1, false));
-            assert!(reached >= 4);
-            assert!(!s.finish().is_empty());
-        }
-
-        // waveReadLaneFirst (118) is allowed and never hoisted into block 0.
-        let mut s_wrlf = make_mesh(128, 1, false, false, false, false, false);
-        {
-            let b = s_wrlf.entry;
-            let i32t = s_wrlf.t.i32;
-            let k = s_wrlf.m.i32(7);
-            let _ = s_wrlf.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[k]);
-        }
-        assert!(crate::emit::with_w14_mesh_workgroup_fold_v2(false, || {
-            with_w14_mesh_workgroup_fold(true, || s_wrlf.try_fold_mesh_wave32(FOLD))
-        }));
-        assert!(s_wrlf.m.well_formed().is_ok());
-        assert!(!s_wrlf.m.mesh_fold_summary().4, "waveReadLaneFirst must not be hoisted to block 0");
-
-        // Unsafe mesh shaders MUST be rejected.
-        let mut bad_rayquery = make_mesh(128, 1, false, false, false, false, false);
-        {
-            let b = bad_rayquery.entry;
-            let i32t = bad_rayquery.t.i32;
-            let zero = bad_rayquery.m.i32(0);
-            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
-        }
-        let mut bad_wave_sum = make_mesh(128, 1, false, false, false, false, false);
-        {
-            let b = bad_wave_sum.entry;
-            let i32t = bad_wave_sum.t.i32;
-            let zero = bad_wave_sum.m.i32(0);
-            let _ = bad_wave_sum.op(b, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[zero, zero, zero]);
-        }
-        let mut bad_wave64 = make_mesh(128, 1, false, false, false, false, false);
-        bad_wave64.wave_size = Some(64);
-
-        for (label, mut bad) in [
-            ("lds", make_mesh(128, 1, true, false, false, false, false)),
-            ("barrier", make_mesh(128, 1, false, true, false, false, false)),
-            ("quad", make_mesh(128, 1, false, false, true, false, false)),
-            ("uav_store", make_mesh(128, 1, false, false, false, true, false)),
-            ("dynamic_counts", make_mesh(128, 1, false, false, false, false, true)),
-            ("allocateRayQuery", bad_rayquery),
-            ("waveActiveOp", bad_wave_sum),
-            ("wave_size_64", bad_wave64),
+    #[test]
+    fn unsafe_operations_leave_the_whole_module_unchanged() {
+        for (op, code, attr) in [
+            ("barrier", 80, Attr::NoDuplicate),
+            ("waveReadLaneAt.i32", 117, Attr::NoUnwind),
+            ("quadReadLaneAt.i32", 122, Attr::NoUnwind),
+            ("waveActiveOp.i32", 119, Attr::NoUnwind),
+            ("unary.f32", 83, Attr::ReadNone),
+            ("allocateRayQuery", 178, Attr::NoUnwind),
+            ("threadId.i32", 93, Attr::ReadNone),
+            ("threadIdInGroup.i32", 95, Attr::ReadNone),
+            ("rawBufferStore.i32", 140, Attr::NoUnwind),
+            ("atomicBinOp.i32", 78, Attr::NoUnwind),
+            ("unknown", 500, Attr::ReadNone),
         ] {
-            assert!(
-                !with_w14_mesh_workgroup_fold(true, || bad.try_fold_mesh_wave32(FOLD)),
-                "{label} must never fold"
-            );
-            assert_eq!(bad.threads, Some([128, 1, 1]), "{label}");
+            let mut s = independent(64);
+            let one = s.m.i32(1);
+            s.op(0, op, attr, s.t.i32, code, &[one]);
+            rejected(s);
+        }
+        let mut s = independent(64);
+        s.lds_dwords = 16;
+        s.lds();
+        rejected(s);
+        let mut s = independent(64);
+        let tid = V::Inst(s.m.blocks[0].body[0]);
+        s.op(
+            0,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            s.t.i32,
+            118,
+            &[tid],
+        );
+        rejected(s);
+        let mut s = independent(64);
+        s.m.private_global("scratch", s.t.i32);
+        rejected(s);
+    }
+
+    #[test]
+    fn host_and_shape_gates() {
+        let mut s = independent(64);
+        let before = snapshot(&s);
+        with_translation_setting(&TEST_HOST_WAVE32, Some(false), || {
+            assert!(!s.try_fold_mesh_wave32(opt::FOLD));
+        });
+        with_translation_setting(&TEST_HOST_WAVE32, Some(true), || {
+            assert!(!s.try_fold_mesh_wave32(0));
+            s.wave_size = Some(64);
+            assert!(!s.try_fold_mesh_wave32(opt::FOLD));
+            s.wave_size = None;
+            s.threads = Some([32, 2, 1]);
+            assert!(!s.try_fold_mesh_wave32(opt::FOLD));
+            s.threads = Some([64, 1, 1]);
+        });
+        for passes in [0, 1, 5, u32::MAX] {
+            assert!(!s.m.run_mesh_fold_passes(passes, s.t.i32));
+        }
+        assert!(!s.m.run_mesh_fold_passes(2, s.t.f32));
+        assert_eq!(snapshot(&s), before);
+    }
+
+    #[test]
+    fn counts_and_exports_require_uniformity_and_ownership() {
+        for kind in 0..6 {
+            let mut s = independent(64);
+            let tid = V::Inst(s.m.blocks[0].body[0]);
+            let z = s.m.i32(0);
+            let call = s.m.blocks[0].body[2];
+            let last = *s.m.blocks[0].body.last().unwrap();
+            match kind {
+                0 => {
+                    let Op::Call(_, args) = &mut s.m.insts[call as usize].op else {
+                        panic!()
+                    };
+                    args[1] = tid;
+                }
+                1 => {
+                    let Op::Call(_, args) = &mut s.m.insts[last as usize].op else {
+                        panic!()
+                    };
+                    args[1] = z;
+                }
+                2 => {
+                    s.m.blocks[0].body.remove(2);
+                }
+                3 => {
+                    s.op(
+                        0,
+                        "setMeshOutputCounts",
+                        Attr::NoUnwind,
+                        s.t.void,
+                        168,
+                        &[z, z],
+                    );
+                }
+                4 => {
+                    s.m.terminate(0, Term::Br(0));
+                }
+                _ => {
+                    s.m.blocks[0].body.swap(2, 4);
+                }
+            }
+            rejected(s);
         }
     }
 
     #[test]
-    fn e3_mesh_fold_dyn_uniform_prologue_and_zero_cull() {
-        use crate::emit::bitcode::pred;
-        use crate::emit::lower::TEST_HOST_WAVE32;
-        use crate::emit::with_e3_mesh_fold_dyn;
-        struct ResetWave(Option<bool>);
-        impl Drop for ResetWave {
-            fn drop(&mut self) {
-                TEST_HOST_WAVE32.set(self.0);
+    fn mesh_fold_switch_controls_both_entry_points() {
+        let mut s = independent(64);
+        let before = snapshot(&s);
+        let setting = std::env::var("LARP_MESH_FOLD").unwrap_or_default();
+        let on = !matches!(
+            setting.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        );
+        assert_eq!(s.m.run_mesh_fold_passes(2, s.t.i32), on);
+        if !on {
+            assert!(!s.m.fold_mesh_wave32(2, s.t.i32));
+            assert_eq!(snapshot(&s), before);
+        }
+    }
+
+    #[test]
+    fn uniform_diamond_stays_outside_and_divergent_phi_uses_the_new_edge() {
+        let (mut s, tid) = mesh(64);
+        let (z, one, half, full) = (s.m.i32(0), s.m.i32(1), s.m.i32(32), s.m.i32(64));
+        let gid = s.op(0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[z]);
+        let first = s.m.cmp(0, pred::IULT, gid, one);
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let cut = s.m.new_block();
+        let side = s.m.new_block();
+        let late = s.m.new_block();
+        s.m.terminate(0, Term::CondBr(first, left, right));
+        s.m.terminate(left, Term::Br(cut));
+        s.m.terminate(right, Term::Br(cut));
+        let raw = s.m.phi(cut, s.t.i32);
+        s.m.set_phi(raw, vec![(half, left), (full, right)]);
+        let inside = s.m.cmp(cut, pred::IULT, tid, raw);
+        s.m.terminate(cut, Term::CondBr(inside, side, late));
+        s.m.terminate(side, Term::Br(late));
+        let corner = s.m.phi(late, s.t.i32);
+        s.m.set_phi(corner, vec![(z, cut), (tid, side)]);
+        let small = s.m.cmp(late, pred::IULT, raw, full);
+        let vertices = s.m.select(late, small, raw, full);
+        s.op(
+            late,
+            "setMeshOutputCounts",
+            Attr::NoUnwind,
+            s.t.void,
+            168,
+            &[vertices, full],
+        );
+        s.op(
+            late,
+            "emitIndices",
+            Attr::NoUnwind,
+            s.t.void,
+            169,
+            &[tid, corner, z, z],
+        );
+        s.m.terminate(late, Term::Ret);
+        let (pre, _, _) = s.m.fold_mesh_wave32_ex(2, s.t.i32).unwrap();
+        assert_eq!(pre, cut);
+        check_ssa(&s.m);
+        for group in 0..2 {
+            for lane in 0..32 {
+                let count = if group == 0 { 32 } else { 64 };
+                let high = if group == 0 { 0 } else { lane + 32 };
+                assert_eq!(
+                    trace(&s.m, lane, group),
+                    vec![
+                        vec![168, count, 64],
+                        vec![169, lane, lane, 0, 0],
+                        vec![169, lane + 32, high, 0, 0]
+                    ]
+                );
             }
         }
-        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+    }
 
-        // Build a 128-thread mesh shader with a diamond uniform prologue (0 -> b1|b2 -> cut),
-        // followed by a tid-dependent branch (cut -> work|skip -> counts_blk), and dynamic
-        // setMeshOutputCounts(v, p) in counts_blk (matching LARP_MESH_EXACT=Live!).
-        let mut s = Shader::new(false);
-        s.threads = Some([128, 1, 1]);
-        s.mesh = Some(Mesh {
-            max_vertices: 128,
-            max_primitives: 128,
-            topology: 2,
-        });
-        s.outputs.push(SigElement {
-            name: "SV_Position".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0xF,
-            half: false,
-        });
-        let i32t = s.t.i32;
-        let void = s.t.void;
-        let b0 = s.entry;
-        let tid = s.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-        let z = s.m.i32(0);
-        let gid = s.op(b0, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
-        let u_cond = s.m.cmp(b0, pred::EQ, gid, z);
-        let b1 = s.m.new_block();
-        let b2 = s.m.new_block();
-        let cut = s.m.new_block();
-        let work = s.m.new_block();
-        let counts_blk = s.m.new_block();
-        s.m.terminate(b0, Term::CondBr(u_cond, b1, b2));
-        let c32 = s.m.i32(32);
-        let v1 = s.m.bin(b1, super::super::Bin::Add, gid, c32);
-        s.m.terminate(b1, Term::Br(cut));
-        let c64 = s.m.i32(64);
-        let v2 = s.m.bin(b2, super::super::Bin::Add, gid, c64);
-        s.m.terminate(b2, Term::Br(cut));
-        let raw_v = s.m.phi(cut, i32t);
-        s.m.set_phi(raw_v, vec![(v1, b1), (v2, b2)]);
-        let in_v = s.m.cmp(cut, pred::IULT, tid, raw_v);
-        s.m.terminate(cut, Term::CondBr(in_v, work, counts_blk));
-        let c1 = s.m.i32(1);
-        let t_x = s.m.bin(work, super::super::Bin::Add, tid, c1);
-        s.m.terminate(work, Term::Br(counts_blk));
-        let _phi_w = {
-            let p = s.m.phi(counts_blk, i32t);
-            s.m.set_phi(p, vec![(z, cut), (t_x, work)]);
-            p
-        };
-        // Dynamic clamped counts in counts_blk (outside U): pure ops on raw_v!
-        let c128 = s.m.i32(128);
-        let v_lt = s.m.cmp(counts_blk, pred::IULT, raw_v, c128);
-        let v_clamped = s.m.select(counts_blk, v_lt, raw_v, c128);
-        s.op(counts_blk, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_clamped, v_clamped]);
-        s.op(counts_blk, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
-        s.m.terminate(counts_blk, Term::Ret);
-
-        // Legacy mode (e3_mesh_fold_dyn=false) refuses dynamic counts outside block 0.
-        assert!(!with_e3_mesh_fold_dyn(false, || with_w14_mesh_workgroup_fold(true, || s.try_fold_mesh_wave32(FOLD))));
-        assert_eq!(s.threads, Some([128, 1, 1]));
-
-        // E3 dynamic mode folds cleanly to [32, 1, 1] with well-formed SSA and dynamic trips!
-        assert!(with_e3_mesh_fold_dyn(true, || with_w14_mesh_workgroup_fold(true, || s.try_fold_mesh_wave32(FOLD))));
-        assert_eq!(s.threads, Some([32, 1, 1]));
-        assert!(s.m.well_formed().is_ok(), "{:?}", s.m.well_formed().err());
-
-        // Lane-dependent setMeshOutputCounts(tid, tid) must STILL be rejected in E3 mode!
-        let mut bad_tid = make_mesh(128, 1, false, false, false, false, true);
-        assert!(!with_e3_mesh_fold_dyn(true, || with_w14_mesh_workgroup_fold(true, || bad_tid.try_fold_mesh_wave32(FOLD))));
-        assert_eq!(bad_tid.threads, Some([128, 1, 1]));
+    #[test]
+    fn late_counts_hoist_only_when_mandatory_and_group_uniform() {
+        for fault in 0..4 {
+            let (mut s, tid) = mesh(64);
+            let (z, k) = (s.m.i32(0), s.m.i32(64));
+            let gid = s.op(0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[z]);
+            let v = s.op(
+                0,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                118,
+                &[gid],
+            );
+            let p = s.op(
+                0,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                118,
+                &[k],
+            );
+            let side = s.m.new_block();
+            let late = s.m.new_block();
+            let exit = s.m.new_block();
+            let inside = s.m.cmp(0, pred::IULT, tid, v);
+            s.m.terminate(0, Term::CondBr(inside, side, late));
+            s.m.terminate(side, Term::Br([late, exit, 0, late][fault]));
+            let raw = if fault == 3 {
+                let phi = s.m.phi(late, s.t.i32);
+                s.m.set_phi(phi, vec![(z, 0), (k, side)]);
+                phi
+            } else {
+                v
+            };
+            let small = s.m.cmp(late, pred::IULT, raw, k);
+            let count = s.m.select(late, small, raw, k);
+            s.op(
+                late,
+                "setMeshOutputCounts",
+                Attr::NoUnwind,
+                s.t.void,
+                168,
+                &[count, p],
+            );
+            s.op(
+                late,
+                "emitIndices",
+                Attr::NoUnwind,
+                s.t.void,
+                169,
+                &[tid, z, z, z],
+            );
+            s.m.terminate(late, Term::Br(exit));
+            s.m.terminate(exit, Term::Ret);
+            if fault != 0 {
+                rejected(s);
+                continue;
+            }
+            assert!(s.m.run_mesh_fold_passes(2, s.t.i32));
+            check_ssa(&s.m);
+            for group in [0, 1, 32, 63, 64, 128] {
+                for lane in 0..32 {
+                    assert_eq!(
+                        trace(&s.m, lane, group),
+                        vec![
+                            vec![168, group.min(64), 64],
+                            vec![169, lane, 0, 0, 0],
+                            vec![169, lane + 32, 0, 0, 0]
+                        ]
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,10 +1,83 @@
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! The clean-up pipeline's instrumentation and its resolved switches.
+//!
+//! Adapted from larp-more-better v0.6.3, GPL-3.0-or-later
+//! (`crates/larp-shader/src/emit/bitcode/pass.rs`).
+//!
+//! [`Pipeline`] runs each pass of `Module::optimise` by name and, as the
+//! environment asks (read once):
+//! - `LARP_VERIFY=1`: [`Module::verify`] after every pass (always in unit
+//!   tests), panicking with the pass that broke the module and the faulting
+//!   instruction; a module that comes in malformed is reported once on
+//!   stderr and its passes are not checked (the fault is the lowering's);
+//! - `LARP_PRINT_AFTER=name,name|*`: the IR after the named passes, on stderr;
+//! - `LARP_OPT_BISECT=N`: only the first `N` passes run (each later one is
+//!   skipped and reported), to find the pass behind a bad translation;
+//! - `LARP_PASS_STATS=path`: one JSON line per translation appended to
+//!   `path`, each pass's runs, skips, reported and actual changes.
+//!
+//! With instrumentation disabled the driver calls each pass directly.
+//!
+//! [`PassConfig`] is the switch snapshot one `optimise` run reads (LMB's
+//! `PassConfig::resolve`), over Tequila's own switches: Tequila's driver
+//! keeps its `OptConfig`/profile/tune-table layering for everything else.
+
 use std::fmt::Write as _;
 use std::hash::Hasher as _;
 use std::io::Write as _;
 
 use super::Module;
-use crate::emit::by_hash::tune_table::{DemandSinkMode, SinkLcaMode, current_tune};
 
+// Coordinator hook: include the codegen switches and LARP_OPT_BISECT in larp_shader::SWITCHES.
+// Coordinator hook: LARP_VERIFY, LARP_PRINT_AFTER and LARP_PASS_STATS are runtime-only diagnostics.
+// Wave 13D switches use the parent emitter's parser. Only tests need
+// overrides, kept thread-local so parallel translations stay independent.
+macro_rules! compiler_switch {
+    ($get:ident, $with:ident, $ovr:ident, $key:literal) => {
+        #[cfg(test)]
+        thread_local! {
+            static $ovr: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
+
+        pub(super) fn $get() -> bool {
+            #[cfg(test)]
+            if let Some(on) = $ovr.get() {
+                return on;
+            }
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                crate::emit::wave4_switch_or(std::env::var($key).ok().as_deref(), true)
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn $with<R>(on: bool, f: impl FnOnce() -> R) -> R {
+            crate::with_translation_setting(&$ovr, Some(on), f)
+        }
+    };
+}
+
+compiler_switch!(
+    fixed_lds_stores_enabled,
+    with_fixed_lds_stores,
+    FIXED_LDS_STORES,
+    "LARP_FIXED_LDS_STORES"
+);
+compiler_switch!(
+    unread_query_state_drop_enabled,
+    with_unread_query_state_drop,
+    UNREAD_QUERY_STATE_DROP,
+    "LARP_UNREAD_QUERY_STATE_DROP"
+);
+compiler_switch!(
+    wave_scalar_tests_enabled,
+    with_wave_scalar_tests,
+    WAVE_SCALAR_TESTS,
+    "LARP_WAVE_SCALAR_TESTS"
+);
+
+/// What `LARP_VERIFY`, `LARP_PRINT_AFTER`, `LARP_OPT_BISECT` and
+/// `LARP_PASS_STATS` ask of the pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Instrument {
     pub verify: bool,
@@ -14,11 +87,9 @@ pub(crate) struct Instrument {
 }
 
 fn switch_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-pub(super) fn verifying() -> bool {
-    Instrument::from_env().verify
+    value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 impl Instrument {
@@ -38,11 +109,14 @@ impl Instrument {
                 .map(str::to_owned)
                 .collect(),
             bisect: bisect.and_then(|v| v.trim().parse().ok()),
-            stats: stats.map(str::trim).filter(|v| !v.is_empty()).map(Into::into),
+            stats: stats
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(Into::into),
         }
     }
 
-    fn from_env() -> &'static Self {
+    pub(crate) fn from_env() -> &'static Self {
         static ENV: std::sync::OnceLock<Instrument> = std::sync::OnceLock::new();
         ENV.get_or_init(|| {
             let var = |name| std::env::var(name).ok();
@@ -64,65 +138,52 @@ impl Instrument {
     }
 }
 
+/// `LARP_F16_SSA` as one run takes it: asked for, and only on a host with
+/// native 16-bit shader operations (`host_native_16bit`).
+pub(crate) fn f16_ssa_on(requested: bool, native_16bit: bool) -> bool {
+    requested && native_16bit
+}
+
+/// The switches one `Module::optimise` run reads, resolved once at its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PassConfig {
-    pub passes: u32,
-    pub finite_legacy_mul: bool,
+    /// `LARP_E3_FMAD_CONTRACT` (default on): explicit `FMad` contraction.
     pub fmad_contract: bool,
-    pub flm3: bool,
-    pub bounded_loops: bool,
-    pub half_joins: bool,
+    /// `LARP_E3_UNIFORM_VIEWID` (opt-in): the late uniform round, u32 clamp
+    /// stripping and read-lane elimination again after the float clean-ups.
     pub uniform_viewid: bool,
-    pub load_vectorize: bool,
-    pub demand_sink: bool,
-    pub demand_sink_off: bool,
-    pub sink_lca: bool,
-    pub cbv_remat: bool,
-    pub byte_loop: bool,
-    pub early_counts: bool,
-    pub cliff: bool,
-    pub pressure_v2: bool,
+    /// `LARP_UNIFORM_ANALYSIS` (default on): the unified uniformity analysis.
+    pub uniform_analysis: bool,
+    /// `LARP_GUARDED_FACTS` (default on): guarded-demand select simplification.
+    pub guarded_facts: bool,
+    /// `LARP_E3_DEMAND_SINK` and the tune table: `Some` forces the exit-load
+    /// sink on or off, `None` leaves it to the register peak.
+    pub demand_sink: Option<bool>,
+    /// `LARP_F16_SSA` (opt-in, native 16-bit hosts only, [`f16_ssa_on`]):
+    /// packed `f16x2` joins split into per-lane SSA early, beside the guard
+    /// clean-up, so the later passes see each half's register on its own.
     pub f16_ssa: bool,
-    pub flm_fmad: bool,
-    pub zero_sign: bool,
-    pub latency_gprs: Option<u8>,
     pub instrument: Instrument,
 }
 
 impl PassConfig {
-    pub(crate) fn resolve(passes: u32) -> Self {
-        let tune = current_tune();
-        let w4 = crate::emit::host_nvidia() && crate::emit::host_uses_wave32();
+    pub(crate) fn resolve() -> Self {
         Self {
-            passes,
-            finite_legacy_mul: crate::emit::w14_finite_legacy_mul_enabled(),
-            fmad_contract: crate::emit::e3_fmad_contract_enabled(),
-            flm3: crate::emit::flm3_enabled(),
-            bounded_loops: crate::emit::bounded_loops_enabled(),
-            half_joins: crate::emit::native_f16_ext_on(),
-            uniform_viewid: crate::emit::e3_uniform_viewid_enabled(),
-            load_vectorize: crate::emit::load_vectorize_align_enabled(),
-            demand_sink: crate::emit::demand_sink_exit_loads_on(),
-            demand_sink_off: matches!(tune.and_then(|t| t.demand_sink), Some(DemandSinkMode::Off)),
-            sink_lca: match tune.and_then(|t| t.sink_lca) {
-                Some(SinkLcaMode::Off) => false,
-                Some(SinkLcaMode::CbvOnly | SinkLcaMode::Full) => true,
-                None => crate::emit::sink_lca(),
-            },
-            cbv_remat: crate::emit::w32_cbv_remat_enabled(),
-            byte_loop: w4 && tune.and_then(|t| t.byte_loop).unwrap_or_else(crate::emit::w4_byte_loop),
-            early_counts: w4 && tune.and_then(|t| t.early_counts).unwrap_or_else(crate::emit::w4_early_counts),
-            cliff: crate::emit::w4_cliff(),
-            pressure_v2: crate::emit::w32_pressure_v2_enabled(),
-            f16_ssa: crate::emit::f16_ssa_enabled(),
-            flm_fmad: crate::emit::flm_fmad_enabled(),
-            zero_sign: crate::emit::legacy_mul_zero_sign_enabled(),
-            latency_gprs: tune.and_then(|t| t.sm120_latency_gprs),
+            fmad_contract: super::opt::fmad_contract_enabled(),
+            uniform_viewid: crate::emit::e3_uniform_viewid(),
+            uniform_analysis: super::uniform_analysis::uniform_analysis_on(),
+            guarded_facts: super::opt::guarded_facts::guarded_facts(),
+            demand_sink: super::opt::demand_sink_setting(),
+            f16_ssa: f16_ssa_on(
+                crate::emit::f16_ssa_enabled(),
+                crate::emit::host_native_16bit(),
+            ),
             instrument: Instrument::from_env().clone(),
         }
     }
 }
 
+/// What a pass reports: whether it says it changed the module.
 pub(crate) trait Outcome: Default {
     fn reported(&self) -> Option<bool>;
 }
@@ -145,12 +206,19 @@ impl Outcome for usize {
     }
 }
 
+impl Outcome for u32 {
+    fn reported(&self) -> Option<bool> {
+        Some(*self != 0)
+    }
+}
+
 impl<T: Default> Outcome for (bool, T) {
     fn reported(&self) -> Option<bool> {
         Some(self.0)
     }
 }
 
+/// One pass's counts in a translation (`LARP_PASS_STATS`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Counter {
     pub name: &'static str,
@@ -160,36 +228,81 @@ pub(crate) struct Counter {
     pub changed: u32,
 }
 
+/// Runs passes by name under an [`Instrument`].
 pub(crate) struct Pipeline<'a> {
     instrument: &'a Instrument,
     shader: u64,
     index: usize,
     counters: Vec<Counter>,
+    /// Whether each pass is verified: the instrument asks for it and the
+    /// input verified (a module that came in malformed is the lowering's
+    /// fault, reported once in [`Self::start`], not the first pass's).
+    checking: bool,
 }
 
 impl<'a> Pipeline<'a> {
     pub(crate) fn start(instrument: &'a Instrument, m: &Module) -> Self {
-        let pipeline = Self { instrument, shader: crate::emit::by_hash::current_hash(), index: 0, counters: Vec::new() };
-        pipeline.check(m, "input");
-        pipeline
+        let shader = crate::emit::by_hash::current_hash();
+        let mut checking = instrument.verify && !m.blocks.is_empty();
+        if checking && let Err(fault) = m.verify() {
+            eprintln!(
+                "LARP_VERIFY {shader:016x}: module fails verification on input: {fault}: {}; its passes are not checked",
+                m.describe_fault(&fault)
+            );
+            checking = false;
+        }
+        Self {
+            instrument,
+            shader,
+            index: 0,
+            counters: Vec::new(),
+            checking,
+        }
     }
 
-    pub(crate) fn run<R: Outcome>(&mut self, m: &mut Module, name: &'static str, pass: impl FnOnce(&mut Module) -> R) -> R {
+    pub(crate) fn run<R: Outcome>(
+        &mut self,
+        m: &mut Module,
+        name: &'static str,
+        pass: impl FnOnce(&mut Module) -> R,
+    ) -> R {
+        // Skip counter lookups and IR scans on the normal compilation path.
+        if !cfg!(test)
+            && !self.checking
+            && self.instrument.bisect.is_none()
+            && !self.instrument.counts()
+            && self.instrument.print_after.is_empty()
+        {
+            return pass(m);
+        }
         self.index += 1;
         let at = match self.counters.iter().position(|c| c.name == name) {
             Some(at) => at,
             None => {
-                self.counters.push(Counter { name, ..Counter::default() });
+                self.counters.push(Counter {
+                    name,
+                    ..Counter::default()
+                });
                 self.counters.len() - 1
             }
         };
-        if self.instrument.bisect.is_some_and(|limit| self.index > limit) {
-            eprintln!("BISECT: NOT running pass ({}) {name} on {:016x}", self.index, self.shader);
+        if self
+            .instrument
+            .bisect
+            .is_some_and(|limit| self.index > limit)
+        {
+            eprintln!(
+                "BISECT: NOT running pass ({}) {name} on {:016x}",
+                self.index, self.shader
+            );
             self.counters[at].skipped += 1;
             return R::default();
         }
         if self.instrument.bisect.is_some() {
-            eprintln!("BISECT: running pass ({}) {name} on {:016x}", self.index, self.shader);
+            eprintln!(
+                "BISECT: running pass ({}) {name} on {:016x}",
+                self.index, self.shader
+            );
         }
         let before = self.instrument.counts().then(|| m.fingerprint());
         let outcome = pass(m);
@@ -201,24 +314,50 @@ impl<'a> Pipeline<'a> {
         }
         self.check(m, name);
         if self.instrument.prints_after(name) {
-            eprintln!("*** IR for {:016x} after pass ({}) {name} ***\n{}", self.shader, self.index, m.print_ir());
+            eprintln!(
+                "*** IR for {:016x} after pass ({}) {name} ***\n{}",
+                self.shader,
+                self.index,
+                m.print_ir()
+            );
         }
         outcome
     }
 
     fn check(&self, m: &Module, name: &str) {
-        if self.instrument.verify {
-            if let Err(fault) = m.verify() {
-                panic!("{:016x}: module fails verification after {name} (pass {}): {fault}", self.shader, self.index);
-            }
+        // An empty module (a test's, or a program with no body yet) has
+        // nothing to check.
+        if self.checking
+            && !m.blocks.is_empty()
+            && let Err(fault) = m.verify()
+        {
+            panic!(
+                "{:016x}: module fails verification after {name} (pass {}): {fault}: {}",
+                self.shader,
+                self.index,
+                m.describe_fault(&fault)
+            );
         }
     }
 
+    /// How many times the pass `name` ran (tests of the driver's wiring).
+    #[cfg(test)]
+    pub(crate) fn runs(&self, name: &str) -> u32 {
+        self.counters
+            .iter()
+            .find(|c| c.name == name)
+            .map_or(0, |c| c.runs)
+    }
+
     pub(crate) fn finish(self) {
-        let Some(path) = &self.instrument.stats else { return };
+        let Some(path) = &self.instrument.stats else {
+            return;
+        };
         let line = stats_line(self.shader, &self.counters);
         static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _held = FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -230,6 +369,7 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+/// One translation's [`Counter`]s as a JSON line.
 pub(crate) fn stats_line(shader: u64, counters: &[Counter]) -> String {
     let mut line = format!("{{\"shader\":\"{shader:016x}\",\"passes\":[");
     for (i, c) in counters.iter().enumerate() {
@@ -254,6 +394,8 @@ impl std::fmt::Write for Feed {
 }
 
 impl Module {
+    /// A hash of the placed code: equal before and after a pass that changed
+    /// nothing (`LARP_PASS_STATS`'s `changed`).
     pub(crate) fn fingerprint(&self) -> u64 {
         let mut feed = Feed(std::hash::DefaultHasher::new());
         for b in &self.blocks {
@@ -266,14 +408,8 @@ impl Module {
         feed.0.finish()
     }
 
-    pub(crate) fn verify_after(&self, name: &str) {
-        if Instrument::from_env().verify
-            && let Err(fault) = self.verify()
-        {
-            panic!("{:016x}: module fails verification after {name}: {fault}", crate::emit::by_hash::current_hash());
-        }
-    }
-
+    /// The module's types, constants and placed code as text
+    /// (`LARP_PRINT_AFTER`).
     pub(crate) fn print_ir(&self) -> String {
         let mut out = String::new();
         for (i, t) in self.types.iter().enumerate() {
@@ -300,7 +436,10 @@ mod tests {
     use super::*;
 
     fn counted() -> Instrument {
-        Instrument { stats: Some("unused".into()), ..Instrument::default() }
+        Instrument {
+            stats: Some("unused".into()),
+            ..Instrument::default()
+        }
     }
 
     fn adder() -> (Module, V) {
@@ -318,18 +457,38 @@ mod tests {
 
     #[test]
     fn parses_every_switch() {
-        let parsed = Instrument::parse(Some("1"), Some("licm, merge"), Some("12"), Some("/x/stats.jsonl"));
+        let parsed = Instrument::parse(
+            Some("1"),
+            Some("licm, merge"),
+            Some("12"),
+            Some("/x/stats.jsonl"),
+        );
         assert!(parsed.verify);
         assert_eq!(parsed.print_after, ["licm", "merge"]);
         assert_eq!(parsed.bisect, Some(12));
         assert_eq!(parsed.stats, Some("/x/stats.jsonl".into()));
         let unset = Instrument::parse(None, None, Some("x"), Some(" "));
-        assert_eq!((unset.print_after.len(), unset.bisect, unset.stats), (0, None, None));
+        assert_eq!(
+            (unset.print_after.len(), unset.bisect, unset.stats),
+            (0, None, None)
+        );
     }
 
     #[test]
     fn verifies_in_unit_tests_without_the_switch() {
         assert!(Instrument::parse(Some("0"), None, None, None).verify);
+        assert!(Instrument::from_env().verify);
+    }
+
+    #[test]
+    fn f16_ssa_needs_the_switch_and_a_native_16bit_host() {
+        assert!(f16_ssa_on(true, true));
+        assert!(
+            !f16_ssa_on(true, false),
+            "never without native 16-bit operations"
+        );
+        assert!(!f16_ssa_on(false, true), "opt-in");
+        assert!(!f16_ssa_on(false, false));
     }
 
     #[test]
@@ -345,19 +504,48 @@ mod tests {
         });
         p.run(&mut m, "claims", |_| false);
         p.run(&mut m, "silent", |_| ());
+        assert_eq!(p.run(&mut m, "counted", |_| 2u32), 2);
         assert_eq!(
             p.counters,
             [
-                Counter { name: "claims", runs: 2, skipped: 0, reported: 1, changed: 0 },
-                Counter { name: "edits", runs: 1, skipped: 0, reported: 0, changed: 1 },
-                Counter { name: "silent", runs: 1, skipped: 0, reported: 0, changed: 0 },
+                Counter {
+                    name: "claims",
+                    runs: 2,
+                    skipped: 0,
+                    reported: 1,
+                    changed: 0
+                },
+                Counter {
+                    name: "edits",
+                    runs: 1,
+                    skipped: 0,
+                    reported: 0,
+                    changed: 1
+                },
+                Counter {
+                    name: "silent",
+                    runs: 1,
+                    skipped: 0,
+                    reported: 0,
+                    changed: 0
+                },
+                Counter {
+                    name: "counted",
+                    runs: 1,
+                    skipped: 0,
+                    reported: 1,
+                    changed: 0
+                },
             ]
         );
     }
 
     #[test]
     fn bisect_runs_only_the_first_passes() {
-        let instrument = Instrument { bisect: Some(2), ..counted() };
+        let instrument = Instrument {
+            bisect: Some(2),
+            ..counted()
+        };
         let (mut m, _) = adder();
         let mut p = Pipeline::start(&instrument, &m);
         let mut ran = Vec::new();
@@ -369,21 +557,64 @@ mod tests {
             assert_eq!(reported, ran.last() == Some(&name));
         }
         assert_eq!(ran, ["a", "b"]);
-        assert_eq!(p.counters.iter().map(|c| (c.runs, c.skipped)).collect::<Vec<_>>(), [(1, 0), (1, 0), (0, 1), (0, 1)]);
+        assert_eq!(
+            p.counters
+                .iter()
+                .map(|c| (c.runs, c.skipped))
+                .collect::<Vec<_>>(),
+            [(1, 0), (1, 0), (0, 1), (0, 1)]
+        );
     }
 
     #[test]
     #[should_panic(expected = "after breaks (pass 1)")]
     fn verification_names_the_pass_that_broke_the_module() {
-        let instrument = Instrument { verify: true, ..Instrument::default() };
+        let instrument = Instrument {
+            verify: true,
+            ..Instrument::default()
+        };
         let (mut m, _) = adder();
         let mut p = Pipeline::start(&instrument, &m);
         p.run(&mut m, "breaks", |m| m.blocks[0].term = None);
     }
 
     #[test]
+    fn a_malformed_input_is_not_blamed_on_the_passes() {
+        let instrument = Instrument {
+            verify: true,
+            ..Instrument::default()
+        };
+        let (mut m, _) = adder();
+        m.blocks[0].term = None;
+        let mut p = Pipeline::start(&instrument, &m);
+        assert!(!p.checking);
+        assert!(p.run(&mut m, "after", |_| true));
+    }
+
+    #[test]
+    fn a_well_formed_input_is_checked() {
+        let instrument = Instrument {
+            verify: true,
+            ..Instrument::default()
+        };
+        let (m, _) = adder();
+        assert!(Pipeline::start(&instrument, &m).checking);
+        let off = Instrument::default();
+        assert!(!Pipeline::start(&off, &m).checking);
+    }
+
+    #[test]
     fn stats_are_one_json_line() {
-        let line = stats_line(0xab, &[Counter { name: "licm", runs: 3, skipped: 1, reported: 2, changed: 1 }]);
+        let line = stats_line(
+            0xab,
+            &[Counter {
+                name: "licm",
+                runs: 3,
+                skipped: 1,
+                reported: 2,
+                changed: 1,
+            }],
+        );
         assert_eq!(
             line,
             "{\"shader\":\"00000000000000ab\",\"passes\":[{\"name\":\"licm\",\"runs\":3,\"skipped\":1,\"reported\":2,\"changed\":1}]}\n"

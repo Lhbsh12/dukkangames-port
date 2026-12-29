@@ -16,7 +16,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -40,18 +41,22 @@ macro_rules! host {
 pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+/// separator except at a drive root, no NUL).
+static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
+// Mounts are only added or replaced. Publish the bit while holding the
+// writer lock so a matching reader always finds a complete root.
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn mounted(letter: u8) -> bool {
+    let index = letter.to_ascii_uppercase().wrapping_sub(b'A');
+    index < 26 && MOUNTED_MASK.load(Ordering::Acquire) & (1 << index) != 0
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
     }
@@ -62,6 +67,7 @@ pub fn mount(root: &Path) -> Option<char> {
     })?;
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives.push((letter.into(), wide));
+    MOUNTED_MASK.fetch_or(1 << (letter - b'A'), Ordering::Release);
     Some(letter.into())
 }
 
@@ -79,9 +85,10 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = drives();
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
+    MOUNTED_MASK.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -89,7 +96,8 @@ pub fn mount_at(letter: char, root: &Path) {
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    let minimum = if wide.starts_with(&VERBATIM) { VERBATIM.len() + 3 } else { 3 };
+    while wide.len() > minimum && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
         wide.pop();
     }
     wide
@@ -102,39 +110,38 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
-fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
+/// Maximum NUL scan, in code units for wide paths or bytes for ANSI.
+const PATH_CAP: usize = 32_768;
+
+/// Normalize only the virtual tail, never popping part of the mount root.
+/// Use the output itself as the component stack, including for short paths.
+/// Adapted from Selene0623, VODKA #4044 (GPL-3.0-or-later).
+fn push_tail(out: &mut Vec<u16>, tail: &[u16]) {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
-    } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
-    }
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
+    let root = out.len();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => {
+                let keep = out[root..].iter().rposition(|&c| c == backslash).unwrap_or(0);
+                out.truncate(root + keep);
+            }
+            _ => {
+                if out.last() != Some(&backslash) {
+                    out.push(backslash);
+                }
+                out.extend_from_slice(part);
+            }
         }
     }
-    for part in parts {
+    // Preserve directory syntax, including the existing bare drive mapping.
+    if (tail.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)))
+        && out.last() != Some(&backslash)
+    {
         out.push(backslash);
-        out.extend_from_slice(part);
     }
-    out
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -150,32 +157,32 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u8::try_from(letter).ok().filter(|&l| mounted(l))?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
+    let drives = DRIVES.read().unwrap_or_else(|e| e.into_inner());
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
-    }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
+    Some(mounted_path(prefix, root, &rest[2..]))
+}
+
+fn mounted_path(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let join = !root.last().is_some_and(|c| SEPARATORS.contains(c))
+        && !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let verbatim = !prefix.is_empty() || root.len() + usize::from(join) + tail.len() >= LONG;
+    let mut out = Vec::with_capacity(root.len() + tail.len() + 10);
+    if !verbatim || root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
+    } else {
+        out.extend_from_slice(&VERBATIM);
+        if let Some(unc) = root.strip_prefix(&[u16::from(b'\\'); 2][..]) {
+            out.extend("UNC\\".encode_utf16());
+            out.extend_from_slice(unc);
         } else {
-            c
+            out.extend_from_slice(root);
         }
-    }));
+    }
+    push_tail(&mut out, tail);
     out.push(0);
-    Some(out)
+    out
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -194,7 +201,10 @@ fn wide(path: *const u16) -> Wide {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -202,7 +212,7 @@ fn wide(path: *const u16) -> Wide {
     Wide(path, host)
 }
 
-/// Every title path at trace level, with the host path if rewritten.
+/// Title paths and translated host paths appear only in opt-in trace diagnostics.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     tracing::trace!(
         path = %String::from_utf16_lossy(path),
@@ -218,10 +228,16 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         return None;
     }
     // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let bytes = unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if mounted(*letter) => {}
         _ => {
             tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
@@ -256,8 +272,8 @@ type File = *mut c_void;
 // kernel32 and its file API sets.
 
 // The title's opens take their flags from `opens::flags_for`
-// (`LARP_FILES_BUFFERED`); the `buffered` argument of the inner functions is
-// that switch, kept apart so tests can open both ways in one process.
+// (`LARP_FILES_BUFFERED`): read-only opens lose `FILE_FLAG_NO_BUFFERING` and
+// gain `FILE_FLAG_SEQUENTIAL_SCAN`, so they hit the system's file cache.
 
 pub extern "system" fn CreateFileW(
     path: *const u16,
@@ -268,43 +284,13 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    create_file_w(
-        path,
-        access,
-        share,
-        security,
-        disposition,
-        flags,
-        template,
-        opens::buffered(),
-    )
-}
-
-fn create_file_w(
-    path: *const u16,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-    buffered: bool,
-) -> Handle {
-    let given = opens::flags_for(access, flags, buffered);
+    let given = opens::flags_for(access, flags, opens::buffered());
     opens::note(access, flags, given);
-    let native = || open_w_as_given(path, access, share, security, disposition, given, template);
-    extents::open(
-        native,
-        access,
-        share,
-        disposition,
-        given,
-        security.is_null() && template.is_null(),
-    )
+    open_w_as_given(path, access, share, security, disposition, given, template)
 }
 
 /// `CreateFileW` with the flags as given, never rewritten: for our own
-/// opens (DirectStorage's), which are not the title's to buffer.
+/// opens (DirectStorage's), whose handles its workers read at random.
 pub(crate) fn open_w_as_given(
     path: *const u16,
     access: u32,
@@ -335,32 +321,10 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    create_file_a(
-        path,
-        access,
-        share,
-        security,
-        disposition,
-        flags,
-        template,
-        opens::buffered(),
-    )
-}
-
-fn create_file_a(
-    path: *const c_char,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-    buffered: bool,
-) -> Handle {
-    let given = opens::flags_for(access, flags, buffered);
+    let given = opens::flags_for(access, flags, opens::buffered());
     opens::note(access, flags, given);
     let flags = given;
-    let native = || match narrow(path) {
+    match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -383,15 +347,7 @@ fn create_file_a(
                 template,
             )
         }
-    };
-    extents::open(
-        native,
-        access,
-        share,
-        disposition,
-        given,
-        security.is_null() && template.is_null(),
-    )
+    }
 }
 
 /// Used by Bink.
@@ -402,61 +358,42 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
-    create_file2(path, access, share, disposition, params, opens::buffered())
+    let p = wide(path);
+    let own = create_file2_params(access, params, opens::buffered());
+    let params = own.as_ref().map_or(params, |copy| std::ptr::from_ref(copy).cast());
+    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+        p.ptr(),
+        access,
+        share,
+        disposition,
+        params,
+    )
 }
 
-/// The flags are the params' `dwFileFlags` (none without params). Other
-/// flags go in a copy of the params; the title's are left as they were.
-fn create_file2(
-    path: *const u16,
+/// A copy of `CreateFile2`'s params with the flags [`opens::flags_for`]
+/// gives, if they differ (the title's own params are left as they were).
+/// The flags are the params' `dwFileFlags`; only params of the size we know
+/// are copied (a copy of others would lose or invent bytes).
+fn create_file2_params(
     access: u32,
-    share: u32,
-    disposition: u32,
     params: *const c_void,
     buffered: bool,
-) -> Handle {
+) -> Option<windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS> {
     use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
     const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
-    // SAFETY: the title's params begin with their size. Only params of the
-    // size we know are copied (a copy of others would lose or invent bytes).
-    let whole =
-        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
-    let mut own = None;
-    let mut ordinary = params.is_null();
-    let mut effective = 0;
-    if whole {
-        // SAFETY: the title's params, a struct of this layout and size.
-        let mut copy = unsafe {
-            params
-                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
-                .read_unaligned()
-        };
-        let flags = copy.dwFileFlags;
-        let given = opens::flags_for(access, flags, buffered);
-        opens::note(access, flags, given);
-        effective = given | copy.dwFileAttributes;
-        ordinary = copy.lpSecurityAttributes.is_null()
-            && copy.hTemplateFile.is_null()
-            && copy.dwSecurityQosFlags == 0;
-        if given != flags {
-            copy.dwFileFlags = given;
-            own = Some(copy);
-        }
+    // SAFETY: the title's params begin with their size.
+    if params.is_null() || unsafe { params.cast::<u32>().read_unaligned() } as usize != SIZE {
+        return None;
     }
-    let params = own
-        .as_ref()
-        .map_or(params, |c| std::ptr::from_ref(c).cast());
-    let p = wide(path);
-    let native = || {
-        host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
-            p.ptr(),
-            access,
-            share,
-            disposition,
-            params,
-        )
-    };
-    extents::open(native, access, share, disposition, effective, ordinary)
+    // SAFETY: the title's params, a struct of this layout and size.
+    let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+    let flags = copy.dwFileFlags;
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    (given != flags).then(|| {
+        copy.dwFileFlags = given;
+        copy
+    })
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -646,585 +583,6 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
-// A synchronous file object has one cursor. Keep an open generation private
-// to its creator and serialize reads (including fallbacks) and seeks there.
-// A duplicate escapes that protocol, so retire the cache before duplicating.
-// ReadFileEx requires an asynchronous handle. WriteFile and SetEndOfFile
-// require rights these opens do not have. All three stay host imports.
-mod extents {
-    use super::Handle;
-    use std::collections::{HashMap, VecDeque};
-    use std::fs::File;
-    use std::os::windows::fs::FileExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{
-        self as win, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, SetLastError,
-    };
-    use windows_sys::Win32::Storage::FileSystem as fs;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    use windows_sys::Win32::System::{
-        IO::{self, OVERLAPPED},
-        Threading::WaitForSingleObject,
-    };
-
-    pub(super) fn enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let saved = unsafe { GetLastError() };
-            let value = std::env::var("LARP_READONLY_EXTENT_CACHE").ok();
-            unsafe { SetLastError(saved) };
-            parse_enabled(value.as_deref())
-        })
-    }
-
-    fn parse_enabled(value: Option<&str>) -> bool {
-        value.is_some_and(|value| {
-            let value = value.trim();
-            ["1", "on", "true", "yes"]
-                .iter()
-                .any(|enabled| value.eq_ignore_ascii_case(enabled))
-        })
-    }
-
-    #[test]
-    fn extent_cache_switch_requires_explicit_opt_in() {
-        assert!(!parse_enabled(None));
-        for value in ["", " ", "0", "  OfF ", "false", "no", "unexpected"] {
-            assert!(!parse_enabled(Some(value)), "{value:?}");
-        }
-        for value in ["1", "on", "true", "yes", "  TrUe "] {
-            assert!(parse_enabled(Some(value)), "{value:?}");
-        }
-    }
-
-    pub(super) const BLOCK: usize = 128 * 1024;
-    const SHARDS: usize = 16;
-    const PER_SHARD: usize = (32 * 1024 * 1024) / BLOCK / SHARDS;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Identity {
-        volume: u32,
-        index: u64,
-        size: u64,
-    }
-
-    fn identify(h: Handle) -> Option<Identity> {
-        let mut info = fs::BY_HANDLE_FILE_INFORMATION::default();
-        let mut size = 0;
-        // SAFETY: the output structures are local and fully sized.
-        unsafe {
-            if fs::GetFileType(h) != fs::FILE_TYPE_DISK
-                || fs::GetFileSizeEx(h, &mut size) == 0
-                || size <= 0
-                || fs::GetFileInformationByHandle(h, &mut info) == 0
-                || info.dwFileAttributes
-                    & (fs::FILE_ATTRIBUTE_DIRECTORY
-                        | fs::FILE_ATTRIBUTE_DEVICE
-                        | fs::FILE_ATTRIBUTE_REPARSE_POINT
-                        | fs::FILE_ATTRIBUTE_OFFLINE)
-                    != 0
-            {
-                return None;
-            }
-        }
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        (index != 0).then_some(Identity {
-            volume: info.dwVolumeSerialNumber,
-            index,
-            size: size as u64,
-        })
-    }
-
-    // Shared readers can take exclusive byte-range locks, even beyond EOF.
-    // A lock/unlock probe would interfere with their own locking. Instead
-    // require a level-2 oplock on a private open. It can't be granted over
-    // a byte-range lock and breaks without acknowledgement on any lock.
-    // The guest handle is always synchronous. Only the break notification
-    // is asynchronous, and never touches guest storage.
-    struct ReadLease {
-        file: File,
-        event: std::os::windows::io::OwnedHandle,
-        request: Box<std::cell::UnsafeCell<OVERLAPPED>>,
-    }
-
-    // SAFETY: the request stays at a stable address, is only written by
-    // the kernel, and is drained before the private handles are dropped.
-    unsafe impl Send for ReadLease {}
-
-    impl ReadLease {
-        fn acquire(h: Handle, id: Identity) -> Option<Self> {
-            use windows_sys::Win32::System::{
-                Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_2, Threading::CreateEventW,
-            };
-            unsafe {
-                let other = fs::ReOpenFile(
-                    h,
-                    GENERIC_READ,
-                    fs::FILE_SHARE_READ,
-                    fs::FILE_FLAG_OVERLAPPED,
-                );
-                if other == INVALID_HANDLE_VALUE {
-                    return None;
-                }
-                let file = File::from_raw_handle(other);
-                if identify(other)? != id {
-                    return None;
-                }
-                let raw = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-                if raw.is_null() {
-                    return None;
-                }
-                let event = std::os::windows::io::OwnedHandle::from_raw_handle(raw);
-                let request = Box::new(std::cell::UnsafeCell::new(OVERLAPPED {
-                    hEvent: raw,
-                    ..Default::default()
-                }));
-                if IO::DeviceIoControl(
-                    other,
-                    FSCTL_REQUEST_OPLOCK_LEVEL_2,
-                    std::ptr::null(),
-                    0,
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    request.get(),
-                ) != 0
-                    || GetLastError() != win::ERROR_IO_PENDING
-                {
-                    return None;
-                }
-                Some(Self {
-                    file,
-                    event,
-                    request,
-                })
-            }
-        }
-
-        fn valid(&self) -> bool {
-            unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) == win::WAIT_TIMEOUT }
-        }
-    }
-
-    impl Drop for ReadLease {
-        fn drop(&mut self) {
-            // A cancellation can race a normal break. Either completion
-            // signals this private manual-reset event.
-            unsafe {
-                IO::CancelIoEx(self.file.as_raw_handle(), self.request.get());
-                WaitForSingleObject(self.event.as_raw_handle(), u32::MAX);
-            }
-        }
-    }
-
-    struct Open {
-        // A private duplicate keeps this particular file object alive for
-        // CompareObjectHandles, even across a close outside our imports.
-        pin: File,
-        id: Identity,
-        generation: u64,
-        lease: Option<ReadLease>,
-        #[cfg(test)]
-        fills: std::cell::Cell<usize>,
-        #[cfg(test)]
-        served: std::cell::Cell<usize>,
-    }
-
-    struct Block {
-        id: Identity,
-        generation: u64,
-        start: u64,
-        bytes: Arc<Vec<u8>>,
-    }
-
-    static CACHE: [Mutex<VecDeque<Block>>; SHARDS] =
-        [const { Mutex::new(VecDeque::new()) }; SHARDS];
-    type Slot = Arc<Mutex<Option<Open>>>;
-    static FILES: LazyLock<Mutex<HashMap<usize, Slot>>> = LazyLock::new(Default::default);
-
-    fn slot(h: Handle) -> Option<Slot> {
-        FILES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(h as usize))
-            .cloned()
-    }
-
-    // Finish any cached operation before closing the last pinned handle
-    // or handing a duplicate out that can use the cursor without our lock.
-    fn retire(h: Handle) {
-        if let Some(slot) = slot(h) {
-            unlink(
-                h,
-                &slot,
-                &mut slot.lock().unwrap_or_else(|e| e.into_inner()),
-            );
-        }
-    }
-
-    // The table lock never nests a cursor or shard lock.
-    fn detach(h: Handle, slot: &Slot) {
-        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
-        if files
-            .get(&(h as usize))
-            .is_some_and(|s| Arc::ptr_eq(s, slot))
-        {
-            files.remove(&(h as usize));
-        }
-    }
-
-    fn unlink(h: Handle, slot: &Slot, state: &mut Option<Open>) {
-        detach(h, slot);
-        *state = None;
-    }
-
-    // A close outside the file imports can strand a private duplicate.
-    // Only on a sharing violation, discard proven stale pins and retry
-    // once. Neither the table nor other files wait on an active reader.
-    fn clear_stale() -> bool {
-        let slots: Vec<_> = FILES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(&h, s)| (h as Handle, s.clone()))
-            .collect();
-        let mut removed = false;
-        for (h, slot) in slots {
-            if let Ok(mut state) = slot.try_lock()
-                && let Some(file) = state.as_ref()
-                && unsafe { win::CompareObjectHandles(h, file.pin.as_raw_handle()) } == 0
-            {
-                unlink(h, &slot, &mut state);
-                removed = true;
-            }
-        }
-        removed
-    }
-
-    pub(super) fn open(
-        native: impl Fn() -> Handle,
-        access: u32,
-        share: u32,
-        disposition: u32,
-        flags: u32,
-        ordinary: bool,
-    ) -> Handle {
-        if !enabled() {
-            return native();
-        }
-        let before = unsafe { GetLastError() };
-        let mut h = native();
-        if h == INVALID_HANDLE_VALUE && unsafe { GetLastError() } == win::ERROR_SHARING_VIOLATION {
-            if clear_stale() {
-                unsafe { SetLastError(before) };
-                h = native();
-            } else {
-                unsafe { SetLastError(win::ERROR_SHARING_VIOLATION) };
-            }
-        }
-        if h == INVALID_HANDLE_VALUE || h.is_null() {
-            return h;
-        }
-        let saved = unsafe { GetLastError() };
-        // A successful open owns a new generation, even if Windows reused
-        // the integer while an older read still holds its slot.
-        if let Some(old) = slot(h) {
-            detach(h, &old);
-        }
-        if ordinary
-            && disposition == fs::OPEN_EXISTING
-            && access & (GENERIC_READ | fs::FILE_READ_DATA) != 0
-            && access & !(GENERIC_READ | fs::FILE_GENERIC_READ) == 0
-            && share & !fs::FILE_SHARE_READ == 0
-            && flags
-                & !(fs::FILE_FLAG_SEQUENTIAL_SCAN
-                    | fs::FILE_FLAG_RANDOM_ACCESS
-                    | fs::FILE_ATTRIBUTE_NORMAL)
-                == 0
-            && let Some(file) = Open::new(h, share)
-        {
-            let slot = Arc::new(Mutex::new(Some(file)));
-            let old = FILES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(h as usize, slot);
-            drop(old);
-        }
-        unsafe { SetLastError(saved) };
-        h
-    }
-
-    impl Open {
-        fn new(h: Handle, share: u32) -> Option<Self> {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let id = identify(h)?;
-            // SAFETY: a successful duplicate/reopen transfers one owned handle.
-            unsafe {
-                let p = GetCurrentProcess();
-                let mut copy = null_mut();
-                if win::DuplicateHandle(p, h, p, &mut copy, 0, 0, win::DUPLICATE_SAME_ACCESS) == 0 {
-                    return None;
-                }
-                let pin = File::from_raw_handle(copy);
-                let lease = if share == fs::FILE_SHARE_READ {
-                    Some(ReadLease::acquire(h, id)?)
-                } else {
-                    None
-                };
-                Some(Self {
-                    pin,
-                    id,
-                    generation: NEXT.fetch_add(1, Ordering::Relaxed),
-                    lease,
-                    #[cfg(test)]
-                    fills: Default::default(),
-                    #[cfg(test)]
-                    served: Default::default(),
-                })
-            }
-        }
-
-        fn block(&self, start: u64) -> Option<Arc<Vec<u8>>> {
-            let shard = &CACHE[((self.id.index ^ (start / BLOCK as u64)) as usize) % SHARDS];
-            {
-                let mut lru = shard.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(i) = lru.iter().position(|b| {
-                    b.generation == self.generation && b.id == self.id && b.start == start
-                }) {
-                    let b = lru.remove(i)?;
-                    let bytes = b.bytes.clone();
-                    lru.push_front(b);
-                    return Some(bytes);
-                }
-            }
-            // Same-open misses coalesce under the cursor lock. Never do disk
-            // I/O or touch title memory while holding a shard.
-            let count = (self.id.size - start).min(BLOCK as u64) as usize;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(count).ok()?;
-            bytes.resize(count, 0);
-            if self.pin.seek_read(&mut bytes, start).ok()? != count {
-                return None;
-            }
-            #[cfg(test)]
-            self.fills.set(self.fills.get() + 1);
-            let bytes = Arc::new(bytes);
-            let mut lru = shard.lock().unwrap_or_else(|e| e.into_inner());
-            if lru.len() == PER_SHARD {
-                lru.pop_back();
-            }
-            lru.push_front(Block {
-                id: self.id,
-                generation: self.generation,
-                start,
-                bytes: bytes.clone(),
-            });
-            Some(bytes)
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn stats(h: Handle) -> Option<(usize, usize)> {
-        let slot = slot(h)?;
-        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let open = guard.as_ref()?;
-        Some((open.fills.get(), open.served.get()))
-    }
-
-    impl Drop for Open {
-        fn drop(&mut self) {
-            for shard in &CACHE {
-                shard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|b| b.generation != self.generation);
-            }
-        }
-    }
-
-    fn attempt(
-        file: &Open,
-        buffer: *mut u8,
-        len: u32,
-        read: *mut u32,
-        ov: *mut OVERLAPPED,
-    ) -> Option<()> {
-        if !(1..=256 * 1024).contains(&len) || buffer.is_null() || (read.is_null() && ov.is_null())
-        {
-            return None;
-        }
-        let h = file.pin.as_raw_handle();
-        let mut before = 0;
-        if unsafe { fs::SetFilePointerEx(h, 0, &mut before, fs::FILE_CURRENT) } == 0 {
-            return None;
-        }
-        let offset = if ov.is_null() {
-            before as u64
-        } else {
-            // Leave event reset/signaling, tagged handles and invalid events
-            // entirely to ReadFile. The title supplies a live OVERLAPPED.
-            unsafe {
-                if !ov.is_aligned() || !(*ov).hEvent.is_null() {
-                    return None;
-                }
-                let pos = (*ov).Anonymous.Anonymous;
-                (u64::from(pos.OffsetHigh) << 32) | u64::from(pos.Offset)
-            }
-        };
-        // Keep host EOF errors, sentinel offsets and zero byte reads native.
-        if offset >= file.id.size {
-            return None;
-        }
-        let count = (file.id.size - offset).min(u64::from(len)) as usize;
-        let end = offset + count as u64;
-        let first = offset / BLOCK as u64 * BLOCK as u64;
-        let fill = || {
-            let mut blocks = Vec::with_capacity(3);
-            for start in (first..end).step_by(BLOCK) {
-                blocks.push(file.block(start)?);
-            }
-            if file.lease.as_ref().is_some_and(|lease| !lease.valid()) {
-                return None;
-            }
-            // The surrounding watch lease covers the entire requested range.
-            // Ask the kernel to copy, so a newly protected page fails the
-            // operation instead of faulting in an ordinary user-mode memcpy.
-            let mut copied = 0;
-            for block in blocks {
-                let skip = (offset as usize + copied) % BLOCK;
-                let n = (block.len() - skip).min(count - copied);
-                if unsafe {
-                    windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
-                        GetCurrentProcess(),
-                        block[skip..].as_ptr().cast(),
-                        buffer.wrapping_add(copied).cast(),
-                        n,
-                        null_mut(),
-                    )
-                } == 0
-                {
-                    return None;
-                }
-                copied += n;
-            }
-            if unsafe { fs::SetFilePointerEx(h, end as i64, null_mut(), fs::FILE_BEGIN) } == 0 {
-                return None;
-            }
-            Some(())
-        };
-        if fill().is_none() {
-            // Positioned fills can move the shared cursor. Undo that
-            // before retrying the exact original call.
-            unsafe {
-                fs::SetFilePointerEx(h, before, null_mut(), fs::FILE_BEGIN);
-            }
-            return None;
-        }
-        // SAFETY: standard ReadFile output arguments, synchronous completion.
-        unsafe {
-            if !ov.is_null() {
-                (*ov).InternalHigh = count;
-                (*ov).Internal = 0;
-            }
-            if !read.is_null() {
-                read.write_unaligned(count as u32);
-            }
-        }
-        Some(())
-    }
-
-    pub(super) fn read_file(
-        h: Handle,
-        buffer: *mut u8,
-        len: u32,
-        read: *mut u32,
-        ov: *mut OVERLAPPED,
-        native: impl FnOnce() -> (i32, u32),
-    ) -> (i32, u32) {
-        let saved = unsafe { GetLastError() };
-        if let Some(slot) = slot(h) {
-            let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(file) = state.as_ref() {
-                if unsafe { win::CompareObjectHandles(h, file.pin.as_raw_handle()) } == 0
-                    || file.lease.as_ref().is_some_and(|lease| !lease.valid())
-                {
-                    unlink(h, &slot, &mut state);
-                } else if attempt(file, buffer, len, read, ov).is_some() {
-                    #[cfg(test)]
-                    file.served.set(file.served.get() + 1);
-                    return (1, saved);
-                }
-                unsafe { SetLastError(saved) };
-                return native();
-            }
-        }
-        unsafe { SetLastError(saved) };
-        native()
-    }
-
-    pub(super) extern "system" fn CloseHandle(h: Handle) -> i32 {
-        let saved = unsafe { GetLastError() };
-        retire(h);
-        unsafe {
-            SetLastError(saved);
-            win::CloseHandle(h)
-        }
-    }
-
-    pub(super) extern "system" fn DuplicateHandle(
-        src: Handle,
-        h: Handle,
-        dst: Handle,
-        out: *mut Handle,
-        access: u32,
-        inherit: i32,
-        options: u32,
-    ) -> i32 {
-        // Includes DUPLICATE_CLOSE_SOURCE, even when duplication fails.
-        let saved = unsafe { GetLastError() };
-        retire(h);
-        unsafe {
-            SetLastError(saved);
-            win::DuplicateHandle(src, h, dst, out, access, inherit, options)
-        }
-    }
-
-    fn seek<T>(h: Handle, f: impl FnOnce() -> T) -> T {
-        let saved = unsafe { GetLastError() };
-        let slot = slot(h);
-        let held = slot
-            .as_ref()
-            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
-        unsafe { SetLastError(saved) };
-        let result = f();
-        let error = unsafe { GetLastError() };
-        drop(held);
-        drop(slot);
-        unsafe { SetLastError(error) };
-        result
-    }
-
-    pub(super) extern "system" fn SetFilePointer(
-        h: Handle,
-        low: i32,
-        high: *mut i32,
-        mode: u32,
-    ) -> u32 {
-        seek(h, || unsafe { fs::SetFilePointer(h, low, high, mode) })
-    }
-    pub(super) extern "system" fn SetFilePointerEx(
-        h: Handle,
-        by: i64,
-        pos: *mut i64,
-        mode: u32,
-    ) -> i32 {
-        seek(h, || unsafe { fs::SetFilePointerEx(h, by, pos, mode) })
-    }
-}
-
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
@@ -1253,16 +611,11 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let native = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
-        let original = || {
-            let done = native(file, buffer, len, read, overlapped);
-            (done, unsafe { GetLastError() })
-        };
-        if extents::enabled() {
-            extents::read_file(file, buffer, len, read, overlapped.cast(), original)
-        } else {
-            original()
-        }
+        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, overlapped,
+        );
+        // SAFETY: plain call.
+        (done, unsafe { GetLastError() })
     };
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
@@ -1477,13 +830,12 @@ extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
 }
 
 pub(crate) fn module() -> HleModule {
-    let mut module = HleModule {
+    HleModule {
         name: "files",
         dlls: &[
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-file-*",
-            "api-ms-win-core-handle-*",
             "api-ms-win-core-processenvironment-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
@@ -1532,543 +884,127 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
-    };
-    if extents::enabled() {
-        use extents::{CloseHandle, DuplicateHandle, SetFilePointer, SetFilePointerEx};
-        module.exports.extend([
-            hle_export!(CloseHandle),
-            hle_export!(DuplicateHandle),
-            hle_export!(SetFilePointer),
-            hle_export!(SetFilePointerEx),
-        ]);
     }
-    module
 }
 
 #[cfg(test)]
-mod extent_tests {
-    use super::extents::{self, BLOCK, CloseHandle, DuplicateHandle};
-    use super::{CreateFileW, ReadFile};
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::*;
-    use windows_sys::Win32::Storage::FileSystem as fs;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-    use windows_sys::Win32::System::Threading::*;
+mod drive_tests {
+    use super::*;
 
-    struct Temp(std::path::PathBuf);
-    impl Temp {
-        fn new(bytes: &[u8]) -> Self {
-            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("extent-{}-{id}.bin", std::process::id()));
-            std::fs::write(&path, bytes).unwrap();
-            Self(path)
-        }
-        fn wide(&self) -> Vec<u16> {
-            self.0.as_os_str().encode_wide().chain([0]).collect()
-        }
-        fn open(&self, access: u32, share: u32, flags: u32) -> HANDLE {
-            let h = CreateFileW(
-                self.wide().as_ptr(),
-                access,
-                share,
-                null(),
-                fs::OPEN_EXISTING,
-                flags,
-                null_mut(),
-            );
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-            h
-        }
-        fn reader(&self) -> HANDLE {
-            self.open(GENERIC_READ, 0, fs::FILE_ATTRIBUTE_NORMAL)
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+    #[test]
+    fn unmounted_host_paths_skip_even_a_held_writer() {
+        let _writer = DRIVES.write().unwrap();
+        assert!(!mounted(b'C'));
+        assert!(!mounted(b'@'));
+        assert!(!mounted(b'['));
+        assert!(translate(&r"\\?\c:\host".encode_utf16().collect::<Vec<_>>()).is_none());
+        assert!(narrow(c"C:/host".as_ptr()).is_none());
     }
 
-    fn cursor(h: HANDLE) -> i64 {
-        let mut pos = -1;
-        assert_ne!(
-            unsafe { fs::SetFilePointerEx(h, 0, &mut pos, fs::FILE_CURRENT) },
-            0
-        );
-        pos
+    #[test]
+    fn fixed_mount_publishes_and_replaces_a_case_insensitive_root() {
+        let path = "q:/child".encode_utf16().collect::<Vec<_>>();
+        for root in [r"C:\one", r"C:\two"] {
+            mount_at('q', Path::new(root));
+            assert!(mounted(b'Q') && mounted(b'q'));
+            let expected: Vec<u16> = format!("{root}\\child\0").encode_utf16().collect();
+            assert_eq!(translate(&path).unwrap(), expected);
+            assert_eq!(narrow(c"Q:/child".as_ptr()).unwrap(), expected);
+        }
+        let mut drives = DRIVES.write().unwrap();
+        drives.retain(|(l, _)| *l != u16::from(b'Q'));
+        MOUNTED_MASK.fetch_and(!(1 << (b'Q' - b'A')), Ordering::Release);
     }
 
-    fn close(h: HANDLE) {
-        assert_ne!(CloseHandle(h), 0);
-    }
-
-    fn positioned(h: HANDLE, offset: u64, dst: &mut [u8]) -> usize {
-        let mut ov = OVERLAPPED {
-            Internal: 0x103,
-            InternalHigh: usize::MAX,
-            ..Default::default()
+    #[test]
+    fn create_file2_copies_only_known_params_whose_flags_change() {
+        use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        // SAFETY: plain data: integers and null pointers, all-zero is valid.
+        let zero: CREATEFILE2_EXTENDED_PARAMETERS = unsafe { std::mem::zeroed() };
+        let title = CREATEFILE2_EXTENDED_PARAMETERS {
+            dwSize: size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwFileAttributes: 0x80,
+            dwFileFlags: opens::NO_BUFFERING,
+            ..zero
         };
-        ov.Anonymous.Anonymous.Offset = offset as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        let mut n = u32::MAX;
-        assert_ne!(
-            ReadFile(
-                h,
-                dst.as_mut_ptr(),
-                dst.len() as u32,
-                &mut n,
-                (&raw mut ov).cast()
-            ),
-            0
-        );
-        assert_eq!((ov.Internal, ov.InternalHigh), (0, n as usize));
-        assert_eq!(cursor(h), (offset + n as u64) as i64);
-        n as usize
+        let at = std::ptr::from_ref(&title).cast::<c_void>();
+        let copy = create_file2_params(GENERIC_READ, at, true).unwrap();
+        assert_eq!(copy.dwFileFlags, opens::SEQUENTIAL_SCAN);
+        assert_eq!(copy.dwFileAttributes, 0x80);
+        assert_eq!(title.dwFileFlags, opens::NO_BUFFERING, "the title's params are left alone");
+        assert!(create_file2_params(GENERIC_READ, at, false).is_none());
+        assert!(create_file2_params(GENERIC_READ | GENERIC_WRITE, at, true).is_none());
+        assert!(create_file2_params(GENERIC_READ, std::ptr::null(), true).is_none());
+        let short = CREATEFILE2_EXTENDED_PARAMETERS { dwSize: 8, ..title };
+        assert!(create_file2_params(GENERIC_READ, std::ptr::from_ref(&short).cast(), true).is_none());
     }
 
-    fn plain(h: HANDLE, dst: &mut [u8]) -> usize {
-        let mut n = u32::MAX;
-        assert_ne!(
-            ReadFile(h, dst.as_mut_ptr(), dst.len() as u32, &mut n, null_mut()),
-            0
-        );
-        n as usize
+    fn check_path(root: &str, prefix: &[u16], tail: &str, expected: &str) {
+        let root = root_wide(Path::new(root));
+        let tail: Vec<_> = tail.encode_utf16().collect();
+        let actual = mounted_path(prefix, &root, &tail);
+        assert_eq!(String::from_utf16(&actual).unwrap(), format!("{expected}\0"));
     }
 
     #[test]
-    fn synchronous_positioned_then_plain_and_native() {
-        let tmp = Temp::new(b"0123456789ABCDEF");
-        for share in [fs::FILE_SHARE_READ, 0] {
-            let h = tmp.open(GENERIC_READ, share, 0);
-            let cached = extents::stats(h).is_some();
-            if share == 0 {
-                assert_eq!(cached, extents::enabled());
-            }
-            eprintln!("share={share}, cached={cached}");
-            let mut buf = [0; 3];
-            assert_eq!(positioned(h, 2, &mut buf), 3);
-            assert_eq!(&buf, b"234");
-            assert_eq!(plain(h, &mut buf), 3);
-            assert_eq!(&buf, b"567");
-            assert_eq!(cursor(h), 8);
-            if cached {
-                assert_eq!(extents::stats(h), Some((1, 2)));
-            }
-            let mut n = 0;
-            assert_ne!(
-                unsafe { fs::ReadFile(h, buf.as_mut_ptr(), 3, &mut n, null_mut()) },
-                0
-            );
-            assert_eq!(&buf, b"89A");
-            assert_eq!(
-                extents::SetFilePointer(h, -6, null_mut(), fs::FILE_CURRENT),
-                5
-            );
-            let mut p = 0;
-            assert_ne!(extents::SetFilePointerEx(h, 5, &mut p, fs::FILE_CURRENT), 0);
-            assert_eq!(p, 10);
-            assert_eq!(plain(h, &mut buf), 3);
-            assert_eq!(&buf, b"ABC");
-            close(h);
+    fn drive_root_supplies_its_own_separator() {
+        for tail in [r"\dir/name", "/dir/name", "dir/name"] {
+            check_path(r"D:\", &VERBATIM, tail, r"\\?\D:\dir\name");
+            check_path(r"D:\", &[], tail, r"D:\dir\name");
         }
+        check_path(r"D:\", &VERBATIM, "", r"\\?\D:\");
+        check_path(r"D:\", &[], "", r"D:\");
+        for tail in [r"\name", "name"] {
+            check_path(r"D:\game", &VERBATIM, tail, r"\\?\D:\game\name");
+            check_path(r"D:\game", &[], tail, r"D:\game\name");
+        }
+        check_path(r"D:\game", &[], "", r"D:\game\");
     }
 
     #[test]
-    fn unaligned_scratch_body_tail_and_short_reads() {
-        let data: Vec<_> = (0..3 * BLOCK + 19)
-            .map(|i| ((i * 31 + i / 251) % 256) as u8)
-            .collect();
-        let tmp = Temp::new(&data);
-        let h = tmp.reader();
-        for (start, len) in [
-            (BLOCK - 33, 4096),
-            (BLOCK, 65536),
-            (BLOCK + 123, 2 * BLOCK),
-            (3 * BLOCK - 47, 4096),
-            (3 * BLOCK, 4096),
-        ] {
-            let mut buf = vec![0xed; len];
-            let expected = (data.len() - start).min(len);
-            assert_eq!(positioned(h, start as u64, &mut buf), expected);
-            assert_eq!(&buf[..expected], &data[start..start + expected]);
-            assert!(buf[expected..].iter().all(|v| *v == 0xed));
+    fn a_tail_never_climbs_above_the_mount_root() {
+        for tail in [r"\a\..\..\..\b", r"..\..\b", r"/a/./..//b"] {
+            check_path(r"D:\game", &[], tail, r"D:\game\b");
+            check_path(r"D:\game", &VERBATIM, tail, r"\\?\D:\game\b");
+            check_path(r"D:\", &[], tail, r"D:\b");
         }
-        if extents::enabled() {
-            assert_eq!(extents::stats(h), Some((4, 5)));
-        }
-        assert_eq!(plain(h, &mut [1; 10]), 0);
-        assert_eq!(cursor(h), data.len() as i64);
-        extents::SetFilePointerEx(h, 0, null_mut(), fs::FILE_BEGIN);
-        let mut large = vec![0; 2 * BLOCK + 1];
-        assert_eq!(plain(h, &mut large), large.len());
-        assert_eq!(&data[..large.len()], large);
-        if extents::enabled() {
-            assert_eq!(extents::stats(h), Some((4, 5)));
-        }
-        close(h);
+        check_path(r"D:\game", &[], r"\..\..", r"D:\game");
+        check_path(r"D:\game", &[], r"\a\..\", r"D:\game\");
+        check_path(r"D:\game", &[], "/a/./b/", r"D:\game\a\b\");
+        check_path(r"\\?\D:\", &VERBATIM, "/../", r"\\?\D:\");
     }
 
     #[test]
-    fn event_and_eof_match_the_host() {
-        let tmp = Temp::new(b"abcdef");
-        let h = tmp.reader();
-        let control = Temp::new(b"abcdef");
-        let reference = control.reader();
-        unsafe {
-            let event = CreateEventW(null(), 1, 0, null());
-            assert!(!event.is_null());
-            for start in [1, 4, 6, 17] {
-                for ev in [event, null_mut()] {
-                    let run = |file, hle| {
-                        ResetEvent(event);
-                        let mut ov = OVERLAPPED {
-                            hEvent: ev,
-                            ..Default::default()
-                        };
-                        ov.Anonymous.Anonymous.Offset = start;
-                        let mut got = u32::MAX;
-                        let mut buf = [0xab; 4];
-                        SetLastError(0);
-                        let ok = if hle {
-                            ReadFile(file, buf.as_mut_ptr(), 4, &mut got, (&raw mut ov).cast())
-                        } else {
-                            fs::ReadFile(file, buf.as_mut_ptr(), 4, &mut got, &mut ov)
-                        };
-                        let err = if ok == 0 { GetLastError() } else { 0 };
-                        (
-                            ok,
-                            err,
-                            got,
-                            buf,
-                            ov.Internal,
-                            ov.InternalHigh,
-                            ov.Anonymous.Anonymous.Offset,
-                            cursor(file),
-                            WaitForSingleObject(event, 0),
-                        )
-                    };
-                    assert_eq!(run(h, true), run(reference, false));
-                }
-            }
-            close(event);
-        }
-        close(reference);
-        close(h);
+    fn unc_and_long_paths_normalize_the_same_tail_once() {
+        let root = r"\\server\share\game";
+        check_path(root, &[], r"..\a/./b/", r"\\server\share\game\a\b\");
+        check_path(root, &VERBATIM, r"..\a/./b/", r"\\?\UNC\server\share\game\a\b\");
+        let long = format!("{}../../last/", "a/../".repeat(60));
+        check_path(root, &[], &long, r"\\?\UNC\server\share\game\last\");
+        check_path(r"\\?\UNC\server\share\game", &VERBATIM, &long, r"\\?\UNC\server\share\game\last\");
+        check_path(r"D:\", &[], &long, r"\\?\D:\last\");
     }
 
     #[test]
-    fn only_ordinary_immutable_synchronous_reads() {
-        let tmp = Temp::new(b"data");
-        for (access, share, flags) in [
-            (GENERIC_READ, fs::FILE_SHARE_WRITE, 0),
-            (GENERIC_READ, fs::FILE_SHARE_DELETE, 0),
-            (GENERIC_READ | GENERIC_WRITE, 0, 0),
-            (GENERIC_READ | fs::FILE_APPEND_DATA, 0, 0),
-            (GENERIC_READ, 0, fs::FILE_FLAG_OVERLAPPED),
-            (GENERIC_READ, 0, fs::FILE_FLAG_BACKUP_SEMANTICS),
-        ] {
-            let h = tmp.open(access, share, flags);
-            assert_eq!(extents::stats(h), None);
-            close(h);
-        }
-        let empty = Temp::new(b"");
-        let h = empty.reader();
-        assert_eq!(extents::stats(h), None);
-        close(h);
+    fn overlong_paths_are_passed_through() {
+        let mut wide_path = vec![u16::from(b'x'); PATH_CAP];
+        wide_path.push(0);
+        assert_eq!(wide(wide_path.as_ptr()).ptr(), wide_path.as_ptr());
+        let mut ansi = vec![b'x'; PATH_CAP];
+        ansi.push(0);
+        assert_eq!(narrow(ansi.as_ptr().cast()), None);
     }
 
     #[test]
-    fn duplicate_retires_both_sides_of_shared_cursor() {
-        let tmp = Temp::new(b"12345");
-        let h = tmp.reader();
-        assert_eq!(plain(h, &mut [0; 2]), 2);
-        let mut alias = null_mut();
-        let p = unsafe { GetCurrentProcess() };
-        assert_ne!(
-            DuplicateHandle(p, h, p, &mut alias, 0, 0, DUPLICATE_SAME_ACCESS),
-            0
-        );
-        assert_eq!(extents::stats(h), None);
-        assert_eq!(extents::stats(alias), None);
-        let mut b = [0; 1];
-        assert_eq!(plain(alias, &mut b), 1);
-        assert_eq!(&b, b"3");
-        assert_eq!(cursor(h), 3);
-        close(alias);
-        close(h);
-    }
-
-    #[test]
-    fn recycled_handle_cannot_reuse_data() {
-        let a = Temp::new(b"old!");
-        let b = Temp::new(b"new!");
-        let mut buf = [0; 4];
-        let old = a.reader();
-        assert_eq!(plain(old, &mut buf), 4);
-        assert_eq!(&buf, b"old!");
-        close(old);
-        let new = b.reader();
-        assert_eq!(plain(new, &mut buf), 4);
-        assert_eq!(&buf, b"new!");
-        close(new);
-
-        // Bypass both hooks. Windows may delay reuse of the integer,
-        // so also exercise sharing-violation recovery when it does.
-        let path = b.wide();
-        let old = a.reader();
-        assert_eq!(plain(old, &mut buf), 4);
-        assert_ne!(
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(old) },
-            0
-        );
-        let new = unsafe {
-            fs::CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ,
-                0,
-                null(),
-                fs::OPEN_EXISTING,
-                0,
-                null_mut(),
-            )
-        };
-        assert_ne!(new, INVALID_HANDLE_VALUE);
-        eprintln!("raw handle reused={}", old == new);
-        assert_eq!(plain(new, &mut buf), 4);
-        assert_eq!(&buf, b"new!");
-        if old == new {
-            assert_eq!(extents::stats(new), None);
-        }
-        close(new);
-        let reopened = a.reader();
-        close(reopened);
-    }
-
-    #[test]
-    fn switch_controls_registration_and_lifetime_hooks() {
-        let expected = matches!(
-            std::env::var("LARP_READONLY_EXTENT_CACHE")
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase()
-                .as_str(),
-            "1" | "on" | "true" | "yes"
-        );
-        assert_eq!(extents::enabled(), expected);
-        let module = super::module();
-        for name in [
-            "CloseHandle",
-            "DuplicateHandle",
-            "SetFilePointer",
-            "SetFilePointerEx",
-        ] {
-            assert_eq!(module.exports.iter().any(|e| e.name == name), expected);
-        }
-        let tmp = Temp::new(b"abcde");
-        let h = tmp.reader();
-        assert_eq!(extents::stats(h).is_some(), expected);
-        let mut buf = [0; 2];
-        assert_eq!(positioned(h, 1, &mut buf), 2);
-        assert_eq!(&buf, b"bc");
-        assert_eq!(plain(h, &mut buf), 2);
-        assert_eq!(&buf, b"de");
-        assert_eq!(extents::stats(h), expected.then_some((1, 2)));
-        close(h);
-    }
-
-    #[test]
-    fn positioned_without_count_pointer() {
-        let tmp = Temp::new(b"012abc");
-        let h = tmp.reader();
-        let mut ov = OVERLAPPED::default();
-        ov.Anonymous.Anonymous.Offset = 3;
-        let mut bytes = [0; 3];
-        assert_ne!(
-            ReadFile(h, bytes.as_mut_ptr(), 3, null_mut(), (&raw mut ov).cast()),
-            0
-        );
-        assert_eq!(&bytes, b"abc");
-        assert_eq!((ov.Internal, ov.InternalHigh), (0, 3));
-        assert_eq!(cursor(h), 6);
-        close(h);
-    }
-
-    #[test]
-    fn shared_cursor_advances_once_per_thread() {
-        let tmp = Temp::new(&(0..64).collect::<Vec<u8>>());
-        let h = tmp.reader() as usize;
-        let mut results = std::thread::scope(|s| {
-            let threads: Vec<_> = (0..4)
-                .map(|_| {
-                    s.spawn(move || {
-                        let mut bytes = [0; 16];
-                        for b in &mut bytes {
-                            assert_eq!(plain(h as HANDLE, std::slice::from_mut(b)), 1);
-                        }
-                        bytes
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .flat_map(|t| t.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        results.sort_unstable();
-        assert_eq!(results, (0..64).collect::<Vec<_>>());
-        assert_eq!(cursor(h as HANDLE), 64);
-        if extents::enabled() {
-            assert_eq!(extents::stats(h as HANDLE), Some((1, 64)));
-        }
-        close(h as HANDLE);
-    }
-
-    #[test]
-    fn ansi_and_extended_opens_use_effective_flags() {
-        let tmp = Temp::new(b"abcdefgh");
-        if let Some(path) = tmp.0.to_str().filter(|s| s.is_ascii()) {
-            let c = std::ffi::CString::new(path).unwrap();
-            let h = super::CreateFileA(
-                c.as_ptr(),
-                GENERIC_READ,
-                0,
-                null(),
-                fs::OPEN_EXISTING,
-                fs::FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            );
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-            assert_eq!(extents::stats(h).is_some(), extents::enabled());
-            close(h);
-        }
-        let h = super::CreateFile2(
-            tmp.wide().as_ptr(),
-            GENERIC_READ,
-            0,
-            fs::OPEN_EXISTING,
-            null(),
-        );
-        assert_ne!(h, INVALID_HANDLE_VALUE);
-        assert_eq!(extents::stats(h).is_some(), extents::enabled());
-        close(h);
-        for flags in [fs::FILE_FLAG_RANDOM_ACCESS, fs::FILE_FLAG_OVERLAPPED] {
-            let params = fs::CREATEFILE2_EXTENDED_PARAMETERS {
-                dwSize: size_of::<fs::CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
-                dwFileAttributes: fs::FILE_ATTRIBUTE_NORMAL,
-                dwFileFlags: flags,
-                ..Default::default()
-            };
-            let h = super::CreateFile2(
-                tmp.wide().as_ptr(),
-                GENERIC_READ,
-                0,
-                fs::OPEN_EXISTING,
-                (&raw const params).cast(),
-            );
-            assert_ne!(h, INVALID_HANDLE_VALUE);
-            assert_eq!(
-                extents::stats(h).is_some(),
-                extents::enabled() && flags != fs::FILE_FLAG_OVERLAPPED
-            );
-            close(h);
-        }
-    }
-
-    #[test]
-    fn fallback_preserves_cursor_if_guarded_copy_fails() {
-        use windows_sys::Win32::System::Memory::*;
-        let tmp = Temp::new(b"12345678");
-        let h = tmp.reader();
-        assert_ne!(
-            extents::SetFilePointerEx(h, 2, null_mut(), fs::FILE_BEGIN),
-            0
-        );
-        let dst = unsafe { VirtualAlloc(null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY) };
-        assert!(!dst.is_null());
-        let mut n = 0;
-        // Observe the exact cursor at entry to the native fallback.
-        let result = extents::read_file(h, dst.cast(), 3, &mut n, null_mut(), || {
-            assert_eq!(cursor(h), 2);
-            (0, ERROR_NOACCESS)
-        });
-        unsafe {
-            VirtualFree(dst, 0, MEM_RELEASE);
-        }
-        assert_eq!(result, (0, ERROR_NOACCESS));
-        assert_eq!(cursor(h), 2);
-        close(h);
-    }
-
-    #[test]
-    fn shared_byte_range_locks_always_defer_to_native() {
-        let tmp = Temp::new(b"12345678");
-        let h = tmp.open(GENERIC_READ, fs::FILE_SHARE_READ, 0);
-        let locker = tmp.open(GENERIC_READ, fs::FILE_SHARE_READ, 0);
-        let reference = tmp.open(GENERIC_READ, fs::FILE_SHARE_READ, 0);
-        let mut warm = [0; 4];
-        assert_eq!(plain(h, &mut warm), 4);
-        for at in [5, 9] {
-            unsafe {
-                let mut range = OVERLAPPED::default();
-                range.Anonymous.Anonymous.Offset = at;
-                assert_ne!(
-                    fs::LockFileEx(
-                        locker,
-                        fs::LOCKFILE_EXCLUSIVE_LOCK | fs::LOCKFILE_FAIL_IMMEDIATELY,
-                        0,
-                        1,
-                        0,
-                        &mut range
-                    ),
-                    0
-                );
-                let run = |handle, hle| {
-                    fs::SetFilePointerEx(handle, 4, null_mut(), fs::FILE_BEGIN);
-                    let mut bytes = [0x55; 8];
-                    let mut n = 999;
-                    let ok = if hle {
-                        ReadFile(handle, bytes.as_mut_ptr(), 8, &mut n, null_mut())
-                    } else {
-                        fs::ReadFile(handle, bytes.as_mut_ptr(), 8, &mut n, null_mut())
-                    };
-                    let err = if ok == 0 { GetLastError() } else { 0 };
-                    (ok, err, n, bytes, cursor(handle))
-                };
-                assert_eq!(run(h, true), run(reference, false));
-                assert_eq!(extents::stats(h), None);
-                assert_ne!(fs::UnlockFileEx(locker, 0, 1, 0, &mut range), 0);
-            }
-        }
-        close(reference);
-        close(locker);
-        close(h);
-    }
-
-    #[test]
-    fn seek_and_read_keep_the_native_last_error() {
-        let tmp = Temp::new(b"abc");
-        let h = tmp.reader();
-        let run = |hle: bool| unsafe {
-            SetLastError(123);
-            let pos = if hle {
-                extents::SetFilePointer(h, 1, null_mut(), fs::FILE_BEGIN)
-            } else {
-                fs::SetFilePointer(h, 1, null_mut(), fs::FILE_BEGIN)
-            };
-            let seek_error = GetLastError();
-            let mut n = 0;
-            let mut b = 0u8;
-            SetLastError(123);
-            let ok = if hle {
-                ReadFile(h, &mut b, 1, &mut n, null_mut())
-            } else {
-                fs::ReadFile(h, &mut b, 1, &mut n, null_mut())
-            };
-            (pos, seek_error, ok, GetLastError(), n, b)
-        };
-        assert_eq!(run(true), run(false));
-        close(h);
+    fn drive_root_names_the_same_file_across_the_long_path_threshold() {
+        let relative = "a".repeat(LONG - r"D:\game\".len());
+        check_path(r"D:\game", &[], &relative, &format!(r"\\?\D:\game\{relative}"));
+        // A leading separator takes root.len() + tail.len() from LONG - 1
+        // to LONG. Only the latter needs a verbatim prefix.
+        let name = "a".repeat(LONG - 1 - r"D:\dir/".len());
+        check_path(r"D:\", &[], &format!("dir/{name}"), &format!(r"D:\dir\{name}"));
+        check_path(r"D:\", &[], &format!(r"\dir/{name}"), &format!(r"\\?\D:\dir\{name}"));
     }
 }

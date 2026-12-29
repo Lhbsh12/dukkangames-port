@@ -29,11 +29,10 @@
 //! views behind them; a clear through another descriptor of a bound
 //! image.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -42,6 +41,8 @@ use windows::core::{BOOL, HRESULT, Interface};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::barriers::stats as sites;
+use crate::host::FastMap;
+use crate::list::{RECORDING_SHARDS, recording_shard};
 
 /// The calls that end a pass.
 const TITLE: usize = 0;
@@ -101,35 +102,56 @@ const SUSPENSION: [&str; SUSPENSIONS] = [
     "acceleration structure builds",
 ];
 
-/// Passes ended by each call, and the calls of each made with no pass open.
-static ENDED: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
-static IDLE: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
-/// Passes suspended by each call.
-static SUSPENDED: [AtomicU64; SUSPENSIONS] = [const { AtomicU64::new(0) }; SUSPENSIONS];
-/// Draws, passes opened, passes begun again after a suspension, target
-/// sets naming the bound targets (no end), indirect executions of a
-/// signature the layer did not make, Barrier calls that are no-ops.
-static DRAWS: AtomicU64 = AtomicU64::new(0);
-static OPENED: AtomicU64 = AtomicU64::new(0);
-static RESUMED: AtomicU64 = AtomicU64::new(0);
-static SAME_TARGETS: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
-static NOOP_BARRIERS: AtomicU64 = AtomicU64::new(0);
-/// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
-static BY_DRAWS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The `ResourceBarrier` calls of no site, by their first entry (its type,
 /// the states before and after of a transition, whether it names a
 /// buffer): the calls, and those that ended a pass.
-#[allow(clippy::type_complexity)]
-static TRANSITIONS: Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>> = Mutex::new(None);
-/// Direct compute dispatches by their group counts.
-static GROUPS: Mutex<Option<HashMap<(u32, u32, u32), u64>>> = Mutex::new(None);
+type Transitions = FastMap<(i32, i32, i32, bool), (u64, u64)>;
+type Groups = FastMap<(u32, u32, u32), u64>;
+
+#[repr(align(64))]
+struct Counters {
+    /// Passes ended by each call, and the calls made with no pass open.
+    ended: [AtomicU64; CAUSES],
+    idle: [AtomicU64; CAUSES],
+    suspended: [AtomicU64; SUSPENSIONS],
+    draws: AtomicU64,
+    opened: AtomicU64,
+    resumed: AtomicU64,
+    same_targets: AtomicU64,
+    unknown_signatures: AtomicU64,
+    noop_barriers: AtomicU64,
+    /// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
+    by_draws: [AtomicU64; 5],
+    transitions: Mutex<Option<Transitions>>,
+    groups: Mutex<Option<Groups>>,
+}
+
+static COUNTERS: [Counters; RECORDING_SHARDS] = [const {
+    Counters {
+        ended: [const { AtomicU64::new(0) }; CAUSES],
+        idle: [const { AtomicU64::new(0) }; CAUSES],
+        suspended: [const { AtomicU64::new(0) }; SUSPENSIONS],
+        draws: AtomicU64::new(0),
+        opened: AtomicU64::new(0),
+        resumed: AtomicU64::new(0),
+        same_targets: AtomicU64::new(0),
+        unknown_signatures: AtomicU64::new(0),
+        noop_barriers: AtomicU64::new(0),
+        by_draws: [const { AtomicU64::new(0) }; 5],
+        transitions: Mutex::new(None),
+        groups: Mutex::new(None),
+    }
+}; RECORDING_SHARDS];
+
+fn counters() -> &'static Counters {
+    &COUNTERS[recording_shard()]
+}
 
 /// A list's pass, as vkd3d-proton holds it.
 #[derive(Default, Clone, Copy)]
 struct Pass {
-    list: usize,
     open: bool,
+    closed: bool,
     suspended: bool,
     draws: u32,
     /// What was recorded into the list since its reset: draws, compute and
@@ -141,30 +163,105 @@ struct Pass {
     targets: [usize; 9],
 }
 
-/// The lists' passes, by the list's address (a list is recorded by one
-/// thread at a time, not always the same one).
-static PASSES: [Mutex<Vec<Pass>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
+#[repr(align(64))]
+struct PassState {
+    // None invalidates cached references on other threads, including a
+    // reference upgraded just before reset.
+    pass: Mutex<Option<Pass>>,
+    born: u64,
+}
+
+type PassMap = FastMap<usize, Arc<PassState>>;
+const PASS_SHARDS: usize = 16;
+const PASS_CACHE_LEN: usize = 32;
+// Close must retain counts for repeated submissions. Some lists never
+// reset, so bound the diagnostic history independently in each shard.
+const PASS_LIMIT: usize = 256;
+static PASSES: [RwLock<Option<PassMap>>; PASS_SHARDS] = [const { RwLock::new(None) }; PASS_SHARDS];
+
+thread_local! {
+    static PASS_CACHE: [RefCell<(usize, Weak<PassState>)>; PASS_CACHE_LEN] =
+        const { [const { RefCell::new((0, Weak::new())) }; PASS_CACHE_LEN] };
+}
+
+fn address_slot(address: usize, len: usize) -> usize {
+    (((address >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
+}
+
+fn shard(list: usize) -> &'static RwLock<Option<PassMap>> {
+    &PASSES[(list >> 6) & (PASS_SHARDS - 1)]
+}
+
+fn remove(passes: &mut PassMap, list: usize) {
+    if let Some(state) = passes.remove(&list) {
+        *state.pass.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cold]
+fn pass_state(list: usize) -> Arc<PassState> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let shard = shard(list);
+    if let Some(pass) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).cloned()) {
+        return pass;
+    }
+    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+    let passes = guard.get_or_insert_with(Default::default);
+    if let Some(pass) = passes.get(&list) {
+        return pass.clone();
+    }
+    // Prefer the oldest closed list. If none are closed, discard the
+    // oldest recording's diagnostic counters to maintain the bound.
+    if passes.len() >= PASS_LIMIT
+        && let Some((&old, _)) = passes.iter().min_by_key(|(_, state)| {
+            let closed = state.pass.try_lock().is_ok_and(|p| p.as_ref().is_some_and(|p| p.closed));
+            (!closed, state.born)
+        })
+    {
+        remove(passes, old);
+    }
+    let state = Arc::new(PassState {
+        pass: Mutex::new(Some(Pass::default())),
+        born: SERIAL.fetch_add(1, Relaxed),
+    });
+    passes.insert(list, state.clone());
+    state
+}
 
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut Pass) -> R) -> R {
     let list = list as usize;
-    let mut passes = PASSES[(list >> 6) % PASSES.len()].lock().unwrap_or_else(|e| e.into_inner());
-    let at = passes.iter().position(|p| p.list == list).unwrap_or_else(|| {
-        passes.push(Pass { list, ..Default::default() });
-        passes.len() - 1
-    });
-    f(&mut passes[at])
+    PASS_CACHE.with(|cache| {
+        let slot = &cache[address_slot(list, PASS_CACHE_LEN)];
+        let mut cached = {
+            let (key, weak) = &*slot.borrow();
+            if *key == list { weak.upgrade() } else { None }
+        };
+        loop {
+            let state = cached.take().unwrap_or_else(|| {
+                let state = pass_state(list);
+                *slot.borrow_mut() = (list, Arc::downgrade(&state));
+                state
+            });
+            let mut current = state.pass.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pass) = current.as_mut() {
+                return f(pass);
+            }
+            // Reset retired our reference. Retry against the shard.
+        }
+    })
 }
 
 fn draw(list: *mut c_void) {
-    DRAWS.fetch_add(1, Relaxed);
+    let counts = counters();
+    counts.draws.fetch_add(1, Relaxed);
     with(list, |pass| {
         pass.said[0] += 1;
         if !pass.open {
             pass.open = true;
             pass.draws = 0;
-            OPENED.fetch_add(1, Relaxed);
+            counts.opened.fetch_add(1, Relaxed);
         } else if pass.suspended {
-            RESUMED.fetch_add(1, Relaxed);
+            counts.resumed.fetch_add(1, Relaxed);
         }
         pass.suspended = false;
         pass.draws += 1;
@@ -172,11 +269,12 @@ fn draw(list: *mut c_void) {
 }
 
 fn end_of(pass: &mut Pass, cause: usize) {
+    let counts = counters();
     if !pass.open {
-        IDLE[cause].fetch_add(1, Relaxed);
+        counts.idle[cause].fetch_add(1, Relaxed);
         return;
     }
-    ENDED[cause].fetch_add(1, Relaxed);
+    counts.ended[cause].fetch_add(1, Relaxed);
     let bucket = match pass.draws {
         0..=1 => 0,
         2..=3 => 1,
@@ -184,18 +282,15 @@ fn end_of(pass: &mut Pass, cause: usize) {
         16..=63 => 3,
         _ => 4,
     };
-    BY_DRAWS[bucket].fetch_add(1, Relaxed);
+    counts.by_draws[bucket].fetch_add(1, Relaxed);
     pass.open = false;
     pass.suspended = false;
 }
 
 fn end(list: *mut c_void, cause: usize) {
     with(list, |pass| {
-        match cause {
-            DISPATCH | DISPATCH_INDIRECT | RAYS => pass.said[1] += 1,
-            CLOSE => {}
-            _ => pass.said[2] += 1,
-        }
+        let kind = if matches!(cause, DISPATCH | DISPATCH_INDIRECT | RAYS) { 1 } else { 2 };
+        pass.said[kind] += 1;
         end_of(pass, cause);
     });
 }
@@ -205,7 +300,7 @@ fn suspend(list: *mut c_void, kind: usize) {
         pass.said[2] += 1;
         if pass.open && !pass.suspended {
             pass.suspended = true;
-            SUSPENDED[kind].fetch_add(1, Relaxed);
+            counters().suspended[kind].fetch_add(1, Relaxed);
         }
     });
 }
@@ -232,12 +327,34 @@ pub(crate) fn by(site: usize) {
 }
 
 /// The command signatures the layer made, with their argument's kind.
-static SIGNATURES: RwLock<Vec<(usize, i32)>> = RwLock::new(Vec::new());
+static SIGNATURES: RwLock<Option<FastMap<usize, i32>>> = RwLock::new(None);
+
+thread_local! {
+    static SIGNATURE_CACHE: [Cell<Option<(usize, i32)>>; 16] = const { [const { Cell::new(None) }; 16] };
+}
 
 /// `signature` executes arguments of kind `kind`
 /// (`D3D12_INDIRECT_ARGUMENT_TYPE`).
 pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
-    SIGNATURES.write().unwrap_or_else(|e| e.into_inner()).push((signature.as_raw() as usize, kind as i32));
+    SIGNATURES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry(signature.as_raw() as usize)
+        .or_insert(kind as i32);
+}
+
+fn signature_kind(signature: usize) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
+    SIGNATURE_CACHE.with(|cache| {
+        let slot = &cache[address_slot(signature, cache.len())];
+        if let Some((known, kind)) = slot.get() && known == signature {
+            return Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind));
+        }
+        let signatures = SIGNATURES.read().unwrap_or_else(|e| e.into_inner());
+        let kind = *signatures.as_ref()?.get(&signature)?;
+        slot.set(Some((signature, kind)));
+        Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind))
+    })
 }
 
 /// The host's method table as it was, and where it is.
@@ -274,11 +391,15 @@ macro_rules! counted {
     };
 }
 
-counted!(close(this) -> HRESULT, l0().Close, {
-    end(this, CLOSE);
-    // what was recorded stays until the reset: the submission reads it
-    with(this, |pass| *pass = Pass { list: this as usize, said: pass.said, ..Default::default() });
-});
+fn closed(list: *mut c_void) {
+    with(list, |pass| {
+        end_of(pass, CLOSE);
+        // What was recorded stays until the reset: the submission reads it.
+        *pass = Pass { closed: true, said: pass.said, ..Default::default() };
+    });
+}
+
+counted!(close(this) -> HRESULT, l0().Close, { closed(this) });
 counted!(reset(this, allocator: *mut c_void, pipeline: *mut c_void) -> HRESULT, l0().Reset, {
     forget(this);
 });
@@ -289,25 +410,20 @@ counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0().
 counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original().base__.DispatchMesh, { draw(this) });
 counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
     end(this, DISPATCH);
-    *GROUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
+    *counters().groups.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
 counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
 counted!(
     execute_indirect(this, signature: *mut c_void, count: u32, arguments: *mut c_void, at: u64, counts: *mut c_void, counts_at: u64) -> (),
     l0().ExecuteIndirect,
     {
-        let kind = SIGNATURES
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(s, _)| *s == signature as usize)
-            .map(|(_, kind)| D3D12_INDIRECT_ARGUMENT_TYPE(*kind));
+        let kind = signature_kind(signature as usize);
         match kind {
             Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(this, DISPATCH_INDIRECT),
             Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(this, RAYS),
             Some(_) => draw(this),
             None => {
-                UNKNOWN_SIGNATURES.fetch_add(1, Relaxed);
+                counters().unknown_signatures.fetch_add(1, Relaxed);
             }
         }
     }
@@ -355,7 +471,7 @@ counted!(
                     (first.Type.0, 0, 0, false)
                 }
             };
-            let mut by = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by = counters().transitions.lock().unwrap_or_else(|e| e.into_inner());
             let n = by.get_or_insert_default().entry(key).or_default();
             n.0 += 1;
             n.1 += u64::from(ended);
@@ -366,7 +482,7 @@ counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), or
     let cause = BY.replace(0).checked_sub(1).unwrap_or(BARRIER_OTHER);
     // SAFETY: the call's groups, as the host reads them.
     if unsafe { no_op(count, groups) } {
-        NOOP_BARRIERS.fetch_add(1, Relaxed);
+        counters().noop_barriers.fetch_add(1, Relaxed);
     } else {
         end(this, cause);
     }
@@ -391,7 +507,7 @@ counted!(
         }
         with(this, |pass| {
             if pass.targets == targets {
-                SAME_TARGETS.fetch_add(1, Relaxed);
+                counters().same_targets.fetch_add(1, Relaxed);
             } else {
                 pass.targets = targets;
                 end_of(pass, TARGETS);
@@ -485,7 +601,54 @@ pub(crate) fn submitted(queue: usize, kind: u32, lists: impl Iterator<Item = usi
 
 /// The list at `list` is reset: nothing is bound in it, nothing recorded.
 fn forget(list: *mut c_void) {
-    with(list, |pass| *pass = Pass { list: list as usize, ..Default::default() });
+    let list = list as usize;
+    if let Some(passes) = shard(list).write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        remove(passes, list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_preserves_submissions_and_cross_thread_reset_invalidates_cached_state() {
+        let list = 0x1010usize;
+        let ptr = list as *mut c_void;
+        draw(ptr);
+        closed(ptr);
+        let old = pass_state(list);
+        std::thread::spawn(move || {
+            let ptr = list as *mut c_void;
+            for _ in 0..2 {
+                assert_eq!(with(ptr, |p| p.said), [1, 0, 0]);
+            }
+            forget(ptr);
+        }).join().unwrap();
+        assert!(old.pass.lock().unwrap().is_none());
+        assert_eq!(with(ptr, |p| p.said), [0; 3]);
+        assert!(!Arc::ptr_eq(&old, &pass_state(list)));
+        let current = Arc::downgrade(&pass_state(list));
+        forget(ptr);
+        assert!(current.upgrade().is_none());
+    }
+
+    #[test]
+    fn abandoned_lists_are_bounded_and_closed_history_goes_first() {
+        let address = |i: usize| 0x2040 + i * (PASS_SHARDS << 6);
+        let recording = address(0) as *mut c_void;
+        draw(recording);
+        let oldest = Arc::downgrade(&pass_state(address(1)));
+        for i in 1..=PASS_LIMIT {
+            closed(address(i) as *mut c_void);
+        }
+        assert!(oldest.upgrade().is_none());
+        assert_eq!(with(recording, |p| p.said), [1, 0, 0]);
+        assert_eq!(shard(address(0)).read().unwrap().as_ref().unwrap().len(), PASS_LIMIT);
+        for i in 0..=PASS_LIMIT {
+            forget(address(i) as *mut c_void);
+        }
+    }
 }
 
 /// vkd3d-proton's `d3d12_command_list_barrier_is_noop`: every global and
@@ -532,6 +695,8 @@ unsafe fn no_op(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
 /// calls above are replaced where the table is, so the host still knows its
 /// lists by the table's address.
 pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
+    // A newly acquired list may reuse a destroyed list's COM address.
+    forget(list.as_raw());
     static INSTALL: Mutex<()> = Mutex::new(());
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
@@ -602,11 +767,17 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     tracing::debug!("render passes: the host lists' calls are counted for the passes they end (method table {table:#x})");
 }
 
+fn drain(counter: impl Fn(&Counters) -> &AtomicU64) -> u64 {
+    COUNTERS.iter().map(|shard| counter(shard).swap(0, Relaxed)).sum()
+}
+
 /// The render pass lines of the diagnostics report, per frame.
 pub(crate) fn report(frames: f64) {
-    let take = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
-    let (draws, opened, resumed) = (take(&DRAWS), take(&OPENED), take(&RESUMED));
-    let by_draws: Vec<f64> = BY_DRAWS.iter().map(take).collect();
+    let per_frame = |n| n as f64 / frames;
+    let draws = per_frame(drain(|c| &c.draws));
+    let opened = per_frame(drain(|c| &c.opened));
+    let resumed = per_frame(drain(|c| &c.resumed));
+    let by_draws: [f64; 5] = std::array::from_fn(|i| per_frame(drain(|c| &c.by_draws[i])));
     tracing::debug!(
         "  render passes on the host (vkd3d-proton's rules, from every call on a host list): {draws:.0} draws in \
          {opened:.0} passes a frame, {:.1} draws a pass; passes of 1 draw {:.0}, of 2 to 3 {:.0}, of 4 to 15 {:.0}, \
@@ -619,13 +790,14 @@ pub(crate) fn report(frames: f64) {
         by_draws[2],
         by_draws[3],
         by_draws[4],
-        take(&SAME_TARGETS),
-        take(&NOOP_BARRIERS),
-        take(&UNKNOWN_SIGNATURES),
+        per_frame(drain(|c| &c.same_targets)),
+        per_frame(drain(|c| &c.noop_barriers)),
+        per_frame(drain(|c| &c.unknown_signatures)),
     );
     let mut ended = String::new();
     for cause in 0..CAUSES {
-        let (e, idle) = (take(&ENDED[cause]), take(&IDLE[cause]));
+        let e = per_frame(drain(|c| &c.ended[cause]));
+        let idle = per_frame(drain(|c| &c.idle[cause]));
         if e + idle > 0.0 {
             ended += &format!("; {} {e:.0} of {:.0}", CAUSE[cause], e + idle);
         }
@@ -636,14 +808,27 @@ pub(crate) fn report(frames: f64) {
     );
     let mut suspended = String::new();
     for kind in 0..SUSPENSIONS {
-        let n = take(&SUSPENDED[kind]);
+        let n = per_frame(drain(|c| &c.suspended[kind]));
         if n > 0.0 {
             suspended += &format!("; {} {n:.0}", SUSPENSION[kind]);
         }
     }
     tracing::debug!("  passes suspended a frame, by the call{suspended}");
-    let transitions = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let mut transitions: Vec<_> = transitions.into_iter().collect();
+    let mut all_transitions = Transitions::default();
+    let mut all_groups = Groups::default();
+    for shard in &COUNTERS {
+        let transitions = shard.transitions.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        for (key, (calls, ended)) in transitions {
+            let total = all_transitions.entry(key).or_default();
+            total.0 += calls;
+            total.1 += ended;
+        }
+        let groups = shard.groups.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        for (key, count) in groups {
+            *all_groups.entry(key).or_default() += count;
+        }
+    }
+    let mut transitions: Vec<_> = all_transitions.into_iter().collect();
     transitions.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut text = String::new();
     for ((kind, before, after, buffer), (calls, ended)) in transitions.into_iter().take(16) {
@@ -660,8 +845,7 @@ pub(crate) fn report(frames: f64) {
             "  the ResourceBarrier calls of ours a frame, by their first entry (of them ending a pass), most first{text}"
         );
     }
-    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let mut groups: Vec<_> = groups.into_iter().collect();
+    let mut groups: Vec<_> = all_groups.into_iter().collect();
     groups.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let kinds = groups.len();
     let mut text = String::new();

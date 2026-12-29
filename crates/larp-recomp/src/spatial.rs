@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/spatial.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of hot spatial culling kernels
 //! (target title 1.0.2.1):
 //!
@@ -567,7 +568,7 @@ mod tests {
 
     #[test]
     fn advance_bitset_scan_matches_bit_by_bit_across_word_and_tail_boundaries() {
-        let mut bits = vec![0u8; 32]; // 256 bits
+        let mut bits = [0u8; 32]; // 256 bits
         let set_positions = [0u32, 1, 7, 8, 63, 64, 65, 130, 199, 250, 255];
         for &p in &set_positions {
             bits[(p >> 3) as usize] |= 1u8 << (p & 7);

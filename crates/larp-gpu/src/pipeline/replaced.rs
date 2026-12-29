@@ -1,12 +1,101 @@
-//! Exact DXIL fingerprints of replacements with separately audited store kinds.
+﻿//! What a replacement shader may store: exact DXIL fingerprints of
+//! replacements whose store kinds were audited one by one, and, for every
+//! other replacement, a bound read from its container.
+//!
+//! The fingerprints, [`classify`] and its raw-memory refusal are ported from
+//! larp-more-better v0.6.3 (`crates/larp-gpu/src/pipeline/replaced.rs`,
+//! GPL-3.0-or-later). [`Stores::ReadOnly`], [`classify_replacement`] and the
+//! declared-UAV bound ([`declared_uavs`]) are Tequila's: replacements outside
+//! the audit (the water, GI and lighting ones among them) get a kind from
+//! what their container says they can reach instead of `Mixed`.
+//!
+//! Every answer is an upper bound. A kind is only ever narrowed by a proof
+//! (an audited hash, a store scan of the module, the UAVs the container
+//! declares with no descriptor-heap indexing); anything not understood is
+//! [`Stores::Mixed`].
 
+use larp_shader::emit::store_provenance::StoreProvenance;
 use larp_shader::{Container, FourCC};
 
+/// The unordered-access stores (and atomics) a shader can execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stores {
+    /// No UAV store or atomic at all.
+    ReadOnly,
+    /// Stores to buffers only: no texture (image) UAV is written.
     Buffer,
+    /// Stores to textures only.
     Image,
+    /// Both, or not known: what every unproven shader is.
     Mixed,
+}
+
+impl Stores {
+    /// The kind that stores to buffers (`buffer`) and to images (`image`).
+    pub(crate) const fn from_kinds(buffer: bool, image: bool) -> Self {
+        match (buffer, image) {
+            (false, false) => Stores::ReadOnly,
+            (true, false) => Stores::Buffer,
+            (false, true) => Stores::Image,
+            (true, true) => Stores::Mixed,
+        }
+    }
+
+    /// Whether a texture UAV (a depth texture's colour twin among them) may
+    /// be written.
+    pub(crate) const fn writes_images(self) -> bool {
+        matches!(self, Stores::Image | Stores::Mixed)
+    }
+
+    /// Whether a buffer UAV (or memory by address) may be written.
+    pub(crate) const fn writes_buffers(self) -> bool {
+        matches!(self, Stores::Buffer | Stores::Mixed)
+    }
+
+    /// Whether nothing at all is stored.
+    pub(crate) const fn is_read_only(self) -> bool {
+        matches!(self, Stores::ReadOnly)
+    }
+
+    /// What two stages (or two shaders of one pipeline) store together.
+    pub(crate) const fn union(self, other: Stores) -> Stores {
+        Stores::from_kinds(
+            self.writes_buffers() || other.writes_buffers(),
+            self.writes_images() || other.writes_images(),
+        )
+    }
+
+    /// The kinds both bounds allow: each bound holds, so their meet does.
+    const fn within(self, bound: Stores) -> Stores {
+        Stores::from_kinds(
+            self.writes_buffers() && bound.writes_buffers(),
+            self.writes_images() && bound.writes_images(),
+        )
+    }
+
+    /// The kind a translated or scanned shader's provenance proves
+    /// (`larp_shader::emit::store_provenance`). Root UAVs, the fault ring
+    /// and memory by address are buffers; an atomic with neither kind
+    /// named, and any flag not known here, is [`Stores::Mixed`].
+    pub(crate) fn of_provenance(p: &StoreProvenance) -> Stores {
+        type P = StoreProvenance;
+        const BUFFER: u16 = P::STORES_ROOT_UAV
+            | P::STORES_FIXED_TABLE_BUF
+            | P::STORES_ROOT_INDEXED_BUF
+            | P::STORES_DYNAMIC_HEAP_BUF
+            | P::STORES_RAW_MEMORY_ADDR
+            | P::STORES_FAULT_RING;
+        const IMAGE: u16 = P::STORES_FIXED_TABLE_IMG | P::STORES_ROOT_INDEXED_IMG | P::STORES_DYNAMIC_HEAP_IMG;
+        let flags = p.store_flags;
+        if flags == 0 {
+            return Stores::ReadOnly;
+        }
+        let (buffer, image) = (flags & BUFFER != 0, flags & IMAGE != 0);
+        if flags & !(BUFFER | IMAGE | P::HAS_ATOMICS) != 0 || !(buffer || image) {
+            return Stores::Mixed;
+        }
+        Stores::from_kinds(buffer, image)
+    }
 }
 
 const VERIFIED_BUFFERS: &[&str] = &[
@@ -72,6 +161,9 @@ fn classify_hash(hash: &str) -> Option<Stores> {
     }
 }
 
+/// The audited kind of a replacement container `dxil`: the BLAKE3 of its
+/// DXIL part among the audited fingerprints, for a program that does not
+/// bind title memory by address (`SLOT_MEMORY` in `ROOT_CBV_SPACE`).
 pub(crate) fn classify(dxil: &[u8]) -> Option<Stores> {
     let container = Container::parse(dxil).ok()?;
     if !no_raw_memory(&container)? {
@@ -81,6 +173,98 @@ pub(crate) fn classify(dxil: &[u8]) -> Option<Stores> {
     classify_hash(blake3::hash(part).to_hex().as_str())
 }
 
+/// The kind of any replacement container `dxil`, never unanswered: the
+/// audited kind where [`classify`] knows it; otherwise the module's store
+/// scan (`StoreProvenance::scan_dxil`, which is `unknown` and so
+/// [`Stores::Mixed`] for anything it cannot read) met with what the
+/// container declares it can reach ([`declared_uavs`]). Not a container:
+/// [`Stores::Mixed`].
+pub(crate) fn classify_replacement(dxil: &[u8]) -> Stores {
+    if let Some(audited) = classify(dxil) {
+        return audited;
+    }
+    let Ok(container) = Container::parse(dxil) else {
+        return Stores::Mixed;
+    };
+    let scanned = Stores::of_provenance(&StoreProvenance::scan_dxil(dxil));
+    match declared_uavs(&container) {
+        Some(declared) => scanned.within(declared),
+        None => scanned,
+    }
+}
+
+/// `D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING` in `SFI0`.
+const RESOURCE_HEAP_INDEXING: u64 = 0x0200_0000;
+
+/// The PSV0 resource types (`PSVResourceType`) of UAVs: typed, raw,
+/// structured and structured with a counter.
+const UAV_TYPED: u32 = 6;
+const UAV_LAST: u32 = 9;
+/// The PSV0 resource kind (`DXIL::ResourceKind`) of a typed buffer.
+const KIND_TYPED_BUFFER: u32 = 10;
+
+/// The store kinds a container's declared UAVs bound: a buffer kind for a
+/// raw, structured or typed-buffer UAV (or title memory bound by address),
+/// an image kind for a typed UAV of any texture dimension, both for a
+/// typed UAV whose dimension PSV0 does not record (its first version).
+///
+/// A DXIL shader reaches a UAV only through a handle: one of a binding the
+/// container declares (`createHandle`, `createHandleFromBinding`, both in
+/// PSV0) or one taken from the descriptor heap (`createHandleFromHeap`,
+/// shader model 6.6, which sets the heap-indexing flag in `SFI0`). `None`
+/// where the heap may be indexed (shader model 6.6 or later with no `SFI0`
+/// or with the flag), and for any part not understood.
+fn declared_uavs(container: &Container<'_>) -> Option<Stores> {
+    let program = container.part(FourCC::DXIL)?.data;
+    let version = u32::from_le_bytes(program.get(0..4)?.try_into().ok()?);
+    let (major, minor) = ((version >> 4) & 0xf, version & 0xf);
+    if (major, minor) >= (6, 6) {
+        let features = container.part(FourCC::SFI0)?.data;
+        let flags = u64::from_le_bytes(features.get(0..8)?.try_into().ok()?);
+        if flags & RESOURCE_HEAP_INDEXING != 0 {
+            return None;
+        }
+    }
+    let psv = container.part(FourCC::PSV0)?.data;
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let info = word(0)? as usize;
+    let at_count = info.checked_add(4)?;
+    let count = word(at_count)? as usize;
+    let (mut buffer, mut image) = (false, false);
+    if count != 0 {
+        let stride = word(at_count.checked_add(4)?)? as usize;
+        let start = at_count.checked_add(8)?;
+        let end = start.checked_add(count.checked_mul(stride)?)?;
+        if stride < 16 || end > psv.len() {
+            return None;
+        }
+        let memory = u32::from(larp_shader::emit::SLOT_MEMORY);
+        for at in (start..end).step_by(stride) {
+            let (ty, space, first, last) = (word(at)?, word(at + 4)?, word(at + 8)?, word(at + 12)?);
+            if ty == 0 || ty > UAV_LAST || first > last {
+                return None;
+            }
+            if space == larp_shader::emit::ROOT_CBV_SPACE && first <= memory && memory <= last {
+                buffer = true;
+            }
+            match ty {
+                UAV_TYPED => match (stride >= 24).then(|| word(at + 16)).flatten() {
+                    Some(KIND_TYPED_BUFFER) => buffer = true,
+                    // Texture1D through TextureCubeArray, and the
+                    // sampler-feedback textures.
+                    Some(1..=9 | 17 | 18) => image = true,
+                    _ => (buffer, image) = (true, true),
+                },
+                7..=UAV_LAST => buffer = true,
+                _ => {}
+            }
+        }
+    }
+    Some(Stores::from_kinds(buffer, image))
+}
+
+/// Ported from larp-more-better v0.6.3: whether no binding of `container`
+/// names title memory by address (`None`: PSV0 not understood).
 fn no_raw_memory(container: &Container<'_>) -> Option<bool> {
     let psv = container.part(FourCC::PSV0)?.data;
     let word = |at: usize| {
@@ -130,5 +314,151 @@ mod tests {
         }
         assert_eq!(classify_hash(&"0".repeat(64)), None);
         assert_eq!(classify(b"short container"), None);
+    }
+
+    /// A PSV0 resource record: type, space, bounds and (version 2) kind.
+    fn record(ty: u32, space: u32, first: u32, last: u32, kind: Option<u32>) -> Vec<u8> {
+        let mut r: Vec<u8> = [ty, space, first, last].iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Some(kind) = kind {
+            r.extend(kind.to_le_bytes());
+            r.extend(0u32.to_le_bytes());
+        }
+        r
+    }
+
+    fn psv(records: &[Vec<u8>]) -> Vec<u8> {
+        const INFO: u32 = 24;
+        let mut p = INFO.to_le_bytes().to_vec();
+        p.extend(std::iter::repeat_n(0u8, INFO as usize));
+        p.extend((records.len() as u32).to_le_bytes());
+        if let Some(first) = records.first() {
+            p.extend((first.len() as u32).to_le_bytes());
+            for r in records {
+                p.extend(r);
+            }
+        }
+        p
+    }
+
+    /// A DXIL part of shader model `major.minor` (not a module the store
+    /// scan reads: what it cannot read it bounds as `Mixed`).
+    fn dxil(major: u32, minor: u32) -> Vec<u8> {
+        let mut d = ((5 << 16) | (major << 4) | minor).to_le_bytes().to_vec();
+        d.extend([0u8; 28]);
+        d
+    }
+
+    fn container(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let header = 0x20 + 4 * parts.len();
+        let mut offsets = Vec::new();
+        let mut body = Vec::new();
+        for (fourcc, data) in parts {
+            offsets.push((header + body.len()) as u32);
+            body.extend(fourcc);
+            body.extend((data.len() as u32).to_le_bytes());
+            body.extend(data);
+        }
+        let total = header + body.len();
+        let mut c = b"DXBC".to_vec();
+        c.extend([0u8; 16]);
+        c.extend(1u16.to_le_bytes());
+        c.extend(0u16.to_le_bytes());
+        c.extend((total as u32).to_le_bytes());
+        c.extend((parts.len() as u32).to_le_bytes());
+        for o in offsets {
+            c.extend(o.to_le_bytes());
+        }
+        c.extend(body);
+        c
+    }
+
+    fn shader(model: (u32, u32), sfi0: Option<u64>, records: &[Vec<u8>]) -> Vec<u8> {
+        let mut parts = vec![(*b"DXIL", dxil(model.0, model.1)), (*b"PSV0", psv(records))];
+        if let Some(flags) = sfi0 {
+            parts.push((*b"SFI0", flags.to_le_bytes().to_vec()));
+        }
+        container(&parts)
+    }
+
+    #[test]
+    fn replacements_outside_the_audit_are_bounded_by_their_declared_uavs() {
+        let srv = record(3, 0, 0, 3, Some(2));
+        let rw_structured = record(8, 0, 0, 0, Some(12));
+        let rw_typed_buffer = record(UAV_TYPED, 0, 1, 1, Some(KIND_TYPED_BUFFER));
+        let rw_texture = record(UAV_TYPED, 0, 2, 2, Some(2));
+        let rw_feedback = record(UAV_TYPED, 0, 3, 3, Some(17));
+        // Reads only: nothing is stored.
+        assert_eq!(classify_replacement(&shader((6, 0), None, std::slice::from_ref(&srv))), Stores::ReadOnly);
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[])), Stores::ReadOnly);
+        // Buffers only, however typed.
+        assert_eq!(
+            classify_replacement(&shader((6, 5), None, &[srv.clone(), rw_structured.clone(), rw_typed_buffer.clone()])),
+            Stores::Buffer
+        );
+        // A texture UAV of any dimension, sampler feedback among them.
+        assert_eq!(classify_replacement(&shader((6, 0), None, std::slice::from_ref(&rw_texture))), Stores::Image);
+        assert_eq!(classify_replacement(&shader((6, 0), None, std::slice::from_ref(&rw_feedback))), Stores::Image);
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[rw_structured.clone(), rw_texture.clone()])), Stores::Mixed);
+    }
+
+    #[test]
+    fn declared_uavs_never_bound_what_they_cannot_see() {
+        let rw_structured = record(8, 0, 0, 0, Some(12));
+        // A typed UAV of PSV0's first version has no dimension: both kinds.
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[record(UAV_TYPED, 0, 0, 0, None)])), Stores::Mixed);
+        // Shader model 6.6 may index the heap: without SFI0, or with the
+        // flag, nothing is bounded.
+        assert_eq!(classify_replacement(&shader((6, 6), None, std::slice::from_ref(&rw_structured))), Stores::Mixed);
+        assert_eq!(
+            classify_replacement(&shader((6, 7), Some(RESOURCE_HEAP_INDEXING), std::slice::from_ref(&rw_structured))),
+            Stores::Mixed
+        );
+        assert_eq!(classify_replacement(&shader((6, 6), Some(0), std::slice::from_ref(&rw_structured))), Stores::Buffer);
+        // Title memory bound by address counts as a buffer store.
+        let memory = u32::from(larp_shader::emit::SLOT_MEMORY);
+        let by_address = record(4, larp_shader::emit::ROOT_CBV_SPACE, memory, memory, Some(11));
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[by_address])), Stores::Buffer);
+        // Malformed records and containers give no bound.
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[record(42, 0, 0, 0, Some(2))])), Stores::Mixed);
+        assert_eq!(classify_replacement(&shader((6, 0), None, &[record(8, 0, 4, 1, Some(12))])), Stores::Mixed);
+        assert_eq!(classify_replacement(b"not a container"), Stores::Mixed);
+        assert_eq!(classify_replacement(&container(&[(*b"DXIL", dxil(6, 0))])), Stores::Mixed);
+    }
+
+    #[test]
+    fn provenance_flags_map_to_kinds_and_unknown_is_mixed() {
+        type P = StoreProvenance;
+        let with = |flags: u16| P { store_flags: flags, accesses_resources: true, written_table_uavs: Vec::new() };
+        assert_eq!(Stores::of_provenance(&P::no_stores()), Stores::ReadOnly);
+        assert_eq!(Stores::of_provenance(&P::unknown()), Stores::Mixed);
+        assert_eq!(Stores::of_provenance(&with(P::STORES_ROOT_UAV)), Stores::Buffer);
+        assert_eq!(Stores::of_provenance(&with(P::STORES_FIXED_TABLE_BUF | P::HAS_ATOMICS)), Stores::Buffer);
+        assert_eq!(Stores::of_provenance(&with(P::STORES_FAULT_RING)), Stores::Buffer);
+        assert_eq!(Stores::of_provenance(&with(P::STORES_DYNAMIC_HEAP_IMG)), Stores::Image);
+        assert_eq!(Stores::of_provenance(&with(P::STORES_FIXED_TABLE_BUF | P::STORES_FIXED_TABLE_IMG)), Stores::Mixed);
+        // An atomic of no named kind, or a flag not known here: anything.
+        assert_eq!(Stores::of_provenance(&with(P::HAS_ATOMICS)), Stores::Mixed);
+        assert_eq!(Stores::of_provenance(&with(1 << 12)), Stores::Mixed);
+    }
+
+    #[test]
+    fn kinds_join_and_meet_conservatively() {
+        use Stores::*;
+        let all = [ReadOnly, Buffer, Image, Mixed];
+        for a in all {
+            assert_eq!(a.union(ReadOnly), a);
+            assert_eq!(a.union(Mixed), Mixed);
+            assert_eq!(a.within(Mixed), a);
+            assert_eq!(a.within(ReadOnly), ReadOnly);
+            for b in all {
+                assert_eq!(a.union(b), b.union(a));
+                let joined = a.union(b);
+                assert!(joined.writes_buffers() >= a.writes_buffers() && joined.writes_images() >= a.writes_images());
+                let met = a.within(b);
+                assert!(met.writes_buffers() <= a.writes_buffers() && met.writes_images() <= b.writes_images());
+            }
+        }
+        assert_eq!(Buffer.union(Image), Mixed);
+        assert!(!Buffer.writes_images() && Image.writes_images() && ReadOnly.is_read_only());
     }
 }

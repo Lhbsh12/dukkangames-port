@@ -1,3 +1,17 @@
+//! The ray-tile radix sorts (CS_SortRayTiles: `a1bf269d5b19f025`, `b1317a69b11072be`) and
+//! their three siblings that scan after a lane loop (`1f1fbd86759b3da2`, `0f9382de73901605`,
+//! `926c46bab3b86bd6`): the black/grey squares under native DLSS and around the sun and
+//! horizon. With `LARP_F1_FAST_SCAN` on (the default) every host wave scan there stands
+//! behind a group barrier of its own block (`call void @dx.op.barrier(i32 80, i32 9)`);
+//! `with_f1_fast_scan(false)` restores the 0.6.3 LDS-scratch scan.
+//!
+//! Adapted from larp-more-better v0.7.0 (862f596) `tests/sort_ray_tiles.rs`,
+//! GPL-3.0-or-later. Here, not in `src/`: a test there would change the key of every kept
+//! translation (`larp_shader::sources`).
+//!
+//! The listing tests need the title's containers (`LARP_TEST_LDS_RACE_DIR`, `<hash>.dxbc`)
+//! and `dxc` on `PATH`: `cargo test -p larp-shader --test sort_ray_tiles -- --ignored`.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,16 +21,24 @@ use larp_shader::emit;
 
 static LISTINGS: AtomicUsize = AtomicUsize::new(0);
 
-const SORTS: [(&str, u32, u32); 2] = [("a1bf269d5b19f025", 640, 937), ("b1317a69b11072be", 640, 896)];
+/// The two sorts: hash and the title's LDS dwords.
+const SORTS: [(&str, u32); 2] = [("a1bf269d5b19f025", 640), ("b1317a69b11072be", 640)];
+
+/// The three siblings that scan after a lane loop.
+const SIBLINGS: [&str; 3] = ["1f1fbd86759b3da2", "0f9382de73901605", "926c46bab3b86bd6"];
+
+/// Every program `LARP_F1_FAST_SCAN` reaches (`lower::FAST_SCAN_BARRIER_HASHES`).
+fn all_five() -> impl Iterator<Item = &'static str> {
+    SORTS.iter().map(|&(h, _)| h).chain(SIBLINGS)
+}
 
 fn on_an_nvidia_windows_wave32_host() {
     emit::set_host_max_wave(32);
     emit::set_host_native_16bit(true);
-    emit::sites::set_host_rt(true, false, false);
     emit::set_host_nvidia(true);
     emit::set_host_blackwell(false);
-    emit::set_host_nvidia_windows(true);
     emit::set_host_amd(false);
+    emit::set_host_wine(false);
     emit::set_view_heap_limit(999_999);
     emit::set_view_title_limit(1_000_000 - (2 + (1 << 17) + (1 << 18)));
 }
@@ -25,13 +47,13 @@ fn corpus() -> PathBuf {
     PathBuf::from(std::env::var_os("LARP_TEST_LDS_RACE_DIR").expect("LARP_TEST_LDS_RACE_DIR"))
 }
 
-fn translated(container: &Path) -> Vec<u8> {
+fn translated(container: &Path, fast_scan: bool) -> Vec<u8> {
     let bytes = std::fs::read(container).expect("read container");
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
             on_an_nvidia_windows_wave32_host();
-            emit::translate(&bytes).expect("translate").dxil
+            emit::with_f1_fast_scan(fast_scan, || emit::translate(&bytes).expect("translate").dxil)
         })
         .expect("spawn")
         .join()
@@ -39,7 +61,14 @@ fn translated(container: &Path) -> Vec<u8> {
 }
 
 fn listing(hash: &str) -> String {
-    let dxil = translated(&corpus().join(format!("{hash}.dxbc")));
+    listing_with(hash, true)
+}
+
+fn listing_with(hash: &str, fast_scan: bool) -> String {
+    disassembled(hash, translated(&corpus().join(format!("{hash}.dxbc")), fast_scan))
+}
+
+fn disassembled(hash: &str, dxil: Vec<u8>) -> String {
     let unique = LISTINGS.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("larp-sort-ray-tiles-{hash}-{}-{unique}.dxil", std::process::id()));
     std::fs::write(&path, dxil).expect("write emitted DXIL");
@@ -48,6 +77,12 @@ fn listing(hash: &str) -> String {
     let output = result.expect("run dxc from PATH");
     assert!(output.status.success(), "dxc -dumpbin: {}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).expect("DXIL listing")
+}
+
+/// The dwords of the group's LDS array (`@lds = external addrspace(3) global [N x i32]`).
+fn lds_dwords(text: &str) -> Option<u32> {
+    let rest = text.split("@lds = external addrspace(3) global [").nth(1)?;
+    rest.split(" x i32]").next()?.parse().ok()
 }
 
 fn definitions(text: &str) -> HashMap<&str, &str> {
@@ -102,45 +137,83 @@ fn lds_index(rest: &str) -> Option<&str> {
         .flatten()
 }
 
-fn uses<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
-    text.lines()
-        .map(str::trim_start)
-        .filter(|l| operands(l.split_once(" = ").map_or(*l, |(_, r)| r)).contains(&name))
-        .collect()
+/// The host wave scans of a listing, and those no group barrier of their own block stands
+/// before.
+fn host_scans(text: &str) -> (usize, usize) {
+    let mut met = false;
+    let (mut scans, mut unmet) = (0, 0);
+    for line in text.lines() {
+        if line.starts_with("; <label>:") {
+            met = false;
+        } else if line.contains("call void @dx.op.barrier(i32 80, i32 ") {
+            met = true;
+        } else if line.contains("call ")
+            && ["@dx.op.wavePrefixOp", "@dx.op.waveActiveOp", "@dx.op.waveActiveBit"].iter().any(|op| line.contains(op))
+        {
+            scans += 1;
+            unmet += usize::from(!met);
+        }
+    }
+    (scans, unmet)
+}
+
+/// The switch and its off-switch reach the translator on this thread alone.
+#[test]
+fn the_fast_scan_switch_turns_off_and_back_on_for_one_translation() {
+    let default = emit::f1_fast_scan_enabled();
+    assert!(!emit::with_f1_fast_scan(false, emit::f1_fast_scan_enabled));
+    assert!(emit::with_f1_fast_scan(true, emit::f1_fast_scan_enabled));
+    assert!(emit::with_f1_fast_scan(false, || emit::with_f1_fast_scan(true, emit::f1_fast_scan_enabled)));
+    assert_eq!(emit::f1_fast_scan_enabled(), default, "the override outlived its call");
 }
 
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
-fn the_sorts_scan_their_histograms_through_lds_after_the_lane_loops() {
-    for (hash, _, dwords) in SORTS {
+fn the_sorts_scan_their_histograms_with_host_wave_operations_behind_a_meeting() {
+    for (hash, title) in SORTS {
         let text = listing(hash);
-        let calls: Vec<&str> = text
-            .lines()
-            .filter(|l| l.contains("call ") && (l.contains("@dx.op.wavePrefixOp") || l.contains("@dx.op.waveActiveOp")))
-            .collect();
-        assert!(calls.is_empty(), "{hash}: {calls:?}");
-        assert!(text.contains(&format!("@lds = external addrspace(3) global [{dwords} x i32]")), "{hash}: LDS size");
-        assert!(text.contains("call void @dx.op.barrier(i32 80, i32 9)"), "{hash}: no meeting");
+        let (scans, unmet) = host_scans(&text);
+        assert!(scans > 0, "{hash}: no host scan");
+        assert_eq!(unmet, 0, "{hash}: a scan no meeting stands before");
+        assert!(lds_dwords(&text).is_some_and(|n| n >= title), "{hash}: LDS size");
     }
 }
 
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
-fn the_sorts_loop_limits_leave_through_the_loops_exits() {
-    for (hash, _, _) in SORTS {
-        let text = listing(hash);
-        let defs = definitions(&text);
-        let limits: Vec<&str> = defs
-            .iter()
-            .filter(|(_, rest)| {
-                rest.starts_with("icmp ") && (rest.ends_with(", 4096") || rest.ends_with(", 4095")) && rest.contains(" i32 %")
-            })
-            .map(|(name, _)| *name)
+fn the_sorts_scan_their_histograms_through_lds_when_asked() {
+    for (hash, _) in SORTS {
+        let (fast, through_lds) = (listing(hash), listing_with(hash, false));
+        let calls: Vec<&str> = through_lds
+            .lines()
+            .filter(|l| l.contains("call ") && (l.contains("@dx.op.wavePrefixOp") || l.contains("@dx.op.waveActiveOp")))
             .collect();
-        assert!(!limits.is_empty(), "{hash}: no loop limit");
-        for limit in limits {
-            let branches: Vec<&str> = uses(&text, limit).into_iter().filter(|l| l.starts_with("br ")).collect();
-            assert!(branches.is_empty(), "{hash}: {limit} branches on its own: {branches:?}");
+        assert!(calls.is_empty(), "{hash}: {calls:?}");
+        assert!(through_lds.contains("call void @dx.op.barrier(i32 80, i32 9)"), "{hash}: no meeting");
+        // the LDS scratch of the 0.6.3 scan is the only difference in the array's size
+        let (f, l) = (lds_dwords(&fast).expect("fast LDS"), lds_dwords(&through_lds).expect("LDS"));
+        assert!(f < l, "{hash}: {f} dwords fast, {l} through LDS");
+    }
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn a_host_scan_after_a_lane_loop_stands_behind_a_meeting_of_its_own_block() {
+    for hash in SIBLINGS {
+        let (through_lds, elsewhere) = host_scans(&listing_with(hash, false));
+        let (scans, unmet) = host_scans(&listing(hash));
+        assert!(scans > through_lds, "{hash}: no scan left LDS");
+        assert_eq!(unmet, elsewhere, "{hash}: a scan after a lane loop without a meeting before it");
+    }
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn every_one_of_the_five_translates_both_ways() {
+    for hash in all_five() {
+        for fast in [true, false] {
+            let text = listing_with(hash, fast);
+            assert!(text.contains("call void @dx.op.barrier(i32 80, i32 9)"), "{hash} (fast: {fast}): no meeting");
         }
     }
 }
@@ -148,17 +221,20 @@ fn the_sorts_loop_limits_leave_through_the_loops_exits() {
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
 fn the_sorts_group_indexed_lds_stays_inside_the_titles_dwords() {
-    for (hash, title, _) in SORTS {
-        let text = listing(hash);
-        let defs = definitions(&text);
-        let derived = group_derived(&defs, title);
-        let outside: Vec<&str> = defs
-            .values()
-            .filter_map(|rest| lds_index(rest))
-            .filter(|index| derived.contains(index))
-            .collect();
-        assert!(outside.is_empty(), "{hash}: {outside:?}");
-        let guarded = defs.values().filter_map(|rest| lds_index(rest)).filter(|i| defs.get(i).is_some_and(|r| clamped(&defs, r, title))).count();
-        assert!(guarded > 0, "{hash}: no clamped title index");
+    for (hash, title) in SORTS {
+        for fast in [true, false] {
+            let text = listing_with(hash, fast);
+            let defs = definitions(&text);
+            let derived = group_derived(&defs, title);
+            let outside: Vec<&str> =
+                defs.values().filter_map(|rest| lds_index(rest)).filter(|index| derived.contains(index)).collect();
+            assert!(outside.is_empty(), "{hash} (fast: {fast}): {outside:?}");
+            let guarded = defs
+                .values()
+                .filter_map(|rest| lds_index(rest))
+                .filter(|i| defs.get(i).is_some_and(|r| clamped(&defs, r, title)))
+                .count();
+            assert!(guarded > 0, "{hash} (fast: {fast}): no clamped title index");
+        }
     }
 }

@@ -7,7 +7,7 @@ use tauri::{State, async_runtime};
 use crate::{
     Config, Launcher, Reply, budget,
     config::{LaunchOptions, Paths},
-    hardware, process, settings, updater,
+    hardware, process, settings, shader_prep, updater,
 };
 
 const UNKNOWN: &str = "unknown";
@@ -124,6 +124,91 @@ pub(crate) fn build_report(
     let scrubbed_saved = scrub_line(&config.paths, &config.launch, base, &scrubbed_saved);
     let _ = writeln!(text, "Saved settings.ini overrides: {scrubbed_saved}");
 
+    let probe = hardware::native_rebar_status();
+    let dual = shader_prep::dual_engine_status(config, &probe);
+    let install_dir = exe.parent().unwrap_or(base);
+    let classic_exe = install_dir.join(updater::CLASSIC_ENGINE_NAME);
+    let classic_build = updater::installed_build_id(&classic_exe);
+    let native_prepared = install_dir.join("native").join("prepared.txt").is_file();
+    let classic_receipt_state = match dual.classic_receipt.as_ref() {
+        Some(r) => format!("complete (build={}, pipelines={})", r.engine_build_id, r.pipelines),
+        None if install_dir
+            .join(format!("{}.part", shader_prep::CLASSIC_RECEIPT_FILE))
+            .exists() =>
+        {
+            "orphan_part".to_owned()
+        }
+        None if install_dir.join(shader_prep::CLASSIC_RECEIPT_FILE).is_file() => {
+            "invalid".to_owned()
+        }
+        None => "missing".to_owned(),
+    };
+    let legacy_receipt_state = if install_dir.join(shader_prep::LEGACY_RECEIPT_FILE).is_file() {
+        "present"
+    } else {
+        "missing"
+    };
+    let _ = writeln!(text, "\n=== Dual-Engine & Live GPU Probe ===");
+    let _ = writeln!(
+        text,
+        "requested_engine: {} | active_engine: {} | fallback_reason: {} | transient_probe_failure: {}",
+        dual.requested_engine,
+        dual.active_engine,
+        dual.fallback_reason.as_deref().unwrap_or("none"),
+        dual.transient_probe_failure,
+    );
+    let _ = writeln!(
+        text,
+        "native_build_id: {} | classic_build_id: {}",
+        engine_build.as_deref().unwrap_or(UNKNOWN),
+        classic_build.as_deref().unwrap_or(UNKNOWN),
+    );
+    let _ = writeln!(
+        text,
+        "probe: status={} | pciBarBytes={} | gpu={} | driverVersion={} | adapterLuid={} | gpuUploadSupported={} | nvapiCvvBytes={}",
+        probe.status,
+        probe
+            .pci_bar_bytes
+            .map(|v| v.to_string())
+            .as_deref()
+            .unwrap_or(UNKNOWN),
+        scrub_line(
+            &config.paths,
+            &config.launch,
+            base,
+            probe.gpu_name.as_deref().unwrap_or(UNKNOWN)
+        ),
+        probe.driver_version.as_deref().unwrap_or(UNKNOWN),
+        probe.adapter_luid.as_deref().unwrap_or(UNKNOWN),
+        probe.gpu_upload_supported,
+        probe
+            .nvapi_cvv_bytes
+            .map(|v| v.to_string())
+            .as_deref()
+            .unwrap_or(UNKNOWN),
+    );
+    let _ = writeln!(text, "driver_621_fg_warning: {}", dual.driver_621_fg_warning);
+    let _ = writeln!(
+        text,
+        "cache-native: {} bytes (native/prepared.txt: {})",
+        dual.native_cache_bytes,
+        if native_prepared { "present" } else { "missing" },
+    );
+    let _ = writeln!(
+        text,
+        "cache-classic: {} bytes ({}: {})",
+        dual.classic_cache_bytes,
+        shader_prep::CLASSIC_RECEIPT_FILE,
+        classic_receipt_state,
+    );
+    let _ = writeln!(
+        text,
+        "cache-v06: {} bytes ({}: {})",
+        dual.legacy_cache_bytes,
+        shader_prep::LEGACY_RECEIPT_FILE,
+        legacy_receipt_state,
+    );
+
     if !logs.is_empty() {
         let _ = writeln!(text, "\nRecent session logs ({} lines):", logs.len().min(80));
         for line in logs.iter().rev().take(80).rev() {
@@ -176,18 +261,17 @@ mod tests {
         config.launch.resolution = "2560x1440".into();
         config.launch.dlss_preset = "M".into();
 
-        let hw = hardware::Hardware {
-            gpu: Some("NVIDIA GeForce RTX 3070".into()),
-            arch: "ampere".into(),
-            vendor_id: Some(0x10de),
-            vram_bytes: Some(8 * 1024 * 1024 * 1024),
-            logical_cores: 12,
-            cpu: Some("13th Gen Intel(R) Core(TM) i5-13400F".into()),
-            os: "Windows 11".into(),
-            driver: Some("572.16".into()),
-            monitor_max_width: None,
-            monitor_max_height: None,
-        };
+        let mut hw = hardware::detect();
+        hw.gpu = Some("NVIDIA GeForce RTX 3070".into());
+        hw.arch = "ampere".into();
+        hw.vendor_id = Some(0x10de);
+        hw.vram_bytes = Some(8 * 1024 * 1024 * 1024);
+        hw.logical_cores = 12;
+        hw.cpu = Some("13th Gen Intel(R) Core(TM) i5-13400F".into());
+        hw.os = "Windows 11".into();
+        hw.driver = Some("572.16".into());
+        hw.monitor_max_width = None;
+        hw.monitor_max_height = None;
 
         let report = build_report(&config, &root, &[], &hw);
         assert!(report.contains("Config fit: tight (est. 6.2 / 7.04 GB usable on 8 GB ampere;"), "{report}");
@@ -215,18 +299,17 @@ mod tests {
         config.paths.data_dir = data;
         config.paths.cache_dir = cache.clone();
 
-        let hw = hardware::Hardware {
-            gpu: Some("NVIDIA GeForce RTX 3070".into()),
-            arch: "ampere".into(),
-            vendor_id: Some(0x10de),
-            vram_bytes: Some(8 * 1024 * 1024 * 1024),
-            logical_cores: 12,
-            cpu: Some("AMD Ryzen 5 5600".into()),
-            os: "Windows 11".into(),
-            driver: Some("572.16".into()),
-            monitor_max_width: None,
-            monitor_max_height: None,
-        };
+        let mut hw = hardware::detect();
+        hw.gpu = Some("NVIDIA GeForce RTX 3070".into());
+        hw.arch = "ampere".into();
+        hw.vendor_id = Some(0x10de);
+        hw.vram_bytes = Some(8 * 1024 * 1024 * 1024);
+        hw.logical_cores = 12;
+        hw.cpu = Some("AMD Ryzen 5 5600".into());
+        hw.os = "Windows 11".into();
+        hw.driver = Some("572.16".into());
+        hw.monitor_max_width = None;
+        hw.monitor_max_height = None;
 
         let report = build_report(&config, &root, &[], &hw);
         let cache_str = cache.to_string_lossy().into_owned();

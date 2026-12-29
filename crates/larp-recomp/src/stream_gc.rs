@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/stream_gc.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of hot streaming slot lookup and
 //! script GC handle release/flush paths (target title 1.0.2.1):
 //!

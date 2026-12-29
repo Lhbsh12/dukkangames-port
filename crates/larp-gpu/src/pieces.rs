@@ -1,7 +1,8 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Buffers of streamed memory on the card: pieces of the layer's own
 //! buffers, named by addresses of the layer's.
 //!
-//! **What the title does.** A buffer object (`title_gpu_buffer`) holds its
+//! **What the title does.** A buffer object (`rage_gpu_buffer`) holds its
 //! CPU memory at +0x18 and the address the GPU reads at +0x38 (for bind & 4
 //! a constant-view record made from it). The title's `gbuf_create_resource`
 //! is the one writer of both for the buffers it creates and those placed in
@@ -36,10 +37,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`chunk_size`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -53,9 +54,14 @@
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
-//!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   them, at most a second. Upload memory is made with no lock held,
+//!   then installed under a separate cursor lock ([`upload`]). A piece whose
+//!   bytes could not go up at its making is given back at once
+//!   ([`Went::keeps`]): the title makes a buffer once.
+//!   The ready queue has its own lock
+//!   ([`PENDING`], VODKA v0.7.7 `d0ac26f`), so a submission's drain never
+//!   waits for the piece table. A queued copy pins its sparse mapping
+//!   through submission completion.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -68,13 +74,9 @@
 //!   with the system copy: every piece whose system range meets memory the
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
-//!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   for. Recorded descriptor tables can reach submission after release.
+//!   Keep units, sparse spans and dedicated slots for at least three recording
+//!   frames, then wait for the submissions seen at that boundary.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -111,8 +113,8 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -128,12 +130,9 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
+pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -142,6 +141,49 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+fn parse_chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_size_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK_NORMAL })
+}
+
+/// Latch the chunk size and heap policy together. A size override does not
+/// change how many chunks a heap holds. Do not keep a pre-host default.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    // Coordinator: register LARP_GEOMETRY_CHUNK_MB in pipeline/manifest.rs RUNTIME_ONLY.
+    let override_bytes = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+        let parsed = parse_chunk_override(&raw);
+        if parsed.is_none() {
+            tracing::warn!("LARP_GEOMETRY_CHUNK_MB expects 1, 2 or 4, using automatic sizing");
+        }
+        parsed
+    });
+    if crate::host::host().is_none() {
+        return (chunk_size_for(false, override_bytes), false);
+    }
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let size = chunk_size_for(tight, override_bytes);
+        tracing::info!(chunk_mb = size >> 20, tight, overridden = override_bytes.is_some(), "pieces: geometry sparse chunk size");
+        (size, tight)
+    })
+}
+
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -170,9 +212,10 @@ pub fn not_reserved(len: usize) {
 }
 
 /// Whether `[at, at + len)` starts in the range of pieces' addresses.
-#[inline]
-pub fn holds(at: u64, len: u64) -> bool {
-    let _ = len;
+/// Keep this independent of live allocations. Even gaps and released pieces
+/// awaiting GPU completion are reserved addresses, never ordinary CPU memory.
+#[inline(always)]
+pub fn holds(at: u64, _len: u64) -> bool {
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
 }
@@ -186,6 +229,430 @@ static CLASSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 pub fn classes(placed: usize, vertex: usize) {
     CLASSES[0].store(placed, Relaxed);
     CLASSES[1].store(vertex, Relaxed);
+    lod2::install(placed, vertex);
+}
+
+// VODKA v0.7.7 f87f5a6 (GPL-3.0-or-later), @0-afk620 #2700,
+// adapted from @sanleesam #3217. Opt-in only. The reserve assumes one
+// grower and no concurrent resets. Both callers ignore the return. A
+// refused append also skips the flag at +0x33 and work at +0x4f2ab60.
+mod lod2 {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // apps/larp::pieces::install checks the complete retail BLAKE3 and
+    // the piece entry points before passing both vtables to classes().
+    const PLACED: usize = 0x61E_0350;
+    const VERTEX: usize = 0x65F_6FB0;
+    const ADD: usize = 0x25E_6310;
+    const ENTRY: [u8; 8] = [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0];
+    const FIRST: usize = 0x940_BFF0;
+    const END_AT: usize = 0x957_F170;
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(ADD)?;
+            let first = base.checked_add(FIRST)?;
+            let end_at = base.checked_add(END_AT)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0
+                || add.checked_add(ENTRY.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE)
+                || capacity != CAPACITY
+                || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self {
+                add,
+                first,
+                end_at,
+                last,
+            })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self {
+                first,
+                last,
+                end_at,
+                ..
+            } = self;
+            if !(first..last).contains(&end) || !(end - first).is_multiple_of(STRIDE) {
+                return Err(
+                    if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                        Refusal::Capacity
+                    } else {
+                        Refusal::Cursor
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                    n.checked_add(1).filter(|&next| next <= PERMITS)
+                })
+                .map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout,
+        active: &AtomicUsize,
+        cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize,
+        instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        })
+        .is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(
+            &NEXT,
+            START.get_or_init(Instant::now).elapsed().as_millis() as u64,
+        ) {
+            tracing::warn!(
+                ?reason,
+                capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else {
+            return 0;
+        };
+        // SAFETY: the relay published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize =
+            unsafe { std::mem::transmute(trampoline) };
+        forward(
+            layout,
+            &ACTIVE,
+            || {
+                // SAFETY: exact image, checked bounds and alignment. The cursor
+                // is a pointer-sized atomic, sampled only while holding a permit.
+                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }
+                    .load(Ordering::Acquire)
+            },
+            |arg| original(arg),
+            instance,
+        )
+        .unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(placed: usize, vertex: usize) {
+        if !std::env::var_os("LARP_LOD2_GUARD").is_some_and(|v| v == "1") {
+            return;
+        }
+        let Some(base) = placed
+            .checked_sub(PLACED)
+            .filter(|&b| vertex.checked_sub(VERTEX) == Some(b))
+        else {
+            tracing::warn!("LOD-2 guard: unknown vtables");
+            return;
+        };
+        let read_u32 = |at: usize| {
+            let mut bytes = [0; 4];
+            crate::host::read_title(at as *const u8, &mut bytes)
+                .then(|| u32::from_le_bytes(bytes) as usize)
+        };
+        let layout = read_u32(base + 0x3c)
+            .filter(|&pe| pe <= 0x1000 && read_u32(base + pe) == Some(0x4550))
+            .and_then(|pe| read_u32(base + pe + 0x50))
+            .and_then(|size| Layout::checked(base, size));
+        let Some(layout) = layout else {
+            tracing::warn!("LOD-2 guard: unsupported image bounds");
+            return;
+        };
+        let mut entry = [0; ENTRY.len()];
+        if !crate::host::read_title(layout.add as *const u8, &mut entry)
+            || entry != ENTRY
+            || LAYOUT.set(layout).is_err()
+        {
+            tracing::warn!("LOD-2 guard: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: exact retail image before any title threads, verified
+        // non-RIP-relative whole instructions and checked continuation.
+        if unsafe { redirect(layout.add) } {
+            tracing::info!("LOD-2 guard enabled with {PERMITS} reserved records");
+        } else {
+            tracing::warn!("LOD-2 guard: no executable relay available");
+        }
+    }
+
+    // Reduced form of larp-loader's detour for this single fixed entry.
+    // The GPU crate has no dependency on the front end or the loader.
+    unsafe fn redirect(target: usize) -> bool {
+        use windows_sys::Win32::System::{
+            Diagnostics::Debug::FlushInstructionCache,
+            Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+            },
+            Threading::GetCurrentProcess,
+        };
+        const JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
+        let mut code = Vec::new();
+        code.extend(JUMP);
+        code.extend((add as *const () as usize).to_le_bytes());
+        let original = code.len();
+        code.extend(ENTRY);
+        code.extend(JUMP);
+        code.extend((target + ENTRY.len()).to_le_bytes());
+        // Only claim free allocation-granularity pages in rel32 reach.
+        let aligned = target & !0xffff;
+        for step in 1..0x8000usize {
+            let delta = step << 16;
+            for at in [aligned.checked_add(delta), aligned.checked_sub(delta)]
+                .into_iter()
+                .flatten()
+            {
+                let Ok(rel) = i32::try_from(at as i64 - (target + 5) as i64) else {
+                    continue;
+                };
+                if at == 0 {
+                    continue;
+                }
+                // SAFETY: newly allocated page is writable only during
+                // construction. Publish the copy before redirecting the
+                // checked entry, restore protection and flush both ranges.
+                unsafe {
+                    let page = VirtualAlloc(
+                        at as _,
+                        code.len(),
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    );
+                    if page.is_null() {
+                        continue;
+                    }
+                    let mut old = 0;
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+                    if VirtualProtect(page, code.len(), PAGE_EXECUTE_READ, &mut old) == 0
+                        || FlushInstructionCache(GetCurrentProcess(), page, code.len()) == 0
+                        || VirtualProtect(
+                            target as _,
+                            ENTRY.len(),
+                            PAGE_EXECUTE_READWRITE,
+                            &mut old,
+                        ) == 0
+                    {
+                        VirtualFree(page, 0, MEM_RELEASE);
+                        return false;
+                    }
+                    ORIGINAL.store(at + original, Ordering::Release);
+                    let entry = std::slice::from_raw_parts_mut(target as *mut u8, ENTRY.len());
+                    entry[0] = 0xe9;
+                    entry[1..5].copy_from_slice(&rel.to_le_bytes());
+                    entry[5..].fill(0xcc);
+                    VirtualProtect(target as _, ENTRY.len(), old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), target as _, ENTRY.len());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const BASE: usize = 0x7ffd1ea40000;
+        const SIZE: usize = END_AT + 8;
+
+        #[test]
+        fn image_must_cover_the_entire_cursor() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
+            for (base, size) in [
+                (0, SIZE),
+                (BASE + 1, SIZE),
+                (BASE, SIZE - 1),
+                (usize::MAX - 7, SIZE),
+            ] {
+                assert!(Layout::checked(base, size).is_none());
+            }
+        }
+
+        #[test]
+        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            let Layout {
+                first,
+                last,
+                end_at,
+                ..
+            } = layout;
+            let active = AtomicUsize::new(0);
+            for end in [
+                0,
+                0x2_6728_2200,
+                first - 32,
+                first - 1,
+                first + 1,
+                last - 1,
+                last + 1,
+                end_at + 32,
+                usize::MAX,
+                last,
+                last + 32,
+                end_at,
+            ] {
+                let cursor = AtomicUsize::new(end);
+                let mut instance = 42;
+                let mut record = 7;
+                let result = forward(
+                    layout,
+                    &active,
+                    || cursor.load(Ordering::Relaxed),
+                    |_| {
+                        cursor.store(0, Ordering::Relaxed);
+                        instance = 0;
+                        record = 0;
+                        1
+                    },
+                    123,
+                );
+                let expected = if [last, last + 32, end_at].contains(&end) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                };
+                assert_eq!(result, Err(expected));
+                assert_eq!(result.unwrap_or_else(refused), 0);
+                assert_eq!(
+                    (cursor.load(Ordering::Relaxed), instance, record),
+                    (end, 42, 7)
+                );
+                assert_eq!(active.load(Ordering::Relaxed), 0);
+            }
+            for end in [first, first + 32, last - 32, first] {
+                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
+            }
+        }
+
+        #[test]
+        fn permits_precede_cursor_load_and_span_recursive_calls() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            let active = AtomicUsize::new(0);
+            let held: Vec<_> = (0..PERMITS)
+                .map(|_| Permit::take(&active).unwrap())
+                .collect();
+            for _ in 0..2 {
+                assert_eq!(
+                    forward(layout, &active, || panic!(), |_| panic!(), 0),
+                    Err(Refusal::Permit)
+                );
+            }
+            drop(held);
+            let result = forward(
+                layout,
+                &active,
+                || layout.first,
+                |arg| {
+                    assert_eq!(active.load(Ordering::Relaxed), 1);
+                    forward(
+                        layout,
+                        &active,
+                        || layout.first,
+                        |inner| {
+                            assert_eq!(active.load(Ordering::Relaxed), 2);
+                            inner
+                        },
+                        arg,
+                    )
+                    .unwrap()
+                },
+                usize::MAX,
+            );
+            assert_eq!(result, Ok(usize::MAX));
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            active.store(usize::MAX, Ordering::Relaxed);
+            assert!(Permit::take(&active).is_err());
+        }
+
+        #[test]
+        fn log_first_drop_then_at_most_once_per_second() {
+            let next = AtomicU64::new(0);
+            assert!(log_due(&next, 0));
+            assert!(!log_due(&next, 0));
+            assert!(!log_due(&next, 999));
+            assert!(log_due(&next, 1000));
+            assert!(!log_due(&next, 1999));
+        }
+    }
 }
 
 /// A piece's kind, by its buffer object's class; for the report only.
@@ -212,7 +679,7 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
+    /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
@@ -231,7 +698,7 @@ struct Piece {
     written: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
-    span: Option<crate::sparse::Span>,
+    span: Option<Arc<crate::sparse::Span>>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -249,35 +716,71 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeUnits>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// What waits for both recording and GPU completion.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
-    Units(u32, u32, u32, Option<crate::sparse::Span>),
+    Units(u32, u32, u32, Option<Arc<crate::sparse::Span>>),
     /// An own buffer's slots.
     Own(u32),
 }
 
-struct Upload {
-    upload: std::sync::Arc<crate::host::PooledUpload>,
+// As for pool resets, allow lists recorded one or two frames earlier
+// to enter the queues before sampling STARTED. Capture each frame only
+// once so continuous later submissions cannot starve reclamation.
+#[derive(Default)]
+struct RecordingGrace {
+    frames: VecDeque<(u64, usize)>,
+    flights: VecDeque<(u64, usize)>,
+}
+
+impl RecordingGrace {
+    fn released(&mut self, frame: u64, buffers: u64) {
+        let after = frame.saturating_add(buffers.max(3));
+        if let Some((at, count)) = self.frames.back_mut()
+            && *at == after
+        {
+            *count += 1;
+        } else {
+            self.frames.push_back((after, 1));
+        }
+    }
+
+    fn ready(&mut self, frame: u64, (started, finished): (u64, u64)) -> usize {
+        let mut count = 0;
+        while let Some(&(after, n)) = self.frames.front() {
+            if after > frame {
+                break;
+            }
+            self.frames.pop_front();
+            self.flights.push_back((started, n));
+        }
+        while let Some(&(until, n)) = self.flights.front() {
+            if until > finished {
+                break;
+            }
+            self.flights.pop_front();
+            count += n;
+        }
+        count
+    }
+}
+
+struct Upload<R = ID3D12Resource> {
+    buffer: R,
+    data: *mut u8,
     used: u64,
 }
 
-/// Objects removed from `State` during [`State::settle`] to be dropped
-/// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
-#[allow(dead_code)]
-enum SettledDrop {
-    Span(crate::sparse::Span),
-    Buffer(Buffer),
-}
-// SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
-unsafe impl Send for SettledDrop {}
+// SAFETY: the mapped D3D12 buffer is free-threaded. Each cut writes
+// only its own range and keeps the mapping alive via its resource.
+unsafe impl Send for Upload {}
 
 #[derive(Default)]
 struct State {
@@ -292,25 +795,72 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
-    upload: Option<Upload>,
+    resting: VecDeque<Rest>,
+    grace: RecordingGrace,
     next_id: u64,
     large_made: u64,
     own_made: u64,
 }
-// SAFETY: D3D12 objects are free-threaded; the upload mapping is written
-// only by the thread that cut its range.
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
-static HAS_COPIES: AtomicBool = AtomicBool::new(false);
-static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+
+/// Negative filter for live lookups only. STATE serializes writers. Keep
+/// these writes off the cache line used by the immutable reservation test.
+#[repr(align(64))]
+struct LiveBounds {
+    count: AtomicUsize,
+    min: AtomicU64,
+    end: AtomicU64,
+}
+
+static LIVE: LiveBounds = LiveBounds::new();
+
+impl LiveBounds {
+    const fn new() -> Self {
+        Self { count: AtomicUsize::new(0), min: AtomicU64::new(u64::MAX), end: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    fn may_hold(&self, at: u64) -> bool {
+        // Each failed comparison independently proves a miss. A hit still
+        // needs the locked lookup (gaps, or a concurrent release).
+        self.count.load(std::sync::atomic::Ordering::Acquire) != 0
+            && at >= self.min.load(Relaxed)
+            && at < self.end.load(Relaxed)
+    }
+
+    fn insert(&self, pieces: &mut BTreeMap<u64, Piece>, at: u64, piece: Piece) {
+        let end = at + piece.len.max(UNIT);
+        let previous = pieces.insert(at, piece);
+        debug_assert!(previous.is_none());
+        if at < self.min.load(Relaxed) {
+            self.min.store(at, Relaxed);
+        }
+        if end > self.end.load(Relaxed) {
+            self.end.store(end, Relaxed);
+        }
+        self.count.store(pieces.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn remove(&self, pieces: &mut BTreeMap<u64, Piece>, at: u64) -> Option<Piece> {
+        let piece = pieces.remove(&at)?;
+        if at == self.min.load(Relaxed) {
+            self.min.store(pieces.first_key_value().map_or(u64::MAX, |(&a, _)| a), Relaxed);
+        }
+        // GPU allocations are disjoint, so the last start has the largest end.
+        if at + piece.len.max(UNIT) == self.end.load(Relaxed) {
+            self.end.store(pieces.last_key_value().map_or(0, |(&a, p)| a + p.len.max(UNIT)), Relaxed);
+        }
+        self.count.store(pieces.len(), std::sync::atomic::Ordering::Release);
+        Some(piece)
+    }
+}
+/// Only publication nests locks, always STATE then PENDING. In particular
+/// a host drain never waits for the piece table to become available.
+static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
+/// Signalled when a submission or cancellation made room in PENDING.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -335,34 +885,65 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    fn at_mut(&mut self, address: u64) -> Option<&mut Piece> {
+        let (&start, piece) = self.pieces.range_mut(..=address).next_back()?;
+        (address < start + piece.len.max(UNIT)).then_some(piece)
+    }
+
+    /// The live piece at `address` if it is still making `id`.
+    fn current(&self, address: u64, id: u64) -> Option<&Piece> {
+        self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
     /// Live pieces whose system range meets `[a, b)`, by address.
-    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
-        let mut found = Vec::new();
+    fn meeting(&self, a: usize, b: usize) -> smallvec::SmallVec<[u64; 4]> {
+        let mut found = smallvec::SmallVec::new();
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            // A spanning piece is indexed on every page. Emit it only
+            // on the first page shared with this query.
+            found.extend(there.iter().copied().filter(|address| {
+                self.pieces.get(address).is_some_and(|p| p.system.max(a) / REACH == part && p.meets(a, b))
+            }));
         }
+        found.sort_unstable();
+        found
+    }
+
+    // VODKA v0.7.7 #2844 (658fe2e), GPL-3.0-or-later.
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b).into_vec();
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
         found.sort_unstable();
         found.dedup();
         found
     }
 
     /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
-    fn settle(&mut self) -> Vec<SettledDrop> {
-        let finished = crate::host::submissions().1;
-        let mut dropped = Vec::new();
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+    fn settle(&mut self) {
+        if self.resting.is_empty() {
+            return;
+        }
+        let ready = self.grace.ready(crate::frame::current(), crate::host::submissions());
+        for rest in self.resting.drain(..ready) {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
-                    if let Some(span) = span {
-                        dropped.push(SettledDrop::Span(span));
-                    }
+                    drop(span);
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
@@ -376,15 +957,14 @@ impl State {
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
+                        drop(shadows);
+                        // Also cover any submission begun during invalidation.
+                        // Other recorded lists retain their own Shadow.
+                        crate::host::retire(b.resource);
                     }
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
-        dropped
     }
 
     /// The first run of `n` free slots.
@@ -399,9 +979,9 @@ impl State {
         None
     }
 
-    /// Reserves `slots` contiguous slots in `self.taken` so the D3D12 buffer
-    /// can be created without holding `STATE` (#100).
-    fn reserve_slots(&mut self, slots: u32) -> Option<u32> {
+    /// A buffer of `slots` slots, `size` bytes, its host copy over its
+    /// slots' addresses; `large` with all its units free.
+    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -410,33 +990,40 @@ impl State {
             said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
-        for s in slot..slot + slots {
-            self.taken[s as usize] = true;
-        }
-        Some(slot)
-    }
-
-    fn unreserve_slots(&mut self, slot: u32, slots: u32) {
-        for s in slot..slot + slots {
-            if let Some(t) = self.taken.get_mut(s as usize) {
-                *t = false;
+        let host = crate::host::host()?;
+        // A large buffer is a reserved one where the host can (module
+        // comment): in the common state, as a committed one is.
+        let sparse = if large {
+            let sparse = crate::sparse::Sparse::new(
+                size,
+                chunk_size(),
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                crate::sparse::Class::Geometry,
+            );
+            if sparse.is_none() {
+                crate::sparse::whole(crate::sparse::Class::Geometry);
             }
-        }
-    }
-
-    /// Publishes an already-allocated buffer into `SHADOWS` and `self.buffers`,
-    /// taking `take_n` initial units when `large` is true.
-    fn publish_buffer(
-        &mut self,
-        slot: u32,
-        slots: u32,
-        resource: ID3D12Resource,
-        shadow: Arc<Shadow>,
-        sparse: Option<Arc<crate::sparse::Sparse>>,
-        large: bool,
-        take_n: u32,
-    ) {
+            sparse
+        } else {
+            None
+        };
+        let resource = match &sparse {
+            Some(s) => {
+                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+                Some(s.resource().clone())
+            }
+            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+        };
+        let Some(resource) = resource else {
+            add(NO_BUFFER, 1);
+            said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
+            return None;
+        };
         let start = slot_address(slot);
+        crate::host::name(&resource, || {
+            format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
+        });
+        let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
             for s in slot..slot + slots {
@@ -447,14 +1034,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| {
-            let mut map = BTreeMap::from([(0, UNITS)]);
-            if take_n > 0 {
-                let first = take_units(&mut map, take_n);
-                debug_assert_eq!(first, Some(0));
-            }
-            map
-        });
+        let free = large.then(FreeUnits::new);
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -463,33 +1043,66 @@ impl State {
             self.own_made += 1;
             add(OWN_MADE, 1);
         }
+        Some(slot)
     }
 
-    /// Tries to reserve `n` contiguous units inside an existing large buffer,
-    /// returning `(slot, first, sparse)` so any sparse tile-heap allocation runs
-    /// outside `STATE` (#100).
-    fn reserve_existing_units(&mut self, n: u32) -> Option<(u32, u32, Option<Arc<crate::sparse::Sparse>>)> {
+    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
+    /// it holds of a reserved buffer. `None` too (counted with no buffer)
+    /// where the card has no memory for a chunk it needs.
+    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+        if len > OWN {
+            let size = (len + TAIL).next_multiple_of(1 << 16);
+            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            return Some((slot, 0, None));
+        }
+        let n = (len / UNIT) as u32;
+        // Keep first-fit within geometry buffers. VODKA's experimental
+        // fullest-first placement increased peak VRAM on fast drives.
+        let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                return Some((slot, first, b.sparse.clone()));
+            if let Some(first) = free.take(n) {
+                found = Some((slot, first));
+                break;
             }
         }
-        None
+        let (slot, first) = match found {
+            Some(found) => found,
+            None => {
+                let slot = self.new_buffer(1, LARGE, true)?;
+                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                (slot, free.take(n)?)
+            }
+        };
+        let offset = u64::from(first) * UNIT;
+        let b = self.buffers.get_mut(&slot)?;
+        let span = match &b.sparse {
+            Some(sparse) => match sparse.span(offset, len) {
+                Some(span) => Some(span),
+                None => {
+                    if let Some(free) = b.free.as_mut() {
+                        free.give(first, n);
+                    }
+                    add(NO_BUFFER, 1);
+                    return None;
+                }
+            },
+            None => None,
+        };
+        Some((slot, offset, span))
     }
 
-    fn release_units(&mut self, slot: u32, first: u32, n: u32) {
-        if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-            give(free, first, n);
+    /// Releases the piece at `address` if it is still the one made as `id`.
+    fn give_back(&mut self, address: u64, id: u64, bounds: &LiveBounds) {
+        if self.current(address, id).is_some() {
+            self.release(address, bounds);
         }
     }
 
-    /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
+    /// Invalidate staged views immediately. Storage remains pinned through
+    /// the recording grace and the corresponding submission boundary.
+    fn release(&mut self, address: u64, bounds: &LiveBounds) {
+        let Some(p) = bounds.remove(&mut self.pieces, address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -502,140 +1115,191 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
-    }
-
-    /// `len` bytes of upload memory, cut from the current upload buffer, or
-    /// what must be made first. `made`, memory made for an earlier `Want`
-    /// of the same `len`: a buffer of its own is taken; an upload buffer
-    /// replaces the current one only if that still lacks room. What is not
-    /// used any more (the made buffer, or the one it replaced) is handed
-    /// back, to be let go after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(upload)) => {
-                    let data = upload.data();
-                    Ok(((upload, 0, data), None))
-                }
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
-            }
-        } else {
-            made
-        };
-        let a = self.upload.as_mut().ok_or(Want::Upload)?;
-        let at = a.used;
-        a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare))
+        self.grace.released(crate::frame::current(), crate::slotfree::swap_buffers());
+        self.resting.push_back(rest);
     }
 }
 
-/// Upload memory a cut lacks ([`State::cut`]): a buffer of its own of that
-/// many bytes, or a new upload buffer.
-enum Want {
-    Own(u64),
-    Upload,
+/// A cut of upload memory: the buffer, the offset in it, where the CPU writes.
+type Cut<R = ID3D12Resource> = (R, u64, *mut u8);
+
+impl<R: Clone> Upload<R> {
+    fn cut(&mut self, len: u64) -> Option<Cut<R>> {
+        let at = self.used;
+        let end = at + len.next_multiple_of(16);
+        if end > UPLOAD {
+            return None;
+        }
+        self.used = end;
+        // SAFETY: the mapping covers UPLOAD bytes and the cut holds the buffer.
+        Some((self.buffer.clone(), at, unsafe { self.data.add(at as usize) }))
+    }
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(std::sync::Arc<crate::host::PooledUpload>),
-    Upload(Upload),
+/// Reserve disjoint ranges independently of the piece table. Make and
+/// release buffers outside the cursor lock. A racing producer may already
+/// have installed a buffer with room while this one was being made.
+fn cut_upload<R: Clone>(cursor: &Mutex<Option<Upload<R>>>, len: u64, make: impl FnOnce() -> Option<Upload<R>>) -> Option<Cut<R>> {
+    let lock = || cursor.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cut) = lock().as_mut().and_then(|a| a.cut(len)) {
+        return Some(cut);
+    }
+    let made = make()?;
+    let mut current = lock();
+    if let Some(cut) = current.as_mut().and_then(|a| a.cut(len)) {
+        return Some(cut);
+    }
+    let old = current.replace(made);
+    let cut = current.as_mut()?.cut(len);
+    drop(current);
+    drop(old);
+    cut
 }
 
-/// A cut of upload memory: the pooled upload handle, the offset in it, where
-/// the CPU writes the bytes.
-type Cut = (std::sync::Arc<crate::host::PooledUpload>, u64, *mut u8);
-
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call. Routed through `UPLOAD_POOL` (Loom C60).
-fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let upload = crate::host::take_pooled_upload_arc(host, crate::hostmem::Pool::Upload, len, "")?;
-            Made::Own(upload)
-        }
-        Want::Upload => {
-            let upload = crate::host::take_pooled_upload_arc(
-                host,
-                crate::hostmem::Pool::Upload,
-                UPLOAD,
-                "the pieces' upload memory",
-            )?;
-            Made::Upload(Upload { upload, used: 0 })
-        }
+fn upload(len: u64) -> Option<Cut> {
+    static CURSOR: Mutex<Option<Upload>> = Mutex::new(None);
+    if len > OWN_UPLOAD {
+        let (buffer, data) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+        return Some((buffer, 0, data));
+    }
+    cut_upload(&CURSOR, len, || {
+        let (buffer, data) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+        crate::host::name(&buffer, || "the pieces' upload memory".into());
+        Some(Upload { buffer, data, used: 0 })
     })
 }
 
-/// `len` bytes of upload memory: the buffer, the offset in it, where the
-/// CPU writes them. `STATE` protects the table only: memory to be made (a
-/// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
-/// is not held up by a creation; then the lock is taken again and the cut
-/// made with the new memory, which replaces the current buffer only if that
-/// still lacks room (another cut may have made one meanwhile; the spare is
-/// let go after the lock).
-fn upload(len: u64) -> Option<Cut> {
-    let want = {
-        let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
-            Ok((cut, _)) => return Some(cut),
-            Err(want) => want,
+// A failed first-fit scan also tells us the longest remaining run.
+// Allocations can only shrink it. A return can grow just the joined run.
+struct FreeUnits {
+    runs: BTreeMap<u32, u32>,
+    upper: u32,
+}
+
+impl FreeUnits {
+    fn new() -> Self {
+        Self { runs: BTreeMap::from([(0, UNITS)]), upper: UNITS }
+    }
+
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n > self.upper {
+            return None;
         }
-    };
-    let made = make_upload(want)?;
-    let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
-    drop(g);
-    drop(spare);
-    Some(cut)
+        let mut longest = 0;
+        for (&first, &len) in &self.runs {
+            if len >= n {
+                self.runs.remove(&first);
+                if len > n {
+                    self.runs.insert(first + n, len - n);
+                }
+                if self.runs.is_empty() {
+                    self.upper = 0;
+                }
+                return Some(first);
+            }
+            longest = longest.max(len);
+        }
+        self.upper = longest;
+        None
+    }
+
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.runs.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.runs.remove(&(first + n)) {
+            n += len;
+        }
+        self.upper = self.upper.max(n);
+        self.runs.insert(first, n);
+    }
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
-}
-
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
+#[test]
+fn fragmented_units_keep_first_fit_after_misses_and_joins() {
+    let mut free = FreeUnits::new();
+    assert_eq!(free.take(UNITS), Some(0));
+    free.give(9, 3);
+    free.give(1, 2);
+    free.give(5, 2);
+    assert_eq!(free.take(3), Some(9));
+    assert_eq!(free.take(3), None);
+    assert_eq!(free.upper, 2);
+    free.give(3, 2);
+    assert_eq!(free.take(5), Some(1));
+    assert_eq!(free.take(1), Some(6));
+    assert_eq!(free.take(1), None);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
-static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
+}
+
+/// What became of a piece's bytes ([`go_up`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Went {
+    /// On their way up. Or nothing to send: no bytes, or the piece is not
+    /// the one that asked any more.
+    Up,
+    /// Not sent, for want of upload memory: the piece holds whatever its
+    /// space held before.
+    Nowhere,
+    /// The system copy could not be read: zeros went up.
+    Zeros,
+}
+
+/// How often bytes did not go up, by [`Went`]: without upload memory, and
+/// as zeros. Release builds too: what the piece draws is missing or wrong.
+static NOT_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Went {
+    /// Whether [`make`] keeps the piece. The title makes a buffer once, when
+    /// it loads the object, and only a vertex copy is filled again. So a
+    /// piece made without its bytes draws nothing, or something else, until
+    /// the title loads the object again. Given back, its buffer is served
+    /// from title memory like one refused a piece: slower, and right.
+    fn keeps(self, fall_back: bool) -> bool {
+        self == Went::Up || !fall_back
+    }
+
+    /// Counts and says that `len` bytes of the system copy at `system` did
+    /// not go up into the piece at `address`: the first time, the second,
+    /// the fourth and so on.
+    #[cold]
+    fn say(self, address: u64, system: usize, len: usize) {
+        let (count, what) = match self {
+            Went::Up => return,
+            Went::Nowhere => (&NOT_UP[0], "no upload memory; a buffer's bytes did not go up"),
+            Went::Zeros => (&NOT_UP[1], "a buffer's bytes could not be read; zeros went up"),
+        };
+        let n = count.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                piece = format_args!("{address:#x}"),
+                system = format_args!("{system:#x}"),
+                len,
+                "pieces: {what} (said at 1, 2, 4, 8 ...)"
+            );
+        }
+    }
+}
+
+/// `LARP_PIECES_FALL_BACK` (on unless `0`, `off` or `false`): a piece whose
+/// bytes did not go up at its making is given back ([`Went::keeps`]). Off:
+/// it is kept without them, as before. Read once.
+fn fall_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_PIECES_FALL_BACK"))
 }
 
 /// The title creates buffer object `object` (its vtable `vtable`, bind
@@ -643,8 +1307,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the bytes could not
+/// go up: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -655,7 +1319,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            s.release(old);
+            s.release(old, &LIVE);
             add(REMADE, 1);
         }
         return None;
@@ -665,130 +1329,20 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    // Allocate any new D3D12 buffer or sparse tile span outside `STATE` so
-    // concurrent geometry/recording threads never stall behind kernel calls (#100).
-    enum RoomPlan {
-        Existing { slot: u32, first: u32, n: u32, sparse: Option<Arc<crate::sparse::Sparse>> },
-        NewBuffer { slot: u32, slots: u32, size: u64, large: bool, n: u32 },
-    }
-    let (settled_drop, plan) = {
-        let mut g = state();
-        let s = g.get_or_insert_with(State::default);
-        let settled = s.settle();
-        let plan = if plen > OWN {
-            let size = (plen + TAIL).next_multiple_of(1 << 16);
-            let slots = size.div_ceil(LARGE) as u32;
-            s.reserve_slots(slots).map(|slot| RoomPlan::NewBuffer { slot, slots, size, large: false, n: 0 })
-        } else {
-            let n = (plen / UNIT) as u32;
-            if let Some((slot, first, sparse)) = s.reserve_existing_units(n) {
-                Some(RoomPlan::Existing { slot, first, n, sparse })
-            } else {
-                s.reserve_slots(1).map(|slot| RoomPlan::NewBuffer { slot, slots: 1, size: LARGE, large: true, n })
-            }
-        };
-        (settled, plan)
-    };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
-    let Some(plan) = plan else {
-        add(REFUSED, 1);
-        return None;
-    };
-    let allocated = match plan {
-        RoomPlan::Existing { slot, first, n, sparse } => {
-            let offset = u64::from(first) * UNIT;
-            let span = match sparse {
-                Some(ref s) => match s.span(offset, plen) {
-                    Some(span) => Some(span),
-                    None => {
-                        let mut g = state();
-                        if let Some(st) = g.as_mut() {
-                            st.release_units(slot, first, n);
-                        }
-                        add(NO_BUFFER, 1);
-                        add(REFUSED, 1);
-                        return None;
-                    }
-                },
-                None => None,
-            };
-            (slot, offset, span, None)
-        }
-        RoomPlan::NewBuffer { slot, slots, size, large, n } => {
-            let made = (|| {
-                let host = crate::host::host()?;
-                let sparse = if large {
-                    let sparse = crate::sparse::Sparse::new(
-                        size,
-                        CHUNK,
-                        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                        crate::sparse::Class::Geometry,
-                    );
-                    if sparse.is_none() {
-                        crate::sparse::whole(crate::sparse::Class::Geometry);
-                    }
-                    sparse
-                } else {
-                    None
-                };
-                let resource = match &sparse {
-                    Some(s) => {
-                        crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-                        Some(s.resource().clone())
-                    }
-                    None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
-                };
-                let Some(resource) = resource else {
-                    add(NO_BUFFER, 1);
-                    said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
-                    return None;
-                };
-                let span = match &sparse {
-                    Some(s) => match s.span(0, plen) {
-                        Some(span) => Some(span),
-                        None => {
-                            add(NO_BUFFER, 1);
-                            return None;
-                        }
-                    },
-                    None => None,
-                };
-                let start = slot_address(slot);
-                crate::host::name(&resource, || {
-                    format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
-                });
-                let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
-                Some((resource, shadow, sparse, span))
-            })();
-            let Some((resource, shadow, sparse, span)) = made else {
-                let mut g = state();
-                if let Some(st) = g.as_mut() {
-                    st.unreserve_slots(slot, slots);
-                }
-                add(REFUSED, 1);
-                return None;
-            };
-            (slot, 0u64, span, Some((slots, resource, shadow, sparse, large, n)))
-        }
-    };
-    let (slot, offset, span, new_buf) = allocated;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        if let Some((slots, resource, shadow, sparse, large, n)) = new_buf {
-            s.publish_buffer(slot, slots, resource, shadow, sparse, large, n);
-        }
+        s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            s.release(old, &LIVE);
             add(REMADE, 1);
         }
+        #[cfg(feature = "diagnostics")]
         let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
+        #[cfg(feature = "diagnostics")]
+        if !meeting.is_empty() {
             add(OVER_LIVE, 1);
             let twice: usize = meeting
                 .iter()
@@ -797,17 +1351,21 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 .max()
                 .unwrap_or(0);
             add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
             for old in &meeting {
                 if let Some(p) = s.pieces.get(old) {
                     made_over(*old, p, s.next_id, object, vtable, system, len, bind);
                 }
             }
         }
+        let Some((slot, offset, span)) = s.room(plen) else {
+            add(REFUSED, 1);
+            return None;
+        };
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
-        s.pieces.insert(
+        LIVE.insert(
+            &mut s.pieces,
             address,
             Piece {
                 id,
@@ -820,7 +1378,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
-                span,
+                span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -834,7 +1392,14 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    let went = go_up(address, id, system, len, 0);
+    if !went.keeps(fall_back()) {
+        if let Some(s) = state().as_mut() {
+            s.give_back(address, id, &LIVE);
+        }
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -846,7 +1411,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 pub fn unmade(address: u64) {
     let mut g = state();
     if let Some(s) = g.as_mut() {
-        s.release(address);
+        s.release(address, &LIVE);
     }
 }
 
@@ -862,7 +1427,7 @@ pub fn ended(object: usize, system: usize) {
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
-            s.release(address);
+            s.release(address, &LIVE);
             add(ENDED, 1);
         }
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
@@ -871,100 +1436,436 @@ pub fn ended(object: usize, system: usize) {
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece `id` at `address`. Only publish if the same piece is still live
+/// after preparing the upload.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> Went {
     if len == 0 {
-        return;
+        return Went::Up;
     }
-    wait_for_room(len as u64);
+    let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
+    // Overlap fetching the source's first lines with the upload allocation.
+    crate::safecopy::prefetch_range(system as *const u8, len);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
-        return;
+        Went::Nowhere.say(address, system, len);
+        return Went::Nowhere;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let (read, how) = read_system(system, into);
+    match how {
+        SystemRead::InPlace => add(IN_PLACE, 1),
+        SystemRead::Faulted => add(IN_PLACE_FAULTED, 1),
+        SystemRead::Guarded => {}
+    }
+    if !read {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        return;
-    };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let g = state();
+    let Some(s) = g.as_ref() else { return Went::Up };
+    let Some(piece) = s.current(address, id) else { return Went::Up };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return Went::Up };
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer.resource().clone(),
+        to: destination.resource.clone(),
+        from: buffer,
         offset,
-        at: offset_in + at,
+        at: piece.offset + at,
         len: len as u64,
-        upload_guard: Some(buffer),
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+    };
+    // Do not let release or reuse intervene between validation and publication.
+    reservation.publish(copy, piece.span.clone());
+    drop(g);
+    if read {
+        return Went::Up;
+    }
+    Went::Zeros.say(address, system, len);
+    Went::Zeros
+}
+
+/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
+/// piece's system copy in the streaming allocator's arena is read where it
+/// is ([`read_system`]). Off, through the guarded reader alone, as before.
+/// Read once.
+fn read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::draw::opt_flag("LARP_PIECES_READ_IN_PLACE");
+        if !on {
+            tracing::info!("pieces: system copies are read through the kernel (LARP_PIECES_READ_IN_PLACE=0)");
+        }
+        on
+    })
+}
+
+/// How a piece's system copy was read ([`read_system`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemRead {
+    /// Copied where it is, with no call into the system.
+    InPlace,
+    /// The copy in place faulted, and the guarded reader was asked.
+    Faulted,
+    /// By the guarded reader alone (`crate::host::read_title`).
+    Guarded,
+}
+
+/// The `into.len()` bytes of a piece's system copy at `system` into `into`
+/// (upload memory of ours: written, never read). Whether every byte was
+/// read, and how.
+///
+/// The system copy is memory of the streaming allocator's arena
+/// (`crate::pager`): no heap committed at its reservation and no view the
+/// runtime shows, so the guarded reader's copy in place refuses it and
+/// every piece made went through the kernel (`ReadProcessMemory`: 0.36
+/// CPU-ms a frame on the title's resource thread while a city streams in).
+/// The arena is the pager's own reservation: its pages are committed
+/// readable and writable or not committed at all, never a guard page. At a
+/// piece's making and at a vertex copy's fill the title's thread is inside
+/// the call that owns the chunk, so the pages are there, and the bytes are
+/// copied where they are (`crate::safecopy::copy_known`). The pager may
+/// still take a block back on another thread; the copy then faults, the
+/// vectored handler returns it as failed, and the guarded reader is asked
+/// as before: it reads through the kernel and writes every byte of `into`
+/// again, or says the copy is not readable, which is the pager's contract
+/// for an address gone stale. Outside the arena, and with
+/// [`read_in_place`] off, the guarded reader alone.
+///
+/// A copy not all readable goes up as zeros, every byte of `into`: either
+/// reader may have written part of it before it stopped, and the rest is
+/// whatever the upload memory held before. The piece may still be live
+/// (the read can fail for a page not there yet), and its upload is sent
+/// all the same.
+fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
+    let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_with(
+        system,
+        into,
+        in_arena,
+        |src, dst, len| {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read_any(src as usize, len);
+            crate::safecopy::copy_known(src, dst, len)
+        },
+        crate::host::read_title,
+    )
+}
+
+/// [`read_system`] with whether the copy lies in the arena and in place
+/// reads are on (`in_arena`), the copy in place (`in_place`: source,
+/// destination, bytes; false if it faulted, part of the destination
+/// written) and the guarded reader (`guarded`).
+fn read_system_with(
+    system: usize,
+    into: &mut [u8],
+    in_arena: bool,
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> (bool, SystemRead) {
+    let how = if !in_arena {
+        SystemRead::Guarded
+    } else if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+        return (true, SystemRead::InPlace);
+    } else {
+        SystemRead::Faulted
+    };
+    let read = guarded(system as *const u8, into);
+    if !read {
+        // Never part of a copy beside what the upload memory held before.
+        into.fill(0);
+    }
+    (read, how)
+}
+
+/// Only queued bytes leave with a drain. Other producers may still be
+/// preparing uploads outside both locks (#3009).
+struct PendingUploads<R = ID3D12Resource, S = crate::sparse::Span> {
+    copies: Vec<crate::host::CopyUp<R>>,
+    // A resource reference alone cannot prevent an unsent mapping from
+    // disappearing when a piece is released before the first drain.
+    holds: Vec<Arc<S>>,
+    preparing: u64,
+    queued: u64,
+}
+
+impl<R, S> PendingUploads<R, S> {
+    const fn new() -> Self {
+        Self { copies: Vec::new(), holds: Vec::new(), preparing: 0, queued: 0 }
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+}
+
+/// Declared before the final table guard in go_up. A stale piece, failed
+/// upload or unwind cancels the charge after releasing both locks.
+struct PreparingGuard<'a, R, S> {
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl<R, S> PreparingGuard<'_, R, S> {
+    fn publish(&mut self, copy: crate::host::CopyUp<R>, hold: Option<Arc<S>>) {
+        debug_assert_eq!(self.len, copy.len);
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Reserve both before appending either, so unwind cannot leave an
+        // uncharged copy or a copy without its sparse mapping.
+        p.copies.reserve(1);
+        if let Some(span) = hold {
+            p.holds.reserve(1);
+            p.holds.push(span);
+        }
+        p.copies.push(copy);
+        p.preparing -= self.len;
+        p.queued += self.len;
+        self.len = 0;
+    }
+}
+
+impl<R, S> Drop for PreparingGuard<'_, R, S> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).preparing -= self.len;
+            self.drained.notify_all();
+        }
+    }
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
+/// took them (at most a second, counted); then charges `len` as preparing.
+fn reserve<'a, R, S>(
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> PreparingGuard<'a, R, S> {
+    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if p.busy(len) {
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while p.busy(len) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            p = drained.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    p.preparing += len;
+    PreparingGuard { pending, drained, len }
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+/// Settles finished releases unless another thread holds the piece table:
+/// the drain never waits for it.
+fn try_settle(table: &Mutex<Option<State>>) {
+    let mut g = match table.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if let Some(s) = g.as_mut() {
+        s.settle();
+    }
+}
+
+/// The copies waiting for the submission about to start (`Host::pieces_send`,
+/// ahead of its lists): every copy published before the swap, even if
+/// maintenance had to skip a busy piece table. Their sparse mappings are
+/// retired with this submission (`crate::host::retire`), as the host
+/// retires the copies' resources.
+pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    let mut copies = Vec::new();
+    let mut holds = Vec::new();
+    drain_into(&STATE, &PENDING, &DRAINED, &mut copies, &mut holds);
+    if !holds.is_empty() {
+        crate::host::retire(holds);
+    }
+    copies
+}
+
+fn drain_into<R, S>(
+    table: &Mutex<Option<State>>,
+    pending: &Mutex<PendingUploads<R, S>>,
+    drained: &Condvar,
+    copies: &mut Vec<crate::host::CopyUp<R>>,
+    holds: &mut Vec<Arc<S>>,
+) {
+    debug_assert!(copies.is_empty() && holds.is_empty());
+    try_settle(table);
+    let bytes = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(copies, &mut p.copies);
+        std::mem::swap(holds, &mut p.holds);
+        std::mem::take(&mut p.queued)
+    };
+    if bytes != 0 {
+        drained.notify_all();
     }
 }
 
 #[cfg(test)]
-pub(crate) fn queue_for_test(copy: crate::host::CopyUp) {
-    state().get_or_insert_with(State::default).copies.push(copy);
-    HAS_COPIES.store(true, Ordering::Release);
-}
+mod upload_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
-    {
-        return Vec::new();
+    type Queue = PendingUploads<u64, ()>;
+
+    fn copy(from: u64, len: u64) -> crate::host::CopyUp<u64> {
+        crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from, offset: 0, at: 0, len }
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_producer_prepares() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, 192 << 20, || unreachable!());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fast = reserve(&pending, &drained, 64 << 20, || unreachable!());
+                fast.publish(copy(1, 64 << 20), None);
+                {
+                    let p = pending.lock().unwrap();
+                    assert_eq!(p.outstanding(), MOST);
+                    assert!(p.busy(1));
+                }
+                let mut copies = Vec::new();
+                for bytes in [64 << 20, 0] {
+                    drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+                    assert_eq!(copies.drain(..).map(|c| c.len).sum::<u64>(), bytes);
+                }
+                let p = pending.lock().unwrap();
+                assert_eq!(p.outstanding(), 192 << 20);
+                assert!(!p.busy(64 << 20));
+                assert!(p.busy((64 << 20) + 1));
+                assert!(p.busy(u64::MAX));
+            });
+        });
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
     }
-    if had != 0 {
-        DRAINED.notify_all();
+
+    #[test]
+    fn cancellation_wakes_blocked_producer_on_oom_and_unwind() {
+        for reason in ["oom", "panic"] {
+            let pending = Mutex::new(Queue::new());
+            let drained = Condvar::new();
+            let (waiting, ready) = mpsc::channel();
+            let (done, woke) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let guard = reserve(&pending, &drained, MOST, || unreachable!());
+                scope.spawn(|| {
+                    let _next = reserve(&pending, &drained, 1, || waiting.send(()).unwrap());
+                    done.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let result = std::panic::catch_unwind(move || {
+                    let _guard = guard;
+                    if reason == "panic" {
+                        panic!("cancel during preparation");
+                    }
+                });
+                assert_eq!(result.is_err(), reason == "panic");
+                woke.recv_timeout(Duration::from_millis(750)).unwrap();
+            });
+            let p = pending.lock().unwrap();
+            assert_eq!((p.preparing, p.queued), (0, 0));
+            assert!(p.copies.is_empty() && p.holds.is_empty());
+        }
     }
-    copies
+
+    #[test]
+    fn lone_oversize_and_soft_timeout_keep_later_batch_charged() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, MOST + 1, || unreachable!());
+        let mut copies = Vec::new();
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        let start = Instant::now();
+        let mut later = reserve(&pending, &drained, 1, || {});
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        later.publish(copy(1, 1), None);
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 1);
+        assert!(pending.lock().unwrap().busy(MOST));
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies[0].len, 1);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn paused_table_owner_cannot_block_ready_drain_and_late_publication() {
+        let mut s = State::default();
+        s.grace.flights.extend([(0, 1), (u64::MAX, 1)]);
+        s.resting.push_back(Rest::Units(0, 0, 1, None));
+        s.resting.push_back(Rest::Units(0, 1, 1, None));
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        reserve(&pending, &drained, 7, || unreachable!()).publish(copy(1, 7), None);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut late = reserve(&pending, &drained, 9, || unreachable!());
+            let g = table.lock().unwrap();
+            scope.spawn(|| {
+                let mut copies = Vec::with_capacity(16);
+                drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+                sent.send(copies).unwrap();
+            });
+            // A blocking maintenance lock would time out here. Unwinding
+            // releases the table before the scope joins its worker.
+            let first = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].from, first[0].len), (1, 7));
+            assert_eq!(g.as_ref().unwrap().resting.len(), 2);
+            assert_eq!(pending.lock().unwrap().outstanding(), 9);
+            late.publish(copy(2, 9), None);
+            drop(g);
+        });
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].from, copies[0].len), (2, 9));
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn released_sparse_mapping_survives_reuse_and_fifo_drain_until_retirement() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let old = Arc::new(());
+        let mapping = Arc::downgrade(&old);
+        let new = Arc::new(());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reserve(&pending, &drained, 8, || unreachable!()).publish(copy(1, 8), Some(old.clone()));
+            });
+        });
+        drop(old); // Last logical piece released and settled before the first drain.
+        assert_eq!(mapping.strong_count(), 1);
+        reserve(&pending, &drained, 4, || unreachable!()).publish(copy(2, 4), Some(new.clone()));
+        assert_eq!(pending.lock().unwrap().queued, 12);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 1, 8), (42, 2, 4)]);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        assert_eq!(holds.len(), 2);
+        assert!(Arc::ptr_eq(&holds[1], &new));
+        drop(copies);
+        assert_eq!(mapping.strong_count(), 1);
+        drop(holds); // Completion releases the retired batch.
+        assert!(mapping.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -974,7 +1875,7 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found: smallvec::SmallVec<[(u64, u64, usize, usize, u64); 4]> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
@@ -1012,9 +1913,442 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
+    for address in s.take_for_release(system, system + len.max(1)) {
+        s.release(address, &LIVE);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod system_read_tests {
+    use super::*;
+
+    fn source(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect()
+    }
+
+    #[test]
+    fn a_system_copy_in_the_arena_is_copied_where_it_is_and_the_kernel_is_not_asked() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                assert_eq!((from, len), (src.as_ptr(), src.len()));
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+                true
+            },
+            |_, _| panic!("the guarded reader was asked for a copy read in place"),
+        );
+        assert_eq!(how, (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+    }
+
+    #[test]
+    fn a_fault_in_place_asks_the_guarded_reader_which_writes_every_byte_again() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |_, to, len| {
+                // Part of the destination is written before the fault.
+                // SAFETY: the test's destination, `len` bytes.
+                unsafe { std::ptr::write_bytes(to, 0xee, len / 2) };
+                false
+            },
+            |from, into| {
+                // SAFETY: the test's source, as long as `into`.
+                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
+                true
+            },
+        );
+        assert_eq!(how, (true, SystemRead::Faulted));
+        assert_eq!(into, src, "bytes written before the fault are left in the upload");
+    }
+
+    /// A copy that faults in place after part of it is written, with the
+    /// guarded reader failing too after part of it: nothing of either part
+    /// and nothing the upload memory held before is left, and the upload
+    /// of the piece, still live, is published with zeros.
+    #[test]
+    fn a_copy_neither_reader_can_read_goes_up_as_zeros_for_a_piece_still_live() {
+        let src = source(5000);
+        // Upload memory used before.
+        let mut into = vec![0xddu8; src.len()];
+        let pending = Mutex::new(PendingUploads::<u64, ()>::new());
+        let drained = Condvar::new();
+        let mut reservation = reserve(&pending, &drained, src.len() as u64, || unreachable!());
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len / 2) };
+                false
+            },
+            |_, into| {
+                let part = into.len() / 4;
+                into[..part].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; src.len()], "part of a copy, or bytes of an earlier upload, would go up");
+        // The piece is still live: its upload is published, as `go_up` does.
+        let copy = crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from: 7, offset: 0, at: 0, len: src.len() as u64 };
+        reservation.publish(copy, None);
+        drop(reservation);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 7, src.len() as u64)]);
+        assert_eq!(into, vec![0u8; src.len()]);
+        // The guarded reader alone, failing after part of it: zeros too.
+        into.fill(0xdd);
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            false,
+            |_, _, _| panic!("read in place outside the arena"),
+            |_, into| {
+                into[..100].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Guarded));
+        assert_eq!(into, vec![0u8; src.len()]);
+    }
+
+    #[test]
+    fn outside_the_arena_or_switched_off_only_the_guarded_reader_reads() {
+        let src = source(300);
+        let mut into = vec![0u8; src.len()];
+        for readable in [true, false] {
+            let how = read_system_with(
+                src.as_ptr() as usize,
+                &mut into,
+                false,
+                |_, _, _| panic!("read in place outside the arena"),
+                |from, into| {
+                    assert_eq!(from, src.as_ptr());
+                    into.copy_from_slice(&src);
+                    readable
+                },
+            );
+            assert_eq!(how, (readable, SystemRead::Guarded));
+            // Readable: the bytes. Not: zeros, whatever the reader left.
+            assert_eq!(into, if readable { src.clone() } else { vec![0u8; src.len()] });
+        }
+        // (No arena is open in a test process: the real reader goes the
+        // same way.)
+        into.fill(0);
+        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
+        assert_eq!(into, src);
+    }
+
+    /// With the real copies on real pages, as the pager leaves them: read
+    /// in place while committed; a page decommitted under the copy faults
+    /// into the kernel's read, which fails without a crash; committed
+    /// again, the next read is in place again.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn decommitted_pages_fault_into_the_kernels_read_and_the_next_copy_is_in_place_again() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let real = |system: usize, into: &mut [u8]| {
+            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
+        };
+        // SAFETY: three pages of our own, reserved and committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let src = source(3 * PAGE);
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
+        let mut into = vec![0xccu8; 3 * PAGE];
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+        // An unaligned part that ends inside the last page.
+        let mut part = vec![0u8; PAGE + 123];
+        assert_eq!(real(base as usize + 1000, &mut part), (true, SystemRead::InPlace));
+        assert_eq!(part, src[1000..1000 + PAGE + 123]);
+
+        // The pager takes the middle page back.
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; 3 * PAGE], "the page read before the fault is left in the upload");
+        // What lies before the page is still read in place.
+        let mut first = vec![0u8; PAGE];
+        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
+        assert_eq!(first, src[..PAGE]);
+
+        // Committed again (zeros): readable in place.
+        // SAFETY: the page decommitted above, inside our reservation.
+        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into[..PAGE], src[..PAGE]);
+        assert_eq!(into[PAGE..2 * PAGE], [0u8; PAGE]);
+        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
+        // SAFETY: our whole allocation, released once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_size_for(tight, None), default);
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let chunk = chunk_size_for(tight, parse_chunk_override(raw));
+                assert_eq!(chunk, mib << 20);
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+            }
+            for invalid in ["", "0", "3", "8", "16", "-1", "2MB"] {
+                assert_eq!(parse_chunk_override(invalid), None);
+                assert_eq!(chunk_size_for(tight, parse_chunk_override(invalid)), default);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_cursor_rechecks_after_racing_refill_and_preserves_alignment() {
+        let mut bytes = vec![0_u8; UPLOAD as usize];
+        let data = bytes.as_mut_ptr();
+        let cursor = Mutex::new(None);
+        let make = |buffer| Upload { buffer, data, used: 0 };
+        let (buffer, offset, ptr) = cut_upload(&cursor, 17, || {
+            let first = cut_upload(&cursor, 1, || Some(make(1))).unwrap();
+            assert_eq!(first, (1, 0, data));
+            Some(make(2))
+        }).unwrap();
+        assert_eq!((buffer, offset, ptr), (1, 16, data.wrapping_add(16)));
+        assert_eq!(cursor.lock().unwrap().as_ref().unwrap().used, 48);
+        cursor.lock().unwrap().as_mut().unwrap().used = UPLOAD - 16;
+        assert!(cut_upload(&cursor, 17, || None).is_none());
+        assert_eq!(cut_upload(&cursor, 16, || unreachable!()).unwrap().1, UPLOAD - 16);
+        assert_eq!(cut_upload(&cursor, 1, || Some(make(3))).unwrap(), (3, 0, data));
+    }
+
+    #[test]
+    fn late_submission_pins_geometry_until_its_own_fence() {
+        let mut grace = RecordingGrace::default();
+        grace.released(10, 2);
+        grace.released(10, 2);
+        grace.released(11, 3);
+        assert_eq!(grace.ready(12, (60, 60)), 0);
+        // A previously recorded list reached submission in the grace window.
+        assert_eq!(grace.ready(13, (63, 60)), 0);
+        assert_eq!(grace.ready(14, (70, 62)), 0);
+        assert_eq!(grace.ready(15, (72, 63)), 2);
+        assert_eq!(grace.ready(16, (80, 70)), 1);
+        assert_eq!(grace.ready(17, (90, 90)), 0);
+        grace.released(18, 8);
+        assert_eq!(grace.ready(25, (95, 95)), 0);
+        assert_eq!(grace.ready(26, (96, 96)), 1);
+    }
+
+    fn piece(address: u64, system: usize, used: usize) -> Piece {
+        Piece {
+            id: address,
+            slot: 0,
+            offset: address,
+            len: (used as u64).max(1).next_multiple_of(UNIT),
+            system,
+            used,
+            object: address as usize,
+            bind: 0,
+            kind: Kind::Placed,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    fn insert(s: &mut State, bounds: &LiveBounds, address: u64, system: usize, used: usize) {
+        bounds.insert(&mut s.pieces, address, piece(address, system, used));
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn live_bounds_follow_both_edges_and_reopen_after_empty() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        assert!(!bounds.may_hold(0));
+        for i in [4, 1, 8] {
+            insert(&mut s, &bounds, i * UNIT, 0, 2 * UNIT as usize);
+        }
+        assert!(!bounds.may_hold(UNIT - 1));
+        assert!(bounds.may_hold(UNIT));
+        assert!(bounds.may_hold(10 * UNIT - 1));
+        assert!(!bounds.may_hold(10 * UNIT));
+        assert!(bounds.may_hold(3 * UNIT) && s.at(3 * UNIT).is_none());
+        for i in [1, 8, 8] {
+            bounds.remove(&mut s.pieces, i * UNIT);
+        }
+        assert_eq!(bounds.count.load(Relaxed), 1);
+        assert!(!bounds.may_hold(4 * UNIT - 1));
+        assert!(!bounds.may_hold(6 * UNIT));
+        bounds.remove(&mut s.pieces, 4 * UNIT);
+        assert!(!bounds.may_hold(4 * UNIT));
+        insert(&mut s, &bounds, 0, 0, 0);
+        assert!(bounds.may_hold(UNIT - 1));
+        assert!(!bounds.may_hold(UNIT));
+    }
+
+    #[test]
+    fn concurrent_edge_churn_never_rejects_a_live_piece() {
+        let bounds = LiveBounds::new();
+        let mut s = State::default();
+        insert(&mut s, &bounds, 4 * UNIT, 0, 1);
+        let table = Mutex::new(s);
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for i in 1..=6 {
+                let (table, bounds, start) = (&table, &bounds, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..512 {
+                        let at = i * UNIT;
+                        if i != 4 {
+                            bounds.insert(&mut table.lock().unwrap().pieces, at, piece(at, 0, 1));
+                        }
+                        assert!(bounds.may_hold(at));
+                        assert!(bounds.may_hold(at + UNIT - 1));
+                        assert!(bounds.may_hold(4 * UNIT));
+                        assert!(!bounds.may_hold(7 * UNIT));
+                        if i != 4 {
+                            let mut s = table.lock().unwrap();
+                            bounds.remove(&mut s.pieces, at).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(bounds.count.load(Relaxed), 1);
+        assert!(!bounds.may_hold(4 * UNIT - 1));
+        assert!(!bounds.may_hold(5 * UNIT));
+    }
+
+    #[test]
+    fn spanning_piece_meets_partial_queries_once_and_mutation_respects_gaps() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 100, 5 * REACH);
+        let next = 8 * REACH as u64;
+        insert(&mut s, &bounds, next, 3 * REACH, 0);
+        let found = s.meeting(2 * REACH + 17, 5 * REACH);
+        assert_eq!(found.as_slice(), [UNIT, next]);
+        assert!(!found.spilled());
+        let end = UNIT + 5 * REACH as u64;
+        s.at_mut(end - 1).unwrap().written = true;
+        assert!(s.at(UNIT).unwrap().1.written);
+        assert!(s.at_mut(end).is_none());
+        assert!(!s.at_mut(next).unwrap().written);
+    }
+
+    #[test]
+    fn a_piece_made_without_its_bytes_is_not_kept() {
+        for went in [Went::Up, Went::Nowhere, Went::Zeros] {
+            assert_eq!(went.keeps(true), went == Went::Up);
+            assert!(went.keeps(false), "off: kept as before");
+        }
+    }
+
+    #[test]
+    fn only_the_piece_that_was_made_is_given_back() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 0, 4096);
+        insert(&mut s, &bounds, 32 * UNIT, 4096, 4096);
+        // (The tests' pieces have their address for an id.)
+        s.give_back(UNIT, 32 * UNIT, &bounds);
+        s.give_back(2 * UNIT, 2 * UNIT, &bounds);
+        assert_eq!((s.pieces.len(), s.resting.len()), (2, 0));
+        s.give_back(UNIT, UNIT, &bounds);
+        assert!(s.at(UNIT).is_none() && s.at(32 * UNIT).is_some());
+        assert_eq!((s.by_object.len(), s.resting.len()), (1, 1));
+        // Its space rests like any released piece's: recorded lists may name it.
+        assert_eq!(s.by_system[&0], [32 * UNIT]);
+        s.give_back(UNIT, UNIT, &bounds);
+        assert_eq!(s.resting.len(), 1);
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, &bounds, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, &bounds, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, &bounds, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected.as_slice(), [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected.as_slice());
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address, &bounds);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|rest| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 0, 4096);
+        insert(&mut s, &bounds, 32 * UNIT, 4096, 4096);
+        insert(&mut s, &bounds, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        for i in (0..2048).rev() {
+            insert(&mut s, &bounds, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected.as_slice());
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address, &bounds);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
@@ -1031,8 +2365,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
         if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
+            && let Some(p) = s.at_mut(address)
         {
             p.bound = true;
         }
@@ -1055,7 +2388,7 @@ pub(crate) fn arena_asked(address: u64, at: &'static std::panic::Location<'stati
 /// The system copy of piece address `address`: where the CPU finds the
 /// bytes the piece was made from. None for an address with no live piece.
 pub fn system(address: u64) -> Option<u64> {
-    if !holds(address, 1) {
+    if !LIVE.may_hold(address) {
         return None;
     }
     let g = state();
@@ -1091,6 +2424,10 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    if !LIVE.may_hold(at) {
+        add(READ_NO_PIECE, 1);
+        return at;
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1110,6 +2447,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
+    if !LIVE.may_hold(at) {
+        add(READ_NO_PIECE, 1);
+        return Some(at);
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1127,13 +2468,16 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    if !LIVE.may_hold(address) {
+        add(WRITES_NO_PIECE, 1);
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let Some(p) = s.at_mut(address) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
     #[cfg(feature = "diagnostics")]
     {
@@ -1217,7 +2561,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if s.pieces.get(&address).is_some_and(|p| size > p.len) {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -1233,10 +2577,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     }
     let g = state();
     let Some(s) = g.as_ref() else { return };
-    let same = match (s.at(header), s.at(vb)) {
-        (Some((a, _)), Some((b, _))) => a == b,
-        _ => false,
-    };
+    let same = s.at(vb).is_some_and(|(&start, p)| header >= start && header - start < p.len.max(UNIT));
     if !same {
         add(HEADER_OUTSIDE, 1);
     }
@@ -1249,6 +2590,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1285,12 +2627,15 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const IN_PLACE: usize = 56;
+    pub(super) const IN_PLACE_FAULTED: usize = 57;
+    pub(super) const COUNTS: usize = 58;
 }
 use at::*;
 
@@ -1483,7 +2828,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            PENDING.lock().unwrap_or_else(|e| e.into_inner()).outstanding(),
         )
     });
     tracing::debug!(
@@ -1495,7 +2840,8 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, system copies read in place {:.2} (of them faulted and read through the kernel {}), waits \
+         for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1522,6 +2868,8 @@ pub(crate) fn report(frames: f64) {
         c[NO_BUFFER],
         c[NO_UPLOAD],
         c[UNREADABLE],
+        per(IN_PLACE) + per(IN_PLACE_FAULTED),
+        c[IN_PLACE_FAULTED],
         per(WAITS),
         per(WAIT_TIMEOUTS),
     );
@@ -1529,10 +2877,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -1547,15 +2895,16 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -1565,6 +2914,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);

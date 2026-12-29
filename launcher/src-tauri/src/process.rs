@@ -1,19 +1,26 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
-    config::{self, Config, GAME_EXE, PlayStationInput},
+    config::{self, Config, ENGINE_NATIVE, GAME_EXE, PlayStationInput},
+    foreground, native,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -29,7 +36,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
-            Self::Shaders => "Prepare Shaders",
+            Self::Shaders => "Prepare Game Files",
             Self::Profile => "NVIDIA Shader Profile",
         }
     }
@@ -48,23 +55,87 @@ struct Status {
     shader_verified: Option<bool>,
 }
 
+/// Progress emitted by the native preparation steps (`apps/larp/src/native/window.rs` and
+/// `native/crates/tequila-pc/src/panels/waiting.rs`) when embedded in the launcher.
+pub const NATIVE_EMBED_ENV: &str = "TEQUILA_NATIVE_EMBED_DIR";
+
+/// Locked false in v1.0 so Stage 2 cannot be bypassed before completion.
+pub const ALLOW_STAGE2_PLAY_NOW: bool = false;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeProgress {
+    pub phase: String,
+    pub title: String,
+    pub about: String,
+    pub step_line: String,
+    pub count_line: String,
+    pub doing_line: String,
+    pub percent: u64,
+    pub indeterminate: bool,
+    pub can_play_now: bool,
+    pub play_label: String,
+    pub play_about: String,
+    pub begins: bool,
+    pub hastens: bool,
+}
+
+const PLAY_PACE: Duration = Duration::from_millis(500);
+const JOB_PACE: Duration = Duration::from_millis(60);
+const HELD_LINES: usize = 8000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+
 #[derive(Serialize, Clone)]
 pub struct Line {
     pub source: &'static str,
     pub text: String,
+    pub at: u64,
+}
+
+impl Line {
+    fn new(source: &'static str, text: impl Into<String>) -> Self {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            source,
+            text: text.into(),
+            at,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Held(VecDeque<Line>);
+
+impl Held {
+    fn add(&mut self, lines: Vec<Line>) {
+        self.0.extend(lines);
+        let over = self.0.len().saturating_sub(HELD_LINES);
+        self.0.drain(..over);
+    }
+
+    fn take(&mut self) -> Vec<Line> {
+        std::mem::take(&mut self.0).into()
+    }
 }
 
 #[derive(Default)]
 struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
+    native: Option<native::Game>,
+    embed_dir: Option<PathBuf>,
     cancelled: bool,
+    stopped: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
     recent_logs: Arc<Mutex<Vec<Line>>>,
+    last_env: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Runner {
@@ -75,9 +146,6 @@ impl Runner {
             .clone()
     }
 }
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
 fn creation_flags_for(kind: Kind) -> u32 {
     match kind {
@@ -96,45 +164,19 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-#[cfg(windows)]
-struct SleepLockGuard;
-
-#[cfg(windows)]
-impl SleepLockGuard {
-    fn acquire() -> Self {
-        const ES_CONTINUOUS: u32 = 0x8000_0000;
-        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-        unsafe extern "system" {
-            fn SetThreadExecutionState(es_flags: u32) -> u32;
+fn ps_single_quote(text: &str) -> String {
+    // PowerShell also ends a '...' string at the typographic quotes, which are
+    // legal in Windows folder names. Doubling any of them keeps it literal.
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(c);
         }
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-        }
-        Self
+        quoted.push(c);
     }
-}
-
-#[cfg(windows)]
-impl Drop for SleepLockGuard {
-    fn drop(&mut self) {
-        const ES_CONTINUOUS: u32 = 0x8000_0000;
-        unsafe extern "system" {
-            fn SetThreadExecutionState(es_flags: u32) -> u32;
-        }
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-struct SleepLockGuard;
-
-#[cfg(not(windows))]
-impl SleepLockGuard {
-    fn acquire() -> Self {
-        Self
-    }
+    quoted.push('\'');
+    quoted
 }
 
 pub(crate) fn encode_ps_utf16le_base64(script: &str) -> String {
@@ -165,36 +207,157 @@ pub(crate) fn encode_ps_utf16le_base64(script: &str) -> String {
     out
 }
 
-fn ps_single_quote(text: &str) -> String {
+fn clear_embed_files(dir: &Path) {
+    let _ = fs::remove_file(dir.join("state.json"));
+    let _ = fs::remove_file(dir.join("state.tmp"));
+    let _ = fs::remove_file(dir.join("action.txt"));
+    let _ = fs::remove_file(dir.join("action.tmp"));
+}
+
+fn write_embed_action(dir: &Path, action: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("action.tmp");
+    let dst = dir.join("action.txt");
+    fs::write(&tmp, action)?;
+    if fs::rename(&tmp, &dst).is_err() {
+        fs::write(&dst, action)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn read_embed_progress(dir: &Path) -> Option<NativeProgress> {
+    fs::read_to_string(dir.join("state.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<NativeProgress>(&raw).ok())
+        .map(|mut p| {
+            // Classic door 3 + Stage 2 lock: never surface Play Now while Stage 1 or ALLOW_STAGE2_PLAY_NOW == false.
+            if p.phase != "waiting" || !ALLOW_STAGE2_PLAY_NOW {
+                p.can_play_now = false;
+            }
+            p
+        })
+}
+
+fn watch_native_embed(app: AppHandle, dir: PathBuf, stop: Arc<AtomicBool>) {
+    let mut last: Option<NativeProgress> = None;
+    let mut seen_any = false;
+    while !stop.load(Ordering::Relaxed) {
+        let current = read_embed_progress(&dir);
+        if current.is_some() {
+            seen_any = true;
+        }
+        if current != last {
+            let _ = app.emit("native-progress", current.clone());
+            last = current;
+        }
+        let pace = if last.is_some() {
+            Duration::from_millis(150)
+        } else if seen_any {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(200)
+        };
+        thread::sleep(pace);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn caller_dxcache(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("LARP_CACHE_DIR").is_some() {
+        return None;
+    }
+    let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
+    Some(local.join("larp").join("dxcache"))
+}
+
+pub(crate) fn nvprofile_elevated_ps_script_with(
+    exe: &Path,
+    root: &Path,
+    dxcache: Option<&Path>,
+) -> String {
+    let target = root.join(native::FOLDER).join(native::PROGRAM);
+    let classic_exe = root.join(crate::updater::CLASSIC_ENGINE_NAME);
+    if classic_exe.is_file() {
+        let mut invoke = format!(
+            "& {} 'nv-profile' '--mb' '2048' '--exe' {}",
+            ps_single_quote(&exe.to_string_lossy()),
+            ps_single_quote(&target.to_string_lossy()),
+        );
+        if let Some(dir) = dxcache {
+            invoke.push_str(&format!(
+                " '--dxcache-dir' {}",
+                ps_single_quote(&dir.to_string_lossy())
+            ));
+        }
+        invoke.push_str("; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { exit $LASTEXITCODE }");
+        let classic_invoke = format!(
+            "& {} 'nvprofile'; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) {{ exit $LASTEXITCODE }}",
+            ps_single_quote(&classic_exe.to_string_lossy()),
+        );
+        let inner = format!("$ErrorActionPreference = 'Stop'; {invoke}; {classic_invoke}");
+        let inner_encoded = encode_ps_utf16le_base64(&inner);
+        return format!(
+            "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',{}) -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+            ps_single_quote(&inner_encoded),
+            ps_single_quote(&root.to_string_lossy()),
+        );
+    }
+    // Start-Process joins ArgumentList with spaces. Preserve literal double quotes
+    // for the child's argv as well as quoting the string for PowerShell itself.
+    let extra = dxcache.map_or_else(String::new, |path| {
+        format!(
+            ",'--dxcache-dir',{}",
+            ps_single_quote(&format!("\"{}\"", path.display()))
+        )
+    });
     format!(
-        "'{}'",
-        text.replace('\'', "''")
-            .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''")
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{}{extra}) -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(&format!("\"{}\"", target.to_string_lossy())),
+        ps_single_quote(&root.to_string_lossy()),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
+    nvprofile_elevated_ps_script_with(exe, root, None)
 }
 
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = nvprofile_elevated_ps_script(exe, root);
+    let _ = crate::updater::materialize_classic_engine(root);
+    let dxcache = caller_dxcache(|name| std::env::var_os(name));
+    if let Some(dir) = &dxcache {
+        // Create it before UAC so a different administrator cannot become its owner.
+        if !dir.is_absolute() {
+            eprintln!(
+                "launcher: expected an absolute NVIDIA DXCache directory, got {}",
+                dir.display()
+            );
+            return false;
+        }
+        if let Err(error) = fs::create_dir_all(dir) {
+            eprintln!(
+                "launcher: could not create NVIDIA DXCache directory {}: {error}",
+                dir.display()
+            );
+            return false;
+        }
+    }
+    let script = nvprofile_elevated_ps_script_with(exe, root, dxcache.as_deref());
     let encoded = encode_ps_utf16le_base64(&script);
     command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
         .status()
-        .is_ok_and(|s| s.success())
-}
-
-pub(crate) fn nvprofile_elevated_ps_script(exe: &Path, root: &Path) -> String {
-    let exe_name = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("DukkanGamesEngine.exe");
-    format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{}) -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
-        ps_single_quote(&exe.to_string_lossy()),
-        ps_single_quote(exe_name),
-        ps_single_quote(&root.to_string_lossy()),
-    )
+        .is_ok_and(|s| s.success() || s.code() == Some(3))
 }
 
 #[cfg(not(windows))]
@@ -202,41 +365,129 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
     false
 }
 
-/// Warns in the launcher console before Play / Prepare Shaders when foreign
-/// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
-/// DukkanGames Port's `shader-replace/` folder.
-fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
-    let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
-        return;
-    };
-    let audit = crate::pcsetup::audit_shader_replace(&dir);
-    if audit.foreign_files.is_empty() {
-        return;
+/// Applies Windows Developer Mode and/or NVIDIA `nv-profile --mb 2048` in a single UAC elevation.
+/// Creates `<LOCALAPPDATA>\larp\dxcache` before UAC so an elevated administrator never owns it.
+#[cfg(windows)]
+pub(crate) fn run_enable_native_prereqs_elevated(
+    exe: Option<&Path>,
+    root: Option<&Path>,
+    enable_dev_mode: bool,
+) -> bool {
+    if !enable_dev_mode && (exe.is_none() || root.is_none()) {
+        return true;
     }
-    let marker = if audit.has_victory_marker {
-        " (Victory / ReVictory shader pack detected)"
-    } else {
-        ""
-    };
-    output.note(&format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
-        audit.foreign_files.len(),
-    ));
+    let mut parts: Vec<String> = Vec::new();
+    if enable_dev_mode {
+        parts.push(
+            "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord"
+                .to_owned(),
+        );
+    }
+    if let (Some(exe), Some(root)) = (exe, root) {
+        let dxcache = caller_dxcache(|name| std::env::var_os(name));
+        if let Some(dir) = &dxcache {
+            if !dir.is_absolute() {
+                eprintln!(
+                    "launcher: expected an absolute NVIDIA DXCache directory, got {}",
+                    dir.display()
+                );
+                return false;
+            }
+            if let Err(error) = fs::create_dir_all(dir) {
+                eprintln!(
+                    "launcher: could not create NVIDIA DXCache directory {}: {error}",
+                    dir.display()
+                );
+                return false;
+            }
+        }
+        let target = root.join(native::FOLDER).join(native::PROGRAM);
+        let mut invoke = format!(
+            "& {} 'nv-profile' '--mb' '2048' '--exe' {}",
+            ps_single_quote(&exe.to_string_lossy()),
+            ps_single_quote(&target.to_string_lossy()),
+        );
+        if let Some(dir) = &dxcache {
+            invoke.push_str(&format!(
+                " '--dxcache-dir' {}",
+                ps_single_quote(&dir.to_string_lossy())
+            ));
+        }
+        invoke.push_str("; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { exit $LASTEXITCODE }");
+        parts.push(invoke);
+        let classic_exe = crate::updater::materialize_classic_engine(root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| root.join(crate::updater::CLASSIC_ENGINE_NAME));
+        if classic_exe.is_file() {
+            parts.push(format!(
+                "& {} 'nvprofile'; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) {{ exit $LASTEXITCODE }}",
+                ps_single_quote(&classic_exe.to_string_lossy()),
+            ));
+        }
+    }
+    let inner = format!("$ErrorActionPreference = 'Stop'; {}", parts.join("; "));
+    let inner_encoded = encode_ps_utf16le_base64(&inner);
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',{}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        ps_single_quote(&inner_encoded),
+    );
+    let encoded = encode_ps_utf16le_base64(&script);
+    command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .status()
+        .is_ok_and(|s| s.success() || s.code() == Some(3))
 }
 
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `DukkanGamesEngine.exe` before launching Play; prompts UAC once only when
-/// `nv-profile` reports the shader heap is missing or below 2048 MiB.
-fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+#[cfg(not(windows))]
+pub(crate) fn run_enable_native_prereqs_elevated(
+    _exe: Option<&Path>,
+    _root: Option<&Path>,
+    _enable_dev_mode: bool,
+) -> bool {
+    false
+}
+
+/// P0-11: Pre-registers or verifies the NVIDIA 2048 MiB shader-heap and rBAR profile for Native and Classic engines.
+fn ensure_nvprofile(native_exe: &Path, root: &Path, active_engine: &str, output: &mut Output) {
+    static NVPROFILE_RBAR_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
     let hw = crate::hardware::detect_gpu_driver();
     let is_nvidia = hw.vendor == 0x10de || hw.gpu.to_ascii_lowercase().contains("nvidia");
-    if !is_nvidia || !exe.is_file() {
+    if !is_nvidia {
         return;
     }
-    let needs_apply = match crate::pcsetup::query_nvprofile_heap_mb(exe, root) {
-        Some(Some(mb)) => mb < 2048,
-        Some(None) => true,
-        None => return,
+    let needs_apply = if active_engine == "classic" {
+        let classic_exe = crate::updater::materialize_classic_engine(root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| root.join(crate::updater::CLASSIC_ENGINE_NAME));
+        if !classic_exe.is_file() {
+            return;
+        }
+        match crate::pcsetup::query_classic_nvprofile_status(&classic_exe, root) {
+            Some(Some(mb)) => mb != 2048,
+            Some(None) => true,
+            None => return,
+        }
+    } else {
+        if !native_exe.is_file() {
+            return;
+        }
+        let st = match crate::pcsetup::query_nvprofile_status(native_exe, root) {
+            Some(st) => st,
+            None => return,
+        };
+        let needs_heap = st.heap_mb.is_none_or(|mb| mb != 2048);
+        let needs_rbar = !st.rbar_enabled && !NVPROFILE_RBAR_ATTEMPTED.swap(true, Ordering::Relaxed);
+        needs_heap || needs_rbar
     };
     if needs_apply {
         output.set_status(
@@ -244,42 +495,12 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
             "Applying NVIDIA driver shader profile (UAC prompt)…",
         );
         output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
+        if run_nvprofile_elevated(native_exe, root) {
             output.note("NVIDIA driver shader heap profile applied.");
         } else {
             output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
         }
     }
-}
-
-/// Resolves optional CPU-optimized engine executables (`DukkanGamesEngine-znver5.exe` or
-/// `DukkanGamesEngine-alderlake.exe`) beside `DukkanGamesEngine.exe` via `cpu-variant`.
-pub(crate) fn resolve_cpu_variant_exe(larp_exe: &Path) -> PathBuf {
-    let is_default_engine = larp_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGamesEngine.exe"));
-    if !is_default_engine || !larp_exe.is_file() {
-        return larp_exe.to_path_buf();
-    }
-    let Some(dir) = larp_exe.parent() else {
-        return larp_exe.to_path_buf();
-    };
-    let Ok(out) = command(larp_exe).current_dir(dir).arg("cpu-variant").output() else {
-        return larp_exe.to_path_buf();
-    };
-    if !out.status.success() {
-        return larp_exe.to_path_buf();
-    }
-    let variant = String::from_utf8_lossy(&out.stdout);
-    let candidate = match variant.trim() {
-        "znver5" => Some(dir.join("DukkanGamesEngine-znver5.exe")),
-        "alderlake" => Some(dir.join("DukkanGamesEngine-alderlake.exe")),
-        _ => None,
-    };
-    candidate
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| larp_exe.to_path_buf())
 }
 
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
@@ -290,28 +511,271 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+fn file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn merge_jf_native_bindings_ini(
+    existing: &str,
+    source: &crate::bindings::Bindings,
+    overwrite_existing: bool,
+) -> String {
+    let mut normalized = source.clone();
+    normalized.enabled = true;
+    let rendered = crate::bindings::format_ini(&normalized);
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for line in rendered.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_owned();
+            let val = v.trim().to_owned();
+            if !key.is_empty() {
+                updates.push((key, val));
+            }
+        }
+    }
+
+    let newline = if existing.contains("\r\n") || existing.is_empty() {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_foreign_section = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_foreign_section = true;
+            lines.push(line.to_owned());
+            continue;
+        }
+        if !in_foreign_section
+            && let Some((k, _)) = line.split_once('=')
+        {
+            let trimmed_k = k.trim();
+            if let Some((canon, val)) = updates
+                .iter()
+                .find(|(uk, _)| uk.eq_ignore_ascii_case(trimmed_k))
+            {
+                let key_lower = trimmed_k.to_ascii_lowercase();
+                if seen.insert(key_lower) {
+                    if overwrite_existing || canon.eq_ignore_ascii_case("Enabled") {
+                        lines.push(format!("{canon} = {val}"));
+                    } else {
+                        lines.push(line.to_owned());
+                    }
+                }
+                continue;
+            }
+        }
+        lines.push(line.to_owned());
+    }
+    let missing: Vec<String> = updates
+        .iter()
+        .filter(|(k, _)| seen.insert(k.to_ascii_lowercase()))
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect();
+    if !missing.is_empty() {
+        let insert_at = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .unwrap_or(lines.len());
+        lines.splice(insert_at..insert_at, missing);
+    }
+    let mut updated = lines.join(newline);
+    updated.push_str(newline);
+    updated
+}
+
+pub(crate) fn sync_jf_native_controls(
+    root: &Path,
+    user_bindings: Option<&crate::bindings::Bindings>,
+) -> Result<PathBuf> {
+    sync_jf_native_controls_with_mode(root, user_bindings, true)
+}
+
+pub(crate) fn sync_jf_native_controls_with_mode(
+    root: &Path,
+    user_bindings: Option<&crate::bindings::Bindings>,
+    overwrite_existing: bool,
+) -> Result<PathBuf> {
+    let preset_dir = root.join("presets").join("native-controls");
+    let src_dll = preset_dir.join("native_input.dll");
+    ensure!(
+        src_dll.is_file(),
+        "missing preset DLL {}",
+        src_dll.display()
+    );
+    let nc_dir = root.join("native-controls");
+    let user_dir = nc_dir.join("native-input");
+    fs::create_dir_all(&user_dir).context("Creating native-controls/native-input directory")?;
+
+    let dst_dll = nc_dir.join("native_input.dll");
+    let needs_copy = if dst_dll.is_file() {
+        let src_hash = file_sha256(&src_dll).context("Hashing preset native_input.dll")?;
+        let dst_hash = file_sha256(&dst_dll).ok();
+        dst_hash != Some(src_hash)
+    } else {
+        true
+    };
+    if needs_copy {
+        fs::copy(&src_dll, &dst_dll).context("Syncing native_input.dll")?;
+    }
+
+    let user_ini = user_dir.join("native-input.ini");
+    if !user_ini.is_file() {
+        let default_ini = preset_dir.join("native-input.default.ini");
+        if default_ini.is_file() {
+            fs::copy(&default_ini, &user_ini).context("Seeding native-input.ini")?;
+        } else {
+            fs::write(&user_ini, "MenuKey = F5\r\n").context("Seeding default native-input.ini")?;
+        }
+    } else {
+        migrate_stock_native_input_menu_key(&user_ini)
+            .context("Migrating stock native-input.ini MenuKey")?;
+    }
+
+    let bindings_path = user_dir.join("bindings.ini");
+    let existing = fs::read_to_string(&bindings_path).unwrap_or_default();
+    let default_bindings;
+    let source = match user_bindings {
+        Some(b) => b,
+        None => {
+            default_bindings = crate::bindings::Bindings::default();
+            &default_bindings
+        }
+    };
+    let updated = merge_jf_native_bindings_ini(&existing, source, overwrite_existing);
+    fs::write(&bindings_path, updated).context("Syncing native-input bindings.ini")?;
+
+    let disabled_path = nc_dir.join("tequila-disabled-bindings.ini");
+    fs::write(&disabled_path, "Enabled = 0\r\nPrompts = xbox\r\n")
+        .context("Writing tequila-disabled-bindings.ini")?;
+
+    Ok(dst_dll)
+}
+
+/// Migrates an unmodified stock `native_input.dll`-generated `native-input.ini`
+/// (`MenuKey = F2`) to DukkanGames Port's non-colliding `MenuKey = F5`, leaving
+/// any user-customized or Dukkan-seeded `native-input.ini` untouched.
+fn migrate_stock_native_input_menu_key(user_ini: &Path) -> Result<()> {
+    let raw = match fs::read_to_string(user_ini) {
+        Ok(text) => text,
+        Err(_) => return Ok(()),
+    };
+    const STOCK_HEADER: &str = "# Native keyboard and mouse: the mod's own options.";
+    if !raw.contains(STOCK_HEADER) {
+        return Ok(());
+    }
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('#') && !trimmed.starts_with(';')
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("MenuKey")
+            && v.trim().eq_ignore_ascii_case("F2")
+        {
+            lines.push("MenuKey = F5".to_owned());
+            changed = true;
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    if changed {
+        let mut out = lines.join(nl);
+        if raw.ends_with('\n') {
+            out.push_str(nl);
+        }
+        fs::write(user_ini, out)?;
+    }
+    Ok(())
+}
+
 fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
         .find(|dir| dir.join(marker).is_file())
 }
 
-fn resolve_mfg_unlocker_dll(
+fn streamline_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    resolve_runtime_dir(root, game_dir, "streamline", "sl.interposer.dll")
+}
+
+/// The player's own unlocker, or the one installed beside the launcher (`mfg/MFGUnlocker.dll`).
+fn find_mfg_unlocker(
+    root: &Path,
+    game_dir: &Path,
     launch: &config::LaunchOptions,
 ) -> Result<Option<PathBuf>> {
     if !launch.mfg_unlocker.as_os_str().is_empty() {
         config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
         return Ok(Some(launch.mfg_unlocker.clone()));
     }
-    Ok(None)
+    Ok([
+        root.join("mfg").join("MFGUnlocker.dll"),
+        game_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
+    ]
+    .into_iter()
+    .find(|file| file.is_file()))
 }
 
-/// The MFG Unlocker's overlay settings, beside the working directory.
+fn resolve_mfg_unlocker(
+    root: &Path,
+    game_dir: &Path,
+    launch: &config::LaunchOptions,
+    streamline_present: bool,
+    fg_enabled: bool,
+    mfg_gen_eligible: bool,
+) -> Result<Option<PathBuf>> {
+    if !fg_enabled || !mfg_gen_eligible || !launch.use_mfg_unlocker || !streamline_present {
+        return Ok(None);
+    }
+    find_mfg_unlocker(root, game_dir, launch)
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfgStatus {
+    pub found: bool,
+    pub path: Option<PathBuf>,
+    pub streamline: bool,
+}
+
+pub fn mfg_status(config: &Config) -> MfgStatus {
+    let Ok(root) = runtime_dir(&config.paths.larp_exe) else {
+        return MfgStatus::default();
+    };
+    let game_dir = &config.paths.game_dir;
+    let path = find_mfg_unlocker(&root, game_dir, &config.launch).unwrap_or_default();
+    MfgStatus {
+        found: path.is_some(),
+        path,
+        streamline: streamline_dir(&root, game_dir).is_some(),
+    }
+}
+
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
-/// `text` (an `RTX40MFG-UI.ini`) with `[Overlay] FirstLaunchMenuShown=1`, so
-/// the unlocker does not open its menu over the game on the first start, or
-/// `None` when it already says so. Users still open it with its hotkey.
 fn mfg_menu_marked_seen(text: &str) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut section = String::new();
@@ -324,18 +788,23 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
         }
         if section == "[overlay]" {
             overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
+            if let Some((key, value)) = trimmed.split_once('=')
+                && key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown")
+            {
+                if value.trim() == "1" {
+                    return None;
                 }
+                *line = "FirstLaunchMenuShown=1".to_owned();
+                return Some(lines.join("\r\n") + "\r\n");
             }
         }
     }
-    match overlay_end.or_else(|| lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[overlay]")).map(|i| i + 1)) {
+    match overlay_end.or_else(|| {
+        lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case("[overlay]"))
+            .map(|i| i + 1)
+    }) {
         Some(at) => lines.insert(at, "FirstLaunchMenuShown=1".to_owned()),
         None => {
             if lines.last().is_some_and(|l| !l.trim().is_empty()) {
@@ -349,88 +818,689 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
 }
 
 fn overlay_theme_env(theme: &config::Theme) -> String {
-    let mut parts = Vec::with_capacity(1 + theme.colors.len());
+    let mut parts = Vec::with_capacity(16 + theme.colors.len());
     parts.push(theme.preset.clone());
+    if theme.preset == "dukkan" {
+        for (key, value) in [
+            ("bg", "#050811"),
+            ("bg-elevated", "#0b1020"),
+            ("surface", "#111a33"),
+            ("surface-hover", "#182447"),
+            ("border", "#1e2e57"),
+            ("border-strong", "#334d8c"),
+            ("fg", "#f4f6fb"),
+            ("fg-muted", "#a8b4d0"),
+            ("fg-subtle", "#6c7a9c"),
+            ("accent", "#f5b731"),
+            ("accent-fg", "#050811"),
+            ("ok", "#34d399"),
+            ("warn", "#fbbf24"),
+            ("danger", "#f87171"),
+        ] {
+            if !theme.colors.contains_key(key) {
+                parts.push(format!("{key}={value}"));
+            }
+        }
+    }
     for (key, value) in &theme.colors {
         parts.push(format!("{key}={value}"));
     }
     parts.join(";")
 }
 
-#[cfg(test)]
-const UNMANAGED_NO_MODS: &str = "LARP_NO_MODS";
 const UNMANAGED_DRED: &str = "LARP_D3D12_DRED";
 const UNMANAGED_DUALSENSE: &str = "LARP_DUALSENSE";
 const UNMANAGED_DS_SDL: &str = "LARP_DS_SDL";
-const UNMANAGED_RAW_MOUSE: &str = "LARP_MOUSE_RAW_THREAD";
-const USER_WARP_ENV: &str = "LARP_WARP";
-
-fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
-    let original = game_dir.join("amd_fidelityfx_loader_xbox_original.dll");
-    let active = game_dir.join("amd_fidelityfx_loader_xbox.dll");
-    let (a, b) = (original.metadata()?, active.metadata()?);
-    if !a.is_file() || !b.is_file() || a.len() == 0 || b.len() == 0 {
-        return Ok(false);
-    }
-    if a.len() != b.len() {
-        return Ok(true);
-    }
-    let (mut original, mut active) = (File::open(original)?, File::open(active)?);
-    let (mut left, mut right) = ([0; 8192], [0; 8192]);
-    let mut remaining = a.len();
-    while remaining > 0 {
-        let n = remaining.min(left.len() as u64) as usize;
-        original.read_exact(&mut left[..n])?;
-        active.read_exact(&mut right[..n])?;
-        if left[..n] != right[..n] {
-            return Ok(true);
-        }
-        remaining -= n as u64;
-    }
-    Ok(false)
-}
-
-fn apply_truekeys_compat(
-    child: &mut Command,
-    kind: Kind,
-    game_dir: &Path,
-    user_value: Option<&std::ffi::OsStr>,
-) -> bool {
-    if kind != Kind::Play || user_value.is_some() || game_dir.as_os_str().is_empty() {
-        return false;
-    }
-    if !game_dir.join("truekeys.ini").is_file() || !different_loaders(game_dir).unwrap_or(false) {
-        return false;
-    }
-    child.env(UNMANAGED_RAW_MOUSE, "0");
-    true
-}
 
 fn apply_unmanaged_user_launch_env(child: &mut Command, config: &Config) {
     let launch = &config.launch;
-    if !config.paths.mods_dir.as_os_str().is_empty() && config.paths.mods_dir.is_dir() {
-        child.env("LARP_MODS_DIR", &config.paths.mods_dir);
-    }
     if launch.gpu_crash_diagnostics {
         child.env(UNMANAGED_DRED, "1");
     }
     match launch.ds_input {
         PlayStationInput::Auto => {}
         PlayStationInput::Native => {
-            child.env(UNMANAGED_DUALSENSE, "native").env(UNMANAGED_DS_SDL, "0");
+            child
+                .env(UNMANAGED_DUALSENSE, "native")
+                .env(UNMANAGED_DS_SDL, "0");
         }
         PlayStationInput::Sdl => {
-            child.env(UNMANAGED_DUALSENSE, "auto").env(UNMANAGED_DS_SDL, "1");
+            child
+                .env(UNMANAGED_DUALSENSE, "auto")
+                .env(UNMANAGED_DS_SDL, "1");
         }
     }
 }
 
-fn prepare_args(mode: &str) -> &'static [&'static str] {
-    match mode {
-        "fast" => &[],
-        "balanced" => &["--prepare-mode", "balanced"],
-        _ => &["--pipelines"],
+/// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
+/// launcher's settings. `LARP_NO_MODS` is intentionally UNMANAGED so user overrides pass through.
+const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_ENGINE",
+    "LARP_PROFILE",
+    "LARP_ALLOW_STAGE2_PLAY_NOW",
+    "LARP_PC_RENDER_PREPARE",
+    "LARP_LOG",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DATA_DIR",
+    "LARP_MODS_DIR",
+    "LARP_ARABIC_MODE",
+    "LARP_ARABIC_FONT",
+    "LARP_ARABIC_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MNK",
+    "LARP_MNK_BINDINGS",
+    "LARP_NATIVE_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_OVERLAY_THEME",
+    "LARP_OVERLAY_LEGACY",
+    "LARP_XESS_FG",
+    "LARP_FG_BACKEND",
+    "LARP_FRAME_GENERATOR",
+    "LARP_MFG_UNLOCKER",
+    "LARP_FG_CAMERA",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_OWNED",
+    "LARP_RT",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PERF_OVERLAY",
+    "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_ACHIEVEMENTS",
+    "LARP_ACHIEVEMENT_SIZE",
+    "LARP_ACHIEVEMENT_PLACE",
+    "LARP_ACHIEVEMENT_VOLUME",
+    "LARP_LANGUAGE",
+    "LARP_GAME_LANGUAGE",
+    "LARP_ULTRAWIDE",
+    "LARP_NO_TEARING",
+    "LARP_VSYNC",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HAPTICS_LOG",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_XBOX_LED",
+    "LARP_MIP_BIAS",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_TEXTURE_POLICY",
+    "LARP_QUAD_PREWARM",
+    "LARP_RAIN_BARRIERS",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_CORES",
+    "LARP_CVV",
+    "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_KEEP_DRAWN_PIPELINES",
+    "LARP_KEEP_LASTING_PIPELINES",
+    "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_DISPLAY_MODE",
+    "LARP_HDR",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PEAK_NITS",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_FRAME_WARP",
+    "LARP_FRAME_WARP_BACKEND",
+    "LARP_FRAME_WARP_MAX_DEG",
+    "LARP_DOF",
+    "LARP_VIGNETTE",
+    "LARP_PANEL_SCALE",
+    "LARP_NO_ADVISOR",
+    "LARP_RR_RAW",
+    "LARP_RR_RAW_TITLE",
+    "LARP_PC_ADAPTER_LUID",
+    "LARP_PC_PREPARE_MEM_GUARD",
+    "LARP_RT_FAR_OBJECTS",
+    "LARP_STEADY_INDIRECT_LIGHT",
+    "LARP_SHADOW_FIX",
+    "LARP_YELLOW_FILTER",
+    "LARP_TRUEKEYS",
+    "TEQUILA_HOMESTEAD_START",
+];
+
+static CLASSIC_PREP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn classic_prep_running() -> bool {
+    CLASSIC_PREP_RUNNING.load(Ordering::Acquire)
+}
+
+struct ClassicPrepGuard;
+
+impl Drop for ClassicPrepGuard {
+    fn drop(&mut self) {
+        CLASSIC_PREP_RUNNING.store(false, Ordering::Release);
     }
+}
+
+const CLASSIC_REMOVED_NATIVE_ENV_KEYS: &[&str] = &[
+    "LARP_ENGINE",
+    "LARP_PC_RENDER_PREPARE",
+    "TEQUILA_NATIVE_EMBED_DIR",
+    "LARP_ALLOW_STAGE2_PLAY_NOW",
+    "LARP_ARABIC_DIR",
+    "LARP_ARABIC_MODE",
+    "LARP_ARABIC_FONT",
+    "LARP_PC_PREPARE_MEM_GUARD",
+    "LARP_STEADY_INDIRECT_LIGHT",
+    "LARP_RT_FAR_OBJECTS",
+    "LARP_FG_BACKEND",
+    "LARP_RR_RAW_TITLE",
+    "LARP_HDR_PEAK_NITS",
+    "LARP_FG_CAMERA",
+    "LARP_NO_ADVISOR",
+    "LARP_ACHIEVEMENTS",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
+    "LARP_XBOX_LED",
+    "LARP_TEXTURE_POLICY",
+    "LARP_RAIN_BARRIERS",
+    "LARP_CVV",
+    "LARP_DITTOSR_PATH",
+    "LARP_OVERLAY_LEGACY",
+    "LARP_LANGUAGE",
+    "LARP_DOF",
+    "TEQUILA_HOMESTEAD_START",
+    "LARP_TRUEKEYS",
+    "LARP_SHADOW_FIX",
+    "LARP_YELLOW_FILTER",
+];
+
+fn resolve_engine_switch_data_dir(configured_data_dir: &Path, root: &Path) -> PathBuf {
+    if configured_data_dir.as_os_str().is_empty() {
+        root.join("data")
+    } else {
+        configured_data_dir.to_path_buf()
+    }
+}
+
+fn snapshot_saves_before_engine_switch_with<B, V>(
+    prev_engine: Option<&str>,
+    next_engine: &str,
+    configured_data_dir: &Path,
+    root: &Path,
+    backup_fn: B,
+    vault_fn: V,
+) -> bool
+where
+    B: FnOnce(&str, &Path),
+    V: FnOnce(&Path),
+{
+    let Some(prev) = prev_engine.filter(|p| !p.eq_ignore_ascii_case(next_engine)) else {
+        return false;
+    };
+    let data_dir = resolve_engine_switch_data_dir(configured_data_dir, root);
+    let label = format!("engine-switch-{prev}-to-{next_engine}");
+    backup_fn(&label, &data_dir);
+    vault_fn(&data_dir);
+    true
+}
+
+fn snapshot_saves_before_engine_switch(
+    prev_engine: Option<&str>,
+    next_engine: &str,
+    configured_data_dir: &Path,
+    root: &Path,
+) -> bool {
+    snapshot_saves_before_engine_switch_with(
+        prev_engine,
+        next_engine,
+        configured_data_dir,
+        root,
+        |label, data_dir| {
+            let _ = crate::pcsetup::backup_saves_before_update(label, &[data_dir.to_path_buf()]);
+        },
+        |data_dir| {
+            let _ = crate::pcsetup::sync_saves_to_vault(data_dir);
+        },
+    )
+}
+
+pub fn configure_classic_env(
+    cmd: &mut Command,
+    install_dir: &Path,
+    classic_cache: &Path,
+    adapter_luid: Option<&str>,
+) {
+    configure_classic_env_full(cmd, install_dir, Path::new(""), classic_cache, adapter_luid, &Values::new());
+}
+
+pub fn configure_classic_env_full(
+    cmd: &mut Command,
+    install_dir: &Path,
+    game_dir: &Path,
+    classic_cache: &Path,
+    adapter_luid: Option<&str>,
+    saved_settings: &Values,
+) {
+    for key in CLASSIC_REMOVED_NATIVE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd.env("LARP_CACHE_DIR", classic_cache)
+        .env("LARP_LAZY_PIPELINES", "1");
+    let dlss_dir = resolve_runtime_dir(install_dir, game_dir, "dlss", "nvngx_dlss.dll")
+        .unwrap_or_else(|| install_dir.join("dlss"));
+    if dlss_dir.exists() {
+        cmd.env("LARP_DLSS_PATH", dlss_dir);
+    }
+    let dof_enabled = saved_settings
+        .get("depth_of_field")
+        .is_none_or(|v| !v.eq_ignore_ascii_case("off"));
+    cmd.env("LARP_DEPTH_OF_FIELD", if dof_enabled { "1" } else { "0" });
+    let classic_shaders = install_dir
+        .join("presets")
+        .join("classic-engine")
+        .join("shader-replace");
+    if classic_shaders.is_dir() {
+        cmd.env("LARP_SHADER_REPLACE", classic_shaders);
+    } else {
+        let fallback_shaders = install_dir.join("shader-replace");
+        if fallback_shaders.is_dir() {
+            cmd.env("LARP_SHADER_REPLACE", fallback_shaders);
+        }
+    }
+    if let Some(luid) = adapter_luid.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("LARP_PC_ADAPTER_LUID", luid);
+    }
+    let rr_raw = saved_settings.get("ray_reconstruction").map(String::as_str) == Some("on")
+        && saved_settings.get("beer_rr").map(String::as_str) == Some("on");
+    cmd.env("LARP_RR_RAW", if rr_raw { "1" } else { "0" });
+}
+
+fn rebuild_command_for_exe(source: &Command, exe: &Path, root: &Path, kind: Kind) -> Command {
+    let mut rebuilt = command(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        rebuilt.creation_flags(creation_flags_for(kind));
+    }
+    rebuilt
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in source.get_envs() {
+        match value {
+            Some(v) => {
+                rebuilt.env(key, v);
+            }
+            None => {
+                rebuilt.env_remove(key);
+            }
+        }
+    }
+    rebuilt.args(source.get_args());
+    rebuilt
+}
+
+fn avail_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
+            return memory.ullAvailPhys;
+        }
+    }
+    config::host_ram()
+}
+
+fn unix_timestamp_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+fn parse_classic_prep_progress(line: &str) -> Option<(u64, u64)> {
+    for token in line.split(|c: char| !c.is_ascii_digit() && c != '/') {
+        if let Some((left, right)) = token.split_once('/')
+            && !left.is_empty()
+            && !right.is_empty()
+            && let (Ok(done), Ok(total)) = (left.parse::<u64>(), right.parse::<u64>())
+            && total > 0
+            && done <= total
+        {
+            return Some((done, total));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClassicPrepProgress {
+    phase: &'static str,
+    line: String,
+    message: String,
+    done: Option<u64>,
+    total: Option<u64>,
+    percent: Option<f64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClassicPrepDone {
+    ok: bool,
+    pipelines: u64,
+    error: Option<String>,
+    cancelled: bool,
+}
+
+pub fn start_classic_shader_prep(app: AppHandle, runner: &Runner, config: &Config) -> Result<()> {
+    let mut active = runner.lock_active();
+    ensure!(
+        active.kind.is_none() && !native::any_engine_running() && !classic_prep_running(),
+        "Another operation or shader preparation is already running"
+    );
+    native::check_playing_lock(&config.paths.data_dir)?;
+    let probe = crate::hardware::native_rebar_status();
+    let install_dir = runtime_dir(&config.paths.larp_exe)?;
+    let _ = fs::remove_file(install_dir.join("shader-prep-receipt-classic.json.part"));
+    let classic_exe = crate::updater::materialize_classic_engine(&install_dir)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to materialize {} in {}",
+            crate::updater::CLASSIC_ENGINE_NAME,
+            install_dir.display()
+        )
+    })?;
+    let classic_cache =
+        config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+    fs::create_dir_all(&classic_cache).context("Creating the Classic shader cache directory")?;
+    if let Some(free_bytes) = native::free(&classic_cache) {
+        ensure!(
+            free_bytes >= crate::shader_prep::CLASSIC_CACHE_MIN_FREE_BYTES,
+            "Not enough free disk space in {} for Classic shader cache ({} bytes free, need at least {}).",
+            classic_cache.display(),
+            free_bytes,
+            crate::shader_prep::CLASSIC_CACHE_MIN_FREE_BYTES
+        );
+    }
+    let total_ram = config::host_ram();
+    let avail_ram = avail_ram_bytes();
+    let logical_cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let jobs = crate::shader_prep::recommended_classic_prep_jobs(
+        total_ram,
+        avail_ram,
+        logical_cores,
+    );
+
+    CLASSIC_PREP_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| anyhow::anyhow!("Classic shader preparation is already running"))?;
+
+    let mut cmd = command(&classic_exe);
+    cmd.current_dir(&install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "prepare-shaders",
+            "--console",
+            &config.launch.console,
+            "--pipelines",
+            "--jobs",
+            &jobs.to_string(),
+        ])
+        .env("LARP_CACHE_DIR", &classic_cache)
+        .env("LARP_DATA_DIR", &config.paths.data_dir)
+        .env("LARP_GAME_DIR", &config.paths.game_dir);
+    let dlss_dir = resolve_runtime_dir(&install_dir, &config.paths.game_dir, "dlss", "nvngx_dlss.dll")
+        .unwrap_or_else(|| install_dir.join("dlss"));
+    if dlss_dir.exists() {
+        cmd.env("LARP_DLSS_PATH", dlss_dir);
+    }
+    let classic_shaders = install_dir
+        .join("presets")
+        .join("classic-engine")
+        .join("shader-replace");
+    if classic_shaders.is_dir() {
+        cmd.env("LARP_SHADER_REPLACE", classic_shaders);
+    } else {
+        let fallback_shaders = install_dir.join("shader-replace");
+        if fallback_shaders.is_dir() {
+            cmd.env("LARP_SHADER_REPLACE", fallback_shaders);
+        }
+    }
+    if let Some(luid) = probe
+        .adapter_luid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("LARP_PC_ADAPTER_LUID", luid);
+    }
+
+    let engine_build_id = crate::updater::installed_build_id(&classic_exe)
+        .or_else(|| crate::updater::installed_build_id(&config.paths.larp_exe))
+        .unwrap_or_default();
+    let gpu = probe.gpu_name.clone().unwrap_or_default();
+    let driver_version = probe.driver_version.clone().unwrap_or_default();
+    let console = config.launch.console.clone();
+    let logs = app
+        .state::<crate::Launcher>()
+        .base
+        .join("logs");
+    let _ = fs::create_dir_all(&logs);
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("launcher.log"))
+        .ok();
+    runner
+        .recent_logs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+
+    *active = Active {
+        kind: Some(Kind::Shaders),
+        child: None,
+        native: None,
+        embed_dir: None,
+        cancelled: false,
+        stopped: None,
+    };
+    drop(active);
+
+    let _ = app.emit(
+        "process-status",
+        Status {
+            kind: Kind::Shaders,
+            active: true,
+            code: Some("starting"),
+            message: "Preparing Classic shaders…".into(),
+            done: None,
+            total: None,
+            failed: false,
+            shader_verified: None,
+        },
+    );
+
+    let runner = runner.clone();
+    thread::Builder::new()
+        .name("classic-shader-prep".into())
+        .spawn(move || {
+            let _guard = ClassicPrepGuard;
+            let mut pipelines = 0u64;
+            let mut cancelled = false;
+            let run_result: Result<()> = (|| {
+                let mut child = cmd
+                    .spawn()
+                    .with_context(|| format!("Starting {}", classic_exe.display()))?;
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                {
+                    let mut active = runner.lock_active();
+                    if active.cancelled {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        cancelled = true;
+                        return Ok(());
+                    }
+                    active.child = Some(child);
+                }
+                let (tx, rx) = mpsc::channel::<Line>();
+                let out_handle = stdout.map(|stdout| {
+                    let tx = tx.clone();
+                    thread::spawn(move || read_lines(stdout, "stdout", tx))
+                });
+                let err_handle = stderr.map(|stderr| {
+                    let tx = tx.clone();
+                    thread::spawn(move || read_lines(stderr, "stderr", tx))
+                });
+                drop(tx);
+                for line in rx {
+                    if let Some(f) = log_file.as_mut() {
+                        let _ = writeln!(f, "[{}] {}", line.source, line.text);
+                    }
+                    {
+                        let mut recent = runner
+                            .recent_logs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        recent.push(line.clone());
+                        if recent.len() > 160 {
+                            let drop_count = recent.len() - 160;
+                            recent.drain(..drop_count);
+                        }
+                    }
+                    if let Some((done, total)) = parse_classic_prep_progress(&line.text) {
+                        pipelines = pipelines.max(total.max(done));
+                        let _ = app.emit(
+                            "classic-prep-progress",
+                            ClassicPrepProgress {
+                                phase: "compiling",
+                                line: line.text.clone(),
+                                message: line.text.clone(),
+                                done: Some(done),
+                                total: Some(total),
+                                percent: Some((done as f64 / total as f64) * 100.0),
+                            },
+                        );
+                    } else {
+                        let _ = app.emit(
+                            "classic-prep-progress",
+                            ClassicPrepProgress {
+                                phase: "scanning",
+                                line: line.text.clone(),
+                                message: line.text.clone(),
+                                done: None,
+                                total: None,
+                                percent: None,
+                            },
+                        );
+                    }
+                    let _ = app.emit("process-log", vec![line]);
+                }
+                if let Some(handle) = out_handle {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = err_handle {
+                    let _ = handle.join();
+                }
+                let maybe_child = runner.lock_active().child.take();
+                let status = if let Some(mut c) = maybe_child {
+                    c.wait().context("Waiting for Classic shader preparation")?
+                } else {
+                    cancelled = runner.lock_active().cancelled;
+                    return Ok(());
+                };
+                cancelled = runner.lock_active().cancelled;
+                if cancelled {
+                    return Ok(());
+                }
+                ensure!(
+                    status.success(),
+                    "Classic shader preparation failed with exit code {}",
+                    status
+                        .code()
+                        .map_or_else(|| "unknown".into(), |c| c.to_string())
+                );
+                let receipt = crate::shader_prep::ClassicShaderPrepReceipt {
+                    schema: 1,
+                    status: "complete".into(),
+                    engine_build_id,
+                    gpu,
+                    driver_version,
+                    console,
+                    pipelines,
+                    created_utc: unix_timestamp_utc(),
+                };
+                crate::shader_prep::write_classic_receipt_atomic(&install_dir, &receipt)?;
+                Ok(())
+            })();
+            {
+                let mut active = runner.lock_active();
+                if active.cancelled {
+                    cancelled = true;
+                }
+                *active = Active::default();
+            }
+            let (ok, error, code, message, failed) = if cancelled {
+                (false, None, Some("canceled"), "Operation canceled".into(), false)
+            } else {
+                match run_result {
+                    Ok(()) => (true, None, Some("finished"), "Classic shader preparation finished".into(), false),
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        (false, Some(msg.clone()), Some("failed"), msg, true)
+                    }
+                }
+            };
+            let _ = app.emit(
+                "process-status",
+                Status {
+                    kind: Kind::Shaders,
+                    active: false,
+                    code,
+                    message,
+                    done: None,
+                    total: None,
+                    failed,
+                    shader_verified: None,
+                },
+            );
+            let _ = app.emit(
+                "classic-prep-done",
+                ClassicPrepDone {
+                    ok,
+                    pipelines,
+                    error,
+                    cancelled,
+                },
+            );
+        })
+        .context("Spawning Classic shader preparation thread")?;
+
+    Ok(())
+}
+
+fn is_managed_larp_env(upper_name: &str) -> bool {
+    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+        || SETTINGS
+            .iter()
+            .filter_map(|def| def.env)
+            .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
 fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: Option<u32>) -> Result<bool> {
@@ -447,240 +1517,17 @@ fn configure_for_vendor(config: &mut Config, kind: Kind, vendor_id: Option<u32>)
     Ok(nvidia)
 }
 
-#[derive(Default)]
-struct Preparation {
-    report: Option<(u64, u64, u64)>,
-    malformed: bool,
-    cache_errors: u64,
-    mesh: u64,
-    failures: u64,
-    no_shaders: Option<u64>,
-    no_pipelines: bool,
-    rejected_pipeline: bool,
-    unsupported_mesh: bool,
-    cache_error: bool,
-}
-
-impl Preparation {
-    fn count(text: &str) -> Option<u64> {
-        if text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        text.parse().ok()
-    }
-
-    fn summary(text: &str) -> Option<(u64, u64, u64)> {
-        let report = text.strip_prefix("prepared ")?.trim_start();
-        if report == "0/0 shaders (no shader containers found)" {
-            return Some((0, 0, 0));
-        }
-        let (counts, rest) = report.split_once(" shaders (")?;
-        let (prepared, total) = counts.split_once('/')?;
-        let (cached, rest) = rest.split_once(" cached, ")?;
-        let (translated, rest) = rest.split_once(" newly translated, ")?;
-        let (pipelines, rest) = rest.split_once(" pipelines, ")?;
-        let skipped = Self::count(rest.strip_suffix(" skipped)")?)?;
-        Self::count(cached)?;
-        Self::count(translated)?;
-        let prepared = Self::count(prepared)?;
-        let total = Self::count(total)?;
-        let pipelines = Self::count(pipelines)?;
-        (prepared.checked_add(skipped)? == total).then_some((prepared, total, pipelines))
-    }
-
-    fn observe(&mut self, line: &Line) {
-        if line.source == "stdout" {
-            if let Some((prepared, total, pipelines)) = Self::summary(&line.text) {
-                self.report = Some((prepared, total, pipelines));
-                self.no_shaders = (prepared == 0).then_some(total);
-                self.no_pipelines = pipelines == 0;
-            } else if line.text.starts_with("prepared ") {
-                self.malformed = true;
-            }
-        } else if line.source == "stderr" {
-            let Some((count, message)) = line
-                .text
-                .strip_prefix("Shader preparation: ")
-                .and_then(|rest| rest.split_once(' '))
-            else {
-                return;
-            };
-            if !count.starts_with('0')
-                && let Some(n) = Self::count(count).filter(|n| *n > 0)
-            {
-                match message {
-                    "shader cache errors." => self.cache_errors = n,
-                    "mesh pipeline checks unsupported on this device." => self.mesh = n,
-                    s if s.starts_with("pipeline checks failed.") => self.failures = n,
-                    _ => {}
-                }
-                self.cache_error |= message == "shader cache errors.";
-                self.rejected_pipeline |= message.starts_with("pipeline checks failed.");
-                self.unsupported_mesh |=
-                    message == "mesh pipeline checks unsupported on this device.";
-            }
-        }
-    }
-
-    fn incomplete(&self) -> bool {
-        self.cache_error
-            || self.no_shaders.is_some()
-            || (self.no_pipelines && (self.rejected_pipeline || self.unsupported_mesh))
-    }
-
-    fn outcome(&self, mode: &str) -> (bool, String) {
-        if self.cache_errors > 0 {
-            return (
-                true,
-                format!(
-                    "{} shader cache errors. Check free space and write access.",
-                    self.cache_errors
-                ),
-            );
-        }
-        if self.failures > 0 {
-            return (
-                true,
-                format!("{} pipeline checks failed. See log.", self.failures),
-            );
-        }
-        if self.malformed {
-            return (true, "Invalid preparation summary. Check the log.".into());
-        }
-        let Some((done, total, pipelines)) = self.report else {
-            return (
-                true,
-                "No preparation summary received. Check the log.".into(),
-            );
-        };
-        if total == 0 {
-            return (true, "No shaders found. Check the game folder.".into());
-        }
-        if done == 0 {
-            return (true, "No shaders translated. Check the log.".into());
-        }
-        let skipped = total - done;
-        let deferred = "Pipelines will compile during play.";
-        if skipped > 0 {
-            let detail = if mode == "fast" { deferred } else { "See log." };
-            return (
-                false,
-                format!("{done} translated, {skipped} skipped. {detail}"),
-            );
-        }
-        if mode == "fast" {
-            return (false, format!("Translation complete. {deferred}"));
-        }
-        if self.mesh > 0 {
-            return (
-                false,
-                format!(
-                    "Translation complete. {pipelines} pipelines validated. {} mesh pipeline checks unsupported on this device.",
-                    self.mesh
-                ),
-            );
-        }
-        if pipelines == 0 {
-            return (
-                false,
-                format!("{done} shaders prepared. Pipelines will compile on first play."),
-            );
-        }
-        (
-            false,
-            format!("{done} shaders prepared. {pipelines} pipelines validated."),
-        )
-    }
-}
-
-/// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
-/// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
-/// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
-const MANAGED_LARP_ENV_KEYS: &[&str] = &[
-    "LARP_LOG",
-    "LARP_GAME_DIR",
-    "LARP_CACHE_DIR",
-    "LARP_SHADER_REPLACE",
-    "LARP_DATA_DIR",
-    "LARP_DLSS_PATH",
-    "LARP_FSR_PATH",
-    "LARP_XESS_PATH",
-    "LARP_DITTOSR_PATH",
-    "LARP_STREAMLINE_DIR",
-    "LARP_MNK_BINDINGS",
-    "LARP_OVERLAY_THEME",
-    "LARP_OVERLAY_LEGACY",
-    "LARP_XESS_FG",
-    "LARP_FG_BACKEND",
-    "LARP_MFG_UNLOCKER",
-    "LARP_MFG_UNLOCKER_DLL",
-    "LARP_DLSS_PRESET",
-    "LARP_DLSS_INT8",
-    "LARP_DLSS_INT8_DIR",
-    "LARP_OWNED",
-    "LARP_RT",
-    "LARP_SUBRENDER_WORKERS",
-    "LARP_LAZY_PIPELINES",
-    "LARP_PERF_OVERLAY",
-    "LARP_HIDE_PIPELINE_BANNER",
-    "LARP_LANGUAGE",
-    "LARP_GAME_LANGUAGE",
-    "LARP_ULTRAWIDE",
-    "LARP_MODS_DIR",
-    "LARP_NO_TEARING",
-    "LARP_VSYNC",
-    "LARP_ASYNC_COMPUTE",
-    "LARP_WEATHER_FIX",
-    "LARP_RAIN_FIX",
-    "LARP_DS_TRIGGERS",
-    "LARP_DS_HAPTICS",
-    "LARP_DS_TRIGGER_STRENGTH",
-    "LARP_DS_LIGHTBAR",
-    "LARP_DS_SPEAKER",
-    "LARP_MIP_BIAS",
-    "LARP_KEPT_MIPS_MB",
-    "LARP_DSTORAGE_CACHE_GB",
-    "LARP_CORES",
-    "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_KEEP_DRAWN_PIPELINES",
-    "LARP_KEEP_LASTING_PIPELINES",
-    "LARP_HOST_RAM_FLOOR_MB",
-    "LARP_DISPLAY_MODE",
-    "LARP_HDR",
-    "LARP_HDR_MAX_NITS",
-    "LARP_HDR_PAPER_WHITE",
-    "LARP_FRAME_WARP",
-    "LARP_FRAME_WARP_BACKEND",
-    "LARP_FRAME_WARP_MAX_DEG",
-    "LARP_DOF",
-    "LARP_VIGNETTE",
-    "LARP_PANEL_SCALE",
-    "LARP_NO_ADVISOR",
-];
-
-/// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
-/// so a value from an earlier run or the launcher's own environment cannot leak into this one.
-/// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
-fn is_managed_larp_env(upper_name: &str) -> bool {
-    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
-        || SETTINGS
-            .iter()
-            .filter_map(|def| def.env)
-            .any(|key| key.eq_ignore_ascii_case(upper_name))
-}
-
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    ensure!(
+        kind != Kind::Shaders,
+        "Classic shader preparation is disabled in v1.0 Native-only mode"
+    );
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
-    let target_exe = if kind == Kind::Play {
-        resolve_cpu_variant_exe(&paths.larp_exe)
-    } else {
-        paths.larp_exe.clone()
-    };
-    let mut child = command(&target_exe);
+    let mut child = command(&paths.larp_exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -692,8 +1539,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Clear only the launcher's own `LARP_*` keys: user overrides such as
-    // `LARP_PIPELINE_WORKERS` or `LARP_RT_FAST_TRACE` reach the game (#57, #66).
+    // Clear only the launcher's own managed `LARP_*` keys (preserving LARP_NO_MODS etc.).
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
         if is_managed_larp_env(&name) {
@@ -704,6 +1550,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if kind == Kind::Profile {
         return Ok(child);
     }
+
     let saved_settings = if paths.data_dir.is_absolute() {
         crate::settings::load(&paths.data_dir).unwrap_or_default()
     } else {
@@ -715,26 +1562,19 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
     config::validate_path("modsDir", &paths.mods_dir)?;
 
-    let resolved_cache = config::resolve_v06_cache_dir(&paths.cache_dir);
+    let resolved_cache = config::resolve_native_cache_dir(&paths.cache_dir);
     fs::create_dir_all(&resolved_cache).context("Creating the shader cache directory")?;
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &resolved_cache);
+        .env("LARP_CACHE_DIR", &resolved_cache)
+        .env("LARP_ENGINE", ENGINE_NATIVE);
 
-    let launch = &config.launch;
-    if launch.shader_replace_mode == "native" {
-        child.env("LARP_SHADER_REPLACE", "0");
-    } else if !paths.shader_replace.as_os_str().is_empty() && !paths.shader_replace.is_dir() {
-        anyhow::bail!(
-            "The configured shader-replace folder does not exist: {}. Fix Shader Replacements in Settings -> Advanced.",
-            paths.shader_replace.display()
-        );
-    } else if let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) {
+    // P0-8: Native-only mode skips shader-replace/ directory requirement.
+    if let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) {
         let audit = crate::pcsetup::audit_shader_replace(&dir);
-        if audit.dxil_files > 0 {
+        if audit.dxil_files > 0 && config.launch.shader_replace_mode != "native" {
             child.env("LARP_SHADER_REPLACE", dir);
         } else {
             child.env("LARP_SHADER_REPLACE", "0");
@@ -743,26 +1583,66 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_SHADER_REPLACE", "0");
     }
 
-    if kind == Kind::Shaders {
-        if paths.data_dir.is_absolute() {
-            child.env("LARP_DATA_DIR", &paths.data_dir);
-        }
-        if launch.prepare_mode != "balanced"
-            || std::env::var_os(USER_WARP_ENV).is_some_and(|v| v == "1")
-        {
-            return Ok(child);
-        }
-    } else {
-        let saved_bindings = !paths.bindings.as_os_str().is_empty()
-            && paths
-                .bindings
-                .try_exists()
-                .context("Checking the key bindings file (Settings -> Keybinds)")?;
-        if saved_bindings {
-            config::validate_path("bindings", &paths.bindings)?;
-        }
-        let data = config::data_dir(&paths.data_dir)?;
-        child.env("LARP_DATA_DIR", data);
+    // P0-7: Clear LARP_PROFILE so save-profiles/<id>/ is the single source of truth.
+    child.env_remove("LARP_PROFILE");
+
+    // Stage 2 lock: prevent Play Now bypass in tequila-pc/src/panels/waiting.rs.
+    child
+        .env("LARP_ALLOW_STAGE2_PLAY_NOW", if ALLOW_STAGE2_PLAY_NOW { "1" } else { "0" })
+        .env("LARP_PC_RENDER_PREPARE", if ALLOW_STAGE2_PLAY_NOW { "1" } else { "0" });
+
+    let launch = &config.launch;
+    let saved_bindings = !paths.bindings.as_os_str().is_empty()
+        && paths
+            .bindings
+            .try_exists()
+            .context("Checking the key bindings file (Settings -> Keybinds)")?;
+    if saved_bindings {
+        config::validate_path("bindings", &paths.bindings)?;
+    }
+    let data = config::data_dir(&paths.data_dir)?;
+    child.env("LARP_DATA_DIR", data);
+
+    let resolved_user_bindings_path =
+        crate::bindings::resolve_path_with_data(&paths.bindings, &paths.game_dir, &paths.data_dir, root);
+    let loaded_user_bindings = crate::bindings::load(&resolved_user_bindings_path, true)
+        .ok()
+        .map(|payload| payload.bindings);
+    let jf_bindings_path = root.join("native-controls").join("native-input").join("bindings.ini");
+    let overwrite_from_user_bindings = match (
+        fs::metadata(&resolved_user_bindings_path).and_then(|m| m.modified()).ok(),
+        fs::metadata(&jf_bindings_path).and_then(|m| m.modified()).ok(),
+    ) {
+        (_, None) => true,
+        (Some(user_mtime), Some(jf_mtime)) => user_mtime > jf_mtime,
+        (None, Some(_)) => false,
+    };
+    let jf_native_active = launch.keyboard_mouse
+        && match sync_jf_native_controls_with_mode(
+            root,
+            loaded_user_bindings.as_ref(),
+            overwrite_from_user_bindings,
+        ) {
+            Ok(dll_path) => {
+                child
+                    .env("LARP_NATIVE_CONTROLS", dll_path)
+                    .env("LARP_MNK", "0")
+                    .env("LARP_PROMPTS", "xbox")
+                    .env(
+                        "LARP_MNK_BINDINGS",
+                        root.join("native-controls")
+                            .join("tequila-disabled-bindings.ini"),
+                    );
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "launcher: JF native controls unavailable ({err}); falling back to classic bindings.ini"
+                );
+                false
+            }
+        };
+    if !jf_native_active {
         let bindings_file = if saved_bindings {
             Some(paths.bindings.clone())
         } else {
@@ -775,21 +1655,42 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 |file| {
                     if !file.is_file()
                         && let Err(err) = crate::bindings::create_defaults(file)
+                        && !file.is_file()
                     {
-                        if !file.is_file() {
-                            return Err(err);
-                        }
+                        return Err(err);
                     }
                     Ok(file.to_owned())
                 },
             )
             .ok()
-        };
+        }
+        .or_else(|| Some(root.join("bindings.ini")));
         if let Some(bindings) = bindings_file {
             child.env("LARP_MNK_BINDINGS", bindings);
         }
-        child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
+    child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+
+    // P0-4: Forward LARP_MODS_DIR + Native Arabic env vars (arabic_data/v1).
+    let custom_mods = (!paths.mods_dir.as_os_str().is_empty())
+        .then_some(paths.mods_dir.as_path());
+    if let Some(mods_dir) = custom_mods.filter(|d| d.is_dir()) {
+        child.env("LARP_MODS_DIR", mods_dir);
+    }
+    let active_mods_dir = crate::arabic_mod::resolve_mods_dir(Some(root), custom_mods)
+        .unwrap_or_else(|| root.join("mods"));
+    let ar_mode = crate::arabic_mod::normalize_mode(&config.arabic_mode);
+    let ar_font = crate::arabic_mod::normalize_font(&config.arabic_font);
+    if kind == Kind::Play && active_mods_dir.is_dir() {
+        crate::arabic_mod::sync_mod_locales_for_mode(
+            &active_mods_dir,
+            ar_mode != crate::arabic_mod::MODE_OFF,
+        );
+    }
+    child
+        .env("LARP_ARABIC_MODE", &ar_mode)
+        .env("LARP_ARABIC_FONT", &ar_font)
+        .env("LARP_ARABIC_DIR", active_mods_dir.join("arabic_data").join("v1"));
 
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
@@ -803,8 +1704,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
-    let streamline_dir =
-        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let streamline_dir = streamline_dir(root, &paths.game_dir);
     child
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
@@ -815,23 +1715,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
+
+    let fg_setting = saved_settings
+        .get("frame_generation")
+        .map(String::as_str)
+        .unwrap_or(DEFAULT);
+    let fg_enabled = !matches!(fg_setting, "off" | "default");
     let chosen_generator = saved_settings
         .get("frame_generator")
         .map(String::as_str)
-        .filter(|v| *v != "default")
+        .filter(|v| *v != DEFAULT)
         .or_else(|| {
-            (launch.frame_generator != "auto" && launch.frame_generator != "default")
+            (launch.frame_generator != "auto" && launch.frame_generator != DEFAULT)
                 .then_some(launch.frame_generator.as_str())
         });
-    if let Some(fg_backend) = chosen_generator
-        && kind == Kind::Play
-    {
+    let mfg_gen_eligible = chosen_generator.is_none_or(|g| g == "dlss");
+    if let Some(fg_backend) = chosen_generator {
         if fg_backend == "xess" {
             child.env("LARP_FRAME_GENERATOR", "xess");
-            let mult = match saved_settings.get("frame_generation").map(String::as_str) {
-                Some("2x") => Some("2"),
-                Some("3x") => Some("3"),
-                Some("4x") | Some("5x") | Some("6x") => Some("4"),
+            let mult = match fg_setting {
+                "2x" | "3x" | "4x" | "5x" | "6x" => Some("2"),
                 _ => None,
             };
             if let Some(mult) = mult {
@@ -844,19 +1747,17 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
-    if kind == Kind::Play {
-        if let Some(dll) = resolve_mfg_unlocker_dll(launch)? {
-            child.env("LARP_MFG_UNLOCKER_DLL", dll);
-            child.env("LARP_MFG_UNLOCKER", "1");
-            if streamline_dir.is_some() && !chosen_generator.is_some_and(|g| g != "dlss") {
-                child.env("LARP_FG_BACKEND", "streamline");
-            }
-        } else if launch.use_mfg_unlocker && streamline_dir.is_some() {
-            child.env("LARP_MFG_UNLOCKER", "1");
-            if !chosen_generator.is_some_and(|g| g != "dlss") {
-                child.env("LARP_FG_BACKEND", "streamline");
-            }
-        }
+    // Native MFG contract: LARP_MFG_UNLOCKER=<path>, only when frame_generation != off/default,
+    // generator is DLSS or Auto, and use_mfg_unlocker is enabled.
+    if let Some(mfg) = resolve_mfg_unlocker(
+        root,
+        &paths.game_dir,
+        launch,
+        streamline_dir.is_some(),
+        fg_enabled,
+        mfg_gen_eligible,
+    )? {
+        child.env("LARP_MFG_UNLOCKER", mfg);
         let ini = root.join(MFG_UI_INI);
         if ini.is_file() {
             let text = fs::read_to_string(&ini).unwrap_or_default();
@@ -865,6 +1766,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
+
     if launch.resolution != DEFAULT {
         let resolution = SETTINGS
             .iter()
@@ -885,6 +1787,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
     }
+    if launch.fg_camera == config::FG_CAMERA_PROJECTION {
+        child.env("LARP_FG_CAMERA", &launch.fg_camera);
+    }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -896,16 +1801,27 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
-    child
-        .env("LARP_RT", "hardware")
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
-    if kind == Kind::Play {
-        apply_unmanaged_user_launch_env(&mut child, config);
+    child.env("LARP_RT", "hardware");
+    if launch.ultrawide {
+        child.env("LARP_ULTRAWIDE", "1");
     }
-    if launch.subrender_workers == 0 {
-        child.env_remove("LARP_SUBRENDER_WORKERS");
-    } else {
-        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    apply_unmanaged_user_launch_env(&mut child, config);
+
+    let (workers, async_compute) =
+        match crate::cpu_profile::resolve(&launch.cpu_profile, &crate::cpu_profile::detect()) {
+            Some(values) => (values.workers, values.async_compute),
+            None => (launch.subrender_workers, launch.async_compute),
+        };
+    child.env(
+        "LARP_SUBRENDER_WORKERS",
+        match workers {
+            0 => "auto".to_owned(),
+            n => n.to_string(),
+        },
+    );
+    // Actively enforce workers > 5 => LARP_ASYNC_COMPUTE=0 (context slot constraint 1 + 2n <= 12).
+    if !async_compute || workers > 5 {
+        child.env("LARP_ASYNC_COMPUTE", "0");
     }
     child
         .env(
@@ -919,8 +1835,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
+    // Trophies & pause entries disabled unconditionally.
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if !launch.keyboard_mouse {
+        child.env("LARP_MNK", "0");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
@@ -928,22 +1848,35 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
-    if !launch.async_compute {
-        child.env("LARP_ASYNC_COMPUTE", "0");
-    }
-    if launch.weather_fix {
-        child.env("LARP_WEATHER_FIX", "1");
-    }
-    if kind == Kind::Play && launch.rain_fix {
+    child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
+    if launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");
     } else {
         child.env_remove("LARP_RAIN_FIX");
     }
+
+    // DualSense & Xbox controller options.
     if !launch.ds_triggers {
         child.env("LARP_DS_TRIGGERS", "0");
     }
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
+    }
+    child.env("LARP_DS_SPEAKER", if launch.ds_speaker { "1" } else { "0" });
+    if !launch.ds_police_radio {
+        child.env("LARP_DS_POLICE_RADIO", "0");
+    }
+    if matches!(launch.ds_ps5_feel.as_str(), "on" | "off") {
+        child.env("LARP_DS_PS5_FEEL", &launch.ds_ps5_feel);
+    }
+    if let Some(gain) = launch.ds_haptics_gain_db {
+        child.env("LARP_HAPTICS_GAIN_DB", gain.clamp(-24, 24).to_string());
+    }
+    if let Some(gain) = launch.ds_speaker_gain_db {
+        child.env("LARP_DS_SPEAKER_GAIN_DB", gain.clamp(-24, 24).to_string());
+    }
+    if launch.ds_haptics_log {
+        child.env("LARP_HAPTICS_LOG", "1");
     }
     if matches!(
         launch.ds_trigger_strength.as_str(),
@@ -954,93 +1887,89 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
-    if let Some(bias) = launch.mip_bias {
-        child.env("LARP_MIP_BIAS", bias.to_string());
+    if launch.xbox_led != "auto" && !launch.xbox_led.is_empty() {
+        child.env("LARP_XBOX_LED", &launch.xbox_led);
     }
+
+    child.env("LARP_MIP_BIAS", launch.mip_bias_value());
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
+    }
+    if let Some(policy) = &launch.texture_policy {
+        child.env("LARP_TEXTURE_POLICY", policy);
+    }
+    child.env(
+        "LARP_QUAD_PREWARM",
+        if launch.quad_prewarm { "1" } else { "0" },
+    );
+    if launch.rain_barriers.as_deref() == Some("off") {
+        child.env("LARP_RAIN_BARRIERS", "off");
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
-    if kind == Kind::Play {
-        if !launch.cpu_cores_policy.is_empty() && launch.cpu_cores_policy != "fast" {
-            child.env("LARP_CORES", &launch.cpu_cores_policy);
-        }
-        if launch.nvapi_cvv {
-            child.env("LARP_CVV", "1");
-        }
-        if launch.memory_mode == "low_ram" {
-            child
-                .env("LARP_KEEP_GRAPHICS_PIPELINES", "0")
-                .env("LARP_KEEP_DRAWN_PIPELINES", "0")
-                .env("LARP_KEEP_LASTING_PIPELINES", "0")
-                .env("LARP_HOST_RAM_FLOOR_MB", "512");
-        }
-        if launch.dualsense_speaker {
-            child.env("LARP_DS_SPEAKER", "1");
-        }
-        if launch.overlay_legacy {
-            child.env("LARP_OVERLAY_LEGACY", "1");
-        }
-        let display_mode = match saved_settings.get("display_mode").map(String::as_str) {
-            Some("windowed") => "windowed",
-            _ => "borderless",
-        };
-        child.env("LARP_DISPLAY_MODE", display_mode);
-        if saved_settings.get("hdr").map(String::as_str) == Some("on") {
-            child.env("LARP_HDR", "1");
-        }
-        if let Some(peak) = saved_settings.get("hdr_peak_brightness") {
-            child.env("LARP_HDR_MAX_NITS", peak);
-            if !saved_settings.contains_key("hdr_peak_nits") {
-                child.env("LARP_HDR_PEAK_NITS", peak);
-            }
-        }
-        if let Some(black) = saved_settings.get("hdr_black_level")
-            && !saved_settings.contains_key("hdr_black_floor")
-            && let Ok(level) = black.parse::<f32>()
-            && (level - 50.0).abs() > 0.5
-        {
-            let flare = ((50.0 - level).max(0.0) / 250.0).clamp(0.0, 0.2);
-            child.env("LARP_HDR_FLARE", format!("{flare:.3}"));
-        }
-        if let Some(bright) = saved_settings.get("hdr_brightness")
-            && !saved_settings.contains_key("hdr_exposure")
-            && let Ok(level) = bright.parse::<f32>()
-            && (level - 50.0).abs() > 0.5
-        {
-            let exposure = (0.50 + level / 100.0).clamp(0.50, 1.50);
-            child.env("LARP_HDR_EXPOSURE", format!("{exposure:.2}"));
-        }
-        if let Some(paper) = saved_settings.get("hdr_paper_white") {
-            child.env("LARP_HDR_PAPER_WHITE", paper);
-        }
-        if saved_settings.get("frame_warp").map(String::as_str) == Some("on") {
-            child
-                .env("LARP_FRAME_WARP", "1")
-                .env("LARP_FRAME_WARP_BACKEND", "ngx");
-        }
-        if let Some(deg) = saved_settings.get("frame_warp_reach") {
-            child.env("LARP_FRAME_WARP_MAX_DEG", deg);
-        }
-        if let Some(dof) = saved_settings.get("depth_of_field") {
-            child.env("LARP_DOF", if dof == "off" { "0" } else { "1" });
-        }
-        if let Some(vig) = saved_settings.get("vignette") {
-            child.env("LARP_VIGNETTE", if vig == "off" { "0" } else { "1" });
-        }
-        if let Some(scale) = saved_settings.get("panel_scale")
-            && let Ok(pct) = scale.trim_end_matches('%').parse::<u32>()
-        {
-            child.env("LARP_PANEL_SCALE", pct.clamp(50, 150).to_string());
-        }
-        if saved_settings.get("perf_alerts").map(String::as_str) == Some("off") {
-            child.env("LARP_NO_ADVISOR", "1");
+    if !launch.cpu_cores_policy.is_empty() && launch.cpu_cores_policy != "fast" {
+        child.env("LARP_CORES", &launch.cpu_cores_policy);
+    }
+    if launch.nvapi_cvv {
+        child.env("LARP_CVV", "1");
+    }
+    if launch.memory_mode == "low_ram" {
+        child
+            .env("LARP_KEEP_GRAPHICS_PIPELINES", "0")
+            .env("LARP_KEEP_DRAWN_PIPELINES", "0")
+            .env("LARP_KEEP_LASTING_PIPELINES", "0")
+            .env("LARP_HOST_RAM_FLOOR_MB", "512");
+    }
+    if launch.overlay_legacy {
+        child.env("LARP_OVERLAY_LEGACY", "1");
+    }
+
+    let display_mode = match saved_settings.get("display_mode").map(String::as_str) {
+        Some("windowed") => "windowed",
+        _ => "borderless",
+    };
+    child.env("LARP_DISPLAY_MODE", display_mode);
+    if saved_settings.get("hdr").map(String::as_str) == Some("on") {
+        child.env("LARP_HDR", "1");
+    }
+    if let Some(peak) = saved_settings.get("hdr_peak_brightness") {
+        child.env("LARP_HDR_MAX_NITS", peak);
+        if !saved_settings.contains_key("hdr_peak_nits") {
+            child.env("LARP_HDR_PEAK_NITS", peak);
         }
     }
-    if kind == Kind::Shaders {
-        return Ok(child);
+    if let Some(paper) = saved_settings.get("hdr_paper_white") {
+        child.env("LARP_HDR_PAPER_WHITE", paper);
+    }
+    if saved_settings.get("frame_warp").map(String::as_str) == Some("on") {
+        child
+            .env("LARP_FRAME_WARP", "1")
+            .env("LARP_FRAME_WARP_BACKEND", "ngx");
+    }
+    if let Some(deg) = saved_settings.get("frame_warp_reach") {
+        child.env("LARP_FRAME_WARP_MAX_DEG", deg);
+    }
+    if let Some(dof) = saved_settings.get("depth_of_field") {
+        child.env("LARP_DOF", if dof == "off" { "0" } else { "1" });
+    }
+    if let Some(vig) = saved_settings.get("vignette") {
+        child.env("LARP_VIGNETTE", if vig == "off" { "0" } else { "1" });
+    }
+    if let Some(scale) = saved_settings.get("panel_scale")
+        && let Ok(pct) = scale.trim_end_matches('%').parse::<u32>()
+    {
+        child.env("LARP_PANEL_SCALE", pct.clamp(50, 150).to_string());
+    }
+    if saved_settings.get("perf_alerts").map(String::as_str) == Some("off") {
+        child.env("LARP_NO_ADVISOR", "1");
+    }
+    if saved_settings.get("ray_reconstruction").map(String::as_str) == Some("on")
+        && let Some(beer) = saved_settings.get("beer_rr")
+    {
+        child.env("LARP_RR_RAW_TITLE", if beer == "on" { "beer" } else { "0" });
+    } else {
+        child.env("LARP_RR_RAW_TITLE", "0");
     }
 
     child
@@ -1063,46 +1992,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     Ok(child)
 }
 
-fn parse_slash_pair(head: &str) -> Option<(u64, u64)> {
-    let (done, total) = head.split_once('/')?;
-    let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
-    (total > 0).then_some((done.min(total), total))
-}
-
-fn progress(text: &str) -> Option<(u64, u64)> {
-    let text = text.trim();
-    if let Some(rest) = text.strip_prefix("PROGRESS ") {
-        return parse_slash_pair(rest.split_whitespace().next()?);
-    }
-    if let Some(rest) = text.strip_prefix("programs ") {
-        let (done, total) = rest.trim().split_once(" translated of ")?;
-        let (done, total): (u64, u64) = (
-            done.parse().ok()?,
-            total.split_whitespace().next()?.parse().ok()?,
-        );
-        return (total > 0).then_some((done.min(total), total));
-    }
-    None
-}
-
-fn precompile_progress(text: &str) -> Option<(u64, u64)> {
-    let rest = text.trim().strip_prefix("precompile: ")?;
-    let counts = rest.strip_suffix(" compiled")
-        .or_else(|| rest.split_once(" compiled, ").map(|(head, _)| head))?;
-    parse_slash_pair(counts.trim())
-}
-
-fn precompile_plan_count(text: &str) -> Option<u64> {
-    let rest = text.trim().strip_prefix("precompile: ")?;
-    let (_, after_warm) = rest.split_once(" already compiled, ")?;
-    let count_str = after_warm.split_whitespace().next()?;
-    count_str.parse::<u64>().ok()
-}
-
-fn is_precompile_workers_finished(text: &str) -> bool {
-    text.trim().starts_with("precompile: workers finished ")
-}
-
 fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line>) {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
@@ -1114,7 +2003,7 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                 let text = String::from_utf8_lossy(&bytes)
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
-                if output.send(Line { source, text }).is_err() {
+                if output.send(Line::new(source, text)).is_err() {
                     break;
                 }
             }
@@ -1122,6 +2011,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                 let _ = output.send(Line {
                     source,
                     text: format!("Reading process output: {error}"),
+                    at: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |since| since.as_millis() as u64),
                 });
                 break;
             }
@@ -1131,20 +2023,184 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
 
 struct RunReport {
     exit: ExitStatus,
-    unknown_prepare: bool,
-    compatibility_mode: bool,
-    /// The first Rust panic printed (`panicked at <file>:<line>`), if any.
     panic: Option<String>,
-    /// Engine crash report lines (`larp: unhandled exception …` and the
-    /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
-    preparation: Preparation,
+    removal_reason: Option<u32>,
+    lost: bool,
+    cannot: Option<String>,
+    not_used_why: Option<String>,
+}
+
+#[derive(Default)]
+struct Findings {
+    panic: Option<String>,
+    fault: Vec<String>,
+    removal_reason: Option<u32>,
+    lost: bool,
+    cannot: Option<String>,
+    not_used_why: Option<String>,
+}
+
+impl Findings {
+    fn read(&mut self, text: &str) {
+        let lower = text.to_ascii_lowercase();
+        if self.removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
+            self.removal_reason = host_removal_reason(&lower);
+        }
+        if self.panic.is_none()
+            && let Some(at) = lower.find("panicked at ")
+        {
+            self.panic = Some(text[at..].trim().to_owned());
+        }
+        if (self.fault.is_empty() && lower.contains("larp: unhandled exception"))
+            || (!self.fault.is_empty()
+                && self.fault.len() < 4
+                && lower.trim_start().starts_with("title said:"))
+        {
+            self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
+        }
+        if let Some(why) = text
+            .trim()
+            .strip_prefix("engine")
+            .and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED))
+        {
+            self.not_used_why = Some(why.trim().to_owned());
+        }
+    }
+
+    fn read_native(&mut self, text: &str) {
+        self.read(text);
+        self.lost |= text.contains("host GPU device removed");
+        if let Some((_, why)) = text.split_once("the game cannot start: ") {
+            self.cannot = Some(why.trim().to_owned());
+        }
+    }
+
+    fn report(self, exit: ExitStatus) -> RunReport {
+        RunReport {
+            exit,
+            panic: self.panic,
+            fault: self.fault,
+            removal_reason: self.removal_reason,
+            lost: self.lost,
+            cannot: self.cannot,
+            not_used_why: self.not_used_why,
+        }
+    }
+}
+
+struct Tail {
+    first: PathBuf,
+    path: PathBuf,
+    at: u64,
+    rest: Vec<u8>,
+}
+
+impl Tail {
+    fn of(first: &Path) -> Self {
+        Self {
+            first: first.to_owned(),
+            path: first.to_owned(),
+            at: 0,
+            rest: Vec::new(),
+        }
+    }
+
+    fn lines(&mut self) -> Vec<Line> {
+        let mut lines = self.more();
+        if lines.is_empty() {
+            let now = native::current_log(&self.first);
+            if now != self.path {
+                (self.path, self.at, self.rest) = (now, 0, Vec::new());
+                lines = self.more();
+            }
+        }
+        lines
+    }
+
+    fn more(&mut self) -> Vec<Line> {
+        use std::io::{Seek, SeekFrom};
+        let mut new = Vec::new();
+        let read = File::open(&self.path).and_then(|mut file| {
+            file.seek(SeekFrom::Start(self.at))?;
+            file.take(1 << 20).read_to_end(&mut new)
+        });
+        self.at += read.unwrap_or(0) as u64;
+        self.rest.extend(new);
+        let Some(end) = self.rest.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let whole: Vec<u8> = self.rest.drain(..=end).collect();
+        String::from_utf8_lossy(&whole)
+            .lines()
+            .map(|text| Line::new("stdout", text.trim_end()))
+            .collect()
+    }
+}
+
+struct Follow {
+    folder: PathBuf,
+    tail: Tail,
+    findings: Findings,
+    looked: Option<Instant>,
+    why: Option<String>,
+    ended: Option<ExitStatus>,
+}
+
+impl Follow {
+    fn of(config: &Config, first: &Command) -> Option<Self> {
+        let folder = native::folder(&config.paths.larp_exe)?;
+        let log = first
+            .get_envs()
+            .find(|(key, _)| *key == "LARP_LOG_FILE")
+            .and_then(|(_, value)| value.map(Into::into))
+            .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
+        let log = native::log_beside(Path::new(&log));
+        Some(Self {
+            folder,
+            tail: Tail::of(&log),
+            findings: Findings::default(),
+            looked: None,
+            why: None,
+            ended: None,
+        })
+    }
+
+    fn read_starter(&mut self, line: &str) {
+        if let Some(why) = line
+            .trim()
+            .strip_prefix("engine")
+            .and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED))
+        {
+            self.why = Some(why.trim().to_owned());
+        }
+    }
+
+    /// Classic door 2: never fall back to Classic; surface actionable error + retry / v0.8.4 rollback hint.
+    fn failure_message(&self) -> String {
+        let base = "DukkanGames Port v1.0 failed to start the Native engine.";
+        let hint = "Retry Play, verify your game dump (v1.0.2.1), or switch back via Previous Version (v0.8.4).";
+        match &self.why {
+            Some(why) => format!("{base} Reason: {why}. {hint}"),
+            None => format!("{base} {hint}"),
+        }
+    }
+
+    fn read(&mut self) -> Vec<Line> {
+        let lines = self.tail.lines();
+        for line in &lines {
+            self.findings.read_native(&line.text);
+        }
+        lines
+    }
 }
 
 struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    playing: bool,
+    held: Held,
     recent_logs: Arc<Mutex<Vec<Line>>>,
 }
 
@@ -1164,8 +2220,14 @@ impl Output {
         self.emit();
     }
 
-    fn lines(&mut self, lines: &[Line]) {
-        for line in lines {
+    fn game_runs(&mut self, message: &str) {
+        self.playing = true;
+        self.status.code = Some("running");
+        self.message(message);
+    }
+
+    fn lines(&mut self, lines: Vec<Line>) {
+        for line in &lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
         {
@@ -1179,148 +2241,91 @@ impl Output {
                 recent.drain(..drop_count);
             }
         }
-        let minimized_play = self.status.kind == Kind::Play
-            && self
-                .app
-                .get_webview_window("main")
-                .is_some_and(|w| w.is_minimized().unwrap_or(false));
-        if !minimized_play {
-            let _ = self.app.emit("process-log", lines);
+        self.held.add(lines);
+        self.show();
+    }
+
+    fn show(&mut self) {
+        if !self.held.0.is_empty() && (!self.playing || foreground::is_ours()) {
+            let _ = self.app.emit("process-log", self.held.take());
         }
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.lines(&[Line {
-            source: "launcher",
-            text: text.into(),
-        }]);
-    }
-}
-
-struct ShaderFinalizeOutcome {
-    code: &'static str,
-    message: String,
-    failed: bool,
-    shader_verified: Option<bool>,
-}
-
-fn finalize_shader_prep_with_hardware(
-    base: &Path,
-    config: &Config,
-    root: &Path,
-    hw: &crate::hardware::GpuDriverInfo,
-    settings_io: &Mutex<()>,
-    cancelled: bool,
-    result: Result<&RunReport>,
-    done: Option<u64>,
-    total: Option<u64>,
-    diagnose_error: impl FnOnce(&RunReport) -> String,
-) -> ShaderFinalizeOutcome {
-    if cancelled {
-        return ShaderFinalizeOutcome {
-            code: "canceled",
-            message: "Operation canceled".into(),
-            failed: false,
-            shader_verified: None,
-        };
-    }
-    match result {
-        Ok(report) if report.exit.success() && report.compatibility_mode => ShaderFinalizeOutcome {
-            code: "shaders_compat_finished",
-            message: "Shader translation finished in compatibility mode".into(),
-            failed: false,
-            shader_verified: Some(false),
-        },
-        Ok(report) if report.exit.success() => {
-            if report.preparation.incomplete() || report.preparation.cache_error {
-                let (_, msg) = report.preparation.outcome(&config.launch.prepare_mode);
-                return ShaderFinalizeOutcome {
-                    code: "shaders_incomplete",
-                    message: msg,
-                    failed: true,
-                    shader_verified: Some(false),
-                };
-            }
-            if crate::shader_prep::shader_cache_has_entries(&config.paths.cache_dir) {
-                let (rec_done, rec_total, rec_pipelines) = match report.preparation.report {
-                    Some((prepared, shader_total, pipelines)) if shader_total > 0 => {
-                        (Some(prepared), Some(shader_total), Some(pipelines))
-                    }
-                    _ => (done, total, total),
-                };
-                let _guard = settings_io
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match crate::shader_prep::save_receipt_with_hardware(
-                    base, config, root, hw, rec_done, rec_total, rec_pipelines,
-                ) {
-                    Ok(_) => ShaderFinalizeOutcome {
-                        code: "shaders_finished",
-                        message: "Prepare Shaders finished".into(),
-                        failed: false,
-                        shader_verified: Some(true),
-                    },
-                    Err(error) => ShaderFinalizeOutcome {
-                        code: "shaders_receipt_failed",
-                        message: format!(
-                            "Shaders finished, but verification receipt could not be saved: {error:#}"
-                        ),
-                        failed: true,
-                        shader_verified: Some(false),
-                    },
-                }
-            } else {
-                ShaderFinalizeOutcome {
-                    code: "shaders_empty_cache",
-                    message: "Prepare Shaders completed without writing any shader cache files. Run Retry Shaders or check disk space and permissions.".into(),
-                    failed: true,
-                    shader_verified: Some(false),
-                }
-            }
-        }
-        Ok(report) => ShaderFinalizeOutcome {
-            code: if report.preparation.cache_error {
-                "shaders_cache_error"
-            } else {
-                "failed"
-            },
-            message: if report.exit.code() == Some(1) && report.preparation.cache_error {
-                report.preparation.outcome(&config.launch.prepare_mode).1
-            } else {
-                diagnose_error(report)
-            },
-            failed: true,
-            shader_verified: Some(false),
-        },
-        Err(error) => ShaderFinalizeOutcome {
-            code: "failed",
-            message: format!("{error:#}"),
-            failed: true,
-            shader_verified: Some(false),
-        },
+        self.lines(vec![Line::new("launcher", text)]);
     }
 }
 
 impl Runner {
     fn lock_active(&self) -> std::sync::MutexGuard<'_, Active> {
-        self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn kind(&self) -> Option<Kind> {
+        self.lock_active().kind
     }
 
     pub fn busy(&self) -> bool {
-        self.lock_active().kind.is_some()
+        self.kind().is_some()
     }
 
     pub fn stop(&self) -> Result<()> {
         let mut active = self.lock_active();
         if active.kind.is_some() {
             active.cancelled = true;
+            active.stopped.get_or_insert_with(Instant::now);
+            if let Some(dir) = &active.embed_dir {
+                let _ = write_embed_action(dir, "quit");
+            }
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping the game engine")?;
+                let helpers = native::helpers_of(child.id());
+                child.kill().context("Stopping DukkanGamesEngine.exe")?;
+                for helper in helpers {
+                    let _ = helper.stop();
+                }
             }
         }
         Ok(())
+    }
+
+    /// Door 3 & A6: Reject "play" whenever ALLOW_STAGE2_PLAY_NOW == false, during Stage 1, or outside Kind::Play.
+    pub fn native_progress_action(&self, action: &str) -> Result<()> {
+        ensure!(
+            matches!(action, "play" | "quit"),
+            "Unknown native preparation action"
+        );
+        let mut active = self.lock_active();
+        let dir = active
+            .embed_dir
+            .clone()
+            .context("No native preparation is active")?;
+        if action == "play" {
+            ensure!(
+                active.kind == Some(Kind::Play),
+                "Only Play can skip preparation"
+            );
+            let current = read_embed_progress(&dir);
+            let in_stage1 = current
+                .as_ref()
+                .is_none_or(|p| p.phase != "waiting" || !p.can_play_now);
+            ensure!(
+                ALLOW_STAGE2_PLAY_NOW && !in_stage1,
+                "Play unlocks automatically once the one-time game preparation finishes."
+            );
+        }
+        write_embed_action(&dir, action)?;
+        if action == "quit" {
+            active.cancelled = true;
+        }
+        Ok(())
+    }
+
+    pub fn last_launch_env(&self) -> Vec<(String, String)> {
+        self.last_env.lock().unwrap().clone()
     }
 
     pub fn start(
@@ -1330,10 +2335,30 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
-        settings_io: Arc<Mutex<()>>,
+    ) -> Result<()> {
+        self.start_with_engine(app, base, config, kind, changes, None)
+    }
+
+    pub fn start_with_engine(
+        &self,
+        app: AppHandle,
+        base: &Path,
+        config: Config,
+        kind: Kind,
+        changes: Values,
+        force_engine: Option<&str>,
     ) -> Result<()> {
         let mut active = self.lock_active();
         ensure!(active.kind.is_none(), "An operation is already running");
+        ensure!(!native::any_engine_running(), native::RUNNING);
+        ensure!(
+            !classic_prep_running(),
+            "Classic shader preparation is already running"
+        );
+        ensure!(
+            kind != Kind::Shaders,
+            "Classic shader preparation is disabled in v1.0 Native-only mode"
+        );
         config.validate()?;
         let vendor = match crate::hardware::detect_gpu_driver().vendor {
             0 => None,
@@ -1342,17 +2367,143 @@ impl Runner {
         let mut config = config;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        // Save settings BEFORE prepare_command so frame_generator/frame_generation are fresh.
-        if kind == Kind::Play
-            || (kind == Kind::Shaders
-                && config.launch.prepare_mode == "balanced"
-                && !changes.is_empty())
-        {
+
+        let mut active_engine = "native".to_owned();
+        let mut probe_for_play: Option<crate::hardware::NativeRebarStatus> = None;
+        if kind == Kind::Play {
+            native::check_playing_lock(&config.paths.data_dir)?;
+            let probe = crate::hardware::native_rebar_status();
+            let requested = force_engine.unwrap_or(&config.launch.engine);
+            let mut resolved = crate::hardware::resolve_active_engine(requested, &probe);
+            if force_engine == Some("native") {
+                ensure!(
+                    probe.is_eligible(),
+                    "REBAR_REQUIRED|{}|{}",
+                    probe.status,
+                    probe.reason
+                );
+            }
+            if force_engine.is_none()
+                && resolved.requested == "auto"
+                && resolved.active == "native"
+                && !native::state(&config).map(|s| s.ready).unwrap_or(false)
+            {
+                let classic_cache =
+                    config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+                if crate::shader_prep::read_classic_receipt(&root).is_some()
+                    && crate::shader_prep::classic_cache_has_files(&classic_cache)
+                {
+                    resolved.active = "classic".to_owned();
+                }
+            }
+            snapshot_saves_before_engine_switch(
+                config.last_active_engine.as_deref(),
+                &resolved.active,
+                &config.paths.data_dir,
+                &root,
+            );
+            if config.last_active_engine.as_deref() != Some(resolved.active.as_str()) {
+                config.last_active_engine = Some(resolved.active.clone());
+                let _ = config.save(base);
+            }
+            let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
+                .then_some(config.paths.mods_dir.as_path());
+            let active_mods_dir = crate::arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
+                .unwrap_or_else(|| root.join("mods"));
+            if active_mods_dir.is_dir() {
+                let _ = crate::arabic_mod::stage_for_engine(
+                    &active_mods_dir,
+                    &resolved.active,
+                    &config.arabic_mode,
+                    &config.arabic_font,
+                );
+            }
+            active_engine = resolved.active;
+            probe_for_play = Some(probe);
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let first = prepare_command(&config, &root, kind)?;
+
+        let mut first = prepare_command(&config, &root, kind)?;
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        let mut details = false;
+        let mut embed_dir: Option<PathBuf> = None;
+        if kind == Kind::Play {
+            let off = std::env::var("LARP_GPU_CRASH_DETAILS").is_ok_and(|v| v.trim() == "0");
+            let chosen = std::env::var_os("LARP_D3D12_DRED").is_some()
+                || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
+            let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
+            details = crash_details(&mut first, lost, off, chosen);
+
+            let adapter_luid = probe_for_play
+                .as_ref()
+                .and_then(|p| p.adapter_luid.as_deref());
+            if active_engine == "classic" {
+                let classic_exe =
+                    crate::updater::materialize_classic_engine(&root)?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Failed to materialize {} in {}",
+                            crate::updater::CLASSIC_ENGINE_NAME,
+                            root.display()
+                        )
+                    })?;
+                let classic_cache =
+                    config::map_cache_dir_for_engine(&config.paths.cache_dir, "classic");
+                fs::create_dir_all(&classic_cache)
+                    .context("Creating the Classic shader cache directory")?;
+                first = rebuild_command_for_exe(&first, &classic_exe, &root, kind);
+                configure_classic_env_full(
+                    &mut first,
+                    &root,
+                    &config.paths.game_dir,
+                    &classic_cache,
+                    adapter_luid,
+                    &changes,
+                );
+                if details {
+                    first.env("LARP_D3D12_DRED", "faults");
+                }
+            } else {
+                if !native::state(&config).map(|s| s.ready).unwrap_or(false) {
+                    native::check_prepare_prerequisites(&config)?;
+                }
+                let native_cache =
+                    config::map_cache_dir_for_engine(&config.paths.cache_dir, "native");
+                fs::create_dir_all(&native_cache)
+                    .context("Creating the Native shader cache directory")?;
+                let inherited = std::env::var_os("LARP_LOG_FILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                first.envs(native::environment(&config, &logs, inherited));
+                first.env("LARP_CACHE_DIR", &native_cache);
+                if let Some(luid) = adapter_luid.map(str::trim).filter(|s| !s.is_empty()) {
+                    first.env("LARP_PC_ADAPTER_LUID", luid);
+                }
+                let ram = config::host_ram();
+                if ram > 0 && ram <= (17 << 30) {
+                    first.env("LARP_PC_PREPARE_MEM_GUARD", "1");
+                }
+                let dir = logs.join("native-embed");
+                let _ = fs::create_dir_all(&dir);
+                clear_embed_files(&dir);
+                first.env(NATIVE_EMBED_ENV, &dir);
+                embed_dir = Some(dir);
+                if details {
+                    first.env("LARP_D3D12_DRED", "faults");
+                }
+            }
+
+            *self.last_env.lock().unwrap() = first
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    let key = key.to_string_lossy().into_owned();
+                    let value = value?.to_string_lossy().into_owned();
+                    key.to_ascii_uppercase()
+                        .starts_with("LARP_")
+                        .then_some((key, value))
+                })
+                .collect();
+        }
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1374,35 +2525,62 @@ impl Runner {
                 failed: false,
                 shader_verified: None,
             },
+            playing: false,
+            held: Held::default(),
             recent_logs: self.recent_logs.clone(),
         };
         *active = Active {
             kind: Some(kind),
             child: None,
+            native: None,
+            embed_dir: embed_dir.clone(),
             cancelled: false,
+            stopped: None,
         };
         drop(active);
+        let embed_stop = Arc::new(AtomicBool::new(false));
+        let embed_watcher = embed_dir.clone().map(|dir| {
+            let stop = Arc::clone(&embed_stop);
+            let app = output.app.clone();
+            thread::Builder::new()
+                .name("native-embed-watch".into())
+                .spawn(move || watch_native_embed(app, dir, stop))
+                .ok()
+        });
         let runner = self.clone();
-        let base_dir = base.to_path_buf();
         output.set_status(Some("starting"), format!("Starting {}", kind.label()));
         thread::spawn(move || {
-            let _sleep_guard = (kind == Kind::Shaders).then(SleepLockGuard::acquire);
-            if kind == Kind::Play {
-                let _ = crate::pcsetup::sync_saves_to_vault(&config.paths.data_dir);
-            }
+            let launched_exe = PathBuf::from(first.get_program());
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                launched_exe.display()
             ));
             if kind == Kind::Play
                 && let Some(warning) = larp_no_mods_warning(&config, &root)
             {
                 output.note(warning);
             }
-            let result = runner.run(first, &config, &root, nvidia, &mut output);
-            if kind == Kind::Play {
-                let _ = crate::pcsetup::sync_saves_to_vault(&config.paths.data_dir);
+            if details {
+                output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
+            }
+            let result = runner.run(first, &config, &root, nvidia, &active_engine, &mut output);
+            embed_stop.store(true, Ordering::Relaxed);
+            if let Some(Some(handle)) = embed_watcher {
+                let _ = handle.join();
+            }
+            if let Some(dir) = &embed_dir {
+                clear_embed_files(dir);
+            }
+            let _ = output
+                .app
+                .emit("native-progress", Option::<NativeProgress>::None);
+            output.playing = false;
+            if kind == Kind::Play
+                && let Ok(report) = &result
+                && (report.lost || lost_device(report.removal_reason, report.exit.code()))
+            {
+                DEVICE_LOST.store(true, Ordering::Relaxed);
             }
             if kind == Kind::Play
                 && config.launch.auto_minimize
@@ -1411,34 +2589,9 @@ impl Runner {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-            let cancelled = runner.lock_active().cancelled;
+            let mut active = runner.lock_active();
             output.status.active = false;
-
-            if kind == Kind::Shaders {
-                let hw = crate::hardware::detect_gpu_driver();
-                let outcome = finalize_shader_prep_with_hardware(
-                    &base_dir,
-                    &config,
-                    &root,
-                    &hw,
-                    &settings_io,
-                    cancelled,
-                    result.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")),
-                    output.status.done,
-                    output.status.total,
-                    |report| diagnose_exit(kind, report, &root, &config.paths.data_dir),
-                );
-                output.status.code = Some(outcome.code);
-                output.status.message = outcome.message.clone();
-                output.status.failed = outcome.failed;
-                output.status.shader_verified = outcome.shader_verified;
-                *runner.lock_active() = Active::default();
-                output.note(&outcome.message);
-                output.emit();
-                return;
-            }
-
-            let (code, message) = if cancelled {
+            let (code, message) = if active.cancelled {
                 if kind == Kind::Play {
                     (Some("stopped"), "Game stopped".into())
                 } else {
@@ -1446,19 +2599,24 @@ impl Runner {
                 }
             } else {
                 match result {
-                    Ok(report) if kind == Kind::Profile
-                        && report.exit.success()
-                        && crate::pcsetup::query_nvprofile_heap_mb(&config.paths.larp_exe, &root)
-                            == Some(Some(2048)) =>
+                    Ok(report)
+                        if kind == Kind::Profile
+                            && report.exit.success()
+                            && crate::pcsetup::query_nvprofile_heap_mb(&config.paths.larp_exe, &root)
+                                == Some(Some(2048)) =>
                     {
                         (Some("finished"), format!("{} finished", kind.label()))
                     }
                     Ok(report) if report.exit.success() => {
                         (Some("finished"), format!("{} finished", kind.label()))
                     }
+                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => (
+                        Some("finished"),
+                        "NVIDIA shader profile needs no changes".into(),
+                    ),
                     Ok(report) => {
                         output.status.failed = true;
-                        if kind == Kind::Profile {
+                        if kind == Kind::Profile && report.exit.code() == Some(2) {
                             (
                                 Some("nvprofile_admin_required"),
                                 "NVIDIA shader profile requires administrator rights".into(),
@@ -1478,9 +2636,14 @@ impl Runner {
             };
             output.status.code = code;
             output.status.message = message.clone();
-            *runner.lock_active() = Active::default();
             output.note(&message);
             output.emit();
+            output
+                .app
+                .state::<crate::Launcher>()
+                .discord
+                .set_process_state(None, None);
+            *active = Active::default();
         });
         Ok(())
     }
@@ -1491,18 +2654,15 @@ impl Runner {
         config: &Config,
         root: &Path,
         nvidia: bool,
+        active_engine: &str,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
-        if apply_truekeys_compat(
-            &mut first,
-            kind,
-            &config.paths.game_dir,
-            std::env::var_os(UNMANAGED_RAW_MOUSE).as_deref(),
-        ) {
-            output.note(
-                "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
-            );
+        let follow = (kind == Kind::Play && active_engine == "native")
+            .then(|| Follow::of(config, &first))
+            .flatten();
+        if let Some(follow) = &follow {
+            native::put_logs_away(&follow.tail.first);
         }
         let target_exe = PathBuf::from(first.get_program());
         match kind {
@@ -1514,29 +2674,25 @@ impl Runner {
                         bindings.display()
                     ));
                 }
-                warn_foreign_shaders(config, root, output);
                 if nvidia {
-                    ensure_nvprofile(&target_exe, root, output);
+                    ensure_nvprofile(&config.paths.larp_exe, root, active_engine, output);
                 }
             }
-            Kind::Shaders => {
-                warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .args(prepare_args(&config.launch.prepare_mode));
-            }
             Kind::Profile => {
-                let exe_name = target_exe
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("DukkanGamesEngine.exe")
-                    .to_owned();
-                first.args(["nv-profile", "--mb", "2048", "--exe", &exe_name]);
+                let nv_target = root.join(native::FOLDER).join(native::PROGRAM);
+                first.args([
+                    "nv-profile",
+                    "--mb",
+                    "2048",
+                    "--exe",
+                    &nv_target.to_string_lossy(),
+                ]);
+            }
+            Kind::Shaders => {
+                anyhow::bail!("Classic shader preparation is disabled in v1.0 Native-only mode");
             }
         };
-        let report = self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize)?;
+        let report = self.execute(first, follow, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
             && !report.exit.success()
             && !self.lock_active().cancelled
@@ -1547,81 +2703,162 @@ impl Runner {
             );
             if run_nvprofile_elevated(&target_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
-                recheck.args(["nv-profile", "--exe", "DukkanGamesEngine.exe"]);
-                return self.execute(recheck, output, false);
+                let nv_target = root.join(native::FOLDER).join(native::PROGRAM);
+                recheck.args(["nv-profile", "--mb", "2048", "--exe", &nv_target.to_string_lossy()]);
+                return self.execute(recheck, None, output, false);
             }
-        }
-        if kind == Kind::Shaders
-            && !report.exit.success()
-            && report.unknown_prepare
-            && !self.lock_active().cancelled
-        {
-            ensure!(
-                config.launch.prepare_mode != "balanced",
-                "Balanced shader preparation requires a newer DukkanGames Port engine. Update or choose Fast or Full."
-            );
-            output.status.done = None;
-            output.status.total = None;
-            output.set_status(
-                Some("shaders_compat_running"),
-                "Translating shaders in compatibility mode",
-            );
-            output.note("This engine build uses translate --pipelines. Compatibility mode checks shader and pipeline compilation.");
-            let mut fallback = prepare_command(config, root, kind)?;
-            fallback
-                .arg("translate")
-                .arg(&config.paths.game_dir)
-                .arg("--pipelines");
-            let mut report = self.execute(fallback, output, false)?;
-            report.compatibility_mode = true;
-            return Ok(report);
         }
         Ok(report)
     }
 
-    fn execute(&self, mut command: Command, output: &mut Output, minimize: bool) -> Result<RunReport> {
+    fn look(&self, follow: &mut Follow, _starter: u32, output: &mut Output) {
+        if follow
+            .looked
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        follow.looked = Some(Instant::now());
+        let mut active = self.lock_active();
+        if let Some(game) = &active.native {
+            let Ok(Some(ended)) = game.ended() else {
+                return;
+            };
+            follow.ended = Some(ended);
+            active.native = None;
+        }
+        let pid = match native::game(Some(&follow.folder)) {
+            Some(game) => {
+                let pid = game.pid;
+                active.native = Some(game);
+                if follow.ended.take().is_some() {
+                    follow.findings = Findings::default();
+                }
+                if active.cancelled {
+                    return;
+                }
+                pid
+            }
+            None => return,
+        };
+        drop(active);
+        output
+            .app
+            .state::<crate::Launcher>()
+            .discord
+            .set_process_state(Some(Kind::Play), Some(pid));
+        output.game_runs("Game running");
+    }
+
+    fn follow(
+        &self,
+        mut follow: Follow,
+        starter: u32,
+        exit: ExitStatus,
+        output: &mut Output,
+    ) -> Result<Option<RunReport>> {
+        let mut last = follow.ended.map(|_| exit);
+        loop {
+            follow.looked = None;
+            while follow.ended.is_some() {
+                let lines = follow.read();
+                if lines.is_empty() {
+                    break;
+                }
+                output.lines(lines);
+            }
+            if self.lock_active().native.is_none() {
+                self.look(&mut follow, starter, output);
+            }
+            loop {
+                let ended = {
+                    let active = self.lock_active();
+                    let Some(game) = &active.native else {
+                        return Ok(last.map(|last| follow.findings.report(last)));
+                    };
+                    let ended = game.ended().context("Watching the native game")?;
+                    if ended.is_none()
+                        && active
+                            .stopped
+                            .is_some_and(|at| at.elapsed() > native::ENDS_WITHIN)
+                    {
+                        output.note("The native game did not end by itself and was stopped.");
+                        game.stop().context("Stopping the native game")?;
+                    }
+                    ended
+                };
+                if let Some(ended) = ended {
+                    (last, follow.ended) = (Some(ended), Some(ended));
+                    break;
+                }
+                output.lines(follow.read());
+                thread::sleep(PLAY_PACE);
+            }
+            self.lock_active().native = None;
+        }
+    }
+
+    fn execute(
+        &self,
+        mut command: Command,
+        mut follow: Option<Follow>,
+        output: &mut Output,
+        minimize: bool,
+    ) -> Result<RunReport> {
         let mut active = self.lock_active();
         ensure!(!active.cancelled, "Operation canceled");
-        let mut child = command.spawn().context("Starting the DukkanGames Port engine")?;
+        let mut child = command.spawn().context("Starting DukkanGamesEngine.exe")?;
         if minimize
             && let Some(window) = output.app.get_webview_window("main")
         {
             let _ = window.minimize();
         }
+        let child_pid = child.id();
         let stdout = child.stdout.take().context("Missing engine stdout pipe")?;
         let stderr = child.stderr.take().context("Missing engine stderr pipe")?;
         active.child = Some(child);
         drop(active);
 
-        if output.status.kind == Kind::Play {
-            output.set_status(Some("running"), "Game running");
+        output
+            .app
+            .state::<crate::Launcher>()
+            .discord
+            .set_process_state(Some(output.status.kind), Some(child_pid));
+
+        if follow.is_some() {
+            output.set_status(Some("running"), "Starting DukkanGames Port");
+        } else if output.status.kind == Kind::Play {
+            output.game_runs("Game running");
         } else if output.status.kind == Kind::Profile {
-            output.set_status(
-                Some("nvprofile_running"),
-                "Applying NVIDIA shader profile",
-            );
-        } else if output.status.code != Some("shaders_compat_running") {
-            output.set_status(Some("shaders_running"), "Preparing shaders");
+            output.set_status(Some("nvprofile_running"), "Applying NVIDIA shader profile");
         }
         let (send, receive) = mpsc::channel();
         let error_send = send.clone();
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
-        let mut unknown_prepare = false;
-        let mut panic: Option<String> = None;
-        let mut fault: Vec<String> = Vec::new();
-        let mut preparation = Preparation::default();
+        let mut findings = Findings::default();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        let play = output.status.kind == Kind::Play;
+        let (pace, most) = if play {
+            (PLAY_PACE, 4096)
+        } else {
+            (JOB_PACE, 256)
+        };
         while exit.is_none() || !disconnected {
             let mut lines = Vec::new();
-            match receive.recv_timeout(Duration::from_millis(60)) {
-                Ok(line) => lines.push(line),
+            match receive.recv_timeout(pace) {
+                Ok(line) => {
+                    lines.push(line);
+                    if play {
+                        thread::sleep(pace);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            for _ in 0..255 {
+            for _ in 1..most {
                 match receive.try_recv() {
                     Ok(line) => lines.push(line),
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1631,62 +2868,20 @@ impl Runner {
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
-            let mut update = None;
             for line in &lines {
-                let lower = line.text.to_ascii_lowercase();
-                if panic.is_none()
-                    && let Some(at) = lower.find("panicked at ")
-                {
-                    panic = Some(line.text[at..].trim().to_owned());
-                }
-                if (fault.is_empty() && lower.contains("larp: unhandled exception"))
-                    || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
-                {
-                    fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
-                }
-                unknown_prepare |= (lower.contains("--prepare-mode") && lower.contains("unexpected argument"))
-                    || (lower.contains("prepare-shaders")
-                        && (lower.contains("unrecognized subcommand")
-                            || lower.contains("unknown command")
-                            || lower.contains("unexpected argument")
-                            || lower.contains("unknown subcommand")));
-                if output.status.kind == Kind::Shaders {
-                    preparation.observe(line);
-                    let trimmed = line.text.trim();
-                    if let Some((done, total)) = progress(trimmed) {
-                        if output.status.code != Some("shaders_compat_running") {
-                            output.status.code = Some("shaders_running");
-                        }
-                        output.status.done = Some(done);
-                        output.status.total = Some(total);
-                        update = Some(line.text.clone());
-                    } else if let Some((done, total)) = precompile_progress(trimmed) {
-                        output.status.code = Some("shaders_pipelines_running");
-                        output.status.done = Some(done);
-                        output.status.total = Some(total);
-                        update = Some(line.text.clone());
-                    } else if let Some(to_compile) = precompile_plan_count(trimmed) {
-                        if to_compile > 0 {
-                            output.status.code = Some("shaders_pipelines_running");
-                            output.status.done = Some(0);
-                            output.status.total = Some(to_compile);
-                            update = Some(line.text.clone());
-                        }
-                    } else if is_precompile_workers_finished(trimmed) {
-                        output.status.code = Some("shaders_finalizing");
-                        output.status.done = None;
-                        output.status.total = None;
-                        update = Some(line.text.clone());
-                    } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
-                        update = Some(line.text.clone());
-                    }
+                findings.read(&line.text);
+                if let Some(follow) = &mut follow {
+                    follow.read_starter(&line.text);
                 }
             }
             if !lines.is_empty() {
-                output.lines(&lines);
+                output.lines(lines);
             }
-            if let Some(message) = update {
-                output.message(message);
+            if let Some(follow) = &mut follow
+                && exit.is_none()
+            {
+                self.look(follow, child_pid, output);
+                output.lines(follow.read());
             }
             if exit.is_none() {
                 exit = self
@@ -1703,20 +2898,69 @@ impl Runner {
                 break;
             }
             if disconnected && exit.is_none() {
-                thread::sleep(Duration::from_millis(60));
+                thread::sleep(pace);
             }
         }
         self.lock_active().child = None;
         let exit = exit.context("Engine process status unavailable after exit wait")?;
-        Ok(RunReport {
-            exit,
-            unknown_prepare,
-            compatibility_mode: false,
-            panic,
-            fault,
-            preparation,
-        })
+        if let Some(follow) = follow {
+            let failure_msg = follow.failure_message();
+            if let Some(report) = self.follow(follow, child_pid, exit, output)? {
+                return Ok(report);
+            }
+            if !exit.success() {
+                // Starter exited non-zero without spawning native game.
+                let mut report = findings.report(exit);
+                if report.cannot.is_none() {
+                    report.cannot = Some(failure_msg);
+                }
+                return Ok(report);
+            }
+        }
+        Ok(findings.report(exit))
     }
+}
+
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+fn lost_device(removal: Option<u32>, exit: Option<i32>) -> bool {
+    removal.is_some() || matches!(exit.map(|v| v as u32), Some(0x887A_0005..=0x887A_0007))
+}
+
+fn crash_details(child: &mut Command, lost: bool, off: bool, chosen: bool) -> bool {
+    let on = lost && !off && !chosen;
+    if on {
+        child.env("LARP_D3D12_DRED", "hw");
+    }
+    on
+}
+
+fn host_removal_reason(line: &str) -> Option<u32> {
+    let (_, tail) = line.split_once("; dxgi_removal_reason=0x")?;
+    let digits = tail.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+    if digits.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .filter(|v| *v >= 0x8000_0000)
+}
+
+fn removal_message(reason: u32, exit: Option<i32>) -> String {
+    let name = match reason {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        _ => "D3D12 device removed",
+    };
+    let wrapper = exit
+        .map(|v| v as u32)
+        .filter(|v| *v != reason)
+        .map(|v| format!(" (process exit 0x{v:08X})"))
+        .unwrap_or_default();
+    format!(
+        "{name} 0x{reason:08X}{wrapper}. Please keep the latest log from Console -> Open Logs Folder. Include the error, GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths."
+    )
 }
 
 fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
@@ -1747,6 +2991,22 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(reason) = report.removal_reason {
+        return removal_message(reason, report.exit.code());
+    }
+    if report.lost {
+        return "The graphics card stopped answering while DukkanGames Port ran. Keep the latest log from Console -> Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.".into();
+    }
+    if let Some(why) = &report.not_used_why {
+        return format!(
+            "DukkanGames Port v1.0 failed to start the Native engine. Reason: {why}. Retry Play, verify your game dump (v1.0.2.1), or switch back via Previous Version (v0.8.4)."
+        );
+    }
+    if let Some(why) = &report.cannot {
+        return format!(
+            "DukkanGames Port cannot start: {why}. Retry Play, verify your game dump (v1.0.2.1), or switch back via Previous Version (v0.8.4)."
+        );
+    }
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
@@ -1758,17 +3018,16 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     diagnose_exit_code(kind, report.exit.code(), &tail)
 }
 
-/// Engine stopped on an internal error of its own (a Rust panic). Those also
-/// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
-/// 101, which must not be reported as a VRAM, pagefile or GPU problem.
 fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
-    let code = code.map(|raw| format!(" ({:#010x})", raw as u32)).unwrap_or_default();
+    let code = code
+        .map(|raw| format!(" ({:#010x})", raw as u32))
+        .unwrap_or_default();
     let mut at: String = panic.chars().take(160).collect();
     if at.len() < panic.len() {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal DukkanGames Port error{code}: {at}. Update DukkanGames Port to the latest version; if it still happens, contact Dukkan Support with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal DukkanGames Port error{code}: {at}. Update DukkanGames Port to the latest version; if it still happens, contact Dukkan Support with your logs (Console -> Open Logs Folder).",
         kind.label()
     )
 }
@@ -1815,8 +3074,6 @@ fn removal_reason(header: &str) -> Option<&'static str> {
     }
 }
 
-/// The last unhandled exception header: its code and, when it names one,
-/// its site `(module, offset)`. Never a caller or a first-chance exception.
 fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
     let header = lower.lines().rev().find_map(|line| {
         let line = line.trim();
@@ -1828,7 +3085,10 @@ fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
     let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
     let site = location.split_whitespace().next().and_then(|token| {
         let (module, offset) = token.rsplit_once("+0x")?;
-        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if token.len() > 120
+            || module.is_empty()
+            || !offset.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         Some((module, u64::from_str_radix(offset, 16).ok()?))
@@ -1843,8 +3103,6 @@ fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     }
 }
 
-/// A child that ends with `0xC0000409` after reporting a different unhandled
-/// exception (#2624): diagnose that primary fault instead of blaming VRAM/pagefile.
 fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
     if exit != 0xC000_0409 {
         return None;
@@ -1857,6 +3115,9 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         return format!("{} ended unexpectedly", kind.label());
     };
     let hex = raw as u32;
+    if matches!(hex, 0x887A_0005..=0x887A_0007) {
+        return removal_message(hex, code);
+    }
     if kind == Kind::Play
         && hex == 0xC000_0409
         && let Some(import) = loader_failure_header(crash_tail).and_then(trapped_import)
@@ -1888,15 +3149,15 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 kind.label()
             )
         }
-        0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
-        }
         0xC000_0005 => {
             if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if lower.contains("amdxc64.dll") {
-                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
-            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
+                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try a lower preset.".into()
+            } else if lower.contains("nvwgf2umx.dll")
+                || lower.contains("sl.interposer")
+                || lower.contains("mfgunlocker")
+            {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
@@ -1907,14 +3168,11 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         0x887A_0001 => {
             "DXGI Invalid Call (0x887A0001): Swap-chain or D3D12 resource mismatch. Disable third-party overlays (RTSS/Afterburner), check Borderless vs Windowed mode, and update your GPU driver.".into()
         }
-        0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Game & Paths (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
-        }
         0xC000_0409 => {
             if let Some((primary, _)) = primary_exception(hex, &lower) {
                 return diagnose_exit_code(kind, Some(primary as i32), crash_tail);
             }
-            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set DukkanGamesEngine.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set DukkanGamesEngine.exe to High Performance GPU in Windows Graphics Settings, choose a lower VRAM preset, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1925,10 +3183,12 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
+            } else if lower.contains("+0x56abfa5") {
+                "Game Assertion (0x80000003): No graphics memory was left for a ray tracing structure. Close other programs that use the graphics card, or lower Texture Quality or the output resolution.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else if lower.contains("+0x2279daa") {
-                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game ran out of VRAM budget while streaming assets. Lower Texture Detail or apply Dukkan Enhanced 2 / Dukkan Enhanced in Settings, and close background GPU apps.".into()
+                "Streaming-Pause VRAM Deadlock (0x80000003 at +0x2279daa): The game ran out of VRAM budget while streaming assets. Lower Texture Detail or select a lower VRAM preset in Home, and close background GPU apps.".into()
             } else if let Some((_, offset)) = fault_site(&lower, hex) {
                 format!(
                     "Game Assertion / Breakpoint (0x80000003 at +0x{offset:x}): Check data\\7952987A\\crashes.log for details, or verify your game files."
@@ -1945,9 +3205,6 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
     }
 }
 
-/// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
-/// component (driver, Streamline, frame generation). Engine crash lines name
-/// what was thrown; it is shown, with a hint for the causes it points to.
 fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
@@ -1974,7 +3231,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let hint = if lower.contains("887a0001") {
         "DXGI_ERROR_INVALID_CALL (0x887A0001): close external overlays (RTSS/Afterburner), check Window Mode, and update your GPU driver."
     } else if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Game & Paths, use Series S on 8 GB cards, and close browsers and overlays."
+        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Folders, use a lower VRAM preset on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set DukkanGamesEngine.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
@@ -1988,947 +3245,11 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cpp_exceptions_show_what_was_thrown() {
-        let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
-        assert!(message.contains("0xE06D7363"), "{message}");
-        assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "");
-        assert!(message.contains("Update your GPU driver"), "{message}");
-        assert!(!message.contains("exit code"), "{message}");
-    }
-
-    #[test]
-    fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
-        assert!(message.contains("Prepare Shaders again"), "{message}");
-        assert!(!message.contains("MFG"), "{message}");
-    }
-
-    #[test]
-    fn panics_are_not_reported_as_vram_problems() {
-        let text = diagnose_panic(
-            Kind::Shaders,
-            Some(101),
-            "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
-        );
-        assert!(text.contains("internal DukkanGames Port error (0x00000065)"));
-        assert!(text.contains("opt.rs:4211"));
-        assert!(!text.contains("VRAM"));
-    }
-
-    #[test]
-    fn shader_progress_accepts_both_cli_formats() {
-        assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
-        assert_eq!(
-            progress("programs     59 translated of 60 (600 IR instructions)"),
-            Some((59, 60))
-        );
-        assert_eq!(progress("PROGRESS 0/0"), None);
-        assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
-        assert_eq!(
-            precompile_progress("precompile: 52251/60619 compiled, 52251 made, 0 faulty, 5207.4/s"),
-            Some((52_251, 60_619))
-        );
-        assert_eq!(precompile_progress("precompile: 0/0 compiled, 0 made"), None);
-        assert_eq!(
-            precompile_plan_count("precompile: 60619 recipes listed, 60619 chosen, 0 already compiled, 60619 to compile, 0 without shaders"),
-            Some(60_619)
-        );
-        assert!(is_precompile_workers_finished("precompile: workers finished 60619 records in 187.36 s"));
-    }
-
-    #[test]
-    fn play_sets_dlss_int8_environment_only_when_enabled() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert!(child.get_envs().all(|(key, value)| {
-            !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
-        }));
-
-        config.launch.dlss_int8 = "m-int8".into();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
-            Some(std::ffi::OsStr::new("m-int8"))
-        );
-        assert_eq!(
-            env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
-        );
-    }
-
-    #[test]
-    fn mfg_first_launch_menu_is_marked_seen() {
-        assert_eq!(mfg_menu_marked_seen("").unwrap(), "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
-        assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\nLayoutScale=1.5\n[Diagnostics]\nLogging=0\n").unwrap(),
-            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n[Diagnostics]\r\nLogging=0\r\n"
-        );
-        assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap(),
-            "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-        );
-        assert_eq!(mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n"), None);
-        assert_eq!(
-            mfg_menu_marked_seen("[Diagnostics]\nLogging=0").unwrap(),
-            "[Diagnostics]\r\nLogging=0\r\n\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-        );
-    }
-
-    #[test]
-    fn mfg_unlocker_sets_native_flag_and_explicit_dll_separately() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("bin");
-        let game = temp.path().join("game");
-        let mfg = temp.path().join("custom").join("MFGUnlocker.dll");
-        let sl = root.join("streamline").join("sl.interposer.dll");
-        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
-        fs::create_dir_all(sl.parent().unwrap()).unwrap();
-        fs::create_dir_all(&game).unwrap();
-        fs::write(&mfg, b"dll").unwrap();
-        fs::write(&sl, b"sl").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache-v06"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(!config.launch.use_mfg_unlocker);
-        assert_eq!(resolve_mfg_unlocker_dll(&config.launch).unwrap(), None);
-
-        // Built-in LMB native Ada/Blackwell MFG uses LARP_MFG_UNLOCKER=1 with no external DLL.
-        config.launch.use_mfg_unlocker = true;
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("1"));
-        assert!(!envs.contains_key("LARP_MFG_UNLOCKER_DLL"));
-        assert_eq!(envs.get("LARP_SHADER_REPLACE").map(String::as_str), Some("0"));
-
-        // Explicit external DLL path goes into LARP_MFG_UNLOCKER_DLL, never LARP_MFG_UNLOCKER.
-        config.launch.mfg_unlocker = mfg.clone();
-        assert_eq!(resolve_mfg_unlocker_dll(&config.launch).unwrap(), Some(mfg.clone()));
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("1"));
-        assert_eq!(
-            envs.get("LARP_MFG_UNLOCKER_DLL").map(String::as_str),
-            Some(mfg.to_string_lossy().as_ref())
-        );
-    }
-
-    /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
-    /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
-    fn prepare_command_literal_keys() -> Vec<String> {
-        let source = include_str!("process.rs");
-        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
-        // (up to its closing brace, the first line that is only `}`, whatever the line endings)
-        let mut keys = Vec::new();
-        let mut closed = false;
-        for line in source[start..].lines() {
-            if line.trim_end() == "}" {
-                closed = true;
-                break;
-            }
-            let mut rest = line;
-            while let Some(at) = rest.find("\"LARP_") {
-                let tail = &rest[at + 1..];
-                let end = tail.find('"').expect("closing quote");
-                keys.push(tail[..end].to_owned());
-                rest = &tail[end + 1..];
-            }
-        }
-        assert!(closed, "end of prepare_command");
-        keys
-    }
-
-    #[test]
-    fn every_key_prepare_command_sets_is_managed() {
-        let literals = prepare_command_literal_keys();
-        // (a sanity check that the scan found the body: these are set on every launch)
-        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
-            assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
-        }
-        for key in &literals {
-            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
-        }
-        for def in SETTINGS {
-            if let Some(key) = def.env {
-                assert!(is_managed_larp_env(&key.to_ascii_uppercase()), "SETTINGS env key {key} not managed");
-            }
-        }
-
-        // And what a launch with every optional key turned on really sets.
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        let dittosr = root.join("dittosr");
-        let mfg = temp.path().join("ext").join("MFGUnlocker.dll");
-        let sl = root.join("streamline").join("sl.interposer.dll");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::create_dir_all(&dittosr).unwrap();
-        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
-        fs::create_dir_all(sl.parent().unwrap()).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(dittosr.join("amd_fidelityfx_dx12.dll"), b"ditto").unwrap();
-        fs::write(&mfg, b"mfg").unwrap();
-        fs::write(&sl, b"sl").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let launch = &mut config.launch;
-        launch.resolution = "1920x1080".into();
-        launch.dlss_preset = "k".into();
-        launch.dlss_int8 = "m-int8".into();
-        launch.ultimate_edition = true;
-        launch.allow_tearing = false;
-        launch.ds_triggers = false;
-        launch.ds_haptics = false;
-        launch.ds_trigger_strength = "weak".into();
-        launch.ds_lightbar = "off".into();
-        launch.mip_bias = Some(-0.5);
-        launch.dstorage_cache_gb = Some(4);
-        launch.cpu_cores_policy = "free".into();
-        launch.nvapi_cvv = true;
-        launch.memory_mode = "low_ram".into();
-        launch.frame_generator = "dlss".into();
-        launch.use_mfg_unlocker = true;
-        launch.mfg_unlocker = mfg;
-        launch.dualsense_speaker = true;
-        launch.overlay_legacy = true;
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([
-                ("display_mode".into(), "windowed".into()),
-                ("hdr".into(), "on".into()),
-                ("hdr_peak_brightness".into(), "1200".into()),
-                ("hdr_black_level".into(), "25".into()),
-                ("hdr_brightness".into(), "75".into()),
-                ("hdr_paper_white".into(), "203".into()),
-                ("frame_warp".into(), "on".into()),
-                ("frame_warp_reach".into(), "2.5".into()),
-                ("depth_of_field".into(), "off".into()),
-                ("vignette".into(), "off".into()),
-                ("panel_scale".into(), "125%".into()),
-                ("perf_alerts".into(), "off".into()),
-            ]),
-        )
-        .unwrap();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let set: Vec<String> = child
-            .get_envs()
-            .filter(|(_, value)| value.is_some())
-            .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
-            .filter(|key| key.starts_with("LARP_"))
-            .collect();
-        for key in [
-            "LARP_RESOLUTION",
-            "LARP_NO_TEARING",
-            "LARP_MIP_BIAS",
-            "LARP_DSTORAGE_CACHE_GB",
-            "LARP_RAIN_FIX",
-        ] {
-            assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
-        }
-        for key in &set {
-            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
-        }
-        // subrender_workers == 0 clears LARP_SUBRENDER_WORKERS.
-        assert!(!set.iter().any(|k| k == "LARP_SUBRENDER_WORKERS"));
-    }
-
-    #[test]
-    fn display_mode_defaults_to_borderless_and_respects_windowed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&game).unwrap();
-        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let get_display_mode = || {
-            let child = prepare_command(&config, &root, Kind::Play).unwrap();
-            child
-                .get_envs()
-                .find(|(key, _)| *key == "LARP_DISPLAY_MODE")
-                .and_then(|(_, val)| val.map(|v| v.to_string_lossy().into_owned()))
-        };
-
-        assert_eq!(get_display_mode().as_deref(), Some("borderless"));
-
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([("display_mode".into(), "windowed".into())]),
-        )
-        .unwrap();
-        assert_eq!(get_display_mode().as_deref(), Some("windowed"));
-    }
-
-    #[test]
-    fn unmanaged_larp_overrides_pass_through() {
-        for key in [
-            "LARP_PIPELINE_WORKERS",
-            "LARP_SL_BUFFERS",
-            "LARP_RT_FAST_TRACE",
-            "LARP_SLFG_NO_CAMERA",
-            "LARP_SHADER_OPT",
-            "LARP_NO_MODS",
-            "LARP_D3D12_DRED",
-            "LARP_DUALSENSE",
-            "LARP_DS_SDL",
-            "LARP_SUBMIT_AHEAD",
-            "LARP_IN_WORLD_PIPELINE_WORKERS",
-        ] {
-            assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
-        }
-        assert!(is_managed_larp_env("LARP_RESOLUTION"));
-        assert!(is_managed_larp_env("LARP_CACHE_DIR"));
-        assert!(is_managed_larp_env("LARP_RAIN_FIX"));
-        assert!(is_managed_larp_env("LARP_KEPT_MIPS_MB"));
-        assert!(is_managed_larp_env("LARP_HIDE_PIPELINE_BANNER"));
-        assert!(is_managed_larp_env("LARP_GAME_LANGUAGE"));
-        assert!(is_managed_larp_env("LARP_MODS_DIR"));
-    }
-
-    #[test]
-    fn truekeys_and_diagnosis_updates_handle_trapped_import_and_illegal_instruction() {
-        let temp = tempfile::tempdir().unwrap();
-        let game = temp.path();
-        fs::write(game.join("truekeys.ini"), b"enabled=1").unwrap();
-        fs::write(game.join("amd_fidelityfx_loader_xbox_original.dll"), b"orig").unwrap();
-        fs::write(game.join("amd_fidelityfx_loader_xbox.dll"), b"replaced").unwrap();
-        let mut cmd = Command::new("cmd");
-        assert!(apply_truekeys_compat(&mut cmd, Kind::Play, game, None));
-        assert!(!apply_truekeys_compat(&mut cmd, Kind::Shaders, game, None));
-
-        let trapped = diagnose_exit_code(
-            Kind::Play,
-            Some(0xC000_0409_u32 as i32),
-            "larp: unimplemented import kernel32.dll!FakeSymbol called",
-        );
-        assert!(trapped.contains("kernel32.dll!FakeSymbol"), "{trapped}");
-
-        let removed = diagnose_exit_code(
-            Kind::Play,
-            Some(0x887A_0005_u32 as i32),
-            "larp: host GPU failure: Present; device removed: Hung (0x887A0006)",
-        );
-        assert!(removed.contains("DXGI_ERROR_DEVICE_HUNG"), "{removed}");
-
-        let broken = diagnose_exit_code(Kind::Play, Some(0x887A_0001_u32 as i32), "");
-        assert!(broken.contains("0x887A0001"), "{broken}");
-
-        let ud2 = diagnose_exit_code(
-            Kind::Play,
-            Some(0xC000_001D_u32 as i32),
-            "larp: unhandled exception 0xc000001d at DukkanGamesEngine.exe+0x1234",
-        );
-        assert!(ud2.contains("0xC000001D") && ud2.contains("+0x1234"), "{ud2}");
-
-        let fast_fail_after_av = diagnose_exit_code(
-            Kind::Play,
-            Some(0xC000_0409_u32 as i32),
-            concat!(
-                "larp: first-chance exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)\n",
-                "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)\n",
-                "  #0 nvwgf2umx.dll+0x460be7\n",
-            ),
-        );
-        assert!(
-            fast_fail_after_av.contains("NVIDIA / Frame Gen driver") && !fast_fail_after_av.contains("0xC0000409"),
-            "{fast_fail_after_av}"
-        );
-        assert!(is_managed_larp_env("LARP_HDR_PAPER_WHITE"));
-    }
-
-    #[cfg(windows)]
-    fn ok_exit(code: u32) -> ExitStatus {
-        use std::os::windows::process::ExitStatusExt;
-        ExitStatus::from_raw(code)
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn shader_prep_finalization_enforces_receipt_rules() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().join("base");
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        let cache = temp.path().join("cache");
-        let data = temp.path().join("data");
-        fs::create_dir_all(&base).unwrap();
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&game).unwrap();
-        fs::create_dir_all(&cache).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        let exe = root.join("DukkanGamesEngine.exe");
-        fs::write(&exe, b"engine").unwrap();
-        fs::write(game.join(GAME_EXE), b"game").unwrap();
-
-        let config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: exe,
-                data_dir: data,
-                cache_dir: cache.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let hw = crate::hardware::GpuDriverInfo {
-            gpu: "NVIDIA GeForce RTX 4080".into(),
-            vendor: 0x10de,
-            vram_bytes: 16 << 30,
-            driver_id: "572.16".into(),
-            nvidia_driver: Some((572, 16)),
-            adapters: 1,
-        };
-        let lock = Mutex::new(());
-
-        // Canceled -> no receipt
-        let report_ok = RunReport {
-            exit: ok_exit(0),
-            unknown_prepare: false,
-            compatibility_mode: false,
-            panic: None,
-            fault: Vec::new(),
-            preparation: Preparation::default(),
-        };
-        let canceled = finalize_shader_prep_with_hardware(
-            &base, &config, &root, &hw, &lock, true, Ok(&report_ok), Some(5), Some(10), |_| String::new(),
-        );
-        assert_eq!(canceled.code, "canceled");
-        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
-
-        // Compatibility mode -> no receipt
-        let report_compat = RunReport {
-            exit: ok_exit(0),
-            unknown_prepare: true,
-            compatibility_mode: true,
-            panic: None,
-            fault: Vec::new(),
-            preparation: Preparation::default(),
-        };
-        let compat = finalize_shader_prep_with_hardware(
-            &base, &config, &root, &hw, &lock, false, Ok(&report_compat), Some(10), Some(10), |_| String::new(),
-        );
-        assert_eq!(compat.code, "shaders_compat_finished");
-        assert_eq!(compat.shader_verified, Some(false));
-        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
-
-        // Exit 0 with empty cache -> failed + no receipt
-        let empty = finalize_shader_prep_with_hardware(
-            &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
-        );
-        assert_eq!(empty.code, "shaders_empty_cache");
-        assert!(empty.failed);
-        assert!(!crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
-
-        // Populate cache-v06 packfile -> saves receipt & verifies cleanly
-        let cache_v06 = temp.path().join("cache-v06").join("shaders");
-        fs::create_dir_all(&cache_v06).unwrap();
-        fs::write(cache_v06.join("shaders.data"), [1u8; 64]).unwrap();
-        fs::write(cache_v06.join("shaders.index"), [2u8; 104]).unwrap();
-        let verified = finalize_shader_prep_with_hardware(
-            &base, &config, &root, &hw, &lock, false, Ok(&report_ok), Some(10), Some(10), |_| String::new(),
-        );
-        assert_eq!(verified.code, "shaders_finished");
-        assert!(!verified.failed);
-        assert_eq!(verified.shader_verified, Some(true));
-        assert!(crate::shader_prep::check_with_hardware(&base, &config, &root, &hw).verified);
-    }
-
-    #[test]
-    fn play_kind_sets_above_normal_priority_flag() {
-        assert_eq!(
-            creation_flags_for(Kind::Play),
-            CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
-        );
-        assert_eq!(creation_flags_for(Kind::Shaders), CREATE_NO_WINDOW);
-        assert_eq!(creation_flags_for(Kind::Profile), CREATE_NO_WINDOW);
-    }
-
-    #[test]
-    fn play_preserves_pure_vodka_cpu_env_defaults() {
-        let mut child = Command::new("DukkanGamesEngine.exe");
-        apply_unmanaged_user_launch_env(&mut child, &Config::default());
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert!(!envs.contains_key("LARP_SUBMIT_AHEAD"));
-        assert!(!envs.contains_key("LARP_IN_WORLD_PIPELINE_WORKERS"));
-    }
-
-    #[test]
-    fn play_with_xess_frame_generator_sets_xefg_and_frame_generator_env() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
-        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
-
-        let mut config = Config {
-            paths: crate::config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        config.launch.frame_generator = "auto".into();
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([
-                ("frame_generator".into(), "xess".into()),
-                ("frame_generation".into(), "5x".into()),
-            ]),
-        )
-        .unwrap();
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
-        assert_eq!(envs.get("LARP_XESS_FG").map(String::as_str), Some("4"));
-
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([
-                ("frame_generator".into(), "xess".into()),
-                ("frame_generation".into(), "default".into()),
-            ]),
-        )
-        .unwrap();
-        let child_off = prepare_command(&config, &root, Kind::Play).unwrap();
-        let off_envs: std::collections::HashMap<_, _> = child_off
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(off_envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
-        assert!(!off_envs.contains_key("LARP_XESS_FG"));
-    }
-
-    #[test]
-    fn play_with_dukkan_enhanced_2_sets_xess_fg_and_kept_mips_mb_without_mfg() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        let streamline = root.join("streamline");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&streamline).unwrap();
-        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
-        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
-        std::fs::write(streamline.join("sl.interposer.dll"), []).unwrap();
-
-        let mut config = Config {
-            paths: crate::config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        config.launch.kept_mips_mb = Some(1600);
-        config.launch.stream_budget = Some(3000);
-        config.launch.card_budget = None;
-        config.launch.async_compute = false;
-        config.launch.frame_generator = "xess".into();
-        config.launch.use_mfg_unlocker = false;
-
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([
-                ("frame_generator".into(), "xess".into()),
-                ("frame_generation".into(), "2x".into()),
-                ("frame_rate".into(), "30".into()),
-            ]),
-        )
-        .unwrap();
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let args: Vec<_> = child
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let sb_idx = args
-            .iter()
-            .position(|a| a == "--stream-budget")
-            .expect("expected --stream-budget CLI flag");
-        assert_eq!(args.get(sb_idx + 1).map(String::as_str), Some("3000"));
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_ASYNC_COMPUTE").map(String::as_str), Some("0"));
-        assert_eq!(envs.get("LARP_KEPT_MIPS_MB").map(String::as_str), Some("1600"));
-        assert_eq!(envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
-        assert_eq!(envs.get("LARP_XESS_FG").map(String::as_str), Some("2"));
-        assert!(!envs.contains_key("LARP_MFG_UNLOCKER"));
-        assert!(!envs.contains_key("LARP_FG_BACKEND"));
-        assert!(!envs.contains_key("LARP_STREAM_BUDGET"));
-        assert!(!envs.contains_key("LARP_CARD_BUDGET"));
-    }
-
-    #[test]
-    fn play_with_dukkan_enhanced_visuals_sets_dlss_preset_l_xess_fg_and_budgets() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        let streamline = root.join("streamline");
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&streamline).unwrap();
-        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
-        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
-        std::fs::write(streamline.join("sl.interposer.dll"), []).unwrap();
-
-        let mut config = Config {
-            paths: crate::config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        config.launch.kept_mips_mb = Some(1600);
-        config.launch.stream_budget = Some(3000);
-        config.launch.card_budget = None;
-        config.launch.dlss_preset = "L".into();
-        config.launch.async_compute = false;
-        config.launch.skip_intro = true;
-        config.launch.frame_generator = "xess".into();
-        config.launch.use_mfg_unlocker = false;
-
-        crate::settings::save(
-            &config.paths.data_dir,
-            &Values::from([
-                ("upscaler".into(), "dlss".into()),
-                ("upscaler_mode".into(), "balanced".into()),
-                ("frame_generator".into(), "xess".into()),
-                ("frame_generation".into(), "2x".into()),
-                ("frame_rate".into(), "30".into()),
-            ]),
-        )
-        .unwrap();
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let args: Vec<_> = child
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let sb_idx = args
-            .iter()
-            .position(|a| a == "--stream-budget")
-            .expect("expected --stream-budget CLI flag");
-        assert_eq!(args.get(sb_idx + 1).map(String::as_str), Some("3000"));
-        assert!(args.iter().any(|a| a == "-skipToIIS"), "expected -skipToIIS arg: {args:?}");
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_DLSS_PRESET").map(String::as_str), Some("L"));
-        assert_eq!(envs.get("LARP_ASYNC_COMPUTE").map(String::as_str), Some("0"));
-        assert_eq!(envs.get("LARP_KEPT_MIPS_MB").map(String::as_str), Some("1600"));
-        assert_eq!(envs.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("xess"));
-        assert_eq!(envs.get("LARP_XESS_FG").map(String::as_str), Some("2"));
-        assert!(!envs.contains_key("LARP_MFG_UNLOCKER"));
-        assert!(!envs.contains_key("LARP_FG_BACKEND"));
-        assert!(!envs.contains_key("LARP_CARD_BUDGET"));
-    }
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn play_syncs_dukkan_config_language_unless_overridden_in_settings_ini() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        let data = temp.path().join("data");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
-        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
-
-        let cfg_path = temp.path().join("dukkan-config.json");
-        crate::dukkan_config::save_to_path(
-            &cfg_path,
-            &crate::dukkan_config::DukkanConfig {
-                language: "ar".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
-        unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path) };
-
-        let config = Config {
-            paths: crate::config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: data.clone(),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let envs: std::collections::HashMap<_, _> = child
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
-
-        crate::settings::save(&data, &Values::from([("language".into(), "fr".into())])).unwrap();
-        let overridden = prepare_command(&config, &root, Kind::Play).unwrap();
-        let over_envs: std::collections::HashMap<_, _> = overridden
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert!(!over_envs.contains_key("LARP_LANGUAGE"));
-
-        match prev_cfg {
-            Some(v) => unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", v) },
-            None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
-        }
-    }
-
-    #[test]
-    fn play_auto_switches_to_arabic_ui_when_arabic_subs_or_full_mod_active() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("port");
-        let game = temp.path().join("game");
-        let data = temp.path().join("data");
-        let mods = root.join("mods");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(&mods).unwrap();
-        std::fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
-        std::fs::write(game.join(GAME_EXE), b"game").unwrap();
-
-        let cfg_path = temp.path().join("dukkan-config.json");
-        crate::dukkan_config::save_to_path(
-            &cfg_path,
-            &crate::dukkan_config::DukkanConfig {
-                language: "en".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
-        let prev_no_mods = std::env::var_os(UNMANAGED_NO_MODS);
-        unsafe {
-            std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path);
-            std::env::remove_var(UNMANAGED_NO_MODS);
-        }
-
-        let config = Config {
-            paths: crate::config::Paths {
-                game_dir: game,
-                larp_exe: root.join("DukkanGamesEngine.exe"),
-                data_dir: data.clone(),
-                cache_dir: temp.path().join("cache"),
-                mods_dir: mods.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        for dll in ["gta6_arabic_subs.dll", "gta6_arabic_fr.dll"] {
-            let dll_path = mods.join(dll);
-            std::fs::write(&dll_path, b"mod").unwrap();
-            let child = prepare_command(&config, &root, Kind::Play).unwrap();
-            let envs: std::collections::HashMap<_, _> = child
-                .get_envs()
-                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-                .collect();
-            assert_eq!(envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"), "{dll}");
-            std::fs::remove_file(&dll_path).unwrap();
-        }
-
-        // Explicit settings.ini language still wins over active Arabic mod.
-        let subs_path = mods.join("gta6_arabic_subs.dll");
-        std::fs::write(&subs_path, b"mod").unwrap();
-        crate::settings::save(&data, &Values::from([("language".into(), "en".into())])).unwrap();
-        let child_override = prepare_command(&config, &root, Kind::Play).unwrap();
-        let over_envs: std::collections::HashMap<_, _> = child_override
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert!(!over_envs.contains_key("LARP_LANGUAGE"));
-
-        // Kind::Shaders also receives LARP_LANGUAGE=ar while an Arabic mod is active.
-        crate::settings::save(
-            &data,
-            &Values::from([("language".into(), crate::settings::DEFAULT.into())]),
-        )
-        .unwrap();
-        let shaders_ar = prepare_command(&config, &root, Kind::Shaders).unwrap();
-        let sh_envs: std::collections::HashMap<_, _> = shaders_ar
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(sh_envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
-
-        // Trimmed LARP_NO_MODS=1 suppresses Arabic mod detection.
-        unsafe { std::env::set_var(UNMANAGED_NO_MODS, " 1 ") };
-        let child_nomods = prepare_command(&config, &root, Kind::Play).unwrap();
-        let nm_envs: std::collections::HashMap<_, _> = child_nomods
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert_ne!(nm_envs.get("LARP_LANGUAGE").map(String::as_str), Some("ar"));
-
-        match prev_cfg {
-            Some(v) => unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", v) },
-            None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
-        }
-        match prev_no_mods {
-            Some(v) => unsafe { std::env::set_var(UNMANAGED_NO_MODS, v) },
-            None => unsafe { std::env::remove_var(UNMANAGED_NO_MODS) },
-        }
-    }
-
-    #[test]
-    fn nvprofile_elevated_script_targets_resolved_exe_filename() {
-        let script = nvprofile_elevated_ps_script(
-            Path::new(r"C:\Port\DukkanGamesEngine-znver5.exe"),
-            Path::new(r"C:\Port"),
-        );
-        assert!(script.contains(r"'C:\Port\DukkanGamesEngine-znver5.exe'"), "{script}");
-        assert!(script.contains("'--exe','DukkanGamesEngine-znver5.exe'"), "{script}");
-    }
-
-    #[test]
-    fn breakpoint_diagnosis_handles_vram_deadlock_and_preserves_generic_offset() {
-        let vram = diagnose_exit_code(
-            Kind::Play,
-            Some(0x8000_0003_u32 as i32),
-            "larp: unhandled exception 0x80000003 at game_scarlett_master.exe+0x2279DAA",
-        );
-        assert!(vram.contains("+0x2279daa"), "{vram}");
-        assert!(vram.contains("VRAM") && vram.contains("Texture Detail"), "{vram}");
-        assert!(!vram.contains("verify your game files"), "{vram}");
-
-        let generic = diagnose_exit_code(
-            Kind::Play,
-            Some(0x8000_0003_u32 as i32),
-            "larp: unhandled exception 0x80000003 at game_scarlett_master.exe+0x123456",
-        );
-        assert!(generic.contains("+0x123456"), "{generic}");
-        assert!(generic.contains("0x80000003"), "{generic}");
-    }
-
-    #[test]
-    fn larp_no_mods_warning_triggers_for_arabic_or_user_mods() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("engine");
-        let mods = root.join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-
-        let mut config = Config::default();
-        config.paths.larp_exe = root.join("DukkanGamesEngine.exe");
-        config.arabic_mode = crate::arabic_mod::MODE_OFF.to_owned();
-
-        // No env_off -> no warning.
-        assert!(larp_no_mods_warning_for(&config, &root, false).is_none());
-        // env_off + Arabic off + empty mods_dir -> no warning.
-        assert!(larp_no_mods_warning_for(&config, &root, true).is_none());
-
-        // env_off + Arabic active -> warning.
-        config.arabic_mode = crate::arabic_mod::MODE_SUBTITLES.to_owned();
-        assert!(larp_no_mods_warning_for(&config, &root, true).is_some());
-
-        // env_off + Arabic off + user mod present in custom mods_dir -> warning.
-        config.arabic_mode = crate::arabic_mod::MODE_OFF.to_owned();
-        let custom_mods = temp.path().join("custom-mods");
-        std::fs::create_dir_all(&custom_mods).unwrap();
-        std::fs::write(custom_mods.join("MangoMenu.asi"), b"asi").unwrap();
-        config.paths.mods_dir = custom_mods;
-        assert!(larp_no_mods_warning_for(&config, &root, true).is_some());
-    }
-}
-
 fn larp_no_mods_warning(config: &Config, root: &Path) -> Option<&'static str> {
     larp_no_mods_warning_for(config, root, larp_modman::env_off())
 }
 
-fn larp_no_mods_warning_for(
-    config: &Config,
-    root: &Path,
-    env_off: bool,
-) -> Option<&'static str> {
+fn larp_no_mods_warning_for(config: &Config, root: &Path, env_off: bool) -> Option<&'static str> {
     if !env_off {
         return None;
     }
@@ -2936,8 +3257,7 @@ fn larp_no_mods_warning_for(
         .then_some(config.paths.mods_dir.as_path());
     let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(root), custom_mods)
         .unwrap_or_else(|| root.join("mods"));
-    let has_user_mods =
-        larp_modman::mod_files(&mods_dir).is_ok_and(|mods| !mods.is_empty());
+    let has_user_mods = larp_modman::mod_files(&mods_dir).is_ok_and(|mods| !mods.is_empty());
     if config.arabic_mode != crate::arabic_mod::MODE_OFF || has_user_mods {
         Some(
             "Warning: LARP_NO_MODS=1 is set in the environment; Arabic subtitles and mods are disabled for this launch.",
@@ -2972,7 +3292,10 @@ fn resolve_effective_ui_language(
             candidate_roots.push(custom.parent().unwrap_or(root).to_path_buf());
         } else {
             candidate_roots.push(root.to_path_buf());
-            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
                 candidate_roots.push(local.join("DukkanGames").join("Port"));
             }
         }
@@ -2986,9 +3309,733 @@ fn resolve_effective_ui_language(
                         .is_empty()
                 })
         });
-        if arabic_active {
+        if arabic_active || crate::arabic_mod::normalize_mode(&config.arabic_mode) != crate::arabic_mod::MODE_OFF {
             return Some("ar".to_owned());
         }
     }
     crate::dukkan_config::saved_language_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn prepare_command_literal_keys() -> Vec<String> {
+        let source = include_str!("process.rs");
+        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
+        let mut keys = Vec::new();
+        let mut closed = false;
+        for line in source[start..].lines() {
+            if line.trim_end() == "}" {
+                closed = true;
+                break;
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find("\"LARP_") {
+                let tail = &rest[at + 1..];
+                let end = tail.find('"').expect("closing quote");
+                keys.push(tail[..end].to_owned());
+                rest = &tail[end + 1..];
+            }
+        }
+        assert!(closed, "end of prepare_command");
+        keys
+    }
+
+    #[test]
+    fn every_key_prepare_command_sets_is_managed() {
+        let literals = prepare_command_literal_keys();
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_ENGINE"] {
+            assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
+        }
+        for key in &literals {
+            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+        for def in SETTINGS {
+            if let Some(key) = def.env {
+                assert!(is_managed_larp_env(&key.to_ascii_uppercase()), "SETTINGS env key {key} not managed");
+            }
+        }
+        assert!(!is_managed_larp_env("LARP_NO_MODS"));
+        assert!(!is_managed_larp_env("LARP_HDR_FLARE"));
+        assert!(!is_managed_larp_env("LARP_HDR_EXPOSURE"));
+    }
+
+    #[test]
+    fn hdr_env_emits_native_keys_without_classic_flare_or_exposure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache-v06"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("hdr".into(), "on".into()),
+                ("hdr_peak_brightness".into(), "1200".into()),
+                ("hdr_paper_white".into(), "203".into()),
+                ("hdr_black_level".into(), "10".into()),
+                ("hdr_brightness".into(), "80".into()),
+            ]),
+        )
+        .unwrap();
+        let cmd = prepare_command(&config, root, Kind::Play).unwrap();
+        let vars: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(vars.get("LARP_HDR").map(String::as_str), Some("1"));
+        assert_eq!(vars.get("LARP_HDR_MAX_NITS").map(String::as_str), Some("1200"));
+        assert_eq!(vars.get("LARP_HDR_PEAK_NITS").map(String::as_str), Some("1200"));
+        assert_eq!(vars.get("LARP_HDR_PAPER_WHITE").map(String::as_str), Some("203"));
+        assert!(!vars.contains_key("LARP_HDR_FLARE"));
+        assert!(!vars.contains_key("LARP_HDR_EXPOSURE"));
+    }
+
+    #[test]
+    fn workers_above_five_actively_forces_async_compute_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache-v06"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.cpu_profile = "custom".into();
+        config.launch.subrender_workers = 8;
+        config.launch.async_compute = true;
+        let cmd = prepare_command(&config, root, Kind::Play).unwrap();
+        let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(vars.get(OsStr::new("LARP_ASYNC_COMPUTE")).copied().flatten(), Some(OsStr::new("0")));
+    }
+
+    #[test]
+    fn prepare_command_always_sets_native_stage2_locks_and_arabic_and_clears_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let mods = temp.path().join("custom-mods");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache-v06"),
+                mods_dir: mods.clone(),
+                ..Default::default()
+            },
+            arabic_mode: "full".into(),
+            arabic_font: "thmanyah_sans".into(),
+            ..Default::default()
+        };
+        config.launch.keyboard_mouse = false;
+        config.launch.ds_speaker = true;
+        config.launch.ds_speaker_gain_db = Some(3);
+        config.launch.ds_haptics_gain_db = Some(-4);
+        config.launch.ds_police_radio = false;
+        config.launch.ds_ps5_feel = "on".into();
+        config.launch.ds_haptics_log = true;
+        config.launch.xbox_led = "off".into();
+
+        let cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+        let vars: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+
+        assert_eq!(vars.get("LARP_ENGINE").map(String::as_str), Some("native"));
+        assert_eq!(vars.get("LARP_ACHIEVEMENTS"), None);
+        assert_eq!(vars.get("LARP_ACHIEVEMENT_SIZE"), None);
+        assert_eq!(vars.get("LARP_ACHIEVEMENT_PLACE"), None);
+        assert_eq!(vars.get("LARP_ACHIEVEMENT_VOLUME"), None);
+        assert_eq!(vars.get("LARP_ALLOW_STAGE2_PLAY_NOW").map(String::as_str), Some("0"));
+        assert_eq!(vars.get("LARP_PC_RENDER_PREPARE").map(String::as_str), Some("0"));
+        assert!(!vars.contains_key("LARP_PROFILE"));
+        assert_eq!(vars.get("LARP_SHADER_REPLACE").map(String::as_str), Some("0"));
+        assert_eq!(vars.get("LARP_MODS_DIR"), Some(&mods.to_string_lossy().into_owned()));
+        assert_eq!(vars.get("LARP_ARABIC_MODE").map(String::as_str), Some("full"));
+        assert_eq!(vars.get("LARP_ARABIC_FONT").map(String::as_str), Some("thmanyah_sans"));
+        assert_eq!(
+            vars.get("LARP_ARABIC_DIR"),
+            Some(&mods.join("arabic_data").join("v1").to_string_lossy().into_owned())
+        );
+        assert_eq!(vars.get("LARP_MNK").map(String::as_str), Some("0"));
+        assert_eq!(vars.get("LARP_DS_SPEAKER").map(String::as_str), Some("1"));
+        assert_eq!(vars.get("LARP_DS_SPEAKER_GAIN_DB").map(String::as_str), Some("3"));
+        assert_eq!(vars.get("LARP_HAPTICS_GAIN_DB").map(String::as_str), Some("-4"));
+        assert_eq!(vars.get("LARP_DS_POLICE_RADIO").map(String::as_str), Some("0"));
+        assert_eq!(vars.get("LARP_DS_PS5_FEEL").map(String::as_str), Some("on"));
+        assert_eq!(vars.get("LARP_HAPTICS_LOG").map(String::as_str), Some("1"));
+        assert_eq!(vars.get("LARP_XBOX_LED").map(String::as_str), Some("off"));
+        assert!(vars.contains_key("LARP_MNK_BINDINGS"));
+    }
+
+    #[test]
+    fn play_with_8gb_and_12gb_vram_cards_forward_native_mfg_path_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let streamline = root.join("streamline");
+        let mfg = temp.path().join("custom").join("MFGUnlocker.dll");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&streamline).unwrap();
+        fs::create_dir_all(mfg.parent().unwrap()).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), []).unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+        fs::write(streamline.join("sl.interposer.dll"), []).unwrap();
+        fs::write(&mfg, b"dll").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache-v06"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.use_mfg_unlocker = true;
+        config.launch.mfg_unlocker = mfg.clone();
+
+        // Off/default FG -> never inject LARP_MFG_UNLOCKER
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([("frame_generation".into(), "off".into())]),
+        )
+        .unwrap();
+        let cmd_off = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(!cmd_off.get_envs().any(|(k, v)| k == "LARP_MFG_UNLOCKER" && v.is_some()));
+
+        // Enabled FG + use_mfg_unlocker -> LARP_MFG_UNLOCKER=<path>
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([("frame_generation".into(), "3x".into())]),
+        )
+        .unwrap();
+        let cmd_on = prepare_command(&config, &root, Kind::Play).unwrap();
+        let got = cmd_on
+            .get_envs()
+            .find(|(k, _)| *k == "LARP_MFG_UNLOCKER")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(got, Some(mfg.to_string_lossy().into_owned()));
+
+        // Non-DLSS generator (e.g. XeSS) -> never inject LARP_MFG_UNLOCKER and clamp XeSS FG to 2x.
+        crate::settings::save(
+            &config.paths.data_dir,
+            &Values::from([
+                ("frame_generation".into(), "4x".into()),
+                ("frame_generator".into(), "xess".into()),
+            ]),
+        )
+        .unwrap();
+        let cmd_xess = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(!cmd_xess.get_envs().any(|(k, v)| k == "LARP_MFG_UNLOCKER" && v.is_some()));
+        assert_eq!(
+            cmd_xess
+                .get_envs()
+                .find(|(k, _)| *k == "LARP_XESS_FG")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned()),
+            Some("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn classic_shaders_kind_and_stage1_play_action_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let cfg = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache-v06"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(prepare_command(&cfg, root, Kind::Shaders).is_err());
+
+        let runner = Runner::default();
+        let embed_dir = root.join("embed");
+        fs::create_dir_all(&embed_dir).unwrap();
+        fs::write(
+            embed_dir.join("state.json"),
+            serde_json::to_vec(&NativeProgress {
+                phase: "waiting".into(),
+                title: "Preparing".into(),
+                about: "".into(),
+                step_line: "".into(),
+                count_line: "".into(),
+                doing_line: "".into(),
+                percent: 50,
+                indeterminate: false,
+                can_play_now: true,
+                play_label: "".into(),
+                play_about: "".into(),
+                begins: false,
+                hastens: false,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        runner.lock_active().kind = Some(Kind::Play);
+        runner.lock_active().embed_dir = Some(embed_dir.clone());
+        assert!(runner.native_progress_action("play").is_err());
+
+        // A6: Kind::Shaders also rejects "play", and "quit" marks active.cancelled = true.
+        runner.lock_active().kind = Some(Kind::Shaders);
+        assert!(runner.native_progress_action("play").is_err());
+        assert!(runner.native_progress_action("quit").is_ok());
+        assert_eq!(fs::read_to_string(embed_dir.join("action.txt")).unwrap(), "quit");
+        assert!(runner.lock_active().cancelled);
+    }
+
+    #[test]
+    fn nvprofile_elevated_script_targets_native_tequila_exe() {
+        let script = nvprofile_elevated_ps_script(
+            Path::new(r"C:\Port\DukkanGamesEngine.exe"),
+            Path::new(r"C:\Port"),
+        );
+        assert!(script.contains(r"'C:\Port\DukkanGamesEngine.exe'"), "{script}");
+        assert!(
+            script.contains(r#"@('nv-profile','--mb','2048','--exe','"C:\Port\native\tequila.exe"')"#),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn nvprofile_elevation_quotes_both_shell_and_child_arguments() {
+        let root = Path::new(r"C:\User A's games\$test");
+        let exe = root.join("DukkanGamesEngine.exe");
+        let cache =
+            caller_dxcache(|name| (name == "LOCALAPPDATA").then(|| root.as_os_str().to_owned()))
+                .unwrap();
+        assert_eq!(cache, root.join("larp").join("dxcache"));
+        let script = nvprofile_elevated_ps_script_with(&exe, root, Some(&cache));
+        assert!(script.contains(&format!("-FilePath {}", ps_single_quote(&exe.to_string_lossy()))));
+        assert!(script.contains(&format!(
+            "'--exe','\"{}\"'",
+            root.join(native::FOLDER)
+                .join(native::PROGRAM)
+                .display()
+                .to_string()
+                .replace('\'', "''")
+        )));
+        assert!(script.contains(&format!(
+            "'--dxcache-dir','\"{}\"'",
+            cache.display().to_string().replace('\'', "''")
+        )));
+        assert!(script.contains(
+            r"-WorkingDirectory 'C:\User A''s games\$test' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop"
+        ));
+        assert_eq!(caller_dxcache(|_| Some("override".into())), None);
+        assert_eq!(caller_dxcache(|_| None), None);
+        assert_eq!(
+            caller_dxcache(|name| (name == "LOCALAPPDATA").then(Default::default)),
+            None
+        );
+    }
+
+    #[test]
+    fn powershell_quoting_doubles_every_quote_that_ends_a_string() {
+        assert_eq!(ps_single_quote("plain $x"), "'plain $x'");
+        assert_eq!(
+            ps_single_quote("a'b\u{2018}c\u{2019}d\u{201a}e\u{201b}f"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201a}\u{201a}e\u{201b}\u{201b}f'"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvprofile_arguments_survive_windows_powershell_parsing_without_elevation() {
+        for root in [
+            "C:\\User A's games\\$test",
+            "C:\\O\u{2019}Connor \u{2018}\u{201a}\u{201b}; exit 7 #\\$test",
+        ] {
+            check_nvprofile_arguments(Path::new(root));
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_nvprofile_arguments(root: &Path) {
+        let cache = root.join("larp").join("dxcache");
+        let target = root.join(native::FOLDER).join(native::PROGRAM);
+        let script =
+            nvprofile_elevated_ps_script_with(&root.join("DukkanGamesEngine.exe"), root, Some(&cache));
+        // Exercise powershell.exe's real parsing via -EncodedCommand, replacing
+        // Start-Process with a local argument check. No UAC prompt or driver changes.
+        let probe = r#"function Test-Args {
+            param($FilePath, [string[]]$ArgumentList, $WorkingDirectory, $Verb, $WindowStyle, [switch]$Wait, [switch]$PassThru, $ErrorAction)
+            if ($ArgumentList.Count -ne 7 -or $ArgumentList[0] -ne 'nv-profile' -or
+                $ArgumentList[1] -ne '--mb' -or $ArgumentList[2] -ne '2048' -or
+                $ArgumentList[3] -ne '--exe' -or $ArgumentList[4] -cne $env:TEST_TARGET_ARG -or
+                $ArgumentList[5] -ne '--dxcache-dir' -or $ArgumentList[6] -cne $env:TEST_CACHE_ARG) { exit 9 }
+            return @{ExitCode=0}
+        }
+        "#;
+        let full = format!("{probe}{}", script.replace("Start-Process", "Test-Args"));
+        let encoded = encode_ps_utf16le_base64(&full);
+        let output = command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .env("TEST_TARGET_ARG", format!("\"{}\"", target.display()))
+            .env("TEST_CACHE_ARG", format!("\"{}\"", cache.display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn configure_classic_env_strips_native_only_vars_and_preserves_dlss_and_luid() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path();
+        let dlss_dir = install_dir.join("dlss");
+        fs::create_dir_all(&dlss_dir).unwrap();
+        let classic_cache = install_dir.join("cache-v06");
+
+        let mut cmd = Command::new("DukkanGamesClassic.exe");
+        for key in [
+            "TEQUILA_NATIVE_EMBED_DIR",
+            "LARP_ALLOW_STAGE2_PLAY_NOW",
+            "LARP_ARABIC_DIR",
+            "LARP_ARABIC_MODE",
+            "LARP_ARABIC_FONT",
+            "LARP_PC_PREPARE_MEM_GUARD",
+            "LARP_STEADY_INDIRECT_LIGHT",
+            "LARP_RT_FAR_OBJECTS",
+        ] {
+            cmd.env(key, "should-be-removed");
+        }
+
+        configure_classic_env(&mut cmd, install_dir, &classic_cache, Some("000000000001abcd"));
+
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        for key in [
+            "TEQUILA_NATIVE_EMBED_DIR",
+            "LARP_ALLOW_STAGE2_PLAY_NOW",
+            "LARP_ARABIC_DIR",
+            "LARP_ARABIC_MODE",
+            "LARP_ARABIC_FONT",
+            "LARP_PC_PREPARE_MEM_GUARD",
+            "LARP_STEADY_INDIRECT_LIGHT",
+            "LARP_RT_FAR_OBJECTS",
+        ] {
+            assert_eq!(envs.get(key), Some(&None), "{key} should be removed");
+        }
+        assert_eq!(
+            envs.get("LARP_CACHE_DIR").and_then(|v| v.as_deref()),
+            Some(classic_cache.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("LARP_LAZY_PIPELINES").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            envs.get("LARP_DLSS_PATH").and_then(|v| v.as_deref()),
+            Some(dlss_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("LARP_PC_ADAPTER_LUID").and_then(|v| v.as_deref()),
+            Some("000000000001abcd")
+        );
+    }
+
+    #[test]
+    fn configure_classic_env_omits_empty_luid_and_missing_dlss_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path();
+        let classic_cache = install_dir.join("cache-v06");
+
+        let mut cmd = Command::new("DukkanGamesClassic.exe");
+        configure_classic_env(&mut cmd, install_dir, &classic_cache, Some("   "));
+
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert!(!envs.contains_key("LARP_DLSS_PATH"));
+        assert!(!envs.contains_key("LARP_PC_ADAPTER_LUID"));
+    }
+
+    #[test]
+    fn nvprofile_elevated_script_includes_both_engines_when_classic_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let exe = root.join("DukkanGamesEngine.exe");
+        let classic = root.join(crate::updater::CLASSIC_ENGINE_NAME);
+        fs::write(&classic, b"MZ-classic").unwrap();
+        let script = nvprofile_elevated_ps_script(&exe, root);
+        assert!(script.contains("-EncodedCommand"), "{script}");
+        assert!(script.contains("-FilePath 'powershell.exe'"), "{script}");
+        assert!(script.contains("-Verb RunAs"), "{script}");
+    }
+
+    #[test]
+    fn engine_switch_snapshots_saves_to_backup_zip_and_vault_with_empty_data_dir_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Port");
+        let fallback_data = root.join("data");
+        let save_file = fallback_data
+            .join("7952987A")
+            .join("saves")
+            .join("0000000000000001")
+            .join("000000007952987a")
+            .join("slot0")
+            .join("save.dat");
+        fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+        fs::write(&save_file, b"story-progress-v1").unwrap();
+
+        let mirror_dir = temp.path().join("mirror-backups");
+        let vault_dir = temp.path().join("SavesVault").join("latest");
+
+        // Same engine or first launch (None) must NOT trigger a snapshot
+        assert!(!snapshot_saves_before_engine_switch_with(
+            None,
+            "classic",
+            Path::new(""),
+            &root,
+            |_, _| panic!("unexpected backup on first launch"),
+            |_| panic!("unexpected vault sync on first launch"),
+        ));
+        assert!(!snapshot_saves_before_engine_switch_with(
+            Some("Native"),
+            "native",
+            &fallback_data,
+            &root,
+            |_, _| panic!("unexpected backup on same engine"),
+            |_| panic!("unexpected vault sync on same engine"),
+        ));
+
+        // Switching native -> classic with EMPTY configured data_dir must fall back to root/data,
+        // create both local + mirror zip backups AND sync saves into SavesVault/latest.
+        let mut seen_label = String::new();
+        let mut seen_data_dir = PathBuf::new();
+        let switched = snapshot_saves_before_engine_switch_with(
+            Some("native"),
+            "classic",
+            Path::new(""),
+            &root,
+            |label, data_dir| {
+                seen_label = label.to_owned();
+                seen_data_dir = data_dir.to_path_buf();
+                let created = crate::pcsetup::backup_saves_before_update_with_mirror(
+                    label,
+                    &[data_dir.to_path_buf()],
+                    Some(&mirror_dir),
+                )
+                .unwrap();
+                assert_eq!(created.len(), 2, "expected local + mirror zip backups");
+            },
+            |data_dir| {
+                let copied = crate::pcsetup::sync_saves_to_vault_with(data_dir, Some(&vault_dir))
+                    .unwrap();
+                assert!(copied >= 1, "expected save file synced to SavesVault");
+            },
+        );
+        assert!(switched);
+        assert_eq!(seen_label, "engine-switch-native-to-classic");
+        assert_eq!(seen_data_dir, fallback_data);
+
+        let vaulted_save = vault_dir
+            .join("7952987A")
+            .join("saves")
+            .join("0000000000000001")
+            .join("000000007952987a")
+            .join("slot0")
+            .join("save.dat");
+        assert_eq!(fs::read(&vaulted_save).unwrap(), b"story-progress-v1");
+        assert!(
+            fs::read_dir(&mirror_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("engine-switch-native-to-classic")),
+            "expected mirror zip named with engine-switch-native-to-classic"
+        );
+
+        // Switching classic -> native with explicit custom data_dir uses that custom path
+        let custom_data = temp.path().join("CustomData");
+        let custom_save = custom_data
+            .join("7952987A")
+            .join("saves")
+            .join("0000000000000001")
+            .join("000000007952987a")
+            .join("slot1")
+            .join("save.dat");
+        fs::create_dir_all(custom_save.parent().unwrap()).unwrap();
+        fs::write(&custom_save, b"story-progress-slot1").unwrap();
+
+        let switched_back = snapshot_saves_before_engine_switch_with(
+            Some("classic"),
+            "native",
+            &custom_data,
+            &root,
+            |label, data_dir| {
+                assert_eq!(label, "engine-switch-classic-to-native");
+                assert_eq!(data_dir, custom_data.as_path());
+                let created = crate::pcsetup::backup_saves_before_update_with_mirror(
+                    label,
+                    &[data_dir.to_path_buf()],
+                    Some(&mirror_dir),
+                )
+                .unwrap();
+                assert_eq!(created.len(), 2);
+            },
+            |data_dir| {
+                let copied = crate::pcsetup::sync_saves_to_vault_with(data_dir, Some(&vault_dir))
+                    .unwrap();
+                assert!(copied >= 1);
+            },
+        );
+        assert!(switched_back);
+        let vaulted_slot1 = vault_dir
+            .join("7952987A")
+            .join("saves")
+            .join("0000000000000001")
+            .join("000000007952987a")
+            .join("slot1")
+            .join("save.dat");
+        assert_eq!(fs::read(&vaulted_slot1).unwrap(), b"story-progress-slot1");
+    }
+
+    #[test]
+    fn sync_jf_native_controls_merges_bindings_and_preserves_jf_only_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let preset_dir = root.join("presets").join("native-controls");
+        fs::create_dir_all(&preset_dir).unwrap();
+        fs::write(preset_dir.join("native_input.dll"), b"fake-dll").unwrap();
+
+        let user_dir = root.join("native-controls").join("native-input");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("bindings.ini"),
+            "; user comment\r\nEnabled = 0\r\nMouseSteer = Mouse1\r\nPrompts = xbox\r\nAimSensitivity = 0.002\r\n",
+        )
+        .unwrap();
+
+        let mut custom = crate::bindings::Bindings::default();
+        custom.enabled = false;
+        custom.prompts = "playstation".into();
+        custom.aim_sensitivity = 0.0042;
+        custom
+            .keys
+            .insert("Sprint".into(), vec!["Shift".into()]);
+
+        let dll_path = sync_jf_native_controls(root, Some(&custom)).unwrap();
+        assert_eq!(dll_path, root.join("native-controls").join("native_input.dll"));
+
+        let user_ini = fs::read_to_string(user_dir.join("native-input.ini")).unwrap();
+        assert!(user_ini.contains("MenuKey = F5"));
+
+        let synced = fs::read_to_string(user_dir.join("bindings.ini")).unwrap();
+        assert!(synced.contains("; user comment"));
+        assert!(synced.contains("Enabled = 1"));
+        assert!(!synced.contains("Enabled = 0"));
+        assert!(synced.contains("MouseSteer = Mouse1"));
+        assert!(synced.contains("Prompts = playstation"));
+        assert!(synced.contains("AimSensitivity = 0.0042"));
+        assert!(synced.contains("Sprint = Shift"));
+
+        let disabled =
+            fs::read_to_string(root.join("native-controls").join("tequila-disabled-bindings.ini"))
+                .unwrap();
+        assert_eq!(disabled, "Enabled = 0\r\nPrompts = xbox\r\n");
+    }
+
+    #[test]
+    fn sync_jf_native_controls_migrates_stock_f2_to_f5_without_clobbering_custom_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let preset_dir = root.join("presets").join("native-controls");
+        fs::create_dir_all(&preset_dir).unwrap();
+        fs::write(preset_dir.join("native_input.dll"), b"fake-dll").unwrap();
+        fs::write(
+            preset_dir.join("native-input.default.ini"),
+            "# JF PC Native Controls (DukkanGames Port built-in default)\r\nMenuKey = F5\r\n",
+        )
+        .unwrap();
+
+        let user_dir = root.join("native-controls").join("native-input");
+        fs::create_dir_all(&user_dir).unwrap();
+        let ini_path = user_dir.join("native-input.ini");
+
+        // 1. Stock native_input.dll auto-generated F2 migrates cleanly to F5 while preserving other lines.
+        fs::write(
+            &ini_path,
+            "# Native keyboard and mouse: the mod's own options.\r\nMenuKey = F2\r\nLanguage = auto\r\nPhoneOnly = 0\r\nLog = 1\r\n",
+        )
+        .unwrap();
+        sync_jf_native_controls(root, None).unwrap();
+        let migrated = fs::read_to_string(&ini_path).unwrap();
+        assert!(migrated.contains("MenuKey = F5"), "{migrated}");
+        assert!(!migrated.contains("MenuKey = F2"), "{migrated}");
+        assert!(migrated.contains("Log = 1"), "{migrated}");
+
+        // 2. Stock template with a user-customized key (F6) is preserved untouched.
+        fs::write(
+            &ini_path,
+            "# Native keyboard and mouse: the mod's own options.\r\nMenuKey = F6\r\nLanguage = auto\r\n",
+        )
+        .unwrap();
+        sync_jf_native_controls(root, None).unwrap();
+        let custom_stock = fs::read_to_string(&ini_path).unwrap();
+        assert!(custom_stock.contains("MenuKey = F6"), "{custom_stock}");
+
+        // 3. Dukkan-seeded file intentionally edited back to F2 by the user is preserved untouched.
+        fs::write(
+            &ini_path,
+            "# JF PC Native Controls (DukkanGames Port built-in default)\r\nMenuKey = F2\r\n",
+        )
+        .unwrap();
+        sync_jf_native_controls(root, None).unwrap();
+        let custom_dukkan = fs::read_to_string(&ini_path).unwrap();
+        assert!(custom_dukkan.contains("MenuKey = F2"), "{custom_dukkan}");
+    }
 }

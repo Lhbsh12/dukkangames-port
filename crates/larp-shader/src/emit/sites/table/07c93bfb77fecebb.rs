@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 07c93bfb77fecebb (wave64, 64-bit node tests), the full-rate sibling of 002e93a6cc2aa355: per
 // thread one shadow ray towards a light, in one of two copies of the walk, where the light

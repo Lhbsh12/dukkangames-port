@@ -14,11 +14,23 @@
 //! and a monotonic sequence number so failed captures, missing resolves, or out-of-order recordings never
 //! expose a stale guide to `crate::rrdecode`.
 //!
-//! Ported from rickestrickster/larp v1.3.0-rr-release (GPL-3.0-or-later, `crates/larp-gpu/src/dlssrr.rs`
-//! `snapshot_hit_distance`), its camera and specular motion vector parts left out.
+//! Ported from larp-more-better v0.6.3 (GPL-3.0-or-later, `crates/larp-gpu/src/rrhit.rs`), itself after
+//! rickestrickster/larp v1.3.0-rr-release (GPL-3.0-or-later, `dlssrr.rs` `snapshot_hit_distance`).
+//!
+//! Tequila: the ring is also keyed by the source's format, so the single-channel hit-distance texture
+//! `crate::rr` notes (`R16F` / `R32F`, the whole texture active) is snapshotted the same way as the
+//! resolve's `RGBA16F` one; [`crate::rrdecode`] filters either, reading red. Where the resolve's dispatch is
+//! not hooked, [`crate::rr::gather`] takes the snapshot of the noted texture on the evaluation's list.
+//!
+//! The title records its lists on many threads, up to a whole present ahead: the evaluation can be recorded
+//! before its own frame's resolve, and the frame count can move between the two. The ring has nothing for the
+//! evaluation then, which copies the noted texture again: a second copy, and a guide that changes between the
+//! resolve's filtered distances and the raw ones of the rays from frame to frame. With `LARP_RR_HIT_ONE=1`
+//! (default off) the resolve's snapshot is one texture ([`One`]): the queue runs the two lists in the title's
+//! order, whichever was recorded first, so the evaluation reads its own frame's resolve.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -36,8 +48,25 @@ pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
 pub(crate) const VIEW_DESCRIPTOR_BYTES: u64 = 32;
 /// Snapshots in turn, none written while an earlier frame's decode may read it.
 const RING: usize = 4;
+/// Presented frames a ring set aside is kept without a use (minutes).
+const KEPT_FRAMES: u64 = 7200;
 /// The snapshots' state between their copies: compute shader read only (legal on both Direct and Compute lists).
 pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// The frame a snapshot is taken for: the one being recorded (`crate::rr`'s count).
+pub(crate) fn current_frame() -> u64 {
+    crate::queue::presented() + 1
+}
+
+/// The source formats a snapshot is taken of: the resolve's `RGBA16F` texture, and a single-channel
+/// hit distance (`R16F`, `R32F`) whose whole texture is the guide.
+pub(crate) fn snapshot_format(format: DXGI_FORMAT) -> Option<bool> {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(true),
+        DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(false),
+        _ => None,
+    }
+}
 
 /// A captured hit-distance snapshot paired atomically with its active guide dimensions and
 /// a per-slot in-flight lease that prevents ring wrap from overwriting the texture until
@@ -46,6 +75,14 @@ pub(crate) struct Snapshot {
     pub(crate) texture: ID3D12Resource,
     pub(crate) size: [u32; 2],
     pub(crate) lease: Arc<()>,
+}
+
+impl Snapshot {
+    /// The snapshot's format (that of the texture it was taken of).
+    pub(crate) fn format(&self) -> DXGI_FORMAT {
+        // SAFETY: a live texture of ours.
+        unsafe { self.texture.GetDesc() }.Format
+    }
 }
 
 struct Published {
@@ -61,6 +98,8 @@ struct RingSlot<T> {
 
 struct Ring<T> {
     size: [u32; 2],
+    /// The DXGI format of the textures (a snapshot copies its source's).
+    format: u32,
     generation: u64,
     next: usize,
     newest: Option<Published>,
@@ -68,6 +107,12 @@ struct Ring<T> {
     /// `newest` is cleared on slot reclamation so a stalled older producer cannot publish later.
     last_published: Option<(u64, u64)>,
     slots: Vec<RingSlot<T>>,
+}
+
+impl<T> Ring<T> {
+    fn into_textures(self) -> Vec<T> {
+        self.slots.into_iter().map(|s| s.texture).collect()
+    }
 }
 
 struct Acquired<T> {
@@ -90,11 +135,19 @@ struct RingState<T> {
     seq: u64,
     latest_frame: u64,
     ring: Option<Ring<T>>,
+    /// The ring used before this one and the frame it was set aside. The
+    /// resolve and the evaluation's fallback (`crate::rr`) name textures of
+    /// different sizes or formats; with one ring, each change between them
+    /// made four large textures mid-recording and let four go, and every
+    /// recording thread waited for the kernel meanwhile (40 to 60 ms).
+    kept: Option<(Ring<T>, u64)>,
+    /// Changes between the two rings, each four creations not made.
+    swaps: u64,
 }
 
 impl<T: Clone> RingState<T> {
     const fn new() -> Self {
-        Self { generation: 0, seq: 0, latest_frame: 0, ring: None }
+        Self { generation: 0, seq: 0, latest_frame: 0, ring: None, kept: None, swaps: 0 }
     }
 
     /// Invalidates any published snapshot for `frame` or earlier (ignoring stale older-frame calls)
@@ -150,7 +203,7 @@ impl<T: Clone> RingState<T> {
 
     /// Fast path under `RINGS`: acquires an idle slot if the current ring already matches `active`,
     /// or invalidates `frame` and requests an out-of-lock allocation when a resize is needed.
-    fn try_acquire_existing(&mut self, active: [u32; 2], frame: u64) -> AcquireStep<T> {
+    fn try_acquire_existing(&mut self, active: [u32; 2], format: u32, frame: u64) -> AcquireStep<T> {
         if frame < self.latest_frame {
             return AcquireStep::BusyOrStale;
         }
@@ -158,12 +211,24 @@ impl<T: Clone> RingState<T> {
             self.invalidate_for_frame(frame);
             return AcquireStep::BusyOrStale;
         }
-        if self.ring.as_ref().is_none_or(|r| r.size != active) {
+        if self.ring.as_ref().is_none_or(|r| r.size != active || r.format != format) {
             self.invalidate_for_frame(frame);
-            return AcquireStep::NeedAlloc { generation: self.generation };
+            let Some((mut ring, _)) = self.kept.take_if(|(r, _)| r.size == active && r.format == format) else {
+                return AcquireStep::NeedAlloc { generation: self.generation };
+            };
+            // As a new ring's: nothing recorded before this may publish in it.
+            (ring.generation, ring.newest, ring.last_published) = (self.generation, None, None);
+            self.kept = self.ring.replace(ring).map(|old| (old, frame));
+            self.swaps += 1;
         }
         match self.take_free_slot(frame, Vec::new()) {
-            Some(acq) => AcquireStep::Ready(acq),
+            Some(mut acq) => {
+                // Only with an acquisition: its list holds what is retired.
+                if let Some((old, _)) = self.kept.take_if(|(_, at)| frame.saturating_sub(*at) > KEPT_FRAMES) {
+                    acq.retired = old.into_textures();
+                }
+                AcquireStep::Ready(acq)
+            }
             None => AcquireStep::BusyOrStale,
         }
     }
@@ -174,6 +239,7 @@ impl<T: Clone> RingState<T> {
     fn install_and_acquire(
         &mut self,
         active: [u32; 2],
+        format: u32,
         frame: u64,
         expected_generation: u64,
         candidate: Vec<T>,
@@ -193,17 +259,20 @@ impl<T: Clone> RingState<T> {
             .into_iter()
             .map(|texture| RingSlot { texture, lease: Arc::new(()) })
             .collect();
-        let retired = self
+        let old = self
             .ring
             .replace(Ring {
                 size: active,
+                format,
                 generation: self.generation,
                 next: 0,
                 newest: None,
                 last_published: None,
                 slots,
-            })
-            .map_or_else(Vec::new, |old| old.slots.into_iter().map(|s| s.texture).collect());
+            });
+        // The ring replaced is set aside; the one set aside before it goes.
+        let retired = std::mem::replace(&mut self.kept, old.map(|old| (old, frame)))
+            .map_or_else(Vec::new, |(old, _)| old.into_textures());
         (self.take_free_slot(frame, retired), Vec::new())
     }
 
@@ -214,12 +283,12 @@ impl<T: Clone> RingState<T> {
         frame: u64,
         alloc: impl FnOnce([u32; 2]) -> Option<Vec<T>>,
     ) -> Option<Acquired<T>> {
-        match self.try_acquire_existing(active, frame) {
+        match self.try_acquire_existing(active, 0, frame) {
             AcquireStep::Ready(acq) => Some(acq),
             AcquireStep::BusyOrStale => None,
             AcquireStep::NeedAlloc { generation } => {
                 let candidate = alloc(active)?;
-                let (acq, unused) = self.install_and_acquire(active, frame, generation, candidate);
+                let (acq, unused) = self.install_and_acquire(active, 0, frame, generation, candidate);
                 drop(unused);
                 acq
             }
@@ -263,6 +332,74 @@ impl<T: Clone> RingState<T> {
     }
 }
 
+/// Frame counts an evaluation may be past the resolve recorded last and still read [`One`]: recorded ahead of
+/// its own frame's resolve, the last one is the frame before's, and each count may be one short of its frame.
+const ONE_FRAMES: u64 = 2;
+
+/// The resolve's snapshot as one texture (`LARP_RR_HIT_ONE`), for lists of the direct queue only: the resolve's
+/// list writes it, the evaluation's reads it, and both leave it in [`REST`], so the queue's order keeps a frame's
+/// copy behind the read of the frame before.
+struct One<T> {
+    texture: T,
+    size: [u32; 2],
+    format: u32,
+    /// The frame count at the last copy into it, none before the first and after a resolve without one.
+    frame: Option<u64>,
+}
+
+impl<T: Clone> One<T> {
+    fn of(&self, size: [u32; 2], format: u32) -> bool {
+        self.size == size && self.format == format
+    }
+
+    /// The resolve recorded at frame count `now` left no copy (ignored behind a later one's).
+    fn invalidate(&mut self, now: u64) {
+        self.frame.take_if(|last| *last <= now);
+    }
+
+    /// The texture for an evaluation recorded at frame count `now`.
+    fn fresh(&self, now: u64) -> Option<(T, [u32; 2])> {
+        let last = self.frame?;
+        (now.saturating_sub(last) <= ONE_FRAMES).then(|| (self.texture.clone(), self.size))
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for One<ID3D12Resource> {}
+
+static ONE: Mutex<Option<One<ID3D12Resource>>> = Mutex::new(None);
+
+/// Whether the resolve's snapshot is one texture for `list`: not where a list's type does not tell its queue.
+fn one(list: &HostList) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = || {
+        let on = crate::renderopt::enabled("LARP_RR_HIT_ONE") && crate::queues::async_compute();
+        tracing::info!(on, "DLSS Ray Reconstruction: one hit distance snapshot in the queue's order (LARP_RR_HIT_ONE)");
+        on
+    };
+    !list.compute && crate::abtest::pick("LARP_RR_HIT_ONE", *ON.get_or_init(on))
+}
+
+/// The one texture of `size` and `format`, made if there is none; one of another size or format goes.
+fn one_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let have = || {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        one.as_ref().filter(|one| one.of(size, format.0 as u32)).map(|one| one.texture.clone())
+    };
+    if let Some(texture) = have() {
+        return Some(texture);
+    }
+    let texture = snapshot_texture(device, size, format)?;
+    tracing::info!(active = format_args!("{}x{}", size[0], size[1]), format = format.0,
+        "DLSS Ray Reconstruction: the one hit distance snapshot made");
+    let made = One { texture: texture.clone(), size, format: format.0 as u32, frame: None };
+    // Lists that name the old one keep it.
+    if let Some(old) = ONE.lock().unwrap_or_else(|e| e.into_inner()).replace(made) {
+        crate::host::retire(old.texture);
+    }
+    Some(texture)
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for RingState<ID3D12Resource> {}
 
@@ -274,6 +411,42 @@ static FULL_RES_REFL: AtomicBool = AtomicBool::new(false);
 /// populate the top-left quarter of the hit-distance texture).
 pub fn set_full_res_reflections(full: bool) {
     FULL_RES_REFL.store(full, Relaxed);
+}
+
+/// Whether the title's stochastic reflections run at full render resolution.
+pub fn full_res_reflections() -> bool {
+    FULL_RES_REFL.load(Relaxed)
+}
+
+/// A camera view converted from GTA VI's right-handed camera basis (`-Z`
+/// forward) into left-handed row-vector view space (`+Z` forward, matching
+/// `dlssfg::View`). Used by the raw reflection guides (`crate::rrraw`).
+/// Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GpuCamera {
+    pub(crate) world_to_view_lh: [[f32; 4]; 4],
+    pub(crate) scale: [f32; 2],
+}
+
+impl GpuCamera {
+    pub(crate) fn from_rh_pose(rotation: [[f32; 4]; 4], position: [f32; 3], scale: [f32; 2]) -> Option<Self> {
+        // RH (`-Z` forward, column 2 = back) -> LH (`+Z` forward), then row 3
+        // (`-pos * R_lh`) so `[pos, 1] * WTV_lh == [0, 0, 0, 1]`.
+        let mut world_to_view_lh = rotation;
+        for row in world_to_view_lh.iter_mut().take(3) {
+            row[2] = -row[2];
+        }
+        for j in 0..3 {
+            world_to_view_lh[3][j] = -(0..3)
+                .map(|i| f64::from(position[i]) * f64::from(world_to_view_lh[i][j]))
+                .sum::<f64>() as f32;
+        }
+        world_to_view_lh[3][3] = 1.0;
+        if !world_to_view_lh.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { world_to_view_lh, scale })
+    }
 }
 
 /// `LARP_RR_HIT_DISTANCE=0` turns the guide off (on by default while ray reconstruction runs).
@@ -408,23 +581,37 @@ pub(crate) fn copy_box(active: [u32; 2]) -> D3D12_BOX {
 }
 
 pub(crate) fn invalidate_for_frame(frame: u64) {
+    if let Some(one) = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        one.invalidate(frame);
+    }
     let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
     rings.invalidate_for_frame(frame);
 }
 
-#[allow(dead_code)]
 pub(crate) fn invalidate() {
-    invalidate_for_frame(crate::frame::current());
+    invalidate_for_frame(current_frame());
 }
 
-fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+/// Ray Reconstruction went: no frame comes back to the ring set aside.
+pub(crate) fn release_kept() {
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(one) = one {
+        crate::host::retire(one.texture);
+    }
+    let kept = RINGS.lock().unwrap_or_else(|e| e.into_inner()).kept.take();
+    if let Some((ring, _)) = kept {
+        crate::host::retire(ring.into_textures());
+    }
+}
+
+fn snapshot_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
         Height: size[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
@@ -433,36 +620,35 @@ fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resou
     // SAFETY: plain creation into our own out value.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
     let made = made?;
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &made);
     Some(made)
 }
 
 /// At the resolve's dispatch on `list`: copies the active guide region of its hit-distance
 /// texture (`source`, a title texture) into the next ring snapshot.
 pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f32; 2]>, frame: u64) {
-    if !wanted() || !crate::dlss::rr_active() {
+    if !wanted() || !crate::rr::ready() {
         return;
     }
     if source == 0 {
         invalidate_for_frame(frame);
         return;
     }
-    let Some(texture) = crate::resource::host_resource(source as crate::object::This) else {
-        invalidate_for_frame(frame);
-        return;
-    };
     let Some(copy) = crate::resource::host_copy(source as crate::object::This) else {
         invalidate_for_frame(frame);
         return;
     };
-    let Some(layout) = list.layout_now(&copy) else {
+    let texture = &copy.texture;
+    let Some(layout) = list.layout_of_now(&copy, 0) else {
         invalidate_for_frame(frame);
         return;
     };
     // SAFETY: a live texture's description.
     let desc = unsafe { texture.GetDesc() };
+    let resolve_texture = snapshot_format(desc.Format);
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        || resolve_texture.is_none()
+        || desc.MipLevels != 1
         || desc.DepthOrArraySize != 1
         || desc.SampleDesc.Count != 1
         || desc.Width < 1
@@ -478,8 +664,14 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         return;
     }
     let source_size = [desc.Width as u32, desc.Height];
-    let render_size = crate::dlss::live_sizes().map(|(render, _)| render);
-    let Some(active) = resolve_active_size_for_tier(source_size, cbv_refl_size, render_size, FULL_RES_REFL.load(Relaxed)) else {
+    let render_size = crate::dlss::dispatch_sizes().map(|[w, h, _, _]| [w, h]);
+    // A single-channel hit distance is a guide of its own: all of it is active.
+    let active = if resolve_texture == Some(true) {
+        resolve_active_size_for_tier(source_size, cbv_refl_size, render_size, FULL_RES_REFL.load(Relaxed))
+    } else {
+        Some(source_size)
+    };
+    let Some(active) = active else {
         invalidate_for_frame(frame);
         static AMBIG: AtomicBool = AtomicBool::new(false);
         if !AMBIG.swap(true, Relaxed) {
@@ -494,23 +686,47 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         invalidate_for_frame(frame);
         return;
     };
-    let step = {
+    if resolve_texture == Some(true) && one(list) {
+        let Some(snap) = one_texture(&host.device, active, desc.Format) else {
+            invalidate_for_frame(frame);
+            return;
+        };
+        record_copy(list, copy, layout, &snap, active);
+        if let Some(one) = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|one| one.texture == snap) {
+            one.frame = Some(frame);
+        }
+        return;
+    }
+    let (step, swaps) = {
         let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-        rings.try_acquire_existing(active, frame)
+        let before = rings.swaps;
+        let step = rings.try_acquire_existing(active, desc.Format.0 as u32, frame);
+        (step, (rings.swaps != before).then_some(rings.swaps))
     };
+    if let Some(swaps) = swaps.filter(|n| *n == 1 || n.is_multiple_of(50)) {
+        tracing::info!(swaps, active = format_args!("{}x{}", active[0], active[1]), format = desc.Format.0,
+            "DLSS Ray Reconstruction: hit distance rings changed over without a creation");
+    }
     let (acquired, unused) = match step {
         AcquireStep::Ready(acq) => (Some(acq), Vec::new()),
         AcquireStep::BusyOrStale => (None, Vec::new()),
         AcquireStep::NeedAlloc { generation } => {
+            let _zone = larp_tracy::zone!("hit distance: a ring made");
+            static MADE: AtomicU32 = AtomicU32::new(0);
+            let made = MADE.fetch_add(1, Relaxed) + 1;
+            if made <= 20 || made.is_multiple_of(100) {
+                tracing::info!(made, active = format_args!("{}x{}", active[0], active[1]), format = desc.Format.0,
+                    sized_by_the_title = cbv_refl_size.is_some(), "DLSS Ray Reconstruction: a hit distance ring made");
+            }
             // Allocate candidate ring completely outside `RINGS.lock()` so neither
             // `CreateCommittedResource` nor partial-failure drops run under the mutex (P3-1).
             let Some(candidate): Option<Vec<ID3D12Resource>> =
-                (0..RING).map(|_| snapshot_texture(&host.device, active)).collect()
+                (0..RING).map(|_| snapshot_texture(&host.device, active, desc.Format)).collect()
             else {
                 return;
             };
             let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-            rings.install_and_acquire(active, frame, generation, candidate)
+            rings.install_and_acquire(active, desc.Format.0 as u32, frame, generation, candidate)
         }
     };
     drop(unused);
@@ -525,29 +741,7 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     // Hold the per-slot busy lease on this command list so ring wrap never overwrites `snap`
     // while this recording or GPU submission is still active (P1-RR2).
     list.hold(Box::new(lease));
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    let region = copy_box(active);
-    // SAFETY: an open list; both textures live (held by the list below); the source goes to copy source and
-    // back around the copy, ours from its rest state to copy destination and back.
-    unsafe {
-        let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&snap),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let src = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-        list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
-    }
-    list.keep(&snap);
-    list.hold(Box::new(copy));
+    record_copy(list, copy, layout, &snap, active);
     {
         let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
         rings.publish(generation, seq, i, frame);
@@ -557,14 +751,54 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         tracing::info!(
             active = format_args!("{}x{}", active[0], active[1]),
             source = format_args!("{}x{}", source_size[0], source_size[1]),
-            "DLSS Ray Reconstruction: the reflections' hit distance is taken at their temporal resolve (LARP_RR_HIT_DISTANCE)"
+            format = desc.Format.0,
+            "DLSS Ray Reconstruction: the reflections' hit distance is snapshotted for the guide (LARP_RR_HIT_DISTANCE)"
         );
     }
 }
 
-/// The newest snapshot paired with its active guide dimensions if captured in the current frame.
-pub(crate) fn newest() -> Option<Snapshot> {
-    let frame = crate::frame::current();
+/// Records the copy of the `active` region of the title's texture `copy`, in `layout`, into `snap` (in [`REST`]).
+fn record_copy(list: &HostList, copy: Arc<crate::resource::HostTexture>, layout: u32, snap: &ID3D12Resource, active: [u32; 2]) {
+    let texture = &copy.texture;
+    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let region = copy_box(active);
+    list.flush_pending_barriers();
+    // SAFETY: an open list; both textures live (held by the list below); the source goes to copy source and
+    // back around the copy, ours from its rest state to copy destination and back.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(snap),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.list.ResourceBarrier(&[crate::host::transition(snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+        list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+        list.list.ResourceBarrier(&[crate::host::transition(snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
+    list.note_gpu_work();
+    list.keep(snap);
+    list.hold(Box::new(copy));
+}
+
+/// The newest snapshot paired with its active guide dimensions if captured in the current frame, for an
+/// evaluation on `list`; under `LARP_RR_HIT_ONE` the one its frame's resolve writes.
+pub(crate) fn newest(list: &HostList) -> Option<Snapshot> {
+    let frame = current_frame();
+    if one(list) {
+        let fresh = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|one| one.fresh(frame));
+        if let Some((texture, size)) = fresh {
+            // Another may take its place before this list has run.
+            list.keep(&texture);
+            return Some(Snapshot { texture, size, lease: Arc::new(()) });
+        }
+    }
     let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
     rings.newest_for_frame(frame).map(|(texture, size, lease)| Snapshot { texture, size, lease })
 }
@@ -704,25 +938,25 @@ mod tests {
         assert!(state.newest_for_frame(11).is_none(), "failed resize alloc must not leave obsolete snapshot live");
         assert!(!state.publish(a1.generation, a1c.seq + 1, a1.index, 11), "pre-invalidation generation must be rejected");
 
-        // Subsequent successful transition to full-res GI-Ultra (1920x1080) returns all 4 old slots for retirement.
+        // Subsequent successful transition to full-res GI-Ultra (1920x1080) sets the old ring aside.
         let a2 = state.acquire([1920, 1080], 12, make_ring).unwrap();
         assert!(a2.generation > a1.generation);
         assert_eq!(a2.texture, ([1920, 1080], 0));
-        assert_eq!(a2.retired, (0..RING).map(|i| ([960, 540], i)).collect::<Vec<_>>());
+        assert!(a2.retired.is_empty());
         assert!(state.publish(a2.generation, a2.seq, a2.index, 12));
         assert_eq!(state.newest_for_frame(12).map(|(t, sz, _)| (t, sz)), Some((([1920, 1080], 0), [1920, 1080])));
 
-        // Dynamic resize to 2688x1560 and back to 960x540.
+        // Dynamic resize to 2688x1560 and back to 960x540: each lets the ring set aside before go.
         let a3 = state.acquire([2688, 1560], 13, make_ring).unwrap();
         assert!(a3.generation > a2.generation);
-        assert_eq!(a3.retired, (0..RING).map(|i| ([1920, 1080], i)).collect::<Vec<_>>());
+        assert_eq!(a3.retired, (0..RING).map(|i| ([960, 540], i)).collect::<Vec<_>>());
         assert!(state.newest_for_frame(12).is_none());
         assert!(state.publish(a3.generation, a3.seq, a3.index, 13));
         assert_eq!(state.newest_for_frame(13).map(|(t, sz, _)| (t, sz)), Some((([2688, 1560], 0), [2688, 1560])));
 
         let a4 = state.acquire([960, 540], 14, make_ring).unwrap();
         assert!(a4.generation > a3.generation);
-        assert_eq!(a4.retired, (0..RING).map(|i| ([2688, 1560], i)).collect::<Vec<_>>());
+        assert_eq!(a4.retired, (0..RING).map(|i| ([1920, 1080], i)).collect::<Vec<_>>());
         assert!(state.publish(a4.generation, a4.seq, a4.index, 14));
         assert_eq!(state.newest_for_frame(14).map(|(t, sz, _)| (t, sz)), Some((([960, 540], 0), [960, 540])));
 
@@ -780,21 +1014,28 @@ mod tests {
         assert!(state.acquire([2688, 1560], 3, |_| None).is_none());
         assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "failed resize must not drop old ring early");
 
-        // Successful transition 960x540 -> 2688x1560 hands all 4 old textures out in `retired`.
+        // Successful transition 960x540 -> 2688x1560 sets the old ring aside.
         let a2 = state.acquire([2688, 1560], 4, make(&dropped_2688)).unwrap();
-        assert_eq!(a2.retired.len(), RING);
-        assert!(a2.retired.iter().enumerate().all(|(i, t)| t.size == [960, 540] && t.slot == i));
-        // Simulating `list.keep(old)`: while the command list holds `retired`, zero old textures drop.
-        let flight_hold_960 = a2.retired;
+        assert!(a2.retired.is_empty());
         drop(a2.texture);
-        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "old ring must stay alive while flight holds it");
+        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "the ring set aside stays");
 
-        // Transition 2688x1560 -> 3840x2160 similarly defers 2688x1560 retirement until its flight resets.
+        // Transition 2688x1560 -> 3840x2160 hands all 4 of the first ring's textures out in `retired`.
         let dropped_3840 = Arc::new(AtomicUsize::new(0));
         let a3 = state.acquire([3840, 2160], 5, make(&dropped_3840)).unwrap();
         assert_eq!(a3.retired.len(), RING);
-        let flight_hold_2688 = a3.retired;
+        assert!(a3.retired.iter().enumerate().all(|(i, t)| t.size == [960, 540] && t.slot == i));
+        // Simulating `list.keep(old)`: while the command list holds `retired`, zero old textures drop.
+        let flight_hold_960 = a3.retired;
         drop(a3.texture);
+        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "old ring must stay alive while flight holds it");
+
+        // Unused for long, the second ring is handed out the same way, by an acquisition that has a list.
+        let a4 = state.acquire([3840, 2160], 5 + KEPT_FRAMES, |_| panic!("unexpected realloc")).unwrap();
+        assert!(a4.retired.is_empty());
+        let a5 = state.acquire([3840, 2160], 6 + KEPT_FRAMES, |_| panic!("unexpected realloc")).unwrap();
+        assert_eq!(a5.retired.len(), RING);
+        let flight_hold_2688 = a5.retired;
         assert_eq!(dropped_2688.load(Ordering::SeqCst), 0);
 
         // Once each flight completes and resets its command list, all 4 retired textures release cleanly.
@@ -956,15 +1197,100 @@ mod tests {
         drop((stalled, hold2, hold3, reclaimer));
 
         // Delayed out-of-lock resize attempt vs same-frame invalidation (P2-new):
-        let AcquireStep::NeedAlloc { generation: gen_a } = state.try_acquire_existing([2688, 1560], 11) else {
+        let AcquireStep::NeedAlloc { generation: gen_a } = state.try_acquire_existing([2688, 1560], 0, 11) else {
             panic!("expected NeedAlloc for resize");
         };
         // Another resolve invalidates frame 11 while thread A is allocating outside the lock.
         state.invalidate_for_frame(11);
-        let (acq_a, unused_a) = state.install_and_acquire([2688, 1560], 11, gen_a, vec![10, 11, 12, 13]);
+        let (acq_a, unused_a) = state.install_and_acquire([2688, 1560], 0, 11, gen_a, vec![10, 11, 12, 13]);
         assert!(acq_a.is_none(), "stale resize attempt must be rejected after same-frame invalidation");
         assert_eq!(unused_a, vec![10, 11, 12, 13], "rejected candidate must be returned to drop outside lock");
         assert!(state.newest_for_frame(11).is_none());
+    }
+
+    #[test]
+    fn a_format_change_at_the_same_size_makes_the_ring_again() {
+        let mut state: RingState<usize> = RingState::new();
+        let make = |_sz: [u32; 2]| Some((0..RING).collect::<Vec<_>>());
+        let a = state.acquire([960, 540], 1, make).unwrap();
+        assert!(state.publish(a.generation, a.seq, a.index, 1));
+        drop(a);
+        // Same size, another format (R16F after RGBA16F): a new ring, the old one set aside.
+        let AcquireStep::NeedAlloc { generation } = state.try_acquire_existing([960, 540], 54, 2) else {
+            panic!("a format change must reallocate");
+        };
+        let (b, unused) = state.install_and_acquire([960, 540], 54, 2, generation, vec![7, 8, 9, 10]);
+        assert!(unused.is_empty());
+        let b = b.unwrap();
+        assert!(b.retired.is_empty());
+        assert!(state.publish(b.generation, b.seq, b.index, 2));
+        assert_eq!(state.newest_for_frame(2).map(|(t, sz, _)| (t, sz)), Some((7, [960, 540])));
+        // The same format again needs no allocation.
+        assert!(matches!(state.try_acquire_existing([960, 540], 54, 3), AcquireStep::Ready(_)));
+    }
+
+    #[test]
+    fn two_sources_in_turn_each_keep_their_ring() {
+        let mut state: RingState<usize> = RingState::new();
+        let sizes = [([2960, 1664], 100), ([1480, 832], 200)];
+        let mut late = None;
+        for frame in 1..=40u64 {
+            let (size, first) = sizes[(frame % 2) as usize];
+            let acq = state
+                .acquire(size, frame, |_| {
+                    assert!(frame <= 2, "a ring made again at frame {frame}");
+                    Some((first..first + RING).collect())
+                })
+                .unwrap();
+            assert!((first..first + RING).contains(&acq.texture) && acq.retired.is_empty());
+            // One recorded before the change over cannot publish after it.
+            if let Some((generation, seq, index)) = late.replace((acq.generation, acq.seq, acq.index)) {
+                assert!(!state.publish(generation, seq, index, frame));
+            }
+            assert!(state.newest_for_frame(frame).is_none());
+            assert!(state.publish(acq.generation, acq.seq, acq.index, frame));
+            assert_eq!(state.newest_for_frame(frame).map(|(t, sz, _)| (t, sz)), Some((acq.texture, size)));
+        }
+        assert_eq!(state.swaps, 38);
+        // A slot still in flight when its ring is set aside is not handed out when it comes back.
+        let held = state.acquire(sizes[1].0, 41, |_| panic!("made again")).unwrap();
+        state.acquire(sizes[0].0, 42, |_| panic!("made again")).unwrap();
+        let others: Vec<_> = (0..RING - 1).map(|_| state.acquire(sizes[1].0, 43, |_| panic!("made again")).unwrap()).collect();
+        assert!(others.iter().all(|a| a.texture != held.texture));
+        assert!(state.acquire(sizes[1].0, 43, |_| panic!("made again")).is_none());
+    }
+
+    #[test]
+    fn the_one_snapshot_serves_an_evaluation_recorded_before_or_after_its_resolve() {
+        let mut one = One { texture: 7usize, size: [1280, 720], format: 10, frame: None };
+        assert!(one.fresh(10).is_none(), "no resolve yet");
+        // A list of frame `f` counts `f`, or `f - 1` while the frame before is not presented.
+        let counts = |f: u64| [f - 1, f];
+        for evaluation in counts(100) {
+            // Its own frame's resolve recorded first, or only the frame before's so far, or the next one's already.
+            for resolve in counts(100).into_iter().chain(counts(99)).chain(counts(101)) {
+                one.frame = Some(resolve);
+                assert_eq!(one.fresh(evaluation), Some((7, [1280, 720])), "resolve at {resolve}, evaluation at {evaluation}");
+            }
+        }
+        // The resolve no longer runs (no reflections): the noted texture takes over.
+        one.frame = Some(100);
+        assert!(one.fresh(103).is_none());
+        // A resolve without a copy ends it, one behind the last copy's does not.
+        one.invalidate(99);
+        assert!(one.fresh(100).is_some());
+        one.invalidate(100);
+        assert!(one.fresh(100).is_none());
+        assert!(one.of([1280, 720], 10) && !one.of([1480, 832], 10) && !one.of([1280, 720], 41));
+    }
+
+    #[test]
+    fn snapshot_formats_are_the_resolves_and_single_channel_hit_distances() {
+        assert_eq!(snapshot_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(true));
+        assert_eq!(snapshot_format(DXGI_FORMAT_R16_FLOAT), Some(false));
+        assert_eq!(snapshot_format(DXGI_FORMAT_R32_FLOAT), Some(false));
+        assert_eq!(snapshot_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert_eq!(snapshot_format(DXGI_FORMAT_R32G32B32A32_FLOAT), None);
     }
 
     #[test]

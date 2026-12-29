@@ -1,3 +1,4 @@
+//! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL.
 #![allow(dead_code)]
 use std::cell::RefCell;
 
@@ -27,7 +28,10 @@ pub(super) struct Flow {
 
 impl Flow {
     pub fn new(m: &Module) -> Option<Self> {
-        if m.blocks.is_empty() {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| crate::emit::lower::env_switch_on("LARP_GFX_FLOW"))
+            || m.blocks.is_empty()
+        {
             return None;
         }
         let tree = m.dominator_tree();
@@ -48,10 +52,9 @@ impl Flow {
             .map(|b| {
                 b.body.iter().any(|&i| {
                     m.class(&effects, i) == Effect::Writes
-                        && matches!(
-                            m.write_domain(i),
-                            WriteDomain::Res | WriteDomain::LdsAndRes | WriteDomain::All
-                        )
+                        // Include resource stores, barriers and unknown calls.
+                        // LLVM stores and atomics only target shader-local memory.
+                        && matches!(m.insts[i as usize].op, Op::Call(..))
                 })
             })
             .collect();
@@ -72,7 +75,7 @@ impl Flow {
 
     pub fn dom(&self, a: usize, b: usize) -> bool {
         if a == b {
-            return a != usize::MAX;
+            return a != usize::MAX && self.span[a].0 != 0;
         }
         if a == usize::MAX || b == usize::MAX {
             return false;
@@ -86,6 +89,9 @@ impl Flow {
     }
 
     pub fn lca(&self, a: usize, mut b: usize) -> usize {
+        if !self.dom(0, a) || !self.dom(0, b) {
+            return usize::MAX;
+        }
         while !self.dom(b, a) {
             b = self.tree.idom[b];
         }
@@ -93,10 +99,13 @@ impl Flow {
     }
 
     pub fn unchanging(&self, m: &Module, i: u32) -> bool {
-        self.every || m.fixed_read(i, false)
+        m.explicit_fetch(i).is_some() && (self.every || m.fixed_read(i, false, &self.fixed))
     }
 
     pub fn clean_corridor(&self, from: usize, to: usize) -> bool {
+        if !self.dom(from, to) {
+            return false;
+        }
         let mut seen = vec![false; self.writes.len()];
         let mut work = vec![to];
         let mut clean = !self.writes[from];
@@ -111,25 +120,29 @@ impl Flow {
     }
 
     pub fn anticipated(&self, m: &Module, from: usize, at: &[usize]) -> bool {
-        let mut met = vec![false; m.blocks.len()];
+        // A cycle that avoids all targets can run forever. Grow the set
+        // backwards only when every outgoing edge is already covered.
+        let mut covered = vec![false; m.blocks.len()];
+        let mut pending = Vec::new();
         for &b in at {
-            met[b] = true;
-        }
-        let mut seen = vec![false; m.blocks.len()];
-        let mut work = vec![from];
-        let mut first = true;
-        while let Some(b) = work.pop() {
-            if !first && met[b] || std::mem::replace(&mut seen[b], true) {
-                continue;
+            if !std::mem::replace(&mut covered[b], true) {
+                pending.push(b);
             }
-            first = false;
-            let next = successors(m.blocks[b].term);
-            if next.is_empty() {
-                return false;
-            }
-            work.extend(next.iter().copied());
         }
-        true
+        let mut remaining: Vec<_> = m.blocks.iter().map(|b| successors(b.term).len()).collect();
+        while let Some(b) = pending.pop() {
+            for &p in &self.tree.preds[b] {
+                if !covered[p] {
+                    remaining[p] -= 1;
+                    if remaining[p] == 0 {
+                        covered[p] = true;
+                        pending.push(p);
+                    }
+                }
+            }
+        }
+        let next = successors(m.blocks[from].term);
+        !next.is_empty() && next.iter().all(|&b| covered[b])
     }
 
     pub fn reaches(&self, m: &Module, from: usize, to: usize) -> bool {
@@ -442,7 +455,7 @@ impl Module {
     }
 
     pub(super) fn may_trap(&self, i: u32) -> bool {
-        let Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, by, _) = self.insts[i as usize].op else {
+        let Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, by) = self.insts[i as usize].op else {
             return false;
         };
         self.int_bits(self.type_of(by)).is_some()
@@ -469,5 +482,86 @@ impl Module {
         matches!(&self.insts[i as usize].op, Op::Call(_, args)
             if self.op_name(i) == "createHandleFromHeap"
                 && args.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 1))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pressure::Pressure;
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn diamond_tracks_all_paths_and_immutable_host_reads() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let [a, b, join, dead] = std::array::from_fn(|_| s.m.new_block());
+        let h = s.root_srv_handle(SLOT_SHIFTS);
+        let z = s.m.i32(0);
+        let u = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let load = s.op(
+            entry,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[h, z, u, mask, align],
+        );
+        let v = s.m.extract(entry, load, 0);
+        let c = s.m.cmp(entry, pred::NE, v, z);
+        s.m.terminate(entry, Term::CondBr(c, a, b));
+        s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[align]);
+        s.m.terminate(a, Term::Br(join));
+        s.m.terminate(b, Term::Br(join));
+        let dst = s.m.private_global("out", s.t.i32);
+        s.m.store(join, dst, v);
+        s.m.terminate(join, Term::Ret);
+        s.m.terminate(dead, Term::Ret);
+        let f = Flow::new(&s.m).unwrap();
+        assert!(f.dom(entry, join) && f.pdom(join, entry));
+        assert!(!f.dom(a, join) && !f.pdom(b, entry) && !f.dom(dead, dead));
+        assert_eq!(f.lca(a, b), entry);
+        assert_eq!(f.lca(join, dead), usize::MAX);
+        assert!(f.clean_corridor(entry, a));
+        assert!(!f.clean_corridor(entry, join));
+        assert!(f.anticipated(&s.m, entry, &[a, b]));
+        assert!(!f.anticipated(&s.m, entry, &[a]));
+        assert!(!f.every);
+        let V::Inst(i) = load else { unreachable!() };
+        assert!(f.unchanging(&s.m, i));
+        assert_eq!(f.peak(&s.m), Pressure::new(&s.m).unwrap().peak);
+    }
+
+    #[test]
+    fn loop_and_nonreturning_path_are_not_a_diamond() {
+        let mut m = Module::default();
+        let [entry, h, tail, exit, spin] = std::array::from_fn(|_| m.new_block());
+        let c = m.bool(false);
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let init = m.bin(entry, Bin::Add, one, one);
+        m.terminate(entry, Term::CondBr(c, h, spin));
+        let phi = m.phi(h, ty);
+        m.terminate(h, Term::CondBr(c, tail, exit));
+        let next = m.bin(tail, Bin::Add, init, phi);
+        m.terminate(tail, Term::Br(h));
+        m.set_phi(phi, vec![(init, entry), (next, tail)]);
+        m.terminate(spin, Term::Br(spin));
+        m.terminate(exit, Term::Ret);
+        let f = Flow::new(&m).unwrap();
+        assert!(f.reaches(&m, h, h) && !f.reaches(&m, h, entry));
+        assert!(
+            f.loops
+                .iter()
+                .any(|l| l[h] && l[tail] && !l[entry] && !l[exit])
+        );
+        assert!(!f.pdom(exit, entry));
+        assert!(!f.anticipated(&m, h, &[exit]));
+        let p = Pressure::new(&m).unwrap();
+        assert_eq!(p.peak, 4);
+        assert_eq!(p.peak, f.peak(&m));
     }
 }

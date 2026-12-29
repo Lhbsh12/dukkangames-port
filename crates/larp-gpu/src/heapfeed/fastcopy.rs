@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Thread;
@@ -24,10 +25,7 @@ fn parse_on(value: Option<&str>) -> bool {
 }
 
 fn parse_count(value: Option<&str>, default: usize, most: usize) -> usize {
-    value
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(default)
-        .min(most)
+    value.and_then(|v| v.parse::<usize>().ok()).unwrap_or(default).min(most)
 }
 
 pub(crate) fn on() -> bool {
@@ -235,19 +233,14 @@ impl Pool {
         *self.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.busy.store(false, Ordering::Release);
         Some(Landed {
-            faulted: job
-                .faulted
-                .iter()
-                .map(|f| f.load(Ordering::Relaxed))
-                .collect(),
+            faulted: job.faulted.iter().map(|f| f.load(Ordering::Relaxed)).collect(),
             helped: job.helped.load(Ordering::Relaxed),
         })
     }
 }
 
 #[cfg(feature = "diagnostics")]
-static BATCHES: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static BATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn tally(shared: bool, bytes: usize) {
@@ -288,9 +281,66 @@ pub(super) fn shared() -> &'static Pool {
     })
 }
 
+/// Split one private destination only. Splitting across announcements could
+/// reorder overlapping writes or let a helper run past a writer's epoch.
+fn split(src: usize, dst: usize, len: usize) -> Option<Vec<Piece>> {
+    let end = src.checked_add(len)?;
+    dst.checked_add(len)?;
+    let mut pieces = Vec::new();
+    let mut at = src;
+    let step = (len / 4).clamp(PAGE, 512 << 10);
+    while at < end {
+        let next = at.saturating_add(step).min(end);
+        let to = if next == end { end } else { next & !(PAGE - 1) };
+        pieces.push(Piece {
+            src: at,
+            dst: dst + (at - src),
+            len: to - at,
+        });
+        at = to;
+    }
+    debug_assert!(!overlapping(&pieces) && !sharing_a_page(&pieces));
+    (pieces.len() > 1).then_some(pieces)
+}
+
+pub(super) fn copy(src: usize, dst: *mut u8, len: usize) -> Option<Landed> {
+    let pieces = split(src, dst as usize, len)?;
+    shared().run(&pieces, |s, d, n| crate::safecopy::copy_known(s as *const u8, d, n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_guarded_copy_matches_unaligned_title_bytes() {
+        let source = noise(1024 * 1024 + 7, 73);
+        let mut dst = vec![0xad; source.len()];
+        let range = 3..source.len() - 2;
+        super::super::take(
+            source[range.clone()].as_ptr() as usize,
+            dst[range.clone()].as_mut_ptr(),
+            range.len(),
+        );
+        assert_eq!(source[range.clone()], dst[range]);
+        assert_eq!(&dst[..3], &[0xad; 3]);
+        assert_eq!(&dst[source.len() - 2..], &[0xad; 2]);
+    }
+
+    #[test]
+    fn split_keeps_unaligned_ends_and_separate_pages() {
+        for len in [8192, 262_145, 12 << 20] {
+            let parts = split(0x1_0fff, 0x2_0003, len).unwrap();
+            let mut n = 0;
+            for piece in &parts {
+                assert_eq!((piece.src, piece.dst), (0x1_0fff + n, 0x2_0003 + n));
+                n += piece.len;
+            }
+            assert_eq!(n, len);
+            assert!(!sharing_a_page(&parts) && !overlapping(&parts));
+        }
+        assert!(split(usize::MAX - 1, 1, 8192).is_none());
+    }
 
     const UNIT: usize = 64 << 10;
 
@@ -320,16 +370,12 @@ mod tests {
     fn helper_held_on_a_latch(src: usize, dst: *mut u8, len: usize) -> bool {
         if on_helper() {
             HELPER_STARTED.fetch_add(1, Ordering::SeqCst);
-            until("the latch was never released", || {
-                RELEASED.load(Ordering::SeqCst)
-            });
+            until("the latch was never released", || RELEASED.load(Ordering::SeqCst));
             plain_copy(src, dst, len);
             HELPER_LANDED.fetch_add(1, Ordering::SeqCst);
             return true;
         }
-        until("no helper took a piece", || {
-            HELPER_STARTED.load(Ordering::SeqCst) > 0
-        });
+        until("no helper took a piece", || HELPER_STARTED.load(Ordering::SeqCst) > 0);
         plain_copy(src, dst, len)
     }
 
@@ -430,37 +476,21 @@ mod tests {
     fn overlapping_finds_any_two_pieces_writing_one_byte() {
         let p = |src: usize, dst: usize, len: usize| Piece { src, dst, len };
         assert!(!overlapping(&[]));
-        assert!(!overlapping(&[
-            p(0, 5000, 100),
-            p(0, 4000, 1000),
-            p(9, 5100, 1)
-        ]));
+        assert!(!overlapping(&[p(0, 5000, 100), p(0, 4000, 1000), p(9, 5100, 1)]));
         assert!(!overlapping(&[p(0, 5000, 100), p(0, 5050, 0)]));
         assert!(overlapping(&[p(0, 5000, 100), p(7, 4000, 1001)]));
         assert!(overlapping(&[p(0, 5000, 100), p(0, 5000, 100)]));
-        assert!(overlapping(&[
-            p(0, 9000, 1),
-            p(0, 5000, 100),
-            p(100, 5099, 3)
-        ]));
+        assert!(overlapping(&[p(0, 9000, 1), p(0, 5000, 100), p(100, 5099, 3)]));
     }
 
     #[test]
     fn sharing_a_page_finds_any_two_pieces_reading_one_source_page() {
         let p = |src: usize, len: usize| Piece { src, dst: 0, len };
         assert!(!sharing_a_page(&[]));
-        assert!(!sharing_a_page(&[
-            p(2 * PAGE, PAGE),
-            p(0, 2 * PAGE),
-            p(3 * PAGE, 1)
-        ]));
+        assert!(!sharing_a_page(&[p(2 * PAGE, PAGE), p(0, 2 * PAGE), p(3 * PAGE, 1)]));
         assert!(!sharing_a_page(&[p(0, PAGE), p(PAGE - 1, 0)]));
         assert!(sharing_a_page(&[p(0, PAGE + 1), p(2 * PAGE - 1, 1)]));
-        assert!(sharing_a_page(&[
-            p(5 * PAGE, 10),
-            p(0, 1),
-            p(5 * PAGE + 10, 1)
-        ]));
+        assert!(sharing_a_page(&[p(5 * PAGE, 10), p(0, 1), p(5 * PAGE + 10, 1)]));
         assert!(sharing_a_page(&[p(7, 1), p(7, 1)]));
     }
 
@@ -506,9 +536,7 @@ mod tests {
             let watcher = {
                 let returned = returned.clone();
                 std::thread::spawn(move || {
-                    until("no helper took a piece", || {
-                        HELPER_STARTED.load(Ordering::SeqCst) > 0
-                    });
+                    until("no helper took a piece", || HELPER_STARTED.load(Ordering::SeqCst) > 0);
                     std::thread::sleep(Duration::from_millis(50));
                     let early = returned.load(Ordering::SeqCst);
                     RELEASED.store(true, Ordering::SeqCst);
@@ -522,10 +550,7 @@ mod tests {
             until("a held helper never landed", || {
                 HELPER_LANDED.load(Ordering::SeqCst) == started
             });
-            assert!(
-                !early,
-                "round {round}: run returned while a helper held a piece"
-            );
+            assert!(!early, "round {round}: run returned while a helper held a piece");
             assert!(landed.is_some_and(|l| l.helped));
             assert!(dst[..] == src[..], "round {round}: bytes differ");
         }

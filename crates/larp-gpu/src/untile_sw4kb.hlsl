@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer linearRows : register(u0);
 

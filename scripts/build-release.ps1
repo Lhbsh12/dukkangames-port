@@ -11,31 +11,42 @@ disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+The native version (native/, a workspace of its own) is built into <TargetDir>\native.
 .PARAMETER PackageName
 Output folder and zip base name under dist/. Defaults to dukkangames-port-win64.
+.PARAMETER D3D12Core
+Microsoft's D3D12Core.dll of the Agility SDK 1.620.2, with its LICENSE.txt beside it. It goes into
+native\D3D12 of the package, where the game's program looks for it. Defaults to
+TEQUILA_D3D12CORE, target\D3D12\D3D12Core.dll, or read-only G:\GTA 6\Tequila-0.7.1\D3D12\D3D12Core.dll.
+.PARAMETER PipelineList
+A list of the engine's pipelines for DukkanGamesEngine.exe to carry (apps/larp/src/native/list.rs),
+made with "DukkanGamesEngine pipeline-list <file> --carry --from <render.pipelines>". Defaults to
+TEQUILA_NATIVE_LIST, read-only G:\GTA 6\BenchPorts\tequila-0.8.1\app\native\render.pipelines, or
+read-only G:\GTA 6\Tequila-0.7.1\native\render.pipelines.
+.PARAMETER ClassicEngineExe
+Path to the built vodka-continued classic compatibility engine (vodka.exe), packaged as
+presets/classic-engine/DukkanGamesClassic.exe. Defaults to
+C:\DUKKAN\Dukkan-Port-Launcher\vodka-continued\target\release\vodka.exe.
+.PARAMETER Lto
+How the programs are linked: fat, as every published build is, or thin for faster local iteration.
 .PARAMETER SkipBuild
 Packages existing builds. Executables must carry a build ID of the current commit.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (local test builds only).
-.PARAMETER NativeShadersOnly
-Skips DXC lookup and external shader-replace packaging (pure native LMB v0.6.3 build; default).
-.PARAMETER IncludeSourceShaders
-Opt-in switch to compile and package legacy shaders/replace/*.hlsl overrides with DXC.
-.PARAMETER ShaderPackDir
-Packages verified precompiled .dxil replacement shaders from an external directory.
-Requires -CorrespondingSourceArchive (or -AllowDirty for local smoke tests) to satisfy GPL-3.0.
-.PARAMETER CorrespondingSourceArchive
-Path to the corresponding .hlsl shader source archive when distributing -ShaderPackDir builds.
 .PARAMETER IncludeZnver5
 Also builds and packages DukkanGamesEngine-znver5.exe (-C target-cpu=znver5).
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir F:\DevCaches\dukkan-port-fat -NativeShadersOnly
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\dukkan-port-fat
 #>
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$PackageName = 'dukkangames-port-win64',
+    [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
+    [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [string]$PrebuiltEngineExe = '',
+    [string]$ClassicEngineExe = '',
     [switch]$SkipBuild,
     [switch]$AllowDirty,
     [switch]$NativeShadersOnly,
@@ -316,12 +327,24 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     }
 }
 
+function Join-RustFlags([string]$Repo, [string[]]$Flags) {
+    $user = [Environment]::GetFolderPath('UserProfile')
+    $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+    $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+    $remap = "--remap-path-prefix=$user=~", "--remap-path-prefix=$Repo=build",
+        "--remap-path-prefix=$rustup=rustup", "--remap-path-prefix=$cargo=cargo"
+    (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
+}
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
+$plainPaths = @{ CC_SHELL_ESCAPED_FLAGS = '1'; CFLAGS = "`"/d1trimfile:$repo\`"" }
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
 $znver5TargetDir = Join-Path $TargetDir 'znver5'
+$nativeTargetDir = Join-Path $TargetDir 'native'
 $targetTriple = 'x86_64-pc-windows-msvc'
+$nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
 $launcherDir = Join-Path $repo 'launcher'
 
 # The commit being released, and a clean checkout so the build matches it.
@@ -332,21 +355,82 @@ if ($dirty -and -not $AllowDirty) {
     throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
 }
 
-# One version everywhere: the launcher reads its own to offer updates.
+# One version everywhere across all 7 version files.
 $version = ([regex]::Match((Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.toml')),
     '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
 $lockText = Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.lock')
 $lockMatch = [regex]::Match($lockText, '(?ms)^\[\[package\]\]\s*\r?\nname\s*=\s*"dukkangames-port"\s*\r?\nversion\s*=\s*"([^"]+)"')
 $lockVersion = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
+$workspaceCargoVersion = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'Cargo.toml')),
+    '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')).Groups[1].Value
+$overlayCargoVersion = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'native\crates\tequila-overlay\Cargo.toml')),
+    '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
 $versions = [ordered]@{
+    'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = $lockVersion
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
-    'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
-    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)')).Groups[1].Value
+    'Cargo.toml' = $workspaceCargoVersion
+    'native/crates/tequila-overlay/Cargo.toml' = $overlayCargoVersion
+    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)')).Groups[1].Value
 }
 if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
+}
+
+# Resolve D3D12Core.dll (Agility SDK 1.620.2) and optional carried pipeline list.
+$d3d12Candidates = @(
+    $D3D12Core
+    (Join-Path $repo 'target\D3D12\D3D12Core.dll')
+    (Join-Path $repo 'D3D12\D3D12Core.dll')
+    'G:\GTA 6\Tequila-0.7.1\D3D12\D3D12Core.dll'
+) | Where-Object { $_ }
+$resolvedD3D12 = $d3d12Candidates |
+    ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_) } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Select-Object -First 1
+if (-not $resolvedD3D12) {
+    throw 'Missing D3D12Core.dll. Pass -D3D12Core, set TEQUILA_D3D12CORE, or run scripts\get-runtimes.ps1 -Components D3D12.'
+}
+$D3D12Core = $resolvedD3D12
+$d3d12License = Join-Path (Split-Path -Parent $D3D12Core) 'LICENSE.txt'
+if (-not (Test-Path -LiteralPath $d3d12License -PathType Leaf)) {
+    throw "Missing '$d3d12License'. Pass -D3D12Core with Agility SDK 1.620.2 D3D12Core.dll and LICENSE.txt beside it."
+}
+if ((Get-FileHash -LiteralPath $D3D12Core -Algorithm SHA256).Hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
+    throw "'$D3D12Core' is not the D3D12Core.dll of Agility SDK 1.620.2 (SHA-256 mismatch)."
+}
+
+if (-not $PipelineList) {
+    $pipelineCandidates = @(
+        'G:\GTA 6\BenchPorts\tequila-0.8.1\app\native\render.pipelines'
+        'G:\GTA 6\Tequila-0.7.1\native\render.pipelines'
+    )
+    foreach ($candidate in $pipelineCandidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $PipelineList = $candidate
+            break
+        }
+    }
+}
+if ($PipelineList) {
+    $PipelineList = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PipelineList)
+    if (-not (Test-Path -LiteralPath $PipelineList -PathType Leaf)) {
+        throw "Missing '$PipelineList' (-PipelineList)."
+    }
+    $plHeader = New-Object byte[] 8
+    $plStream = [IO.File]::OpenRead($PipelineList)
+    try { [void]$plStream.Read($plHeader, 0, 8) } finally { $plStream.Dispose() }
+    if ([Text.Encoding]::ASCII.GetString($plHeader) -ne 'VICPSOS1') {
+        throw "'$PipelineList' does not have the VICPSOS1 pipeline-list magic header."
+    }
+}
+
+$nativeBuilt = @('tequila_native.dll', 'tequila-native.exe')
+$nativeFiles = [ordered]@{
+    'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
+    'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
+    'native/D3D12/D3D12Core.dll' = $D3D12Core
 }
 
 # Determine shader packaging mode: native LMB v0.6.3 (default), pack (-ShaderPackDir), or opt-in source HLSL (-IncludeSourceShaders).
@@ -393,12 +477,39 @@ $znver5Exe = Join-Path $znver5TargetDir "$targetTriple\release\DukkanGamesEngine
 $launcherExe = Join-Path $launcherTargetDir "$targetTriple\release\DukkanGamesPort.exe"
 $engineBuildId = $null
 
+$defaultClassicEngineCandidates = @(
+    'C:\DUKKAN\Dukkan-Port-Launcher\vodka-continued\target\x86_64-pc-windows-msvc\release\vodka.exe',
+    'C:\DUKKAN\Dukkan-Port-Launcher\vodka-continued\target\release\vodka.exe'
+)
+if (-not $ClassicEngineExe) {
+    $ClassicEngineExe = $defaultClassicEngineCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $ClassicEngineExe) {
+        throw "Classic engine executable not found at default paths ($($defaultClassicEngineCandidates -join ', ')). Build vodka-continued in release mode or pass -ClassicEngineExe <path>."
+    }
+} else {
+    $ClassicEngineExe = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ClassicEngineExe)
+    if (-not (Test-Path -LiteralPath $ClassicEngineExe -PathType Leaf)) {
+        throw "ClassicEngineExe not found at '$ClassicEngineExe'."
+    }
+}
+
+# Resolve update repository slug for launcher feed and SHA256SUMS.txt header.
+$updateRepo = $env:DUKKAN_PORT_UPDATE_REPO
+if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
+if (-not $updateRepo -and ((& git -C $repo remote) -contains 'origin')) {
+    $origin = & git -C $repo remote get-url origin
+    if ($origin -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
+        $updateRepo = $Matches[1]
+    }
+}
+if (-not $updateRepo) { $updateRepo = 'Lhbsh12/dukkangames-port' }
+
 if ($SkipBuild) {
-    $requiredExes = @($exe, $launcherExe)
+    $requiredExes = @($exe, $launcherExe) + @($nativeFiles.Values)
     if ($IncludeZnver5) { $requiredExes += $znver5Exe }
     foreach ($path in $requiredExes) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
+            throw "Release artifact missing at '$path'. Run the script without -SkipBuild first."
         }
     }
     $ids = @(Get-BuildIds ([IO.File]::ReadAllBytes($exe)))
@@ -419,9 +530,11 @@ if ($SkipBuild) {
         $dxc = $env:DXC
     }
 
-    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
+    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long LTO
     # build rather than failing after it (#128).
-    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+    $pnpm = @(if (Get-Command pnpm.cmd -ErrorAction SilentlyContinue) {
+        'pnpm.cmd'
+    } elseif (Get-Command pnpm -ErrorAction SilentlyContinue) {
         'pnpm'
     } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
         'corepack', 'pnpm'
@@ -429,8 +542,6 @@ if ($SkipBuild) {
         throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
     })
     $pnpmArgs = @($pnpm | Select-Object -Skip 1)
-    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
-    # notice to stderr on first use)
     $preference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -440,12 +551,31 @@ if ($SkipBuild) {
     }
     if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
-    # Keep developer profile paths out of panic locations in release programs.
-    # Cargo's encoded list preserves paths containing spaces.
-    $stripHome = "--remap-path-prefix=$HOME=build"
-    $appFlags = @('-C', 'target-cpu=x86-64-v3', $stripHome) -join [char]31
+    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile --config.strict-dep-builds=false }
+    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs build }
 
-    # DukkanGamesEngine.exe: fat LTO and one codegen unit, or reuse an already-verified unchanged release binary.
+    # Build native/ workspace first (library and tool sequentially so they don't overwrite each other).
+    $nativeEnv = @{
+        DXC = $dxc
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_PROFILE_RELEASE_DEBUG = '0'
+        CARGO_TARGET_DIR = $nativeTargetDir
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        DUKKAN_PORT_BUILD_ID = $buildId
+        TEQUILA_BUILD_ID = $buildId
+    } + $plainPaths
+    if ($Lto -eq 'fat') { $nativeEnv.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1' }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
+    foreach ($name in $nativeBuilt) {
+        if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
+            throw "The native build produced no $name in '$nativeOutput'."
+        }
+    }
+
+    # DukkanGamesEngine.exe: built with native-pack (or reuse a verified v1.0 release binary).
+    $engineFlags = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
     if ($PrebuiltEngineExe) {
         if ($IncludeZnver5) {
             throw '-PrebuiltEngineExe cannot currently be combined with -IncludeZnver5.'
@@ -464,50 +594,46 @@ if ($SkipBuild) {
         Copy-Item -LiteralPath $PrebuiltEngineExe -Destination $exe -Force
         Write-Host "Reusing verified prebuilt DukkanGamesEngine.exe (build $engineBuildId)"
     } else {
-        Invoke-Build $repo @{
+        $engineEnv = $plainPaths + @{
+            TEQUILA_NATIVE_DIR = $nativeOutput
+            TEQUILA_NATIVE_LIST = $PipelineList
+            TEQUILA_NATIVE_D3D12 = $D3D12Core
             DXC = $dxc
             RUSTFLAGS = $null
-            CARGO_ENCODED_RUSTFLAGS = $appFlags
+            CARGO_ENCODED_RUSTFLAGS = $engineFlags
             CARGO_PROFILE_RELEASE_DEBUG = '0'
             CARGO_TARGET_DIR = $TargetDir
-            CARGO_PROFILE_RELEASE_LTO = 'fat'
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            CARGO_PROFILE_RELEASE_LTO = $Lto
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
             DUKKAN_PORT_BUILD_ID = $buildId
-        } { cargo build --release --locked -p larp --target $targetTriple }
+        }
+        Invoke-Build $repo $engineEnv { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
     }
 
     if ($IncludeZnver5) {
-        $znver5Flags = @('-C', 'target-cpu=znver5', $stripHome) -join [char]31
-        Invoke-Build $repo @{
+        $znver5Flags = Join-RustFlags $repo @('-C', 'target-cpu=znver5')
+        $znver5Env = $plainPaths + @{
+            TEQUILA_NATIVE_DIR = $nativeOutput
+            TEQUILA_NATIVE_LIST = $PipelineList
+            TEQUILA_NATIVE_D3D12 = $D3D12Core
             DXC = $dxc
             RUSTFLAGS = $null
             CARGO_ENCODED_RUSTFLAGS = $znver5Flags
             CARGO_PROFILE_RELEASE_DEBUG = '0'
             CARGO_TARGET_DIR = $znver5TargetDir
-            CARGO_PROFILE_RELEASE_LTO = 'fat'
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            CARGO_PROFILE_RELEASE_LTO = $Lto
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
             DUKKAN_PORT_BUILD_ID = $buildId
-        } { cargo build --release --locked -p larp --target $targetTriple }
+        }
+        Invoke-Build $repo $znver5Env { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
     }
 
-    # Only use this fork's origin. A local checkout without a feed stays offline.
-    $updateRepo = $env:DUKKAN_PORT_UPDATE_REPO
-    if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
-    if (-not $updateRepo -and ((& git -C $repo remote) -contains 'origin')) {
-        $origin = & git -C $repo remote get-url origin
-        if ($origin -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
-            $updateRepo = $Matches[1]
-        }
-    }
-    if (-not $updateRepo) { $updateRepo = 'Lhbsh12/dukkangames-port' }
     Write-Host "DukkanGames Port release feed is $updateRepo"
 
-    # DukkanGamesPort.exe: the web UI, then the Tauri program that embeds it.
-    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
+    # DukkanGamesPort.exe: the Tauri launcher that embeds the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $stripHome
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @()
         CARGO_PROFILE_RELEASE_DEBUG = '0'
         CARGO_TARGET_DIR = $launcherTargetDir
         DUKKAN_PORT_UPDATE_REPO = $updateRepo
@@ -518,6 +644,15 @@ if ($SkipBuild) {
 $exeBytes = [IO.File]::ReadAllBytes($exe)
 Assert-BuildId 'DukkanGamesEngine.exe' $exeBytes $engineBuildId
 Assert-NoForbiddenImports 'DukkanGamesEngine.exe' $exeBytes
+$classicBytes = [IO.File]::ReadAllBytes($ClassicEngineExe)
+$classicIds = @(Get-BuildIds $classicBytes)
+if ($classicIds.Count -ne 1) {
+    $classicFound = if ($classicIds.Count) { $classicIds -join ', ' } else { 'none (a build made outside this script)' }
+    throw "DukkanGamesClassic.exe has build ID $classicFound, expected a single DUKKAN-PORT-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;."
+}
+$classicBuildId = $classicIds[0]
+Assert-BuildId 'DukkanGamesClassic.exe' $classicBytes $classicBuildId
+Assert-NoForbiddenImports 'DukkanGamesClassic.exe' $classicBytes
 $launcherBytes = [IO.File]::ReadAllBytes($launcherExe)
 Assert-BuildId 'DukkanGamesPort.exe' $launcherBytes $buildId
 Assert-NoForbiddenImports 'DukkanGamesPort.exe' $launcherBytes
@@ -525,6 +660,10 @@ if ($IncludeZnver5) {
     $znver5Bytes = [IO.File]::ReadAllBytes($znver5Exe)
     Assert-BuildId 'DukkanGamesEngine-znver5.exe' $znver5Bytes $buildId
     Assert-NoForbiddenImports 'DukkanGamesEngine-znver5.exe' $znver5Bytes
+}
+$nativeDllText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($nativeFiles['native/tequila_native.dll']))
+if ($nativeDllText.IndexOf($buildId, [StringComparison]::Ordinal) -lt 0) {
+    throw "tequila_native.dll is not of build $buildId. Refusing to package a stale or foreign build."
 }
 
 # Collect replacement shaders (relative path under shader-replace/ -> FileInfo) when enabled.
@@ -601,12 +740,13 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('DukkanGamesEngine.exe', 'DukkanGamesPort.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 if ($IncludeZnver5) { $rootFiles += 'DukkanGamesEngine-znver5.exe' }
 
 $subfolders = [ordered]@{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE|THIRD-PARTY)\.txt$'
+    'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'presets' = '^$'
 }
 if ($shaderMode -ne 'native') {
@@ -614,17 +754,18 @@ if ($shaderMode -ne 'native') {
 }
 
 $copies = [ordered]@{
-    'licenses/libdeflate-COPYING.txt' = 'third-party\libdeflate-1.27\COPYING'
     'licenses/THIRD-PARTY.txt' = 'packaging\frontier-launcher\THIRD-PARTY.txt'
+    'licenses/Vodka-Continued-GPL-3.0.txt' = 'licenses\Vodka-Continued-GPL-3.0.txt'
     'LICENSE' = 'LICENSE'
+    'ATTRIBUTION.md' = 'ATTRIBUTION.md'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
-    'licenses/Inter-LICENSE.txt' = 'crates\larp-ui\assets\fonts\Inter-LICENSE.txt'
-    'licenses/IBMPlexSansArabic-LICENSE.txt' = 'crates\larp-ui\assets\fonts\IBMPlexSansArabic-LICENSE.txt'
+    'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
+    'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
 }
 
 $requiredStandardModFiles = @(
@@ -692,8 +833,65 @@ $missingStandardLicenses = @($requiredStandardModLicenses | Where-Object { $_ -n
 if ($missingStandardLicenses.Count -gt 0) {
     throw "Missing required standard-mods license file(s) in '$standardModLicensesSource': $($missingStandardLicenses -join ', ')."
 }
+$expectedNativeControlsDllHash = '90c9a640b6867d6d540005eff1f1eb9a8ce1546ccc3575fcec2705a3240c1a5c'
+$nativeControlsFiles = @(
+    @{ Zip = 'presets/native-controls/native_input.dll'; Repo = 'presets\native-controls\native_input.dll'; Sha256 = $expectedNativeControlsDllHash }
+    @{ Zip = 'presets/native-controls/native-input.default.ini'; Repo = 'presets\native-controls\native-input.default.ini'; Sha256 = $null }
+    @{ Zip = 'licenses/JF-PC-Native-Controls-GPL-3.0.txt'; Repo = 'licenses\JF-PC-Native-Controls-GPL-3.0.txt'; Sha256 = $null }
+)
+$nativeControlsPresetNames = @('native_input.dll', 'native-input.default.ini')
+$nativeControlsLicenseName = 'JF-PC-Native-Controls-GPL-3.0.txt'
+foreach ($ncFile in $nativeControlsFiles) {
+    $ncSrcPath = Join-Path $repo $ncFile.Repo
+    if (-not (Test-Path -LiteralPath $ncSrcPath -PathType Leaf)) {
+        throw "Required native-controls file missing at '$ncSrcPath'."
+    }
+    $ncSrcItem = Get-Item -LiteralPath $ncSrcPath -Force
+    if (($ncSrcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ncSrcItem.Length -le 0) {
+        throw "Invalid or empty native-controls file at '$ncSrcPath'."
+    }
+    if ($ncFile.Sha256) {
+        $ncActualHash = (Get-FileHash -LiteralPath $ncSrcPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ncActualHash -ne $ncFile.Sha256) {
+            throw "SHA-256 mismatch for '$ncSrcPath': expected $($ncFile.Sha256), got $ncActualHash."
+        }
+    }
+    $copies[$ncFile.Zip] = $ncFile.Repo
+}
+$vodkaLicenseName = 'Vodka-Continued-GPL-3.0.txt'
+$vodkaLicensePath = Join-Path $repo "licenses\$vodkaLicenseName"
+if (-not (Test-Path -LiteralPath $vodkaLicensePath -PathType Leaf)) {
+    throw "Required classic engine license file missing at '$vodkaLicensePath'."
+}
+$standardModLicensePattern += [regex]::Escape($nativeControlsLicenseName)
+$standardModLicensePattern += [regex]::Escape($vodkaLicenseName)
+
 if ($standardModLicensePattern.Count -gt 0) {
-    $subfolders['licenses'] = "^(?:D3D12MA-(?:LICENSE|NOTICES)|VI-Ultrawide-CREDITS|libdeflate-COPYING|THIRD-PARTY|Inter-LICENSE|IBMPlexSansArabic-LICENSE)\.txt$|^($($standardModLicensePattern -join '|'))$"
+    $subfolders['licenses'] = "^(?:D3D12MA-(?:LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(?:D3D12|libdeflate|opus)-LICENSE|THIRD-PARTY)\.txt$|^($($standardModLicensePattern -join '|'))$"
+}
+
+$classicEngineEntry = 'presets/classic-engine/DukkanGamesClassic.exe'
+$classicShaderRoot = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ClassicEngineExe))) 'shader-replace'
+if (-not (Test-Path -LiteralPath $classicShaderRoot -PathType Container)) {
+    $classicShaderRoot = 'C:\DUKKAN\Dukkan-Port-Launcher\vodka-continued\target\shader-replace'
+}
+if (-not (Test-Path -LiteralPath $classicShaderRoot -PathType Container)) {
+    throw "Required Classic shader-replace directory missing at '$classicShaderRoot'."
+}
+$classicShaderEntries = @()
+$classicShaderPrefix = $classicShaderRoot.TrimEnd('\', '/')
+foreach ($csFile in Get-ChildItem -LiteralPath $classicShaderPrefix -File -Recurse -Force) {
+    if ($csFile.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Unexpected reparse point in Classic shader-replace: '$($csFile.FullName)'."
+    }
+    $csRel = $csFile.FullName.Substring($classicShaderPrefix.Length + 1).Replace('\', '/')
+    $classicShaderEntries += [pscustomobject]@{
+        File = $csFile
+        Zip = "presets/classic-engine/shader-replace/$csRel"
+    }
+}
+if ($classicShaderEntries.Count -eq 0) {
+    throw "Required Classic shader-replace directory '$classicShaderRoot' is empty."
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -749,7 +947,50 @@ if (Test-Path -LiteralPath $release) {
                         }
                         continue
                     }
+                    if ($entry.PSIsContainer -and $entry.Name -eq 'native-controls') {
+                        foreach ($ncEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+                            if ($ncEntry.PSIsContainer -or ($ncEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                                ($ncEntry.Name -notin $nativeControlsPresetNames)) {
+                                throw "Move '$($ncEntry.FullName)' out of the release folder before rebuilding."
+                            }
+                        }
+                        continue
+                    }
+                    if ($entry.PSIsContainer -and $entry.Name -eq 'classic-engine') {
+                        foreach ($ceEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+                            if ($ceEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                                throw "Move '$($ceEntry.FullName)' out of the release folder before rebuilding."
+                            }
+                            if ($ceEntry.PSIsContainer -and $ceEntry.Name -eq 'shader-replace') {
+                                continue
+                            }
+                            if ($ceEntry.PSIsContainer -or $ceEntry.Name -ne 'DukkanGamesClassic.exe') {
+                                throw "Move '$($ceEntry.FullName)' out of the release folder before rebuilding."
+                            }
+                        }
+                        continue
+                    }
                     throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                }
+                continue
+            }
+            if ($item.Name -eq 'native') {
+                foreach ($entry in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                    }
+                    if ($entry.PSIsContainer -and $entry.Name -eq 'D3D12') {
+                        foreach ($runtime in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+                            if ($runtime.PSIsContainer -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                                $runtime.Name -ne 'D3D12Core.dll') {
+                                throw "Move '$($runtime.FullName)' out of the release folder before rebuilding."
+                            }
+                        }
+                        continue
+                    }
+                    if ($entry.PSIsContainer -or $entry.Name -notmatch $subfolders['native']) {
+                        throw "Move '$($entry.FullName)' out of the release folder before rebuilding."
+                    }
                 }
                 continue
             }
@@ -780,6 +1021,23 @@ try {
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination $dest
     }
+    $d3d12LicenseDest = Join-Path $payload 'licenses\D3D12-LICENSE.txt'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $d3d12LicenseDest) -Force | Out-Null
+    Copy-Item -LiteralPath $d3d12License -Destination $d3d12LicenseDest
+    $classicEngineDest = Join-Path $payload ($classicEngineEntry.Replace('/', '\'))
+    New-Item -ItemType Directory -Path (Split-Path -Parent $classicEngineDest) -Force | Out-Null
+    Copy-Item -LiteralPath $ClassicEngineExe -Destination $classicEngineDest
+    foreach ($csEntry in $classicShaderEntries) {
+        $csDest = Join-Path $payload ($csEntry.Zip.Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $csDest) -Force | Out-Null
+        Copy-Item -LiteralPath $csEntry.File.FullName -Destination $csDest
+    }
+    New-Item -ItemType Directory -Path (Join-Path $payload 'native\D3D12') -Force | Out-Null
+    foreach ($name in $nativeFiles.Keys) {
+        $nativeDest = Join-Path $payload ($name.Replace('/', '\'))
+        New-Item -ItemType Directory -Path (Split-Path -Parent $nativeDest) -Force | Out-Null
+        Copy-Item -LiteralPath $nativeFiles[$name] -Destination $nativeDest
+    }
     foreach ($entry in $shaderEntries) {
         $dest = Join-Path $payload ("shader-replace/$($entry.Rel)".Replace('/', '\'))
         New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
@@ -787,7 +1045,9 @@ try {
     }
 
     $requiredZipEntries = @($requiredStandardModFiles | ForEach-Object { "presets/standard-mods/$_" }) +
-        @($requiredStandardModLicenses | ForEach-Object { "licenses/$_" })
+        @($requiredStandardModLicenses | ForEach-Object { "licenses/$_" }) +
+        @($nativeControlsFiles | ForEach-Object { $_.Zip }) +
+        @($classicEngineEntry, "licenses/$vodkaLicenseName")
     foreach ($reqEntry in $requiredZipEntries) {
         $reqPath = Join-Path $payload ($reqEntry.Replace('/', '\'))
         if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
@@ -809,7 +1069,7 @@ try {
     if ($IncludeZnver5) {
         $exeChecks['DukkanGamesEngine-znver5.exe'] = 'DukkanGamesEngine-znver5.exe'
     }
-    $entryNames = @($exeChecks.Keys) + @($copies.Keys) +
+    $entryNames = @($exeChecks.Keys) + @($classicEngineEntry) + @($classicShaderEntries | ForEach-Object { $_.Zip }) + @($nativeFiles.Keys) + @($copies.Keys) + @('licenses/D3D12-LICENSE.txt') +
         @($shaderEntries | ForEach-Object { "shader-replace/$($_.Rel)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -834,7 +1094,21 @@ try {
         if ($missingRequiredZip) {
             throw "The zip is missing or has empty required standard-mods/license entry: $($missingRequiredZip -join ', ')."
         }
-        foreach ($name in $exeChecks.Keys) {
+        foreach ($name in $nativeFiles.Keys) {
+            $stream = $entries[$name].Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne (Get-FileHash -LiteralPath $nativeFiles[$name] -Algorithm SHA256).Hash) {
+                throw "Zipped $name differs from its build output."
+            }
+        }
+        $ncStream = $entries['presets/native-controls/native_input.dll'].Open()
+        try { $ncZipHash = (Get-FileHash -InputStream $ncStream -Algorithm SHA256).Hash.ToLowerInvariant() }
+        finally { $ncStream.Dispose() }
+        if ($ncZipHash -ne $expectedNativeControlsDllHash) {
+            throw "Zipped presets/native-controls/native_input.dll SHA-256 mismatch: expected $expectedNativeControlsDllHash, got $ncZipHash."
+        }
+        foreach ($name in @($exeChecks.Keys) + @($classicEngineEntry)) {
             $memory = New-Object IO.MemoryStream
             try {
                 $stream = $entries[$name].Open()
@@ -843,7 +1117,13 @@ try {
             } finally {
                 $memory.Dispose()
             }
-            $expectedEntryId = if ($name -eq 'DukkanGamesPort.exe') { $buildId } else { $engineBuildId }
+            $expectedEntryId = if ($name -eq 'DukkanGamesPort.exe') {
+                $buildId
+            } elseif ($name -eq $classicEngineEntry) {
+                $classicBuildId
+            } else {
+                $engineBuildId
+            }
             Assert-BuildId "zipped $name" $entryBytes $expectedEntryId
             Assert-NoForbiddenImports "zipped $name" $entryBytes
         }
@@ -853,7 +1133,11 @@ try {
 
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
     $sums = Join-Path $stage 'SHA256SUMS.txt'
-    Set-Content -LiteralPath $sums -Value "$hash  $zipName" -Encoding ascii
+    $sumLines = @(
+        "# DukkanGames Port $updateRepo v$version"
+        "$hash  $zipName"
+    )
+    Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
@@ -876,4 +1160,6 @@ try {
     }
 }
 
-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId (shaderMode=$shaderMode, $($shaderEntries.Count) shader files)."
+$ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for local tests only." } else { '' }
+$listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' DukkanGamesEngine.exe carries a pipeline list.' } else { ' DukkanGamesEngine.exe carries no pipeline list (-PipelineList).' }
+Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId (shaderMode=$shaderMode, $($shaderEntries.Count) shader files).$ltoNote$listNote"

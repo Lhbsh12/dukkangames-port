@@ -30,6 +30,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(feature = "replay")]
+pub mod replay;
+
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Described {
@@ -38,7 +41,7 @@ pub(crate) enum Described {
     #[default]
     None,
     /// The table of a fill, with the layout the fill was given (title data,
-    /// `title_desc_table_layout`).
+    /// `rage_desc_table_layout`).
     Transient(u64),
     /// Persistent table `i` of the title's array.
     Persistent(u32),
@@ -123,32 +126,149 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
+    let byte = |at: u64| -> u8 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
+        unsafe { ((layout + at) as *const u8).read() }
     };
     // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
-    } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+    let count = unsafe { ((layout + 8) as *const u16).read_unaligned() };
+    let header = Layout {
+        count,
+        sizes: [if persistent { byte(10) } else { 0 }, byte(11),
+                if persistent { byte(12) } else { 0 }, byte(13), byte(15)],
     };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
+    let words = if header.len() == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the immutable layout supplies these runs at +24. Byte
+        // arrays require no alignment, including for transient layouts.
+        unsafe { std::slice::from_raw_parts((layout + 24) as *const [u8; 4], header.len()) }
+    };
+    #[cfg(feature = "replay")]
+    let start = out.len();
+    let slots = decode_layout(layout, header, words, out);
+    #[cfg(feature = "replay")]
+    replay::record(header, persistent, words, slots, &out[start..]);
+    Some(slots)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    count: u16,
+    // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
+    sizes: [u8; 5],
+}
+
+// Cache only the layout projection. The descriptor records and their
+// lifetimes are still checked on every build. An address selects a bucket,
+// never establishes identity: the title can reuse layout storage.
+const SHORT_LAYOUT: usize = 16;
+struct Projection {
+    header: Layout,
+    words: [[u8; 4]; SHORT_LAYOUT],
+    entries: [u32; SHORT_LAYOUT],
+}
+thread_local! {
+    static PROJECTIONS: [std::cell::RefCell<Projection>; 64] = const {
+        [const { std::cell::RefCell::new(Projection {
+            header: Layout { count: 0, sizes: [0; 5] },
+            words: [[0; 4]; SHORT_LAYOUT],
+            entries: [0; SHORT_LAYOUT],
+        }) }; 64]
+    };
+}
+
+#[inline]
+fn decode_layout(layout: u64, header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
+    let n = words.len();
+    if !(4..=SHORT_LAYOUT).contains(&n) {
+        return decode(header, words, out);
+    }
+    let bucket = (layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    PROJECTIONS.with(|cache| {
+        let Ok(mut cached) = cache[bucket].try_borrow_mut() else {
+            return decode(header, words, out);
+        };
+        if cached.header == header && &cached.words[..n] == words {
+            out.extend_from_slice(&cached.entries[..n]);
+            return u32::from(header.count);
+        }
+        let start = out.len();
+        let slots = decode(header, words, out);
+        // Malformed layouts compact their entries. Never cache a partial run.
+        if out.len() - start == n {
+            cached.words[..n].copy_from_slice(words);
+            cached.entries[..n].copy_from_slice(&out[start..]);
+            cached.header = header;
+        }
+        slots
+    })
+}
+
+impl Layout {
+    #[inline]
+    fn runs(self) -> [usize; 3] {
+        let [a, b, c, d, e] = self.sizes.map(usize::from);
+        [a + b, c + d, e]
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        self.runs().iter().sum()
+    }
+}
+
+#[inline]
+fn decode(header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
+    let count = u32::from(header.count);
+    let runs = header.runs();
+    let len = header.len();
+    if len == 0 {
+        return count;
+    }
+    // Reserve once and validate the whole layout before publishing the
+    // new entries. This keeps per-entry pushes and bounds branches out of
+    // the regular table-build path.
+    let start = out.len();
+    out.reserve(len);
+    let mut spare = &mut out.spare_capacity_mut()[..len];
+    let mut remaining = words;
+    let mut highest = 0;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
+        let (run, rest) = spare.split_at_mut(n);
+        spare = rest;
+        let (source, rest) = remaining.split_at(n);
+        remaining = rest;
+        for (entry, &bytes) in run.iter_mut().zip(source) {
+            let word = u32::from_le_bytes(bytes);
+            let index = word >> 16 & 0x3FF;
+            highest = highest.max(index);
+            entry.write(index | class << CLASS_SHIFT);
+        }
+    }
+    if highest < count {
+        // SAFETY: all `len` entries in the reserved prefix were written.
+        unsafe { out.set_len(start + len) };
+    } else {
+        append_valid_entries(words, count, runs, out);
+    }
+    count
+}
+
+/// The malformed layout path compacts the valid entries in the same order.
+#[cold]
+fn append_valid_entries(mut words: &[[u8; 4]], count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
+        let (source, rest) = words.split_at(n);
+        words = rest;
+        for &bytes in source {
+            let word = u32::from_le_bytes(bytes);
             let k = word >> 16 & 0x3FF;
             if k >= count {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
                         k,
                         count,
                         "descriptor tables: a layout names an entry past the table's size; left out (said once)"
@@ -159,7 +279,60 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn cached_layout_rechecks_words_classes_and_slot_count() {
+        let mut header = Layout { count: 8, sizes: [0, 2, 0, 1, 1] };
+        let mut words = [0u8, 1, 2, 3].map(|i| [0, 0, i, 0]);
+        let check = |header, words: &[[u8; 4]]| {
+            let mut expected = vec![99];
+            let mut actual = vec![99];
+            for _ in 0..2 {
+                assert_eq!(decode_layout(64, header, words, &mut actual), decode(header, words, &mut expected));
+                assert_eq!(actual, expected);
+            }
+        };
+        check(header, &words);
+        words[3][2] = 7;
+        check(header, &words);
+        header.sizes = [0, 1, 0, 2, 1];
+        check(header, &words);
+        header.count = 7;
+        check(header, &words);
+    }
+
+    #[test]
+    fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {
+        let mut layout = [0u8; 32];
+        layout[8] = 6;
+        layout[11] = 1;
+        layout[13] = 1;
+        layout[26] = 1;
+        layout[30] = 4;
+        let decode = |layout: &[u8], out: &mut Vec<u32>| entries(Described::Transient(layout.as_ptr() as u64), out);
+        let mut decoded = vec![99];
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        let uav = UAV << CLASS_SHIFT;
+        assert_eq!(decoded, [99, 1, uav | 4, 1, uav | 4]);
+
+        decoded.clear();
+        layout[26] = 3;
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decoded, [3, uav | 4]);
+
+        decoded.clear();
+        layout[8] = 4;
+        layout[11] = 0;
+        layout[13] = 2;
+        assert_eq!(decode(&layout, &mut decoded), Some(4));
+        assert_eq!(decoded, [uav | 3]);
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -204,6 +377,28 @@ impl Persistent {
     fn at(&self, table: u64) -> Option<u32> {
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+    }
+
+    // Adapted from VODKA v0.8.1 (`tablefill.rs`), GPL-3.0-or-later.
+    /// Whether `[dst, end)` can meet a table at all.
+    #[inline]
+    fn near(&self, dst: u64, end: u64) -> bool {
+        end > self.low && dst < self.high
+    }
+
+    /// The tables `[dst, end)` meets. They are disjoint: from the last that
+    /// begins at or before `dst`.
+    fn met(&self, dst: u64, end: u64) -> impl Iterator<Item = &Table> {
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        self.tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
+    }
+
+    /// Moves the count of writes of each table `[dst, end)` meets.
+    #[inline(never)]
+    fn moved(&self, dst: u64, end: u64) {
+        for t in self.met(dst, end) {
+            self.writes[t.index as usize].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -254,40 +449,92 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
-static ANY_WRITES: AtomicU64 = AtomicU64::new(0);
-
-/// Global monotonic count of writes into any persistent descriptor table.
-#[inline]
-pub(crate) fn any_writes() -> u64 {
-    ANY_WRITES.load(Relaxed)
-}
-
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
 
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends.
+///
+/// Asked for every view the title makes, nearly all of them outside a
+/// rewrite: only the thread's flag is read in the caller, and the frame the
+/// search needs is set up in a function of its own (adapted from VODKA
+/// v0.8.1, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn will_write(dst: u64, len: u64) {
+    if crate::list::tables_rewriting() {
+        rewrite_will_write(dst, len);
+    }
+}
+
+/// [`will_write`] on a thread that rewrites a global table.
+#[inline(never)]
+fn rewrite_will_write(dst: u64, len: u64) {
+    let Some(p) = persistent() else {
+        return;
+    };
+    let end = dst + len;
+    if p.near(dst, end) {
+        p.met(dst, end).for_each(|t| crate::list::table_writing(t.index));
+    }
+}
+
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
-/// persistent table it meets has its count of writes moved.
+/// persistent table it meets has its count of writes moved. Inlined into
+/// every view write, which nearly always lies outside the tables; the
+/// search is out of line.
+#[inline]
 pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
     let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
+    if p.near(dst, end) {
+        p.moved(dst, end);
     }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    let mut hit = false;
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
-            hit = true;
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    /// Tables 3 and 1 of the title's array, side by side, and 0 after a gap.
+    fn tables() -> Persistent {
+        let table = |start, end, index| Table { start, end, index };
+        Persistent {
+            tables: vec![table(0x1000, 0x1040, 3), table(0x1040, 0x1060, 1), table(0x2000, 0x2080, 0)],
+            layouts: vec![0; 4].into_boxed_slice(),
+            writes: (0..4).map(|_| AtomicU64::new(0)).collect(),
+            low: 0x1000,
+            high: 0x2080,
         }
     }
-    if hit {
-        ANY_WRITES.fetch_add(1, Relaxed);
+
+    #[test]
+    fn a_write_meets_exactly_the_tables_it_overlaps() {
+        let p = tables();
+        for dst in (0xFC0..0x20C0u64).step_by(0x20) {
+            for len in [1, 0x20, 0x40, 0x80, 0x1000] {
+                let end = dst + len;
+                let expected: Vec<u32> =
+                    p.tables.iter().filter(|t| t.start < end && t.end > dst).map(|t| t.index).collect();
+                let met: Vec<u32> = p.met(dst, end).map(|t| t.index).collect();
+                assert_eq!(met, expected, "{dst:#x}+{len:#x}");
+                assert!(p.near(dst, end) || expected.is_empty(), "{dst:#x}+{len:#x} passed over");
+            }
+        }
+    }
+
+    #[test]
+    fn each_table_met_has_its_own_count_moved_once() {
+        let p = tables();
+        p.moved(0x1020, 0x1060);
+        p.moved(0x1040, 0x1041);
+        p.moved(0x1800, 0x1820);
+        let counts: Vec<u64> = p.writes.iter().map(|w| w.load(Relaxed)).collect();
+        assert_eq!(counts, [0, 2, 0, 1]);
     }
 }
 

@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 3d121c93c7f9a057 (wave32, 64-bit node tests): 36f04a4ed0ad1d9b's first and last walks,
 // both of the view at table +0x60. Site 0 is a closest-hit search with every triangle

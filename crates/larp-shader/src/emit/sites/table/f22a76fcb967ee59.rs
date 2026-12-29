@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // f22a76fcb967ee59 (wave32, 64-bit node
 // tests). A lane is one ray of a screen probe: its origin the probe's position, its direction

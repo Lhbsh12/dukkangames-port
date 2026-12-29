@@ -1,3 +1,18 @@
+//! SLRU/2Q kept-mip protection for cards under 10 GiB (`LARP_KEPT_AGAIN`),
+//! ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+//!
+//! The kept store of streamed mips (`crate::mips`) drops its oldest first.
+//! On a small card a drive loop larger than the store (a 6-7 hour night
+//! session circling the same districts) misses every ask of the cycle: each
+//! texture is dropped just before it comes round again. A texture asked for
+//! again within [`AGAIN_MS`] of its drop is protected (a second, "protected"
+//! segment as in SLRU/2Q) while it is used at least every [`PROTECT_MS`], at
+//! most [`PROTECTED_SHARE`] of the store: when it comes up to be dropped it
+//! is kept as if new and the next one goes.
+//!
+//! Only cards with less than 10 GiB of dedicated memory need it; on larger
+//! cards (a 16 GB RTX 4080) [`on`] is false and the guard costs nothing.
+//! `LARP_KEPT_AGAIN=0` turns it off.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -8,12 +23,28 @@ const PROTECT_MS: u64 = 300_000;
 pub(crate) const PROTECTED_SHARE: (usize, usize) = (3, 4);
 const MOST_NAMES: usize = 65_536;
 
+/// Cards with less dedicated memory than this compact their textures and
+/// may thrash the kept store.
+const PROTECT_UNDER: u64 = 10 << 30;
+
+/// The card's dedicated memory, once the host device exists.
+fn card_vram() -> Option<u64> {
+    crate::host::host().map(|h| h.adapter_memory()).filter(|&m| m != 0)
+}
+
+/// Whether a card of `dedicated` bytes is small enough to need the guard.
+fn small_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < PROTECT_UNDER
+}
+
+/// Whether the guard is on: a card under 10 GiB and `LARP_KEPT_AGAIN` not
+/// `0`. Decided once the card is known (false before).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
     }
-    let Some(dedicated) = crate::texheap::card_vram() else { return false };
+    let Some(dedicated) = card_vram() else { return false };
     *ON.get_or_init(|| {
         let on = wanted(std::env::var("LARP_KEPT_AGAIN").ok().as_deref(), dedicated);
         if on {
@@ -26,7 +57,7 @@ pub(crate) fn on() -> bool {
                 PROTECTED_SHARE.0,
                 PROTECTED_SHARE.1
             );
-        } else if crate::texheap::compacting_card(dedicated) {
+        } else if small_card(dedicated) {
             tracing::info!("LARP_KEPT_AGAIN=0: SLRU/2Q kept-mip protection disabled (FIFO/LRU)");
         }
         on
@@ -34,7 +65,7 @@ pub(crate) fn on() -> bool {
 }
 
 fn wanted(var: Option<&str>, dedicated: u64) -> bool {
-    crate::texheap::compacting_card(dedicated) && !var.is_some_and(|v| v.trim() == "0")
+    small_card(dedicated) && !var.is_some_and(|v| matches!(v.trim(), "0" | "off" | "OFF" | "false"))
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -286,6 +317,9 @@ mod tests {
         assert!(wanted(Some("1"), 6 << 30));
         assert!(!wanted(Some("0"), 6 << 30));
         assert!(!wanted(Some(" 0 "), 8 << 30));
+        assert!(!wanted(Some("off"), 8 << 30));
+        assert!(wanted(None, 8 << 30), "an 8 GB card protects by default");
+        assert!(!wanted(None, 16 << 30), "zero cost on a 16 GB card");
     }
 
     #[test]

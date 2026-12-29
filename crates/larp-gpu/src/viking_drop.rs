@@ -1,13 +1,19 @@
-//! Multi-frame grace for non-lasting graphics pipelines still being compiled by
-//! background workers (`VIKING_PIPELINE_DROP_MS`, default 3000 ms, 8 distinct
-//! title frames, 10x ceiling).
+//! Wave 6H: multi-frame grace for non-lasting graphics pipelines still being
+//! compiled by background workers (`VIKING_PIPELINE_DROP_MS`, default 3000 ms,
+//! 8 distinct title frames, 10x ceiling). Ported from larp-more-better v0.6.3
+//! `crates/larp-gpu/src/viking_drop.rs` (GPL-3.0-or-later).
 //!
-//! With a single-frame drop (`dropped_once`), an uncached graphics pipeline
-//! that missed the per-frame budget on frame 1 forced the render thread to
-//! stall and compile it synchronously on frame 2. Keeping it out of draws for
-//! up to the grace window lets background workers finish compiling without
-//! hitching the render thread, while lasting pipelines (compute and bake
-//! draws) and `cullfirst` shaders still wait in full.
+//! A gunfight's first muzzle flash, smoke, explosion, bullet decal or light
+//! whose pipeline was never made before used to hold the title's thread for
+//! the whole compile (30-80 ms, `crate::pipeline::make` `wait_for`). With
+//! the grace on, such a draw waits at most the frame's small budget
+//! (`LARP_PIPELINE_WAIT_MS`, 1 ms when unset, [`budget`]) and is left out
+//! while the workers make its pipeline. After the grace (at least
+//! [`FRAMES`] distinct frames and the grace's time, or [`CEILING`] times the
+//! time whatever the frames) the next ask waits in full
+//! (`make::Pending::dropped_once`), so an unknown one-time draw is never
+//! lost forever. Lasting pipelines (compute, bakes, `crate::cullfirst`'s
+//! culling chain and, with `LARP_SHADOW_WAIT`, shadows) never take this path.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -31,6 +37,8 @@ fn parse(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+/// `LARP_PIPELINE_WAIT_MS` as given (`raw`), or the grace's own budget
+/// ([`BUDGET_MS`]) where it is unset and the grace is on.
 pub(crate) fn budget(raw: Option<String>) -> Option<String> {
     budget_for(raw, grace().is_some())
 }
@@ -93,10 +101,12 @@ static FIRST: Mutex<Option<HashMap<usize, Lost>>> = Mutex::new(None);
 /// returns `true` once its grace is over so the next ask waits in full.
 pub(crate) fn over(key: usize) -> bool {
     let Some(grace) = grace() else { return true };
-    let now = Instant::now();
-    let frame = crate::frame::current();
     let mut held = FIRST.lock().unwrap_or_else(|e| e.into_inner());
-    let first = held.get_or_insert_with(HashMap::new);
+    over_in(held.get_or_insert_with(HashMap::new), key, Instant::now(), crate::frame::current(), grace)
+}
+
+/// [`over`] on the map `first`, at `now` in title frame `frame`.
+fn over_in(first: &mut HashMap<usize, Lost>, key: usize, now: Instant, frame: u64, grace: Duration) -> bool {
     if first.len() >= MOST && !first.contains_key(&key) {
         first.clear();
     }
@@ -181,5 +191,37 @@ mod tests {
         assert_eq!(l.frames, 3);
         assert_eq!(l.frame, 13);
         assert_eq!(l.first, first);
+    }
+
+    #[test]
+    fn a_gunfight_effect_is_left_out_for_its_grace_then_waited_for_once() {
+        let grace = Duration::from_millis(3000);
+        let start = Instant::now();
+        let mut first = HashMap::new();
+        // Many draws a frame with the same muzzle flash: none ends the grace.
+        for frame in 0..FRAMES as u64 {
+            for _ in 0..4 {
+                let at = start + Duration::from_millis(frame * 16);
+                assert!(!over_in(&mut first, 7, at, frame, grace));
+            }
+        }
+        // Eight frames and the grace's time: over, and forgotten.
+        assert!(over_in(&mut first, 7, start + grace, FRAMES as u64, grace));
+        assert!(!first.contains_key(&7));
+        // Another pipeline is untouched by the first one's grace.
+        assert!(!over_in(&mut first, 8, start + grace, FRAMES as u64, grace));
+    }
+
+    #[test]
+    fn the_map_is_bounded() {
+        let grace = Duration::from_millis(3000);
+        let now = Instant::now();
+        let mut first = HashMap::new();
+        for key in 0..MOST {
+            over_in(&mut first, key, now, 1, grace);
+        }
+        assert_eq!(first.len(), MOST);
+        over_in(&mut first, MOST, now, 1, grace);
+        assert_eq!(first.len(), 1);
     }
 }

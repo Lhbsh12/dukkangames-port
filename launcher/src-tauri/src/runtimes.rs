@@ -399,7 +399,7 @@ impl State {
     }
 
     fn needs_bulk_install(self) -> bool {
-        self == State::Missing
+        matches!(self, State::Missing | State::Installed)
     }
 }
 
@@ -1056,5 +1056,12 @@ mod tests {
         assert_eq!(detect_local_dittosr(root), None);
         fs::write(dir.join(DITTOSR_DLL), b"dll").unwrap();
         assert_eq!(detect_local_dittosr(root), Some(dir));
+    }
+
+    #[test]
+    fn needs_bulk_install_matches_missing_and_installed() {
+        assert!(State::Missing.needs_bulk_install());
+        assert!(State::Installed.needs_bulk_install());
+        assert!(!State::Verified.needs_bulk_install());
     }
 }

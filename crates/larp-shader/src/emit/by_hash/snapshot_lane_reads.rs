@@ -1,6 +1,7 @@
 // The entries of `by_hash::SNAPSHOT_LANE_READS`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
+// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
 &[
     // 64 x 1 x 1 shadow-mask denoiser (one 8 x 8-pixel tile per console wave). Eight taps of
     // the tile's value behind a per-lane skip, each a waterfall loop reading the tap's lane

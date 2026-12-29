@@ -1,65 +1,59 @@
-use std::cell::{Cell, UnsafeCell};
-use std::sync::OnceLock;
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3 (apps/larp/src/vehlock.rs).
+//! Serialize vehicle pool detours while allowing same-thread reentry.
+//! The free-list hooks call held() even if install() was omitted at startup.
+use std::cell::Cell;
+use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::System::Threading::{
-    AcquireSRWLockExclusive, ReleaseSRWLockExclusive, SRWLOCK, SRWLOCK_INIT,
-};
-
-struct PoolLock(UnsafeCell<SRWLOCK>);
-
-// SAFETY: an SRWLOCK is made to be shared between threads; it is only used through its API.
-unsafe impl Sync for PoolLock {}
-
-static POOL: PoolLock = PoolLock(UnsafeCell::new(SRWLOCK_INIT));
+static POOL: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(crate) fn enabled() -> bool {
+fn lock_on(value: Option<&str>) -> bool {
+    crate::vehfree::on(value, true)
+}
+
+fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::vehfree::on(std::env::var("LARP_VEH_LOCK").ok().as_deref(), true);
-        tracing::info!(on, "veh pool: the pool's alloc and free detours run one at a time (LARP_VEH_LOCK)");
+        let on = lock_on(std::env::var("LARP_VEH_LOCK").ok().as_deref());
+        tracing::info!(
+            on,
+            "veh pool: serialize allocation and free detours (LARP_VEH_LOCK)"
+        );
         on
     })
 }
 
+/// Cache the policy before the title starts. No separate title patch is needed.
+#[allow(dead_code)]
+pub fn install() {
+    enabled();
+}
+
 pub(crate) fn held<R>(f: impl FnOnce() -> R) -> R {
-    if !enabled() {
+    with_lock(enabled(), f)
+}
+
+fn with_lock<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    if !on {
         return f();
     }
-    let _held = Held::take();
+    // The mutex protects no Rust data. Recover it after unwinding, just
+    // as the original SRW lock was released by the outermost guard.
+    let depth = DEPTH.with(Cell::get);
+    let _outer = (depth == 0).then(|| POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    let _restore = Restore(depth);
+    DEPTH.with(|d| d.set(depth + 1));
     f()
-}
-
-struct Held {
-    outer: bool,
-}
-
-impl Held {
-    fn take() -> Self {
-        let outer = DEPTH.with(|d| {
-            let depth = d.get();
-            d.set(depth + 1);
-            depth == 0
-        });
-        if outer {
-            // SAFETY: the static lock, taken once by this thread (its depth was 0).
-            unsafe { AcquireSRWLockExclusive(POOL.0.get()) };
-        }
-        Held { outer }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get() - 1));
-        if self.outer {
-            // SAFETY: taken by this thread in `take`.
-            unsafe { ReleaseSRWLockExclusive(POOL.0.get()) };
-        }
-    }
 }
 
 #[cfg(test)]
@@ -69,8 +63,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[test]
+    fn opt_out_skips_lock_and_depth() {
+        assert!(lock_on(None));
+        assert!(lock_on(Some("yes")));
+        for off in ["0", " OFF ", "false", "No", ""] {
+            assert!(!lock_on(Some(off)));
+            with_lock(lock_on(Some(off)), || assert_eq!(DEPTH.with(Cell::get), 0));
+        }
+    }
+
+    #[test]
     fn a_thread_takes_the_lock_again_inside_itself() {
-        let got = held(|| held(|| held(|| 7)));
+        let got = with_lock(true, || {
+            with_lock(true, || {
+                with_lock(true, || {
+                    assert_eq!(DEPTH.with(Cell::get), 3);
+                    7
+                })
+            })
+        });
         assert_eq!(got, 7);
         assert_eq!(DEPTH.with(Cell::get), 0);
     }
@@ -85,11 +96,11 @@ mod tests {
                 let overlaps = overlaps.clone();
                 std::thread::spawn(move || {
                     for _ in 0..500 {
-                        held(|| {
+                        with_lock(true, || {
                             if inside.swap(true, Ordering::SeqCst) {
                                 overlaps.fetch_add(1, Ordering::SeqCst);
                             }
-                            held(std::hint::spin_loop);
+                            with_lock(true, std::hint::spin_loop);
                             inside.store(false, Ordering::SeqCst);
                         });
                     }
@@ -104,10 +115,10 @@ mod tests {
 
     #[test]
     fn a_panic_inside_gives_the_lock_back() {
-        let caught = std::panic::catch_unwind(|| held(|| panic!("inside")));
+        let caught = std::panic::catch_unwind(|| with_lock(true, || panic!("inside")));
         assert!(caught.is_err());
         assert_eq!(DEPTH.with(Cell::get), 0);
-        let other = std::thread::spawn(|| held(|| 1)).join().unwrap();
+        let other = std::thread::spawn(|| with_lock(true, || 1)).join().unwrap();
         assert_eq!(other, 1);
     }
 }

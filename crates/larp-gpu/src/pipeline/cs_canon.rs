@@ -1,1234 +1,955 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+//! Ported from larp-more-better v0.6.3 (cs_canon.rs, GPL-3.0-or-later).
+//!
+//! Canonical compute roots and common graphics layout helpers. Keep the
+//! host root cache, sampler places, root flags and full PSO key including
+//! DXIL. Only the binding layout is shared. This translator uses stage-local
+//! samplers and b128+ in ROOT_CBV_SPACE instead of LMB flat tables.
 
+use larp_shader::HwStage;
 use larp_shader::emit::{
-    FLAT_TABLE_SPACE, PROMO_CBV_SPACE, PromoCbv, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, sites,
+    HostShader, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, ROOT_SIGNATURE_DWORDS, SAMPLER_SPACE,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler,
+    USER_DATA_SPACE, sites,
 };
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
-use super::host::{
-    MAX_ROOT_SIGNATURE_DWORDS, RootDataStatic, descriptor_range_flags, hash_root_blob,
-    root_descriptor_flags, root_signature_dwords,
-};
-fn parse_bool_env(val: Option<&str>, default: bool) -> bool {
-    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "true" | "yes" | "on") => true,
-        Some("0" | "false" | "no" | "off") => false,
-        _ => default,
-    }
-}
+use super::host::{Stage, root_param_dwords};
 
 pub(crate) const CS_CANON_ROOT_ENV: &str = "LARP_CS_CANON_ROOT";
-pub(crate) const CS_CANON_ROOT_OPT: &str = "W11-CS-CANON-ROOT";
+/// LMB's single compute root. This translator keeps its two canonical
+/// compute layouts ([`CsCanonKind`]); the switch turns them on like
+/// [`CS_CANON_ROOT_ENV`].
 pub(crate) const CS_SINGLE_ROOT_ENV: &str = "LARP_CS_SINGLE_ROOT";
+/// LMB's single constant bank (S23) needs its translator's bank-0 lowering,
+/// which this one does not have: it is read and reported, never applied.
 pub(crate) const CS_S23_SINGLE_BANK_ENV: &str = "LARP_CS_S23_SINGLE_BANK";
+const SAMPLER_CAP: usize = 2032;
 
-pub(crate) const CS_ROOT_STD: u8 = 1;
-pub(crate) const CS_ROOT_RT: u8 = 2;
-pub(crate) const CS_ROOT_KINDS: u8 = CS_ROOT_STD | CS_ROOT_RT;
-pub(crate) const CS_ROOT_REPLACED: u8 = 4;
-
-pub(crate) const CS_CANON_FLAT_SLOTS: [u8; 2] = [0, 1];
-pub(crate) const CS_CANON_STD_PROMO_CAP: usize = 8;
-pub(crate) const CS_CANON_RT_PROMO_CAP: usize = 6;
-pub(crate) const CS_CANON_STD_USER_DATA_MAX: u32 = 20;
-pub(crate) const CS_CANON_RT_USER_DATA_MAX: u32 = 28;
-pub(crate) const CS_CANON_STATIC_SAMPLER_CAP: usize = 2032;
-
-pub(crate) const STD_PARAM_USER_DATA: u32 = 0;
-pub(crate) const STD_PARAM_SLOT_TABLES: u32 = 1;
-pub(crate) const STD_PARAM_SLOT_SHIFTS: u32 = 2;
-pub(crate) const STD_PARAM_SLOT_STRIDES: u32 = 3;
-pub(crate) const STD_PARAM_FLAT_0: u32 = 4;
-pub(crate) const STD_PARAM_FLAT_1: u32 = 5;
-pub(crate) const STD_PARAM_PROMO_BASE: u32 = 6;
-
-pub(crate) const RT_PARAM_USER_DATA: u32 = 0;
-pub(crate) const RT_PARAM_SLOT_TABLES: u32 = 1;
-pub(crate) const RT_PARAM_SLOT_SHIFTS: u32 = 2;
-pub(crate) const RT_PARAM_SLOT_STRIDES: u32 = 3;
-pub(crate) const RT_PARAM_SLOT_MEMORY: u32 = 4;
-pub(crate) const RT_PARAM_SLOT_FAULTS: u32 = 5;
-pub(crate) const RT_PARAM_RTAS_0: u32 = 6;
-pub(crate) const RT_PARAM_FLAT_0: u32 = 10;
-pub(crate) const RT_PARAM_FLAT_1: u32 = 11;
-pub(crate) const RT_PARAM_PROMO_BASE: u32 = 12;
-
-pub(crate) const CS_CANON_STD_DWORDS: u32 =
-    CS_CANON_STD_USER_DATA_MAX + 1 + 2 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_STD_PROMO_CAP as u32) * 2;
-pub(crate) const CS_CANON_RT_DWORDS: u32 =
-    CS_CANON_RT_USER_DATA_MAX + 1 + 8 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_RT_PROMO_CAP as u32) * 2;
-
-const _: () = assert!(CS_CANON_STD_DWORDS == 45 && CS_CANON_STD_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(CS_CANON_RT_DWORDS == 61 && CS_CANON_RT_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CsCanonKind {
-    Standard,
-    ExtendedRt,
+fn parse_bool_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-impl CsCanonKind {
-    pub(crate) const fn dword_budget(self) -> u32 {
-        match self {
-            CsCanonKind::Standard => CS_CANON_STD_DWORDS,
-            CsCanonKind::ExtendedRt => CS_CANON_RT_DWORDS,
-        }
-    }
-}
-
-#[inline]
-fn canon_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0 } else { v.to_bits() }
-}
-
-#[inline]
-fn unsigned_zero(v: f32) -> f32 {
-    if v == 0.0 { 0.0 } else { v }
-}
-
-pub(crate) fn promote_static_sampler(mut s: StaticSampler, promote_aniso_16: bool) -> StaticSampler {
-    if promote_aniso_16 && (s.filter & 0x7f) == 0x55 && s.max_anisotropy < 16 {
-        s.max_anisotropy = 16;
-    }
-    s
-}
-
-pub(crate) fn canonical_static_samplers(samplers: &[StaticSampler], promote_aniso_16: bool) -> Vec<StaticSampler> {
-    samplers
-        .iter()
-        .map(|s| {
-            let mut s = promote_static_sampler(*s, promote_aniso_16);
-            s.mip_lod_bias = unsigned_zero(s.mip_lod_bias);
-            s.min_lod = unsigned_zero(s.min_lod);
-            s.max_lod = unsigned_zero(s.max_lod);
-            s
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct CanonStaticSampler {
-    pub(crate) shader_register: u32,
-    pub(crate) register_space: u32,
-    pub(crate) words: [u32; 10],
-}
-
-impl CanonStaticSampler {
-    pub(crate) fn from_binding(
-        shader_register: u32,
-        register_space: u32,
-        s: &StaticSampler,
-    ) -> Self {
-        Self {
-            shader_register,
-            register_space,
-            words: [
-                s.filter,
-                s.address[0],
-                s.address[1],
-                s.address[2],
-                canon_f32_bits(s.mip_lod_bias),
-                s.max_anisotropy,
-                s.comparison,
-                s.border,
-                canon_f32_bits(s.min_lod),
-                canon_f32_bits(s.max_lod),
-            ],
-        }
-    }
-
-    pub(crate) fn to_d3d12_desc(&self) -> D3D12_STATIC_SAMPLER_DESC {
-        D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER(self.words[0] as i32),
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.words[1] as i32),
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.words[2] as i32),
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.words[3] as i32),
-            MipLODBias: f32::from_bits(self.words[4]),
-            MaxAnisotropy: self.words[5],
-            ComparisonFunc: D3D12_COMPARISON_FUNC(self.words[6] as i32),
-            BorderColor: D3D12_STATIC_BORDER_COLOR(self.words[7] as i32),
-            MinLOD: f32::from_bits(self.words[8]),
-            MaxLOD: f32::from_bits(self.words[9]),
-            ShaderRegister: self.shader_register,
-            RegisterSpace: self.register_space,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CsCanonKey {
-    pub(crate) kind: CsCanonKind,
-    pub(crate) samplers: Vec<CanonStaticSampler>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CsCanonRootKey {
-    Keyed(CsCanonKey, RootDataStatic),
-    GlobalTitle { kind: CsCanonKind, root_data: RootDataStatic, aniso16: bool },
-}
-
-impl CsCanonRootKey {
-    pub(crate) fn kind(&self) -> CsCanonKind {
-        match self {
-            CsCanonRootKey::Keyed(key, _) => key.kind,
-            CsCanonRootKey::GlobalTitle { kind, .. } => *kind,
-        }
-    }
-
-    fn root_data(&self) -> RootDataStatic {
-        match self {
-            CsCanonRootKey::Keyed(_, root_data) | CsCanonRootKey::GlobalTitle { root_data, .. } => *root_data,
-        }
-    }
-
-    pub(crate) fn sampler_key(&self) -> CsCanonKey {
-        match self {
-            CsCanonRootKey::Keyed(key, _) => key.clone(),
-            CsCanonRootKey::GlobalTitle { kind, aniso16, .. } => CsCanonKey {
-                kind: *kind,
-                samplers: title_static_samplers(*aniso16)
-                    .iter()
-                    .enumerate()
-                    .map(|(n, s)| CanonStaticSampler::from_binding(n as u32, SAMPLER_SPACE, s))
-                    .collect(),
-            },
-        }
-    }
-
-    pub(crate) fn blob(&self) -> windows::core::Result<(Vec<u8>, [u64; 2])> {
-        serialized_cs_canon_blob(&self.sampler_key(), self.root_data())
-    }
-
-    pub(crate) fn root(&self, device: &ID3D12Device, raw_blob: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-        cached_cs_canon_root(device, &self.sampler_key(), self.root_data(), raw_blob)
-    }
-}
-
-pub(crate) fn title_static_samplers(promote_aniso_16: bool) -> Vec<StaticSampler> {
-    canonical_static_samplers(&StaticSampler::title().collect::<Vec<_>>(), promote_aniso_16)
-}
-
-pub(crate) fn declared_static_samplers(
-    t: &larp_shader::emit::HostShader,
-    promote_aniso_16: bool,
-) -> (Vec<u32>, Vec<StaticSampler>) {
-    let (registers, samplers): (Vec<u32>, Vec<StaticSampler>) = t.declared_samplers().into_iter().unzip();
-    (registers, canonical_static_samplers(&samplers, promote_aniso_16))
-}
-
-pub(crate) fn global_title_eligible(t: &larp_shader::emit::HostShader, replaced: bool) -> bool {
-    t.static_samplers.is_empty()
-        || (t.global_sampler_regs
-            && !replaced
-            && t.static_samplers.iter().enumerate().all(|(n, s)| s.title_index() == Some(t.sampler_register(n))))
-}
-
-pub(crate) fn cs_root_class(root: Option<&CsCanonRootKey>, replaced: bool) -> u8 {
-    let kind = match root.map(CsCanonRootKey::kind) {
-        Some(CsCanonKind::Standard) => CS_ROOT_STD,
-        Some(CsCanonKind::ExtendedRt) => CS_ROOT_RT,
-        None => 0,
-    };
-    kind | if replaced { CS_ROOT_REPLACED } else { 0 }
-}
-
-pub(crate) fn cs_bank0() -> larp_shader::emit::CsBank0 {
-    static LATCHED: OnceLock<()> = OnceLock::new();
-    LATCHED.get_or_init(latch_cs_bank0);
-    larp_shader::emit::cs_bank0()
-}
-
-fn latch_cs_bank0() {
-    let flag = |name: &str| parse_bool_env(std::env::var(name).ok().as_deref(), true);
-    let (single_bank, single_root) = (flag(CS_S23_SINGLE_BANK_ENV), flag(CS_SINGLE_ROOT_ENV));
-    let bank0 = larp_shader::emit::set_cs_bank0(larp_shader::emit::CsBank0::resolve(single_bank, single_root));
-    tracing::info!(
-        cs_single_root_env = single_root,
-        "{CS_S23_SINGLE_BANK_ENV}={} {CS_SINGLE_ROOT_ENV}={} LARP_PROMO_FAST_USE_AT={}",
-        u8::from(bank0.s23()),
-        u8::from(bank0.single_root()),
-        u8::from(crate::draw::promo_fast_use_at_enabled())
-    );
-    if single_root && !bank0.single_root() {
-        tracing::info!(
-            "{CS_SINGLE_ROOT_ENV}=1 leaves bank 0 as it is without {CS_S23_SINGLE_BANK_ENV}=1; bank 1 takes W11-CS-SINGLE-ROOT=1"
-        );
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CsCanonFallback {
-    RootCbv,
-    StaticSamplers,
-    FlatSlot,
-    PromoCap,
-    UserDataCap,
-    RootSrvSlot,
-    RootUavSlot,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MappedCsCanon {
-    pub(crate) key: CsCanonKey,
-    pub(crate) user_data: Option<(u32, u32)>,
-    pub(crate) flat_tables: Vec<(u8, u32)>,
-    pub(crate) promo_cbvs: Vec<(PromoCbv, u32)>,
-    pub(crate) root_srvs: Vec<(u8, u32)>,
-    pub(crate) root_uavs: Vec<(u8, u32)>,
-    pub(crate) unused_cbv_params: Vec<u32>,
-}
-
+/// Opt-in (off by default, as in LMB v0.6.3): a compute pipeline whose
+/// bindings fit takes a shared canonical root signature instead of its own.
 pub(crate) fn cs_canon_root_env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env(std::env::var(CS_CANON_ROOT_ENV).ok().as_deref()))
+}
+
+/// Whether compute pipelines try the canonical roots: [`CS_CANON_ROOT_ENV`]
+/// or [`CS_SINGLE_ROOT_ENV`]. Read and logged once.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let env_val = std::env::var(CS_CANON_ROOT_ENV).ok();
-        let on = parse_bool_env(env_val.as_deref(), false);
+        let flag = |name: &str| parse_bool_env(std::env::var(name).ok().as_deref());
+        let (canon, single, s23) = (cs_canon_root_env_enabled(), flag(CS_SINGLE_ROOT_ENV), flag(CS_S23_SINGLE_BANK_ENV));
+        if s23 {
+            tracing::warn!(
+                "{CS_S23_SINGLE_BANK_ENV}: this translator has no single-bank (S23) compute lowering; ignored"
+            );
+        }
+        let on = canon || single;
         if on {
             tracing::info!(
-                std_dwords = CS_CANON_STD_DWORDS,
-                rt_dwords = CS_CANON_RT_DWORDS,
-                "canonical Bank-1 compute root signatures: ON via {CS_CANON_ROOT_ENV} (STD={CS_CANON_STD_DWORDS}/64, RT={CS_CANON_RT_DWORDS}/64 DW)"
+                canon,
+                single,
+                "canonical compute root signatures: on ({CS_CANON_ROOT_ENV}/{CS_SINGLE_ROOT_ENV}); a pipeline \
+                 whose bindings do not fit keeps its own"
             );
         }
         on
     })
 }
 
-pub(crate) fn canonicalize_static_samplers(
-    bindings: &[(u32, u32, StaticSampler)],
-) -> Result<Vec<CanonStaticSampler>, CsCanonFallback> {
-    if bindings.len() > CS_CANON_STATIC_SAMPLER_CAP {
-        return Err(CsCanonFallback::StaticSamplers);
-    }
-    let mut out: Vec<CanonStaticSampler> = bindings
-        .iter()
-        .map(|&(reg, space, ref s)| CanonStaticSampler::from_binding(reg, space, s))
-        .collect();
-    out.sort_unstable_by_key(|s| (s.shader_register, s.register_space));
-    for pair in out.windows(2) {
-        if pair[0].shader_register == pair[1].shader_register
-            && pair[0].register_space == pair[1].register_space
-        {
-            return Err(CsCanonFallback::StaticSamplers);
-        }
-    }
-    Ok(out)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CsCanonKind {
+    Standard,
+    ExtendedRt,
 }
 
-pub(crate) fn canonical_stage_static_samplers(
-    registers: &[u32],
-    samplers: &[StaticSampler],
-) -> Result<Vec<CanonStaticSampler>, CsCanonFallback> {
-    if samplers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let bindings: Vec<(u32, u32, StaticSampler)> =
-        registers.iter().zip(samplers).map(|(&register, &s)| (register, SAMPLER_SPACE, s)).collect();
-    canonicalize_static_samplers(&bindings)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    Stages,
+    UserData,
+    RootSrv,
+    RootUav,
+    RootCbv,
+    Promotions,
+    StaticSamplers,
+    Budget,
 }
 
-pub(crate) fn map_compute_stage_with_samplers(
-    t: &larp_shader::emit::HostShader,
-    registers: &[u32],
-    samplers: &[StaticSampler],
-) -> Result<MappedCsCanon, CsCanonFallback> {
-    if !t.root_cbvs.is_empty() {
-        return Err(CsCanonFallback::RootCbv);
-    }
-    map_compute_stage_keyed(t, canonical_stage_static_samplers(registers, samplers)?)
+impl Refusal {
+    const ALL: [Refusal; 8] = [
+        Refusal::Stages,
+        Refusal::UserData,
+        Refusal::RootSrv,
+        Refusal::RootUav,
+        Refusal::RootCbv,
+        Refusal::Promotions,
+        Refusal::StaticSamplers,
+        Refusal::Budget,
+    ];
 }
 
-pub(crate) fn map_compute_stage_global(t: &larp_shader::emit::HostShader) -> Result<MappedCsCanon, CsCanonFallback> {
-    if !t.root_cbvs.is_empty() {
-        return Err(CsCanonFallback::RootCbv);
-    }
-    map_compute_stage_keyed(t, Vec::new())
+/// How often canonical roots were taken, refused (by reason) or failed to
+/// be made: one set for compute, one for graphics (`super::gfx_canon`).
+pub(super) struct Counters {
+    taken: AtomicU64,
+    refused: [AtomicU64; Refusal::ALL.len()],
+    failed: AtomicU64,
 }
 
-fn map_compute_stage_keyed(
-    t: &larp_shader::emit::HostShader,
-    canon_samplers: Vec<CanonStaticSampler>,
-) -> Result<MappedCsCanon, CsCanonFallback> {
-    for &(slot, _) in &t.flat_tables {
-        if !CS_CANON_FLAT_SLOTS.contains(&slot) {
-            return Err(CsCanonFallback::FlatSlot);
-        }
-    }
-    let ud = t.user_data_dwords();
-    let needs_rt_slots = !t.root_uavs.is_empty()
-        || t.root_srvs.iter().any(|&s| !matches!(s, SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES));
-
-    let kind = if !needs_rt_slots && ud <= CS_CANON_STD_USER_DATA_MAX {
-        CsCanonKind::Standard
-    } else if ud <= CS_CANON_RT_USER_DATA_MAX {
-        CsCanonKind::ExtendedRt
-    } else {
-        return Err(CsCanonFallback::UserDataCap);
-    };
-
-    let (ud_param, tables_param, flat_base, promo_base, promo_cap) = match kind {
-        CsCanonKind::Standard => (
-            STD_PARAM_USER_DATA,
-            STD_PARAM_SLOT_TABLES,
-            STD_PARAM_FLAT_0,
-            STD_PARAM_PROMO_BASE,
-            CS_CANON_STD_PROMO_CAP,
-        ),
-        CsCanonKind::ExtendedRt => (
-            RT_PARAM_USER_DATA,
-            RT_PARAM_SLOT_TABLES,
-            RT_PARAM_FLAT_0,
-            RT_PARAM_PROMO_BASE,
-            CS_CANON_RT_PROMO_CAP,
-        ),
-    };
-
-    let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
-    for &slot in &t.root_srvs {
-        let param = match (kind, slot) {
-            (_, SLOT_TABLES) => tables_param,
-            (CsCanonKind::Standard, SLOT_SHIFTS) => STD_PARAM_SLOT_SHIFTS,
-            (CsCanonKind::Standard, SLOT_STRIDES) => STD_PARAM_SLOT_STRIDES,
-            (CsCanonKind::ExtendedRt, SLOT_SHIFTS) => RT_PARAM_SLOT_SHIFTS,
-            (CsCanonKind::ExtendedRt, SLOT_STRIDES) => RT_PARAM_SLOT_STRIDES,
-            (CsCanonKind::ExtendedRt, SLOT_MEMORY) => RT_PARAM_SLOT_MEMORY,
-            (CsCanonKind::ExtendedRt, s) if sites::is_rtas_slot(s) => {
-                RT_PARAM_RTAS_0 + u32::from(s - sites::SLOT_RTAS)
-            }
-            _ => return Err(CsCanonFallback::RootSrvSlot),
-        };
-        root_srvs.push((slot, param));
+impl Counters {
+    pub(super) const fn new() -> Self {
+        Self { taken: AtomicU64::new(0), refused: [const { AtomicU64::new(0) }; Refusal::ALL.len()], failed: AtomicU64::new(0) }
     }
 
-    let mut root_uavs = Vec::with_capacity(t.root_uavs.len());
-    for &slot in &t.root_uavs {
-        let param = match (kind, slot) {
-            (CsCanonKind::ExtendedRt, SLOT_FAULTS) => RT_PARAM_SLOT_FAULTS,
-            _ => return Err(CsCanonFallback::RootUavSlot),
-        };
-        root_uavs.push((slot, param));
+    pub(super) fn taken(&self) {
+        self.taken.fetch_add(1, Relaxed);
     }
 
-    let mut flat_used = [false; CS_CANON_FLAT_SLOTS.len()];
-    let mut flat_tables = Vec::with_capacity(t.flat_tables.len());
-    for &(slot, _) in &t.flat_tables {
-        let idx = CS_CANON_FLAT_SLOTS
+    pub(super) fn refused(&self, reason: Refusal) {
+        self.refused[reason as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn failed(&self) {
+        self.failed.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn report(&self, what: &str) {
+        let taken = self.taken.load(Relaxed);
+        let failed = self.failed.load(Relaxed);
+        let refused: Vec<String> = Refusal::ALL
             .iter()
-            .position(|&s| s == slot)
-            .ok_or(CsCanonFallback::FlatSlot)?;
-        flat_used[idx] = true;
-        flat_tables.push((slot, flat_base + idx as u32));
-    }
-
-    let mut promo_used = [false; CS_CANON_STD_PROMO_CAP];
-    let mut promo_cbvs = Vec::with_capacity(t.promo_cbvs.len());
-    for &cbv in &t.promo_cbvs {
-        let reg = usize::from(cbv.reg);
-        if reg >= promo_cap {
-            return Err(CsCanonFallback::PromoCap);
-        }
-        promo_used[reg] = true;
-        promo_cbvs.push((cbv, promo_base + u32::from(cbv.reg)));
-    }
-
-    let mut unused_cbv_params = Vec::new();
-    for (idx, &used) in flat_used.iter().enumerate() {
-        if !used {
-            unused_cbv_params.push(flat_base + idx as u32);
+            .zip(&self.refused)
+            .filter_map(|(r, n)| Some(n.load(Relaxed)).filter(|&n| n != 0).map(|n| format!("{r:?} {n}")))
+            .collect();
+        if taken != 0 || failed != 0 || !refused.is_empty() {
+            tracing::info!(taken, failed, refused = %refused.join(", "), "{what}: canonical root signatures");
         }
     }
-    for (reg, &used) in promo_used[..promo_cap].iter().enumerate() {
-        if !used {
-            unused_cbv_params.push(promo_base + reg as u32);
-        }
+}
+
+static COUNTERS: Counters = Counters::new();
+
+/// Logs how many compute pipelines took a canonical root.
+pub(crate) fn report() {
+    if enabled() {
+        COUNTERS.report("compute pipelines");
+    }
+}
+
+/// Per-shader binding destinations, independent of the shared signature.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MappedStage {
+    pub(super) user_data: Option<(u32, u32)>,
+    pub(super) root_srvs: Vec<(u8, u32)>,
+    pub(super) root_uavs: Vec<(u8, u32)>,
+    pub(super) promoted_cbvs: Vec<(u8, u32, u32)>,
+    promoted_srvs: Vec<(u8, u8, u32, u32, u32)>,
+    // The host builds the table plans in shader order. Only their root
+    // indices change, never the entries, bounds, shifts or sampler offsets.
+    tables: u32,
+    own: usize,
+    bundle: Option<u8>,
+    samplers: usize,
+}
+
+impl MappedStage {
+    /// Compare with the host's already built binding plan before replacing
+    /// any parameter indices. Reject new binding kinds until mapped here.
+    fn matches(&self, s: &Stage) -> bool {
+        let slots = |a: &[(u8, u32)], b: &[(u8, u32)]| a.iter().map(|v| v.0).eq(b.iter().map(|v| v.0));
+        s.root_cbvs.is_empty()
+            && self.promoted_srvs.iter().map(|v| (v.0, v.1, v.2, v.3))
+                .eq(s.promoted_srvs.iter().map(|v| (v.0, v.1, v.2, v.3)))
+            && s.promoted_table_srvs.len() == self.own
+            && s.promoted_bundle.as_ref().map(|b| b.count) == self.bundle
+            && s.promoted_samplers.len() == self.samplers
+            && s.promoted_table_uavs.is_empty()
+            && s.promoted_uav_bundle.is_none()
+            && s.user_data.is_none_or(|(_, words)| self.user_data.is_some_and(|(_, n)| n >= words))
+            && slots(&self.root_srvs, &s.root_srvs)
+            && slots(&self.root_uavs, &s.root_uavs)
+            && self.promoted_cbvs.iter().map(|v| (v.0, v.1)).eq(s.promoted_cbvs.iter().map(|v| (v.0, v.1)))
+    }
+}
+
+/// Keep each range at a stable address while D3D12 borrows the parameter array.
+#[derive(Default)]
+pub(super) struct Layout {
+    params: Vec<D3D12_ROOT_PARAMETER1>,
+    ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+    samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
+    pub(super) stages: Vec<MappedStage>,
+}
+
+impl Layout {
+    fn push(
+        &mut self,
+        kind: D3D12_ROOT_PARAMETER_TYPE,
+        visibility: D3D12_SHADER_VISIBILITY,
+        data: D3D12_ROOT_PARAMETER1_0,
+    ) -> u32 {
+        let index = self.params.len() as u32;
+        self.params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: data,
+            ShaderVisibility: visibility,
+        });
+        index
     }
 
-    Ok(MappedCsCanon {
-        key: CsCanonKey {
-            kind,
-            samplers: canon_samplers,
-        },
-        user_data: (ud > 0).then_some((ud_param, ud)),
-        flat_tables,
-        promo_cbvs,
-        root_srvs,
-        root_uavs,
-        unused_cbv_params,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn map_declared(
-    t: &larp_shader::emit::HostShader,
-    promote_aniso_16: bool,
-) -> Result<MappedCsCanon, CsCanonFallback> {
-    let (registers, samplers) = declared_static_samplers(t, promote_aniso_16);
-    map_compute_stage_with_samplers(t, &registers, &samplers)
-}
-
-#[cfg(test)]
-pub(crate) fn map_compute_stage(t: &larp_shader::emit::HostShader) -> Result<MappedCsCanon, CsCanonFallback> {
-    map_declared(t, false)
-}
-
-fn push_constants(params: &mut Vec<D3D12_ROOT_PARAMETER1>, dwords: u32) {
-    params.push(D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            Constants: D3D12_ROOT_CONSTANTS {
-                ShaderRegister: 0,
-                RegisterSpace: USER_DATA_SPACE,
-                Num32BitValues: dwords,
-            },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    });
-}
-
-fn push_srv_table_slot(
-    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
-    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
-    slot: u8,
-    root_mode: RootDataStatic,
-) {
-    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 1,
-        BaseShaderRegister: u32::from(slot),
-        RegisterSpace: ROOT_CBV_SPACE,
-        Flags: descriptor_range_flags(false, slot, root_mode),
-        OffsetInDescriptorsFromTableStart: 0,
-    }));
-    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
-    params.push(D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: range,
-            },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    });
-}
-
-fn push_root_desc(
-    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
-    kind: D3D12_ROOT_PARAMETER_TYPE,
-    slot: u8,
-    space: u32,
-    flags: D3D12_ROOT_DESCRIPTOR_FLAGS,
-) {
-    params.push(D3D12_ROOT_PARAMETER1 {
-        ParameterType: kind,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                ShaderRegister: u32::from(slot),
-                RegisterSpace: space,
-                Flags: flags,
-            },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    });
-}
-
-pub(crate) fn build_cs_canon_desc(
-    kind: CsCanonKind,
-    root_mode: RootDataStatic,
-) -> (
-    Vec<D3D12_ROOT_PARAMETER1>,
-    Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
-    D3D12_ROOT_SIGNATURE_FLAGS,
-) {
-    let mut params = Vec::new();
-    let mut ranges = Vec::new();
-    let flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
-
-    let (ud_max, promo_cap) = match kind {
-        CsCanonKind::Standard => (CS_CANON_STD_USER_DATA_MAX, CS_CANON_STD_PROMO_CAP),
-        CsCanonKind::ExtendedRt => (CS_CANON_RT_USER_DATA_MAX, CS_CANON_RT_PROMO_CAP),
-    };
-    push_constants(&mut params, ud_max);
-    push_srv_table_slot(&mut params, &mut ranges, SLOT_TABLES, root_mode);
-    push_root_desc(
-        &mut params,
-        D3D12_ROOT_PARAMETER_TYPE_SRV,
-        SLOT_SHIFTS,
-        ROOT_CBV_SPACE,
-        root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_SHIFTS, root_mode),
-    );
-    push_root_desc(
-        &mut params,
-        D3D12_ROOT_PARAMETER_TYPE_SRV,
-        SLOT_STRIDES,
-        ROOT_CBV_SPACE,
-        root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_STRIDES, root_mode),
-    );
-    if kind == CsCanonKind::ExtendedRt {
-        push_root_desc(
-            &mut params,
-            D3D12_ROOT_PARAMETER_TYPE_SRV,
-            SLOT_MEMORY,
-            ROOT_CBV_SPACE,
-            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_MEMORY, root_mode),
-        );
-        push_root_desc(
-            &mut params,
-            D3D12_ROOT_PARAMETER_TYPE_UAV,
-            SLOT_FAULTS,
-            ROOT_CBV_SPACE,
-            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_FAULTS, root_mode),
-        );
-        for k in 0..sites::RTAS_VIEWS {
-            let slot = sites::SLOT_RTAS + k;
-            push_root_desc(
-                &mut params,
-                D3D12_ROOT_PARAMETER_TYPE_SRV,
-                slot,
-                ROOT_CBV_SPACE,
-                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot, root_mode),
-            );
-        }
-    }
-    for (i, &slot) in CS_CANON_FLAT_SLOTS.iter().enumerate() {
-        push_root_desc(
-            &mut params,
-            D3D12_ROOT_PARAMETER_TYPE_CBV,
-            slot,
-            FLAT_TABLE_SPACE,
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
-        );
-        let expected = match (kind, i) {
-            (CsCanonKind::Standard, 0) => STD_PARAM_FLAT_0,
-            (CsCanonKind::Standard, 1) => STD_PARAM_FLAT_1,
-            (CsCanonKind::ExtendedRt, 0) => RT_PARAM_FLAT_0,
-            _ => RT_PARAM_FLAT_1,
-        };
-        debug_assert_eq!(params.len() as u32 - 1, expected);
-    }
-    for reg in 0..promo_cap {
-        push_root_desc(
-            &mut params,
-            D3D12_ROOT_PARAMETER_TYPE_CBV,
-            reg as u8,
-            PROMO_CBV_SPACE,
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-        );
-    }
-    debug_assert_eq!(root_signature_dwords(&params), kind.dword_budget());
-    (params, ranges, flags)
-}
-
-pub(crate) fn serialize_cs_canon(
-    key: &CsCanonKey,
-    root_mode: RootDataStatic,
-) -> windows::core::Result<Vec<u8>> {
-    let (params, _ranges, flags) = build_cs_canon_desc(key.kind, root_mode);
-    let static_samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = key
-        .samplers
-        .iter()
-        .map(CanonStaticSampler::to_d3d12_desc)
-        .collect();
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: params.len() as u32,
-                pParameters: params.as_ptr(),
-                NumStaticSamplers: static_samplers.len() as u32,
-                pStaticSamplers: if static_samplers.is_empty() {
-                    std::ptr::null()
-                } else {
-                    static_samplers.as_ptr()
+    pub(super) fn constants(
+        &mut self,
+        visibility: D3D12_SHADER_VISIBILITY,
+        count: u32,
+    ) -> (u32, u32) {
+        let at = self.push(
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            visibility,
+            D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: USER_DATA_SPACE,
+                    Num32BitValues: count,
                 },
-                Flags: flags,
             },
-        },
-    };
-    unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!(
-                    kind = ?key.kind,
-                    samplers = key.samplers.len(),
-                    ?root_mode,
-                    "cs_canon root signature: not serialized: {}",
-                    String::from_utf8_lossy(text)
+        );
+        (at, count)
+    }
+
+    pub(super) fn tables(&mut self, visibility: D3D12_SHADER_VISIBILITY) -> u32 {
+        self.table(visibility, D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(SLOT_TABLES),
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        })
+    }
+
+    fn table(&mut self, visibility: D3D12_SHADER_VISIBILITY, range: D3D12_DESCRIPTOR_RANGE1) -> u32 {
+        self.ranges.push(Box::new(range));
+        let table = D3D12_ROOT_DESCRIPTOR_TABLE1 {
+            NumDescriptorRanges: 1,
+            pDescriptorRanges: &**self.ranges.last().unwrap(),
+        };
+        self.push(
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            visibility,
+            D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: table,
+            },
+        )
+    }
+
+    fn descriptor(
+        &mut self,
+        visibility: D3D12_SHADER_VISIBILITY,
+        kind: D3D12_ROOT_PARAMETER_TYPE,
+        reg: u8,
+        flags: D3D12_ROOT_DESCRIPTOR_FLAGS,
+    ) -> u32 {
+        self.push(
+            kind,
+            visibility,
+            D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(reg),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: flags,
+                },
+            },
+        )
+    }
+
+    pub(super) fn srv(
+        &mut self,
+        visibility: D3D12_SHADER_VISIBILITY,
+        reg: u8,
+        stores: bool,
+    ) -> u32 {
+        // Mirror host::build and draw::static_data_params. System data can
+        // change asynchronously even for shaders with no stores.
+        let flags = if matches!(reg, SLOT_SHIFTS | SLOT_STRIDES | SLOT_MEMORY)
+            || (stores && !sites::is_rtas_slot(reg))
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        } else {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        };
+        self.descriptor(visibility, D3D12_ROOT_PARAMETER_TYPE_SRV, reg, flags)
+    }
+
+    /// Position is the shader register. Preserve visibility and filtering.
+    fn samplers(
+        &mut self,
+        visibility: D3D12_SHADER_VISIBILITY,
+        samplers: &[StaticSampler],
+    ) -> Result<(), Refusal> {
+        if samplers.len() > SAMPLER_CAP - self.samplers.len() {
+            return Err(Refusal::StaticSamplers);
+        }
+        for (n, s) in samplers.iter().enumerate() {
+            if ![s.mip_lod_bias, s.min_lod, s.max_lod]
+                .into_iter()
+                .all(f32::is_finite)
+            {
+                return Err(Refusal::StaticSamplers);
+            }
+            let zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+            self.samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: zero(s.mip_lod_bias),
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: zero(s.min_lod),
+                MaxLOD: zero(s.max_lod),
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: visibility,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn map_stage(
+        &mut self,
+        t: &HostShader,
+        visibility: D3D12_SHADER_VISIBILITY,
+        constants: (u32, u32),
+        promo_cap: u8,
+        srvs: &[(u8, u32)],
+        uavs: &[(u8, u32)],
+        graphics_stores: Option<bool>,
+    ) -> Result<(), Refusal> {
+        if !t.promoted_table_uavs.is_empty()
+            || (graphics_stores.is_none() && (!t.promoted_srvs.is_empty()
+                || !t.promoted_table_srvs.is_empty() || !t.promoted_samplers.is_empty() || t.promoted_bundle != 0))
+        {
+            return Err(Refusal::Promotions);
+        }
+        if t.user_data.iter().any(|u| u.index >= constants.1) {
+            return Err(Refusal::UserData);
+        }
+        // draw fills a zeroed slice of precisely this length, then patches
+        // the live words. Even an empty stage must clear the previous PSO's
+        // constants when the root signature stays bound.
+        let user_data = (constants.1 != 0).then_some(constants);
+        let map = |slots: &[u8], available: &[(u8, u32)], err| {
+            let mut result = Vec::with_capacity(slots.len());
+            for &slot in slots {
+                let binding = available.iter().find(|b| b.0 == slot).ok_or(err)?;
+                if result.contains(binding) {
+                    return Err(err);
+                }
+                result.push(*binding);
+            }
+            Ok(result)
+        };
+        let mut root_srvs = map(&t.root_srvs, srvs, Refusal::RootSrv)?;
+        let mut promoted_srvs = Vec::with_capacity(t.promoted_srvs.len());
+        root_srvs.retain(|&(reg, param)| {
+            if (PROMOTED_SRV_BASE..sites::SLOT_RTAS).contains(&reg)
+                && let Some(&(_, slot, entry, bytes)) = t.promoted_srvs.iter().find(|v| v.0 == reg)
+            {
+                promoted_srvs.push((reg - PROMOTED_SRV_BASE, slot, entry, bytes, param));
+                return false;
+            }
+            true
+        });
+        if promoted_srvs.len() != t.promoted_srvs.len() {
+            return Err(Refusal::Promotions);
+        }
+        let root_uavs = map(&t.root_uavs, uavs, Refusal::RootUav)?;
+        if t.root_cbvs.len() != t.promoted_cbvs.len() || t.root_cbvs.len() > usize::from(promo_cap) {
+            return Err(Refusal::RootCbv);
+        }
+        // There is no draw-side binding for an unused CBV. Specialize the
+        // suffix by register mask, never by table slot or entry. Sparse and
+        // reordered declarations still bind the exact b-register in DXIL.
+        let mut mask = 0u8;
+        for &reg in &t.root_cbvs {
+            let idx = reg.checked_sub(PROMOTED_CBV_BASE).ok_or(Refusal::RootCbv)?;
+            if idx >= promo_cap || mask & (1 << idx) != 0 {
+                return Err(Refusal::RootCbv);
+            }
+            mask |= 1 << idx;
+        }
+        let base = self.params.len() as u32;
+        for idx in 0..promo_cap {
+            if mask & (1 << idx) != 0 {
+                self.descriptor(
+                    visibility,
+                    D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    PROMOTED_CBV_BASE + idx,
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
                 );
             }
-            return Err(e);
         }
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok(bytes.to_vec())
+        let mut promoted_cbvs = Vec::with_capacity(t.root_cbvs.len());
+        for &reg in &t.root_cbvs {
+            let lower = (1u8 << (reg - PROMOTED_CBV_BASE)) - 1;
+            let &(_, slot, entry) = t
+                .promoted_cbvs
+                .iter()
+                .find(|p| p.0 == reg)
+                .ok_or(Refusal::RootCbv)?;
+            promoted_cbvs.push((slot, entry, base + (mask & lower).count_ones()));
+        }
+        let tables = self.params.len() as u32;
+        let (own, bundled) = t.table_srv_split();
+        let bundle = t.bundle_range();
+        if bundled.len() != usize::from(t.promoted_bundle) || !bundled.is_empty() && bundle.is_none() {
+            return Err(Refusal::Promotions);
+        }
+        if let Some(stores) = graphics_stores {
+            // Preserve the host's separate ranges and its final contiguous
+            // bundle, including static buffer bounds checks.
+            for (i, &(reg, _, _, _)) in t.promoted_table_srvs.iter().enumerate() {
+                if i > 0 && t.promoted_table_srvs[i - 1].0 >= reg {
+                    return Err(Refusal::Promotions);
+                }
+            }
+            let mut range = |kind, reg: u8, count: u8, flags| {
+                self.table(visibility, D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: kind,
+                    BaseShaderRegister: reg.into(),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    NumDescriptors: count.into(),
+                    Flags: flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                });
+            };
+            for &(reg, _, _, shape) in own {
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, 1, super::host::table_srv_range_flags([shape], stores));
+            }
+            if let Some((reg, count)) = bundle {
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, count,
+                    super::host::table_srv_range_flags(bundled.iter().map(|v| v.3), stores));
+            }
+            let mut end = 0;
+            for &(reg, _, _, count) in &t.promoted_samplers {
+                if count == 0 || u32::from(reg) < end {
+                    return Err(Refusal::Promotions);
+                }
+                end = u32::from(reg) + u32::from(count);
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, count, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+            }
+        }
+        self.samplers(visibility, &t.static_samplers)?;
+        if root_param_dwords(&self.params) > ROOT_SIGNATURE_DWORDS {
+            return Err(Refusal::Budget);
+        }
+        self.stages.push(MappedStage {
+            user_data,
+            root_srvs,
+            root_uavs,
+            promoted_cbvs,
+            promoted_srvs,
+            tables,
+            own: own.len(),
+            bundle: bundle.map(|v| v.1),
+            samplers: t.promoted_samplers.len(),
+        });
+        Ok(())
+    }
+
+    /// Use the existing device-specific root cache. Commit the remap only
+    /// after creation succeeds, leaving the ordinary layout intact on error.
+    pub(super) fn create<T>(
+        self,
+        bound: &mut [Stage],
+        create: impl FnOnce(&[D3D12_ROOT_PARAMETER1], &[D3D12_STATIC_SAMPLER_DESC]) -> Option<T>,
+    ) -> Option<T> {
+        if bound.len() != self.stages.len() || !bound.iter().zip(&self.stages).all(|(s, m)| m.matches(s)) {
+            return None;
+        }
+        let root = create(&self.params, &self.samplers)?;
+        self.commit(bound);
+        Some(root)
+    }
+
+    /// Move only after validating every stage, preserving the host's table plans.
+    fn commit(self, bound: &mut [Stage]) {
+        for (stage, mapping) in bound.iter_mut().zip(self.stages) {
+            debug_assert!(stage.root_cbvs.is_empty());
+            stage.user_data = mapping.user_data;
+            stage.root_srvs = mapping.root_srvs;
+            stage.root_uavs = mapping.root_uavs;
+            stage.promoted_cbvs = mapping.promoted_cbvs;
+            stage.promoted_srvs = mapping.promoted_srvs;
+            let mut next = mapping.tables;
+            for view in &mut stage.promoted_table_srvs {
+                view.4 = next;
+                next += 1;
+            }
+            if let Some(bundle) = &mut stage.promoted_bundle {
+                bundle.param = next;
+                next += 1;
+            }
+            for sampler in &mut stage.promoted_samplers {
+                sampler.3 = next;
+                next += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_bindings(&self, shaders: &[&HostShader]) {
+        assert!(self.cost() <= ROOT_SIGNATURE_DWORDS);
+        assert_eq!(self.stages.len(), shaders.len());
+        let mut cbvs = 0;
+        for (stage, t) in self.stages.iter().zip(shaders) {
+            let vis = match t.stage {
+                HwStage::Vs => D3D12_SHADER_VISIBILITY_VERTEX,
+                HwStage::Ms => D3D12_SHADER_VISIBILITY_MESH,
+                HwStage::Ps => D3D12_SHADER_VISIBILITY_PIXEL,
+                HwStage::Cs => D3D12_SHADER_VISIBILITY_ALL,
+                _ => panic!("unexpected stage"),
+            };
+            if let Some((at, n)) = stage.user_data {
+                let param = self.params[at as usize];
+                assert_eq!(param.ShaderVisibility, vis);
+                assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+                // SAFETY: check each parameter's tag before reading its union.
+                let words = unsafe { param.Anonymous.Constants };
+                assert_eq!((words.ShaderRegister, words.RegisterSpace, words.Num32BitValues), (0, USER_DATA_SPACE, n));
+                assert!(n >= t.user_data_dwords());
+            } else {
+                assert!(t.user_data.is_empty());
+            }
+            let mut srvs = stage.root_srvs.clone();
+            for &(idx, slot, entry, size, at) in &stage.promoted_srvs {
+                let reg = PROMOTED_SRV_BASE + idx;
+                assert!(t.promoted_srvs.contains(&(reg, slot, entry, size)));
+                srvs.push((reg, at));
+            }
+            srvs.sort_by_key(|&(reg, _)| t.root_srvs.iter().position(|&r| r == reg));
+            for (slots, mapped, kind) in [
+                (&t.root_srvs, &srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
+                (&t.root_uavs, &stage.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
+            ] {
+                assert_eq!(slots.len(), mapped.len());
+                for (&reg, &(slot, at)) in slots.iter().zip(mapped) {
+                    assert_eq!(slot, reg);
+                    let p = self.params[at as usize];
+                    if slot == SLOT_TABLES && kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                        assert_eq!(p.ShaderVisibility, vis);
+                        assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+                        // SAFETY: the layout still owns this boxed range.
+                        let range = unsafe { *p.Anonymous.DescriptorTable.pDescriptorRanges };
+                        assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+                        assert_eq!((range.BaseShaderRegister, range.RegisterSpace, range.NumDescriptors), (reg.into(), ROOT_CBV_SPACE, 1));
+                    } else {
+                        assert_eq!(p.ParameterType, kind);
+                        assert_eq!(p.ShaderVisibility, if matches!(slot, SLOT_SHIFTS | SLOT_STRIDES) {
+                            D3D12_SHADER_VISIBILITY_ALL
+                        } else { vis });
+                        let desc = unsafe { p.Anonymous.Descriptor };
+                        assert_eq!((desc.ShaderRegister, desc.RegisterSpace), (reg.into(), ROOT_CBV_SPACE));
+                    }
+                }
+            }
+            let mut at = stage.tables as usize;
+            let mut check_range = |kind, reg: u8, count: u8| {
+                let p = self.params[at];
+                at += 1;
+                assert_eq!(p.ShaderVisibility, vis);
+                assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+                // SAFETY: the owning layout and boxed range are live.
+                let r = unsafe { *p.Anonymous.DescriptorTable.pDescriptorRanges };
+                assert_eq!(r.RangeType, kind);
+                assert_eq!(r.NumDescriptors, u32::from(count));
+                assert_eq!(r.RegisterSpace, PROMOTED_TABLE_SRV_SPACE);
+                assert_eq!(r.BaseShaderRegister, u32::from(reg));
+            };
+            for &(reg, ..) in t.table_srv_split().0 {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, 1);
+            }
+            if let Some((reg, count)) = t.bundle_range() {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, count);
+            }
+            for &(reg, _, _, count) in &t.promoted_samplers {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, count);
+            }
+            assert_eq!(stage.promoted_cbvs.len(), t.root_cbvs.len());
+            for (&reg, &(slot, entry, at)) in t.root_cbvs.iter().zip(&stage.promoted_cbvs) {
+                let param = self.params[at as usize];
+                assert_eq!(param.ShaderVisibility, vis);
+                assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+                let desc = unsafe { param.Anonymous.Descriptor };
+                assert_eq!((desc.ShaderRegister, desc.RegisterSpace), (reg.into(), ROOT_CBV_SPACE));
+                assert!(t.promoted_cbvs.contains(&(reg, slot, entry)));
+                cbvs += 1;
+            }
+        }
+        assert_eq!(cbvs, self.params.iter().filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV).count());
+        assert_eq!(self.stages.iter().filter(|s| s.user_data.is_some()).count(),
+            self.params.iter().filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS).count());
+    }
+
+    #[cfg(test)]
+    pub(super) fn cost(&self) -> u32 {
+        root_param_dwords(&self.params)
+    }
+
+    #[cfg(test)]
+    pub(super) fn serialize(&self) -> Vec<u8> {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: self.params.len() as u32,
+                    pParameters: self.params.as_ptr(),
+                    NumStaticSamplers: self.samplers.len() as u32,
+                    pStaticSamplers: self.samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        // SAFETY: all parameters, boxed ranges and samplers outlive serialization.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).unwrap();
+            let b = blob.unwrap();
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                .to_vec()
+        }
     }
 }
 
-pub(crate) fn serialized_cs_canon_blob(
-    key: &CsCanonKey,
-    root_mode: RootDataStatic,
-) -> windows::core::Result<(Vec<u8>, [u64; 2])> {
-    static BLOBS: Mutex<Option<HashMap<(CsCanonKey, RootDataStatic), (Vec<u8>, [u64; 2])>>> =
-        Mutex::new(None);
-    let cache_key = (key.clone(), root_mode);
+fn map_compute_stage(t: &HostShader) -> Result<(CsCanonKind, Layout), Refusal> {
+    if t.stage != HwStage::Cs {
+        return Err(Refusal::Stages);
+    }
+    let (kind, limit, cap) = if t.root_uavs.is_empty()
+        && t.root_srvs
+            .iter()
+            .all(|&s| matches!(s, SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES))
+        && t.user_data.iter().all(|u| u.index < 20)
     {
-        let guard = BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref().and_then(|m| m.get(&cache_key)) {
-            return Ok(cached.clone());
-        }
-    }
-    let bytes = serialize_cs_canon(key, root_mode)?;
-    let hash = hash_root_blob(&bytes);
-    let mut guard = BLOBS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard
-        .get_or_insert_with(HashMap::new)
-        .entry(cache_key)
-        .or_insert_with(|| (bytes, hash));
-    Ok(entry.clone())
-}
-
-pub(crate) fn cached_cs_canon_root(
-    device: &ID3D12Device,
-    key: &CsCanonKey,
-    root_mode: RootDataStatic,
-    raw_blob: &[u8],
-) -> windows::core::Result<ID3D12RootSignature> {
-    static ROOTS: Mutex<Option<HashMap<(usize, CsCanonKey, RootDataStatic), ID3D12RootSignature>>> =
-        Mutex::new(None);
-    let cache_key = (device.as_raw() as usize, key.clone(), root_mode);
-    {
-        let guard = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = guard.as_ref().and_then(|m| m.get(&cache_key)) {
-            return Ok(root.clone());
-        }
-    }
-    let created: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, raw_blob) }?;
-    let mut guard = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let before = map.len();
-    let root = map.entry(cache_key).or_insert(created).clone();
-    if map.len() > before {
-        UNIQUE_ROOTS.fetch_add(1, Relaxed);
-    }
-    Ok(root)
-}
-
-static HITS_STD: AtomicU64 = AtomicU64::new(0);
-static HITS_RT: AtomicU64 = AtomicU64::new(0);
-static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static UNIQUE_ROOTS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn record_hit(kind: CsCanonKind) {
-    match kind {
-        CsCanonKind::Standard => HITS_STD.fetch_add(1, Relaxed),
-        CsCanonKind::ExtendedRt => HITS_RT.fetch_add(1, Relaxed),
+        (CsCanonKind::Standard, 20, 8)
+    } else {
+        (CsCanonKind::ExtendedRt, 28, 6)
     };
+    let mut layout = Layout::default();
+    let vis = D3D12_SHADER_VISIBILITY_ALL;
+    let constants = layout.constants(vis, limit);
+    let mut srvs = vec![(SLOT_TABLES, layout.tables(vis))];
+    for reg in [SLOT_SHIFTS, SLOT_STRIDES] {
+        srvs.push((reg, layout.srv(vis, reg, true)));
+    }
+    let mut uavs = Vec::new();
+    if kind == CsCanonKind::ExtendedRt {
+        srvs.push((SLOT_MEMORY, layout.srv(vis, SLOT_MEMORY, true)));
+        uavs.push((
+            SLOT_FAULTS,
+            layout.descriptor(
+                vis,
+                D3D12_ROOT_PARAMETER_TYPE_UAV,
+                SLOT_FAULTS,
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            ),
+        ));
+        for k in 0..sites::RTAS_VIEWS {
+            let reg = sites::SLOT_RTAS + k;
+            srvs.push((reg, layout.srv(vis, reg, true)));
+        }
+    }
+    layout.map_stage(t, vis, constants, cap, &srvs, &uavs, None)?;
+    Ok((kind, layout))
 }
 
-pub(crate) fn record_fallback() {
-    FALLBACKS.fetch_add(1, Relaxed);
+#[cfg(test)]
+pub(super) fn check_compute(t: &HostShader) -> Option<Layout> {
+    let (_, layout) = map_compute_stage(t).ok()?;
+    layout.check_bindings(&[t]);
+    Some(layout)
 }
 
-pub(crate) fn stats_snapshot() -> (u64, u64, u64, u64) {
-    (
-        HITS_STD.load(Relaxed),
-        HITS_RT.load(Relaxed),
-        FALLBACKS.load(Relaxed),
-        UNIQUE_ROOTS.load(Relaxed),
-    )
+/// Call before the ordinary root is created, passing a closure over the
+/// original device and flags. On None, use the unmodified pipeline path.
+pub(crate) fn try_create<T>(
+    bound: &mut [Stage],
+    create: impl FnOnce(&[D3D12_ROOT_PARAMETER1], &[D3D12_STATIC_SAMPLER_DESC]) -> Option<T>,
+) -> Option<T> {
+    if !enabled() {
+        return None;
+    }
+    let [stage] = bound else {
+        return None;
+    };
+    let t = stage.translated();
+    if t.replaced {
+        return None;
+    }
+    let layout = match map_compute_stage(&t.host) {
+        Ok((_, layout)) => layout,
+        Err(reason) => {
+            COUNTERS.refused(reason);
+            return None;
+        }
+    };
+    let made = layout.create(bound, create);
+    if made.is_some() { COUNTERS.taken() } else { COUNTERS.failed() }
+    made
+}
+
+/// The pipeline refused a canonical root at its creation: it is made again
+/// with its own (counted as a failure).
+pub(crate) fn pipeline_refused() {
+    COUNTERS.failed();
+}
+
+#[cfg(test)]
+pub(crate) fn shader(stage: HwStage, dwords: u32) -> HostShader {
+    HostShader {
+        stage,
+        dxil: Vec::new(),
+        user_data: dwords
+            .checked_sub(1)
+            .map(|index| larp_shader::emit::UserData {
+                index,
+                slot: 0,
+                root: larp_shader::RootType::Constants,
+                dword: 0,
+            })
+            .into_iter()
+            .collect(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_shader::{HwStage, RootType};
-    use larp_shader::emit::{HostShader, StaticSampler, TITLE_SAMPLERS, UserData};
-
-    fn sampler_with(filter: u32, address: [u32; 3], max_anisotropy: u32, mip_lod_bias: f32) -> StaticSampler {
-        StaticSampler {
-            filter,
-            address,
-            mip_lod_bias,
-            max_anisotropy,
-            comparison: 1,
-            border: 0,
-            min_lod: 0.0,
-            max_lod: 12.0,
-        }
-    }
-
-    fn make_cs_with_samplers(
-        ud_dwords: u32,
-        flat_slots: &[u8],
-        promo_count: usize,
-        root_srvs: &[u8],
-        root_uavs: &[u8],
-        static_samplers: Vec<StaticSampler>,
-    ) -> HostShader {
-        let mut user_data = Vec::new();
-        if ud_dwords > 0 {
-            user_data.push(UserData {
-                index: ud_dwords - 1,
-                slot: 0,
-                root: RootType::Constants,
-                dword: 0,
-                sparse: ud_dwords - 1,
-            });
-        }
-        let promo_cbvs = (0..promo_count)
-            .map(|r| PromoCbv {
-                table_slot: 0,
-                entry_idx: r as u16,
-                reg: r as u8,
-                max_bytes: 256,
-            })
-            .collect();
-        HostShader {
-            stage: HwStage::Cs,
-            global_sampler_regs: false,
-            dxil: Vec::new(),
-            user_data,
-            samplers: Vec::new(),
-            static_samplers,
-            root_cbvs: Vec::new(),
-            root_srvs: root_srvs.to_vec(),
-            root_uavs: root_uavs.to_vec(),
-            store_provenance: Default::default(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0; 2],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-            flat_tables: flat_slots.iter().map(|&s| (s, 16)).collect(),
-            promo_cbvs,
-        }
-    }
-
-    fn make_cs(
-        ud_dwords: u32,
-        flat_slots: &[u8],
-        promo_count: usize,
-        root_srvs: &[u8],
-        root_uavs: &[u8],
-        samplers: usize,
-    ) -> HostShader {
-        let static_samplers = (0..samplers)
-            .map(|_| sampler_with(0x15, [3, 3, 3], 1, 0.0))
-            .collect();
-        make_cs_with_samplers(ud_dwords, flat_slots, promo_count, root_srvs, root_uavs, static_samplers)
-    }
 
     #[test]
-    fn canonical_compute_buckets_respect_64_dword_cap_and_collapse_shapes() {
-        for kind in [CsCanonKind::Standard, CsCanonKind::ExtendedRt] {
-            let (params, _ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off);
-            let cost = root_signature_dwords(&params);
-            assert_eq!(cost, kind.dword_budget());
-            assert!(cost <= MAX_ROOT_SIGNATURE_DWORDS, "{kind:?} exceeded 64 DW: {cost}");
-        }
-
-        let shapes = [
-            make_cs(8, &[0], 0, &[SLOT_SHIFTS], &[], 0),
-            make_cs(12, &[1], 3, &[SLOT_SHIFTS, SLOT_STRIDES], &[], 0),
-            make_cs(20, &[0, 1], 8, &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES], &[], 0),
-            make_cs(0, &[0], 1, &[], &[], 0),
-        ];
-        for (i, s) in shapes.iter().enumerate() {
-            let mapped = map_compute_stage(s).unwrap_or_else(|e| panic!("shape {i} failed: {e:?}"));
-            assert_eq!(mapped.key.kind, CsCanonKind::Standard);
-            assert!(mapped.key.samplers.is_empty());
+    fn standard_roots_share_bytes_but_keep_each_binding_plan() {
+        let empty = shader(HwStage::Cs, 0);
+        let (kind, standard) = map_compute_stage(&empty).unwrap();
+        assert_eq!(kind, CsCanonKind::Standard);
+        assert_eq!(standard.cost(), 25);
+        assert_eq!(standard.stages[0].user_data, Some((0, 20)));
+        let mut t = shader(HwStage::Cs, 19);
+        t.root_srvs = vec![SLOT_STRIDES, SLOT_TABLES, SLOT_SHIFTS];
+        t.root_cbvs = vec![135, 128];
+        t.promoted_cbvs = vec![(128, 0, 5), (135, 2, 65539)];
+        let (_, mapped) = map_compute_stage(&t).unwrap();
+        assert_ne!(standard.serialize(), mapped.serialize());
+        t.root_cbvs.reverse();
+        assert_eq!(map_compute_stage(&t).unwrap().1.serialize(), mapped.serialize());
+        let stage = &mapped.stages[0];
+        assert_eq!(stage.user_data, Some((0, 20)));
+        assert_eq!(
+            stage.root_srvs,
+            [(SLOT_STRIDES, 3), (SLOT_TABLES, 1), (SLOT_SHIFTS, 2)]
+        );
+        assert_eq!(stage.promoted_cbvs, [(2, 65539, 5), (0, 5, 4)]);
+        assert_eq!(mapped.ranges.len(), 1);
+        assert_eq!(mapped.ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        for &(_, _, i) in &stage.promoted_cbvs {
+            let p = mapped.params[i as usize];
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+            let d = unsafe { p.Anonymous.Descriptor };
+            assert_eq!(d.RegisterSpace, ROOT_CBV_SPACE);
+            assert_eq!(d.ShaderRegister, if i == 4 { 128 } else { 135 });
             assert_eq!(
-                mapped.flat_tables.len() + mapped.promo_cbvs.len() + mapped.unused_cbv_params.len(),
-                CS_CANON_FLAT_SLOTS.len() + CS_CANON_STD_PROMO_CAP,
-                "every canonical flat/promo slot must be accounted for"
+                d.Flags,
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
             );
         }
-        let m0 = map_compute_stage(&shapes[0]).unwrap();
-        assert_eq!(m0.flat_tables, vec![(0, STD_PARAM_FLAT_0)]);
-        assert!(m0.promo_cbvs.is_empty());
+    }
+
+    #[test]
+    fn every_compute_promotion_mask_has_exact_bindings_and_full_constants() {
+        for (words, cap, limit) in [(0, 8, 20), (20, 8, 20), (21, 6, 28), (28, 6, 28)] {
+            for mask in 0..1u32 << cap {
+                let mut t = shader(HwStage::Cs, words);
+                t.root_srvs = vec![SLOT_STRIDES, SLOT_SHIFTS, SLOT_TABLES];
+                if words > 20 {
+                    t.root_srvs.push(SLOT_MEMORY);
+                    t.root_uavs.push(SLOT_FAULTS);
+                    t.root_srvs.extend(sites::SLOT_RTAS..sites::SLOT_RTAS + sites::RTAS_VIEWS);
+                }
+                for i in (0..cap).rev().filter(|i| mask & (1 << i) != 0) {
+                    t.root_cbvs.push(PROMOTED_CBV_BASE + i);
+                    t.promoted_cbvs.push((PROMOTED_CBV_BASE + i, i, mask));
+                }
+                t.promoted_cbvs.reverse();
+                let layout = check_compute(&t).unwrap();
+                assert_eq!(layout.stages[0].user_data, Some((0, limit)));
+                assert!(!layout.serialize().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn extended_layout_covers_all_acceleration_structures_and_faults() {
+        let mut t = shader(HwStage::Cs, 28);
+        t.root_srvs = vec![SLOT_MEMORY, SLOT_SHIFTS];
+        t.root_srvs
+            .extend(sites::SLOT_RTAS..sites::SLOT_RTAS + sites::RTAS_VIEWS);
+        t.root_uavs.push(SLOT_FAULTS);
+        let (kind, root) = map_compute_stage(&t).unwrap();
+        assert_eq!(kind, CsCanonKind::ExtendedRt);
+        assert_eq!(root.cost(), 45);
+        let stage = &root.stages[0];
+        assert_eq!(stage.root_uavs, [(SLOT_FAULTS, 5)]);
+        for &(slot, i) in &stage.root_srvs {
+            let p = root.params[i as usize];
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+            let d = unsafe { p.Anonymous.Descriptor };
+            assert_eq!(d.ShaderRegister, u32::from(slot));
+            assert_eq!(
+                d.Flags,
+                if sites::is_rtas_slot(slot) {
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                } else {
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                }
+            );
+        }
+        let blob = root.serialize();
         assert_eq!(
-            m0.unused_cbv_params,
-            vec![
-                STD_PARAM_FLAT_1,
-                STD_PARAM_PROMO_BASE,
-                STD_PARAM_PROMO_BASE + 1,
-                STD_PARAM_PROMO_BASE + 2,
-                STD_PARAM_PROMO_BASE + 3,
-                STD_PARAM_PROMO_BASE + 4,
-                STD_PARAM_PROMO_BASE + 5,
-                STD_PARAM_PROMO_BASE + 6,
-                STD_PARAM_PROMO_BASE + 7,
-            ]
+            blob,
+            map_compute_stage(&shader(HwStage::Cs, 21))
+                .unwrap()
+                .1
+                .serialize()
+        );
+        assert_ne!(
+            blob,
+            map_compute_stage(&shader(HwStage::Cs, 20))
+                .unwrap()
+                .1
+                .serialize()
         );
     }
 
     #[test]
-    fn canonical_compute_rt_bucket_and_outlier_fallbacks() {
-        let rt_mem = make_cs(24, &[0, 1], 4, &[SLOT_SHIFTS, SLOT_MEMORY, SLOT_STRIDES], &[SLOT_FAULTS], 0);
-        let mapped = map_compute_stage(&rt_mem).unwrap();
-        assert_eq!(mapped.key.kind, CsCanonKind::ExtendedRt);
-        assert!(mapped.key.samplers.is_empty());
-        assert_eq!(mapped.root_uavs, vec![(SLOT_FAULTS, RT_PARAM_SLOT_FAULTS)]);
-        assert_eq!(mapped.unused_cbv_params, vec![RT_PARAM_PROMO_BASE + 4, RT_PARAM_PROMO_BASE + 5]);
-
-        let rtas = make_cs(28, &[0, 1], 2, &[SLOT_SHIFTS, sites::SLOT_RTAS, sites::SLOT_RTAS + 2], &[], 0);
-        let mapped_rtas = map_compute_stage(&rtas).unwrap();
-        assert_eq!(mapped_rtas.key.kind, CsCanonKind::ExtendedRt);
-        assert!(mapped_rtas.root_srvs.contains(&(sites::SLOT_RTAS, RT_PARAM_RTAS_0)));
-        assert!(mapped_rtas.root_srvs.contains(&(sites::SLOT_RTAS + 2, RT_PARAM_RTAS_0 + 2)));
-
-        let bad_flat = make_cs(12, &[0, 2], 1, &[SLOT_SHIFTS], &[], 0);
-        assert_eq!(map_compute_stage(&bad_flat), Err(CsCanonFallback::FlatSlot));
-
-        let bad_ud = make_cs(32, &[0], 1, &[SLOT_SHIFTS], &[], 0);
-        assert_eq!(map_compute_stage(&bad_ud), Err(CsCanonFallback::UserDataCap));
-
-        let bad_rt_promo = make_cs(24, &[0, 1], 7, &[SLOT_SHIFTS, SLOT_MEMORY], &[SLOT_FAULTS], 0);
-        assert_eq!(map_compute_stage(&bad_rt_promo), Err(CsCanonFallback::PromoCap));
-    }
-
-    #[test]
-    fn canonical_compute_static_samplers_share_key_and_stay_off_sampler_tables() {
-        for kind in [CsCanonKind::Standard, CsCanonKind::ExtendedRt] {
-            let (params, ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off);
-            assert!(ranges.iter().all(|r| r.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER), "{kind:?}");
-            assert_eq!(root_signature_dwords(&params), kind.dword_budget());
-        }
-
-        let s_point = sampler_with(0x0, [3, 3, 3], 1, 0.0);
-        let s_linear = sampler_with(0x15, [1, 1, 1], 1, -0.0);
-        let s_linear_pos = sampler_with(0x15, [1, 1, 1], 1, 0.0);
-
-        let cs_a = make_cs_with_samplers(8, &[0], 2, &[SLOT_SHIFTS], &[], vec![s_point, s_linear]);
-        let cs_b = make_cs_with_samplers(
-            16,
-            &[0, 1],
-            6,
-            &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES],
-            &[],
-            vec![s_point, s_linear_pos],
-        );
-        let map_a = map_compute_stage(&cs_a).expect("static-sampler STD CS must map canonically");
-        let map_b = map_compute_stage(&cs_b).expect("matching static-sampler STD CS must map canonically");
-        assert_eq!(map_a.key.kind, CsCanonKind::Standard);
-        assert_eq!(map_a.key, map_b.key);
-        assert_eq!(map_a.key.samplers.len(), 2);
-
-        let (blob_a, hash_a) = serialized_cs_canon_blob(&map_a.key, RootDataStatic::Off).expect("serialize static-sampler STD");
-        let (blob_b, hash_b) = serialized_cs_canon_blob(&map_b.key, RootDataStatic::Off).expect("cached static-sampler STD");
-        assert!(!blob_a.is_empty());
-        assert_eq!(blob_a, blob_b);
-        assert_eq!(hash_a, hash_b);
-
-        let unordered = canonicalize_static_samplers(&[
-            (1, SAMPLER_SPACE, s_linear),
-            (0, SAMPLER_SPACE, s_point),
-        ])
-        .expect("out-of-order bindings must canonicalize");
-        assert_eq!(unordered, map_a.key.samplers);
-
-        let seeded = super::super::samplers::seed_samplers(false);
-        let mut made = seeded.clone();
-        let title_linear = [b"sampler places".as_slice(), &1u32.to_le_bytes()].concat();
-        let fields: [(&str, fn(&mut StaticSampler, f32)); 3] = [
-            ("MipLODBias", |s, v| s.mip_lod_bias = v),
-            ("MinLOD", |s, v| s.min_lod = v),
-            ("MaxLOD", |s, v| s.max_lod = v),
-        ];
-        for (field, set) in fields {
-            let (mut pos, mut neg) = (s_linear_pos, s_linear_pos);
-            set(&mut pos, 0.0);
-            set(&mut neg, -0.0);
-            let pos = canonical_static_samplers(&[pos], false);
-            let neg = canonical_static_samplers(&[neg], false);
-            let (pos_name, pos_own) = super::super::samplers::places_in(&mut made, seeded.len(), &pos, |_| {});
-            let (neg_name, neg_own) = super::super::samplers::places_in(&mut made, seeded.len(), &neg, |_| {});
-            assert_eq!(neg_name, pos_name, "{field}");
-            assert_eq!(neg_own, pos_own, "{field}");
-            if field != "MaxLOD" {
-                assert_eq!(neg_name, title_linear, "{field}");
-                assert!(!neg_own, "{field}");
-            }
-            assert_eq!(neg, pos, "{field}");
-        }
-
-        let collision = canonicalize_static_samplers(&[
-            (0, SAMPLER_SPACE, s_point),
-            (0, SAMPLER_SPACE, s_linear),
-        ]);
-        assert_eq!(collision, Err(CsCanonFallback::StaticSamplers));
-
-        let rt_cs = make_cs_with_samplers(
-            24,
-            &[0, 1],
-            4,
-            &[SLOT_SHIFTS, SLOT_MEMORY],
-            &[SLOT_FAULTS],
-            vec![s_point, s_linear],
-        );
-        let map_rt = map_compute_stage(&rt_cs).expect("static-sampler RT CS must map canonically");
-        assert_eq!(map_rt.key.kind, CsCanonKind::ExtendedRt);
-        let (blob_rt, _) = serialized_cs_canon_blob(&map_rt.key, RootDataStatic::Off).expect("serialize static-sampler RT");
-        assert!(!blob_rt.is_empty());
-    }
-
-    #[test]
-    fn canonical_compute_distinct_static_samplers_never_collide() {
-        let s_point = sampler_with(0x0, [3, 3, 3], 1, 0.0);
-        let s_linear = sampler_with(0x15, [1, 1, 1], 1, 0.0);
-        let s_aniso = sampler_with(0x55, [1, 1, 1], 16, 0.0);
-
-        let cs_ab = make_cs_with_samplers(8, &[0], 1, &[SLOT_SHIFTS], &[], vec![s_point, s_linear]);
-        let cs_ba = make_cs_with_samplers(8, &[0], 1, &[SLOT_SHIFTS], &[], vec![s_linear, s_point]);
-        let cs_ac = make_cs_with_samplers(8, &[0], 1, &[SLOT_SHIFTS], &[], vec![s_point, s_aniso]);
-        let cs_empty = make_cs_with_samplers(8, &[0], 1, &[SLOT_SHIFTS], &[], Vec::new());
-
-        let k_ab = map_compute_stage(&cs_ab).unwrap().key;
-        let k_ba = map_compute_stage(&cs_ba).unwrap().key;
-        let k_ac = map_compute_stage(&cs_ac).unwrap().key;
-        let k_empty = map_compute_stage(&cs_empty).unwrap().key;
-
-        assert_ne!(k_ab, k_ba, "swapped register assignments s0/s1 must stay distinct");
-        assert_ne!(k_ab, k_ac, "different filter/anisotropy must stay distinct");
-        assert_ne!(k_ab, k_empty, "static-sampler root must stay distinct from zero-sampler root");
-
-        let (_, h_ab) = serialized_cs_canon_blob(&k_ab, RootDataStatic::Off).unwrap();
-        let (_, h_ba) = serialized_cs_canon_blob(&k_ba, RootDataStatic::Off).unwrap();
-        let (_, h_ac) = serialized_cs_canon_blob(&k_ac, RootDataStatic::Off).unwrap();
-        let (_, h_empty) = serialized_cs_canon_blob(&k_empty, RootDataStatic::Off).unwrap();
-        assert_ne!(h_ab, h_ba);
-        assert_ne!(h_ab, h_ac);
-        assert_ne!(h_ab, h_empty);
-    }
-
-    #[test]
-    fn canonical_compute_d3d12_root_signatures_serialize_cleanly() {
-        for kind in [CsCanonKind::Standard, CsCanonKind::ExtendedRt] {
-            let empty_key = CsCanonKey {
-                kind,
-                samplers: Vec::new(),
-            };
-            let (b1, h1) = serialized_cs_canon_blob(&empty_key, RootDataStatic::Off).expect("serialize off");
-            let (b2, h2) = serialized_cs_canon_blob(&empty_key, RootDataStatic::Off).expect("cached off");
-            assert!(!b1.is_empty());
-            assert_eq!(b1, b2);
-            assert_eq!(h1, h2);
-        }
-    }
-
-    const KIND_CBV: u32 = 0;
-    const KIND_SRV: u32 = 1;
-    const KIND_UAV: u32 = 2;
-
-    fn single_bank<R>(single_root: bool, f: impl FnOnce() -> R) -> R {
-        larp_shader::emit::with_cs_bank0(larp_shader::emit::CsBank0::resolve(true, single_root), f)
-    }
-
-    fn emitted(bytes: &[u8], single_root: bool) -> HostShader {
-        single_bank(single_root, || larp_shader::emit::translate(bytes)).unwrap()
-    }
-
-    struct Declared {
-        registers: std::collections::HashSet<(u32, u32, u32)>,
-        samplers: Vec<CanonStaticSampler>,
-    }
-
-    fn of_desc(s: &D3D12_STATIC_SAMPLER_DESC) -> CanonStaticSampler {
-        CanonStaticSampler {
-            shader_register: s.ShaderRegister,
-            register_space: s.RegisterSpace,
-            words: [
-                s.Filter.0 as u32,
-                s.AddressU.0 as u32,
-                s.AddressV.0 as u32,
-                s.AddressW.0 as u32,
-                s.MipLODBias.to_bits(),
-                s.MaxAnisotropy,
-                s.ComparisonFunc.0 as u32,
-                s.BorderColor.0 as u32,
-                s.MinLOD.to_bits(),
-                s.MaxLOD.to_bits(),
-            ],
-        }
-    }
-
-    fn declared_by(blob: &[u8]) -> Declared {
-        let deserializer: ID3D12VersionedRootSignatureDeserializer = unsafe {
-            let mut made = std::ptr::null_mut();
-            D3D12CreateVersionedRootSignatureDeserializer(
-                blob.as_ptr().cast(),
-                blob.len(),
-                &ID3D12VersionedRootSignatureDeserializer::IID,
-                &mut made,
-            )
-            .unwrap();
-            ID3D12VersionedRootSignatureDeserializer::from_raw(made)
+    fn sampler_order_filter_lod_and_anisotropy_are_part_of_the_signature() {
+        let mut t = shader(HwStage::Cs, 12);
+        let mut a = StaticSampler::from_words([0; 4]);
+        a.max_lod = 12.0;
+        let b = StaticSampler {
+            filter: 0x55,
+            max_anisotropy: 4,
+            ..a
         };
-        let mut registers = std::collections::HashSet::new();
-        let samplers = unsafe {
-            let desc = &*deserializer.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1).unwrap();
-            let desc = &desc.Anonymous.Desc_1_1;
-            for param in std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize) {
-                let descriptor = |kind| (kind, param.Anonymous.Descriptor.RegisterSpace, param.Anonymous.Descriptor.ShaderRegister);
-                match param.ParameterType {
-                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
-                        let constants = param.Anonymous.Constants;
-                        registers.insert((KIND_CBV, constants.RegisterSpace, constants.ShaderRegister));
-                    }
-                    D3D12_ROOT_PARAMETER_TYPE_CBV => {
-                        registers.insert(descriptor(KIND_CBV));
-                    }
-                    D3D12_ROOT_PARAMETER_TYPE_SRV => {
-                        registers.insert(descriptor(KIND_SRV));
-                    }
-                    D3D12_ROOT_PARAMETER_TYPE_UAV => {
-                        registers.insert(descriptor(KIND_UAV));
-                    }
-                    _ => {
-                        let table = param.Anonymous.DescriptorTable;
-                        for range in std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize) {
-                            assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
-                            registers.insert((KIND_SRV, range.RegisterSpace, range.BaseShaderRegister));
-                        }
-                    }
-                }
-            }
-            (0..desc.NumStaticSamplers as usize).map(|n| of_desc(&*desc.pStaticSamplers.add(n))).collect()
+        let blob = |samplers| {
+            let mut t = t.clone();
+            t.static_samplers = samplers;
+            map_compute_stage(&t).unwrap().1.serialize()
         };
-        Declared { registers, samplers }
-    }
-
-    fn undeclared(t: &HostShader, declared: &Declared) -> Vec<[u32; 4]> {
-        let container = larp_shader::Container::parse(&t.dxil).unwrap();
-        let psv = container.part(larp_shader::FourCC::PSV0).unwrap().data;
-        let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
-        let count_at = 4 + word(0) as usize;
-        let count = word(count_at) as usize;
-        let stride = if count == 0 { 0 } else { word(count_at + 4) as usize };
-        (0..count)
-            .map(|n| count_at + 8 + n * stride)
-            .map(|at| [word(at), word(at + 4), word(at + 8), word(at + 12)])
-            .filter(|&[kind, space, lower, upper]| {
-                let there = match kind {
-                    1 => declared.samplers.iter().any(|s| (s.register_space, s.shader_register) == (space, lower)),
-                    2 => declared.registers.contains(&(KIND_CBV, space, lower)),
-                    3..=5 => declared.registers.contains(&(KIND_SRV, space, lower)),
-                    _ => declared.registers.contains(&(KIND_UAV, space, lower)),
-                };
-                lower != upper || !there
-            })
-            .collect()
-    }
-
-    fn global_root(kind: CsCanonKind, aniso16: bool) -> CsCanonRootKey {
-        CsCanonRootKey::GlobalTitle { kind, root_data: RootDataStatic::Off, aniso16 }
+        let base = blob(vec![a, b]);
+        assert_eq!(
+            base,
+            blob(vec![
+                StaticSampler {
+                    min_lod: -0.0,
+                    mip_lod_bias: -0.0,
+                    ..a
+                },
+                b
+            ])
+        );
+        assert_ne!(base, blob(vec![b, a]));
+        for changed in [
+            StaticSampler {
+                max_anisotropy: 16,
+                ..b
+            },
+            StaticSampler { max_lod: 11.0, ..b },
+            StaticSampler { filter: 0x15, ..b },
+        ] {
+            assert_ne!(base, blob(vec![a, changed]));
+        }
+        t.static_samplers = vec![a; SAMPLER_CAP + 1];
+        assert_eq!(map_compute_stage(&t).err(), Some(Refusal::StaticSamplers));
+        t.static_samplers = vec![StaticSampler {
+            min_lod: f32::NAN,
+            ..a
+        }];
+        assert_eq!(map_compute_stage(&t).err(), Some(Refusal::StaticSamplers));
     }
 
     #[test]
-    fn the_global_roots_declare_all_title_samplers_at_their_places_for_no_root_cost() {
-        let mut hashes = std::collections::HashSet::new();
-        for (kind, cost) in [(CsCanonKind::Standard, 45), (CsCanonKind::ExtendedRt, 61)] {
-            let (params, ..) = build_cs_canon_desc(kind, RootDataStatic::Off);
-            assert_eq!(root_signature_dwords(&params), cost, "{kind:?}");
-            for aniso16 in [false, true] {
-                let root = global_root(kind, aniso16);
-                let (blob, hash) = root.blob().unwrap();
-                assert!(hashes.insert(hash), "{kind:?} aniso16={aniso16}");
-                let declared = declared_by(&blob);
-                assert_eq!(declared.samplers.len(), 27);
-                for (n, (sampler, title)) in declared.samplers.iter().zip(&TITLE_SAMPLERS).enumerate() {
-                    let mut expected = *title;
-                    if aniso16 && [10, 14, 16, 17, 18].contains(&n) {
-                        expected[5] = 16;
-                    }
-                    assert_eq!((sampler.shader_register, sampler.register_space), (n as u32, SAMPLER_SPACE));
-                    assert_eq!(sampler.words, expected, "{kind:?} aniso16={aniso16} s{n}");
-                }
-            }
+    fn canonical_roots_are_opt_in() {
+        assert!(!parse_bool_env(None));
+        assert!(!parse_bool_env(Some("")));
+        assert!(!parse_bool_env(Some("0")));
+        for on in ["1", " ON ", "true", "yes"] {
+            assert!(parse_bool_env(Some(on)), "{on}");
         }
     }
 
     #[test]
-    fn a_root_is_classed_by_its_kind_and_the_shader_replaced_in_it() {
-        let standard = global_root(CsCanonKind::Standard, false);
-        let rt = CsCanonRootKey::Keyed(CsCanonKey { kind: CsCanonKind::ExtendedRt, samplers: Vec::new() }, RootDataStatic::Off);
-        assert_eq!(cs_root_class(Some(&standard), false), CS_ROOT_STD);
-        assert_eq!(cs_root_class(Some(&standard), true), CS_ROOT_STD | CS_ROOT_REPLACED);
-        assert_eq!(cs_root_class(Some(&rt), false), CS_ROOT_RT);
-        assert_eq!(cs_root_class(None, false), 0);
-        assert_eq!(cs_root_class(None, true), CS_ROOT_REPLACED);
+    fn refusal_counters_cover_every_reason() {
+        let c = Counters::new();
+        for (i, &r) in Refusal::ALL.iter().enumerate() {
+            assert_eq!(r as usize, i);
+            c.refused(r);
+        }
+        c.taken();
+        assert!(c.refused.iter().all(|n| n.load(Relaxed) == 1));
+        assert_eq!(c.taken.load(Relaxed), 1);
     }
 
     #[test]
-    #[ignore = "offline census: LARP_CS_CORPUS_DIR is the private shader corpus"]
-    fn every_corpus_compute_shader_takes_one_of_two_global_roots() {
-        larp_shader::emit::set_host_max_wave(32);
-        larp_shader::emit::set_host_nvidia(true);
-        let dir = std::env::var_os("LARP_CS_CORPUS_DIR").unwrap();
-        let mut files: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "dxbc"))
-            .collect();
-        files.sort();
-        let roots = [CsCanonKind::Standard, CsCanonKind::ExtendedRt]
-            .map(|kind| (kind, declared_by(&global_root(kind, false).blob().unwrap().0)));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let rows = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                std::thread::Builder::new()
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, || {
-                        while let Some(path) = files.get(next.fetch_add(1, Relaxed)) {
-                            let bytes = std::fs::read(path).unwrap();
-                            let t = emitted(&bytes, true);
-                            if t.stage != HwStage::Cs {
-                                continue;
-                            }
-                            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-                            let keyed = emitted(&bytes, false);
-                            let keyed = map_declared(&keyed, false);
-                            let mapped = map_compute_stage_global(&t).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-                            let (_, declared) = roots.iter().find(|(kind, _)| *kind == mapped.key.kind).unwrap();
-                            assert_eq!(undeclared(&t, declared), Vec::<[u32; 4]>::new(), "{name}");
-                            for (n, s) in t.static_samplers.iter().enumerate() {
-                                assert_eq!(declared.samplers[t.sampler_register(n) as usize].words, s.d3d12_words(), "{name}: {n}");
-                            }
-                            let eligible = global_title_eligible(&t, false);
-                            rows.lock().unwrap().push((mapped.key.kind, eligible, keyed.unwrap().key));
-                        }
-                    })
-                    .unwrap();
-            }
-        });
-        let rows = rows.into_inner().unwrap();
-        let count = |kind| rows.iter().filter(|r| r.0 == kind).count();
-        let keyed: std::collections::HashSet<_> = rows.iter().map(|r| &r.2).collect();
-        println!(
-            "CENSUS cs={} std={} rt={} ineligible={} keyed_roots={} global_roots={}",
-            rows.len(),
-            count(CsCanonKind::Standard),
-            count(CsCanonKind::ExtendedRt),
-            rows.iter().filter(|r| !r.1).count(),
-            keyed.len(),
-            rows.iter().map(|r| global_root(r.0, false)).collect::<std::collections::HashSet<_>>().len()
-        );
-        assert!(rows.iter().all(|r| r.1));
+    fn refuse_unmapped_ambiguous_or_oversize_bindings() {
+        let refused = |t: &HostShader, reason| assert_eq!(map_compute_stage(t).err(), Some(reason));
+        refused(&shader(HwStage::Ps, 4), Refusal::Stages);
+        refused(&shader(HwStage::Cs, 29), Refusal::UserData);
+        let mut t = shader(HwStage::Cs, 4);
+        t.root_srvs = vec![7];
+        refused(&t, Refusal::RootSrv);
+        t.root_srvs = vec![SLOT_TABLES; 2];
+        refused(&t, Refusal::RootSrv);
+        t.root_srvs.clear();
+        t.root_uavs = vec![7];
+        refused(&t, Refusal::RootUav);
+        t.root_uavs.clear();
+        t.root_cbvs = vec![0];
+        refused(&t, Refusal::RootCbv);
+        t.root_cbvs = vec![128, 128];
+        t.promoted_cbvs = vec![(128, 1, 0), (129, 1, 1)];
+        refused(&t, Refusal::RootCbv);
+        t.root_cbvs = vec![134];
+        t.promoted_cbvs = vec![(134, 1, 0)];
+        t.root_srvs.push(SLOT_MEMORY);
+        refused(&t, Refusal::RootCbv);
+        t.root_srvs.clear();
+        t.promoted_table_srvs.push((0, 1, 1, 1));
+        refused(&t, Refusal::Promotions);
     }
 }

@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! Entries of the sites table read from files on this computer (`LARP_SITES_LOCAL`): what the
 //! site finder (`derive`, `LARP_SITES_WRITE`) wrote for a program of the user's own dump. A file
 //! is the text of one table entry, as `sites/table/<hash>.rs` holds it and as the finder prints
@@ -27,19 +28,29 @@ fn leak<T>(v: Vec<T>) -> &'static [T] {
 /// `heap(n)`, `mask_s(n)`, `ray_s(n)`);
 /// `a << b`; and any of those joined by `|`.
 fn number(s: &str) -> Result<u64, String> {
-    fn one(s: &str) -> Result<u64, String> {
+    fn one(s: &str, depth: u8) -> Result<u64, String> {
+        if depth >= 16 {
+            return Err("nested number expression too deep".into());
+        }
         let t = s.trim();
         if let Some((a, b)) = t.split_once("<<") {
-            return Ok(one(a)? << one(b)?);
+            let shift = u32::try_from(one(b, depth + 1)?).map_err(|_| "invalid shift")?;
+            let left = one(a, depth + 1)?;
+            if shift >= 64 || left > u64::MAX >> shift {
+                return Err("invalid shift".into());
+            }
+            return Ok(left << shift);
         }
         // (the table's shorthands: a view at a heap slot, a mask or a ray part in a scalar)
         for (name, f) in [("heap", 0), ("mask_s", 1), ("ray_s", 2)] {
             if let Some(x) = t.strip_prefix(name).and_then(|x| x.strip_prefix('(')).and_then(|x| x.strip_suffix(')')) {
-                let v = one(x)?;
+                let v = one(x, depth + 1)?;
+                let reg = || u8::try_from(v).map_err(|_| "scalar register too large");
                 return Ok(match f {
-                    1 => u64::from(super::mask_s(v as u8)),
-                    2 => u64::from(super::ray_s(v as u8)),
-                    _ => super::heap(v as usize) as u64,
+                    1 => u64::from(super::mask_s(reg()?)),
+                    2 => u64::from(super::ray_s(reg()?)),
+                    _ if v < super::HEAP_VIEW as u64 => super::heap(v as usize) as u64,
+                    _ => return Err("heap offset too large".into()),
                 });
             }
         }
@@ -65,7 +76,17 @@ fn number(s: &str) -> Result<u64, String> {
             }
         })
     }
-    s.split('|').map(one).try_fold(0, |all, n| Ok(all | n?))
+    s.split('|').map(|x| one(x, 0)).try_fold(0, |all, n| Ok(all | n?))
+}
+
+// Reject a value that cannot be represented instead of silently passing
+// a different register, flag or offset to the proof.
+fn narrow<T: TryFrom<u64>>(v: u64) -> Result<T, String> {
+    T::try_from(v).map_err(|_| format!("out of range: {v}"))
+}
+
+fn value<T: TryFrom<u64>>(s: &str) -> Result<T, String> {
+    narrow(number(s)?)
 }
 
 /// The text as one field a line: comments taken away, and a field written over several lines
@@ -104,9 +125,9 @@ fn lines_of(text: &str) -> Vec<String> {
 }
 
 /// `&[a, b]` or `[a, b]`: its numbers.
-fn list(s: &str) -> Result<Vec<u64>, String> {
+fn list<T: TryFrom<u64>>(s: &str) -> Result<Vec<T>, String> {
     let inner = s.trim().trim_start_matches('&').strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or_else(|| format!("not a list: {s:?}"))?;
-    inner.split(',').map(str::trim).filter(|x| !x.is_empty()).map(number).collect()
+    inner.split(',').map(str::trim).filter(|x| !x.is_empty()).map(value).collect()
 }
 
 /// `&[(a, X), (b, Y(k))]`: each pair's two parts as text.
@@ -129,6 +150,7 @@ fn pairs(s: &str) -> Result<Vec<(String, String)>, String> {
                     out.push((a.trim().to_string(), b.trim().to_string()));
                 }
             }
+            _ if depth == 0 && c != ',' && !c.is_whitespace() => return Err(format!("outside a pair: {s:?}")),
             _ => {}
         }
     }
@@ -158,7 +180,10 @@ fn meaning(s: &str) -> Result<Meaning, String> {
 fn field(s: &str) -> Result<Field, String> {
     let t = s.trim_start_matches("Field::");
     let (name, k) = match t.split_once('(') {
-        Some((n, rest)) => (n, Some(number(rest.trim_end_matches(')'))? as u8)),
+        Some((n, rest)) => {
+            let index = number(rest.strip_suffix(')').ok_or("missing field parenthesis")?)?;
+            (n, Some(u8::try_from(index).map_err(|_| "field index too large")?))
+        }
         None => (t, None),
     };
     Ok(match (name, k) {
@@ -170,24 +195,26 @@ fn field(s: &str) -> Result<Field, String> {
         ("Primitive", None) => Field::Primitive,
         ("TriangleOrder", None) => Field::TriangleOrder,
         ("Scale", None) => Field::Scale,
-        ("ObjectToWorld", Some(k)) => Field::ObjectToWorld(k),
-        ("TriangleVertex", Some(k)) => Field::TriangleVertex(k),
+        ("ObjectToWorld", Some(k @ 0..=11)) => Field::ObjectToWorld(k),
+        ("TriangleVertex", Some(k @ 0..=8)) => Field::TriangleVertex(k),
         _ => return Err(format!("no such field: {s:?}")),
     })
 }
 
 fn meanings(s: &str) -> Result<&'static [(u8, Meaning)], String> {
-    Ok(leak(pairs(s)?.iter().map(|(r, m)| Ok((number(r)? as u8, meaning(m)?))).collect::<Result<Vec<_>, String>>()?))
+    Ok(leak(pairs(s)?.iter().map(|(r, m)| {
+        Ok((u8::try_from(number(r)?).map_err(|_| "register too large")?, meaning(m)?))
+    }).collect::<Result<Vec<_>, String>>()?))
 }
 
 fn fields(s: &str) -> Result<&'static [(usize, Field)], String> {
-    Ok(leak(pairs(s)?.iter().map(|(o, f)| Ok((number(o)? as usize, field(f)?))).collect::<Result<Vec<_>, String>>()?))
+    Ok(leak(pairs(s)?.iter().map(|(o, f)| Ok((value(o)?, field(f)?))).collect::<Result<Vec<_>, String>>()?))
 }
 
-fn option(s: &str) -> Result<Option<u64>, String> {
+fn option<T: TryFrom<u64>>(s: &str) -> Result<Option<T>, String> {
     match s.trim() {
         "None" => Ok(None),
-        t => t.strip_prefix("Some(").and_then(|x| x.strip_suffix(')')).ok_or_else(|| format!("not an option: {s:?}")).and_then(number).map(Some),
+        t => t.strip_prefix("Some(").and_then(|x| x.strip_suffix(')')).ok_or_else(|| format!("not an option: {s:?}")).and_then(value).map(Some),
     }
 }
 
@@ -205,20 +232,35 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
     let mut body: Option<Vec<(String, String)>> = None;
     let mut done_body: Option<Option<Body>> = None;
     let get = |m: &[(String, String)], k: &str| m.iter().find(|x| x.0 == k).map(|x| x.1.clone()).ok_or_else(|| format!("no {k}"));
-    for line in lines_of(text) {
+    let lines = lines_of(text);
+    if lines.first().map(String::as_str) != Some("Entry {")
+        || !matches!(lines.last().map(String::as_str), Some("}" | "},"))
+        || lines.iter().rev().nth(1).map(String::as_str) != Some("],")
+    {
+        return Err("expected one complete entry".into());
+    }
+    let mut keys = std::collections::HashSet::new();
+    let mut in_sites = false;
+    for line in &lines[1..lines.len() - 2] {
         let line = line.as_str();
         match line {
-            "Entry {" | "sites: &[" | "]," | "}" => continue,
-            "Site {" => {
+            "sites: &[" if !in_sites => {
+                in_sites = true;
+                continue;
+            }
+            "Site {" if in_sites => {
+                if site.is_some() || body.is_some() {
+                    return Err("unfinished site".into());
+                }
                 site = Some(Vec::new());
                 done_body = None;
                 continue;
             }
-            "body: None," if site.is_some() => {
+            "body: None," if site.is_some() && done_body.is_none() && body.is_none() => {
                 done_body = Some(None);
                 continue;
             }
-            "body: Some(Body {" if site.is_some() => {
+            "body: Some(Body {" if site.is_some() && done_body.is_none() && body.is_none() => {
                 body = Some(Vec::new());
                 continue;
             }
@@ -226,14 +268,14 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
                 let b = body.take().unwrap_or_default();
                 let commit = get(&b, "commit")?;
                 let commit = match (inside(&commit, "Commit::Eq(", ")"), inside(&commit, "Commit::Ne(", ")")) {
-                    (Ok(v), _) => Commit::Eq(number(v)? as u32),
-                    (_, Ok(v)) => Commit::Ne(number(v)? as u32),
+                    (Ok(v), _) => Commit::Eq(value(v)?),
+                    (_, Ok(v)) => Commit::Ne(value(v)?),
                     _ => return Err(format!("not a commit: {commit:?}")),
                 };
                 done_body = Some(Some(Body {
-                    c: number(&get(&b, "c")?)? as usize,
-                    j: number(&get(&b, "j")?)? as usize,
-                    decision: number(&get(&b, "decision")?)? as u8,
+                    c: value(&get(&b, "c")?)?,
+                    j: value(&get(&b, "j")?)?,
+                    decision: value(&get(&b, "decision")?)?,
                     commit,
                     candidates: meanings(&get(&b, "candidates")?)?,
                     loads: fields(&get(&b, "loads")?)?,
@@ -241,51 +283,67 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
                 }));
                 continue;
             }
-            "}," if site.is_some() => {
+            "}," if site.is_some() && body.is_none() => {
                 let s = site.take().unwrap_or_default();
-                let ray: [u16; 7] = list(&get(&s, "ray")?)?.iter().map(|&r| r as u16).collect::<Vec<_>>().try_into().map_err(|_| "a ray is seven registers".to_string())?;
+                let ray: [u16; 7] = list(&get(&s, "ray")?)?.try_into().map_err(|_| "a ray is seven registers".to_string())?;
                 let tmin = get(&s, "tmin")?;
                 let tmin = if let Ok(c) = inside(&tmin, "Tmin::Const(", ")") {
-                    Tmin::Const(c.trim().parse::<f32>().map_err(|_| format!("not a number: {c:?}"))?)
+                    let t = c.trim().parse::<f32>().map_err(|_| format!("not a number: {c:?}"))?;
+                    if !t.is_finite() {
+                        return Err("non-finite t min".into());
+                    }
+                    Tmin::Const(t)
                 } else {
                     let r = inside(&tmin, "Tmin::Reg {", "}")?;
                     let part = |k: &str| r.split(',').find_map(|x| x.trim().strip_prefix(k)).ok_or_else(|| format!("no {k} in {tmin:?}")).and_then(number);
-                    Tmin::Reg { reg: part("reg:")? as u8, test: part("test:")? as usize }
+                    Tmin::Reg { reg: narrow(part("reg:")?)?, test: narrow(part("test:")?)? }
                 };
                 sites.push(Site {
-                    entry: number(&get(&s, "entry")?)? as usize,
-                    exit: number(&get(&s, "exit")?)? as usize,
-                    test: number(&get(&s, "test")?)? as usize,
-                    bottom: option(&get(&s, "bottom")?)?.map(|b| b as usize),
+                    entry: value(&get(&s, "entry")?)?,
+                    exit: value(&get(&s, "exit")?)?,
+                    test: value(&get(&s, "test")?)?,
+                    bottom: option(&get(&s, "bottom")?)?,
                     ray,
-                    view: number(&get(&s, "view")?)? as usize,
-                    roots: leak(list(&get(&s, "roots")?)?.iter().map(|&r| r as usize).collect()),
-                    flags: number(&get(&s, "flags")?)? as u32,
-                    lane_flags: option(&get(&s, "lane_flags")?)?.map(|r| r as u8),
-                    mask: number(&get(&s, "mask")?)? as u32,
+                    view: value(&get(&s, "view")?)?,
+                    roots: leak(list(&get(&s, "roots")?)?),
+                    flags: value(&get(&s, "flags")?)?,
+                    lane_flags: option(&get(&s, "lane_flags")?)?,
+                    mask: value(&get(&s, "mask")?)?,
                     tmin,
                     outputs: meanings(&get(&s, "outputs")?)?,
                     loads: fields(&get(&s, "loads")?)?,
                     body: done_body.take().ok_or("a site without its body line")?,
-                    group: leak(list(&get(&s, "group")?)?.iter().map(|&g| g as usize).collect()),
+                    group: leak(list(&get(&s, "group")?)?),
                 });
                 continue;
             }
-            "}," => continue,
+            _ if in_sites && site.is_none() => return Err(format!("expected a site, got {line:?}")),
             _ => {}
         }
         let (key, value) = line.split_once(':').ok_or_else(|| format!("not a field: {line:?}"))?;
         let value = value.trim().trim_end_matches(',').trim().to_string();
-        if let Some(b) = body.as_mut() {
-            b.push((key.to_string(), value));
-        } else if let Some(s) = site.as_mut() {
-            s.push((key.to_string(), value));
+        let fields = if let Some(b) = body.as_mut() {
+            Some((b, &["c", "j", "decision", "commit", "candidates", "loads", "scalars"][..]))
         } else {
+            site.as_mut().map(|s| (s, &[
+                "entry", "exit", "test", "bottom", "ray", "view", "roots", "flags", "lane_flags",
+                "mask", "tmin", "outputs", "loads", "group",
+            ][..]))
+        };
+        if let Some((fields, allowed)) = fields {
+            if !allowed.contains(&key) || fields.iter().any(|(k, _)| k == key) {
+                return Err(format!("unknown or repeated field: {key}"));
+            }
+            fields.push((key.to_string(), value));
+        } else {
+            if !keys.insert(key.to_string()) {
+                return Err(format!("repeated field: {key}"));
+            }
             match key {
                 "hash" => hash = Some(number(&value)?),
-                "unread" => unread = Some(leak(list(&value)?.iter().map(|&r| r as u8).collect())),
-                "own_lanes" => own_lanes = Some(leak(list(&value)?.iter().map(|&o| o as usize).collect())),
-                "unrolled" => unrolled = Some(leak(list(&value)?.iter().map(|&o| o as usize).collect())),
+                "unread" => unread = Some(leak(list(&value)?)),
+                "own_lanes" => own_lanes = Some(leak(list(&value)?)),
+                "unrolled" => unrolled = Some(leak(list(&value)?)),
                 other => return Err(format!("no such field of an entry: {other:?}")),
             }
         }
@@ -324,7 +382,7 @@ pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
     files.sort();
     let mut out: Vec<Entry> = Vec::new();
     for (h, path) in files {
-        if listed(h) {
+        if listed(h) || out.last().is_some_and(|e| e.hash == h) {
             eprintln!("RT-LOCAL {h:016x}: not read: the program is in the table");
             continue;
         }
@@ -360,6 +418,7 @@ pub(super) fn write(hash: u64, text: &str, notes: &[String]) {
     let path = dir.join(format!("{hash:016x}.sites"));
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, t)) {
         eprintln!("RT-LOCAL {hash:016x}: not written to {}: {e}", path.display());
+        return;
     }
     // (an earlier run's refusal no longer stands)
     let _ = std::fs::remove_file(dir.join(format!("{hash:016x}.refused.txt")));
@@ -413,11 +472,60 @@ mod tests {
         assert_eq!(read, super::super::LISTED.len());
     }
 
+    #[test]
+    fn local_files_are_checked_against_the_program_before_substitution() {
+        use super::super::{LISTED, derive, listed, plan, table};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+        // Use a fresh process so the table OnceLock and environment stay isolated.
+        if std::env::var_os("LARP_TEST_LOCAL_SITES").is_some() {
+            let mut entry = parse(&derive::rust(&LISTED[0])).unwrap();
+            entry.hash = 1;
+            let text = derive::rust(&entry);
+            write(1, &text, &[]);
+            write(2, &text, &[]); // wrong hash
+            write(3, "Entry {", &[]); // incomplete
+            write(LISTED[0].hash, &text, &[]); // cannot replace a built-in
+            assert_eq!(table().len(), LISTED.len() + 1);
+            assert!(listed(1) && !listed(2) && !listed(3));
+            let native = NativeProgram {
+                stage: HwStage::Cs, wave64: false, vgprs: 128, layout: vec![], used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }),
+                code: 0xbf81_0000u32.to_le_bytes().to_vec(),
+            };
+            let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
+            assert!(matches!(plan(1, &native, &p), Some(Err(why)) if why.contains("no single block at E")));
+            return;
+        }
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let dir = std::env::temp_dir().join(format!("larp-local-sites-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{here}::local_files_are_checked_against_the_program_before_substitution")])
+            .env("LARP_TEST_LOCAL_SITES", "1")
+            .env("LARP_SITES_LOCAL", &dir)
+            .env("LARP_SITES_WRITE", &dir)
+            .env_remove("LARP_SITES_LOCAL_ONLY")
+            .output();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let out = run.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+    }
+
     /// A text that is not an entry is refused with a reason, not read in part.
     #[test]
     fn broken_text_is_refused() {
         let text = super::super::derive::rust(&super::super::LISTED[0]);
         assert!(parse("").is_err());
+        assert!(number("1 << 64").is_err());
+        assert!(field("Field::ObjectToWorld(12)").is_err());
+        assert!(field("Field::TriangleVertex(256)").is_err());
+        assert!(number(&"1 << ".repeat(1_000)).is_err());
+        assert!(parse(&text.replace("lane_flags: None,", "lane_flags: Some(256),")).is_err());
+        assert!(parse(&text.replace("flags: ", "flags: 0x100000000 | ")).is_err());
+        assert!(parse(&text.replace("ray: [", "ray: [65536 | ")).is_err());
+        assert!(parse(&text.replace("unread: ", "unread: &[],\n    unread: ")).is_err());
         assert!(parse(&text.replace("Meaning::Hit", "Meaning::Hot")).is_err());
         assert!(parse(&text[..text.len() / 2]).is_err());
         let without_flags: String = text.lines().filter(|l| !l.trim_start().starts_with("flags:")).collect::<Vec<_>>().join("\n");

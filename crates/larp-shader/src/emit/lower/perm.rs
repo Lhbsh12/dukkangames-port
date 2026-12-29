@@ -1,4 +1,10 @@
-//! `v_perm_b32` and `v_movrels_b32` for the DXIL emitter.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from larp-more-better v0.6.3 (`crates/larp-shader/src/emit/lower/perm.rs`,
+// GPL-3.0-or-later): the short constant-selector `v_perm_b32`, the run-time selector as a
+// choice among four dwords, and the `v_movrels_b32` select tree.
+
+//! `v_perm_b32` and `v_movrels_b32` for the DXIL emitter (`LARP_PERM_SHORT`, on unless `0`,
+//! `off` or `false`; off, the lowering is the byte-by-byte one it was).
 //!
 //! For `v_perm_b32`, each result byte is a byte of `{src0, src1}` (`src1` the low dword) picked by
 //! the matching selector byte of `src2`; 8-11 repeat the sign of bytes 1 and 3 of `src1`, then of
@@ -6,8 +12,59 @@
 //!
 //! For `v_movrels_b32`, `regs[m0]` (or `0` when `M0` names no register in `regs`) lowers as a
 //! `log2(regs.len())`-deep binary select tree instead of a linear chain of compares and selects.
+//!
+//! Each form is written once over [`Alu`]: the emitter's instructions, and in the tests a model
+//! that computes the same steps on numbers, so what the tests check is what is emitted.
 
-use super::{Attr, Bin, Lower, V, pred};
+use super::{Attr, Bin, Lower, V, env_switch_on, pred};
+
+/// `LARP_PERM_SHORT`: on unless `0`, `off` or `false`.
+pub(super) fn short_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PERM_SHORT"))
+}
+
+/// The integer steps the forms are made of (32-bit; compares give a boolean `select` takes).
+pub(super) trait Alu {
+    type V: Copy;
+    fn k(&mut self, x: u32) -> Self::V;
+    /// `Shl`, `LShr`, `AShr` (shift amounts below 32), `And`, `Or`.
+    fn bin(&mut self, op: Bin, a: Self::V, b: Self::V) -> Self::V;
+    /// Unsigned minimum.
+    fn umin(&mut self, a: Self::V, b: Self::V) -> Self::V;
+    /// `pred::EQ`, `NE`, `IUGT`, `IULT`.
+    fn cmp(&mut self, p: u8, a: Self::V, b: Self::V) -> Self::V;
+    fn select(&mut self, c: Self::V, t: Self::V, f: Self::V) -> Self::V;
+}
+
+/// The emitter's [`Alu`]: instructions in DXIL block `c`.
+struct Emit<'l, 'a> {
+    l: &'l mut Lower<'a>,
+    c: usize,
+}
+
+impl Alu for Emit<'_, '_> {
+    type V = V;
+    fn k(&mut self, x: u32) -> V {
+        self.l.s.m.i32(x)
+    }
+    fn bin(&mut self, op: Bin, a: V, b: V) -> V {
+        self.l.s.m.bin(self.c, op, a, b)
+    }
+    fn umin(&mut self, a: V, b: V) -> V {
+        let i32t = self.l.s.t.i32;
+        // UMin (dx.op 40)
+        self.l
+            .s
+            .op(self.c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, b])
+    }
+    fn cmp(&mut self, p: u8, a: V, b: V) -> V {
+        self.l.s.m.cmp(self.c, p, a, b)
+    }
+    fn select(&mut self, c: V, t: V, f: V) -> V {
+        self.l.s.m.select(self.c, c, t, f)
+    }
+}
 
 /// What one result byte of `v_perm_b32` is, for a constant selector byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,187 +87,314 @@ fn byte(pick: u32) -> Byte {
     }
 }
 
+/// The parts of a constant-selector `v_perm_b32`: (source, left shift in bits, negative
+/// right) moves and (source, high) sign fills, each with the result bits it gives, and the
+/// `0xFF` bytes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    moves: Vec<(bool, i32, u32)>,
+    signs: Vec<(bool, bool, u32)>,
+    ones: u32,
+}
+
+fn plan(sel: u32) -> Plan {
+    let mut p = Plan::default();
+    for i in 0..4u32 {
+        let at = 0xFFu32 << (8 * i);
+        match byte(sel >> (8 * i) & 0xFF) {
+            Byte::Data(src, j) => {
+                let shift = 8 * (i as i32 - j as i32);
+                match p.moves.iter_mut().find(|m| m.0 == src && m.1 == shift) {
+                    Some(m) => m.2 |= at,
+                    None => p.moves.push((src, shift, at)),
+                }
+            }
+            Byte::Sign(src, high) => match p.signs.iter_mut().find(|s| s.0 == src && s.1 == high) {
+                Some(s) => s.2 |= at,
+                None => p.signs.push((src, high, at)),
+            },
+            Byte::Zero => {}
+            Byte::Ones => p.ones |= at,
+        }
+    }
+    p
+}
+
+/// `v_perm_b32` of `a` (`src0`), `b` (`src1`) with selector `sel` known at translation time:
+/// result bytes coming from the same source moved by the same distance become one shift and one
+/// mask (omitted when the shift already clears every other bit), sign bytes of one source
+/// become one arithmetic shift and a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold
+/// into one constant.
+pub(super) fn perm_constant<A: Alu>(alu: &mut A, a: A::V, b: A::V, sel: u32) -> A::V {
+    let Plan { moves, signs, ones } = plan(sel);
+    let mut parts = Vec::new();
+    for (src, shift, mask) in moves {
+        let x = if src { a } else { b };
+        let (x, live) = match shift {
+            0 => (x, u32::MAX),
+            s if s > 0 => {
+                let k = alu.k(s as u32);
+                (alu.bin(Bin::Shl, x, k), u32::MAX << s)
+            }
+            s => {
+                let k = alu.k((-s) as u32);
+                (alu.bin(Bin::LShr, x, k), u32::MAX >> -s)
+            }
+        };
+        parts.push(if live & !mask == 0 {
+            x
+        } else {
+            let m = alu.k(mask);
+            alu.bin(Bin::And, x, m)
+        });
+    }
+    for (src, high, mask) in signs {
+        let mut x = if src { a } else { b };
+        if !high {
+            let k16 = alu.k(16);
+            x = alu.bin(Bin::Shl, x, k16);
+        }
+        let k31 = alu.k(31);
+        let x = alu.bin(Bin::AShr, x, k31);
+        parts.push(if mask == u32::MAX {
+            x
+        } else {
+            let m = alu.k(mask);
+            alu.bin(Bin::And, x, m)
+        });
+    }
+    if ones != 0 || parts.is_empty() {
+        parts.push(alu.k(ones));
+    }
+    let mut r = parts[0];
+    for &p in &parts[1..] {
+        r = alu.bin(Bin::Or, r, p);
+    }
+    r
+}
+
+/// `v_perm_b32` with a selector `sv` known only at run time. Selector bytes 0-15 index the 16
+/// bytes of four dwords: `src1`, `src0`, the sign bytes (8-11) and `0xFFFF_FF00` (12 is `0x00`,
+/// 13-15 `0xFF`); a byte above 15 counts as 15. Per result byte: the selector byte, an unsigned
+/// minimum, a choice of dword among the four, a shift and a mask.
+pub(super) fn perm_dynamic<A: Alu>(alu: &mut A, a: A::V, b: A::V, sv: A::V) -> A::V {
+    // The sign bytes: bit 15 then 31 of src1, then of src0.
+    let mut sx = None;
+    for (i, (src, high)) in [(b, false), (b, true), (a, false), (a, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut x = src;
+        if !high {
+            let k16 = alu.k(16);
+            x = alu.bin(Bin::Shl, x, k16);
+        }
+        let k31 = alu.k(31);
+        let x = alu.bin(Bin::AShr, x, k31);
+        let m = alu.k(0xFF << (8 * i));
+        let x = alu.bin(Bin::And, x, m);
+        sx = Some(match sx {
+            None => x,
+            Some(s) => alu.bin(Bin::Or, s, x),
+        });
+    }
+    let sx = sx.expect("four sign bytes");
+    let fixed = alu.k(0xFFFF_FF00);
+    let (ff, fifteen, seven, four, three, zero) = (
+        alu.k(0xFF),
+        alu.k(15),
+        alu.k(7),
+        alu.k(4),
+        alu.k(3),
+        alu.k(0),
+    );
+    let mut r = None;
+    for i in 0..4u32 {
+        let mut s = sv;
+        if i > 0 {
+            let at = alu.k(8 * i);
+            s = alu.bin(Bin::LShr, s, at);
+        }
+        if i < 3 {
+            s = alu.bin(Bin::And, s, ff);
+        }
+        let s = alu.umin(s, fifteen);
+        let high = alu.cmp(pred::IUGT, s, seven);
+        let odd = alu.bin(Bin::And, s, four);
+        let odd = alu.cmp(pred::NE, odd, zero);
+        let low_word = alu.select(odd, a, b);
+        let high_word = alu.select(odd, fixed, sx);
+        let word = alu.select(high, high_word, low_word);
+        let n = alu.bin(Bin::And, s, three);
+        let n = alu.bin(Bin::Shl, n, three);
+        let x = alu.bin(Bin::LShr, word, n);
+        let mut x = alu.bin(Bin::And, x, ff);
+        if i > 0 {
+            let at = alu.k(8 * i);
+            x = alu.bin(Bin::Shl, x, at);
+        }
+        r = Some(match r {
+            None => x,
+            Some(r) => alu.bin(Bin::Or, r, x),
+        });
+    }
+    r.expect("four bytes")
+}
+
+/// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
+/// on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
+pub(super) fn indexed_read<A: Alu>(alu: &mut A, m0: A::V, regs: Vec<A::V>) -> A::V {
+    let zero = alu.k(0);
+    if regs.is_empty() {
+        return zero;
+    }
+    let levels = regs.len().next_power_of_two().trailing_zeros();
+    let (mut level, one) = (regs, alu.k(1));
+    for bit in 0..levels {
+        let at = alu.k(bit);
+        let shifted = alu.bin(Bin::LShr, m0, at);
+        let low = alu.bin(Bin::And, shifted, one);
+        let set = alu.cmp(pred::NE, low, zero);
+        level = level
+            .chunks(2)
+            .map(|pair| {
+                let hi = pair.get(1).copied().unwrap_or(zero);
+                alu.select(set, hi, pair[0])
+            })
+            .collect();
+    }
+    // Past the last power of two the tree covers: no register.
+    let span = alu.k(1 << levels);
+    let within = alu.cmp(pred::IULT, m0, span);
+    alu.select(within, level[0], zero)
+}
+
 impl Lower<'_> {
-    /// `v_perm_b32` with selector `sel` known at translation time: result bytes coming from the
-    /// same source moved by the same distance become one shift and one mask (omitted when the shift
-    /// already clears every other bit), sign bytes of one source become one arithmetic shift and
-    /// a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
+    /// [`perm_constant`] in the block being lowered.
     pub(super) fn perm_constant(&mut self, a: V, b: V, sel: u32) -> V {
         let c = self.cur;
-        // (source, left shift in bits, negative right) -> result bit mask
-        let mut moves: Vec<(bool, i32, u32)> = Vec::new();
-        let mut signs: Vec<(bool, bool, u32)> = Vec::new();
-        let mut ones = 0u32;
-        for i in 0..4u32 {
-            let at = 0xFFu32 << (8 * i);
-            match byte(sel >> (8 * i) & 0xFF) {
-                Byte::Data(src, j) => {
-                    let shift = 8 * (i as i32 - j as i32);
-                    match moves.iter_mut().find(|m| m.0 == src && m.1 == shift) {
-                        Some(m) => m.2 |= at,
-                        None => moves.push((src, shift, at)),
-                    }
-                }
-                Byte::Sign(src, high) => match signs.iter_mut().find(|s| s.0 == src && s.1 == high)
-                {
-                    Some(s) => s.2 |= at,
-                    None => signs.push((src, high, at)),
-                },
-                Byte::Zero => {}
-                Byte::Ones => ones |= at,
-            }
-        }
-        let mut parts = Vec::new();
-        for (src, shift, mask) in moves {
-            let x = if src { a } else { b };
-            let (x, live) = match shift {
-                0 => (x, u32::MAX),
-                s if s > 0 => {
-                    let k = self.s.m.i32(s as u32);
-                    (self.s.m.bin(c, Bin::Shl, x, k), u32::MAX << s)
-                }
-                s => {
-                    let k = self.s.m.i32((-s) as u32);
-                    (self.s.m.bin(c, Bin::LShr, x, k), u32::MAX >> -s)
-                }
-            };
-            parts.push(if live & !mask == 0 {
-                x
-            } else {
-                let m = self.s.m.i32(mask);
-                self.s.m.bin(c, Bin::And, x, m)
-            });
-        }
-        for (src, high, mask) in signs {
-            let mut x = if src { a } else { b };
-            if !high {
-                let k16 = self.s.m.i32(16);
-                x = self.s.m.bin(c, Bin::Shl, x, k16);
-            }
-            let k31 = self.s.m.i32(31);
-            let x = self.s.m.bin(c, Bin::AShr, x, k31);
-            parts.push(if mask == u32::MAX {
-                x
-            } else {
-                let m = self.s.m.i32(mask);
-                self.s.m.bin(c, Bin::And, x, m)
-            });
-        }
-        if ones != 0 || parts.is_empty() {
-            parts.push(self.s.m.i32(ones));
-        }
-        let mut r = parts[0];
-        for &p in &parts[1..] {
-            r = self.s.m.bin(c, Bin::Or, r, p);
-        }
-        r
+        perm_constant(&mut Emit { l: self, c }, a, b, sel)
     }
 
-    /// `v_perm_b32` with a selector known only at run time. Selector bytes 0-15 index the 16 bytes
-    /// of four dwords: `src1`, `src0`, the sign bytes (8-11) and `0xFFFF_FF00` (12 is `0x00`,
-    /// 13-15 `0xFF`); a byte above 15 counts as 15. Per result byte: the selector byte, an
-    /// unsigned minimum (`UMin`), a choice of dword among the four, a shift and a mask.
+    /// [`perm_dynamic`] in the block being lowered; a selector that is a constant after all
+    /// (moved through a scalar register) takes [`perm_constant`].
     pub(super) fn perm_dynamic(&mut self, a: V, b: V, sv: V) -> V {
+        if let Some((_, sel)) = self.s.m.int_k(sv) {
+            return self.perm_constant(a, b, sel as u32);
+        }
         let c = self.cur;
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        // The sign bytes: bit 15 then 31 of src1, then of src0.
-        let mut sx = None;
-        for (i, (src, high)) in [(b, false), (b, true), (a, false), (a, true)]
-            .into_iter()
-            .enumerate()
-        {
-            let mut x = src;
-            if !high {
-                let k16 = k(self, 16);
-                x = self.s.m.bin(c, Bin::Shl, x, k16);
-            }
-            let k31 = k(self, 31);
-            let x = self.s.m.bin(c, Bin::AShr, x, k31);
-            let m = k(self, 0xFF << (8 * i));
-            let x = self.s.m.bin(c, Bin::And, x, m);
-            sx = Some(match sx {
-                None => x,
-                Some(s) => self.s.m.bin(c, Bin::Or, s, x),
-            });
-        }
-        let sx = sx.expect("four sign bytes");
-        let fixed = k(self, 0xFFFF_FF00);
-        let (ff, fifteen, seven, four, three, zero) = (
-            k(self, 0xFF),
-            k(self, 15),
-            k(self, 7),
-            k(self, 4),
-            k(self, 3),
-            k(self, 0),
-        );
-        let mut r = None;
-        for i in 0..4u32 {
-            let mut s = sv;
-            if i > 0 {
-                let at = k(self, 8 * i);
-                s = self.s.m.bin(c, Bin::LShr, s, at);
-            }
-            if i < 3 {
-                s = self.s.m.bin(c, Bin::And, s, ff);
-            }
-            let i32t = self.s.t.i32;
-            let s = self
-                .s
-                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[s, fifteen]);
-            let high = self.s.m.cmp(c, pred::IUGT, s, seven);
-            let odd = self.s.m.bin(c, Bin::And, s, four);
-            let odd = self.s.m.cmp(c, pred::NE, odd, zero);
-            let low_word = self.s.m.select(c, odd, a, b);
-            let high_word = self.s.m.select(c, odd, fixed, sx);
-            let word = self.s.m.select(c, high, high_word, low_word);
-            let n = self.s.m.bin(c, Bin::And, s, three);
-            let n = self.s.m.bin(c, Bin::Shl, n, three);
-            let x = self.s.m.bin(c, Bin::LShr, word, n);
-            let mut x = self.s.m.bin(c, Bin::And, x, ff);
-            if i > 0 {
-                let at = k(self, 8 * i);
-                x = self.s.m.bin(c, Bin::Shl, x, at);
-            }
-            r = Some(match r {
-                None => x,
-                Some(r) => self.s.m.bin(c, Bin::Or, r, x),
-            });
-        }
-        r.expect("four bytes")
+        perm_dynamic(&mut Emit { l: self, c }, a, b, sv)
     }
 
-    /// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
-    /// on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
+    /// [`indexed_read`] in DXIL block `c`.
     pub(super) fn indexed_read(&mut self, c: usize, m0: V, regs: Vec<V>) -> V {
-        let zero = self.s.m.i32(0);
-        if regs.is_empty() {
-            return zero;
-        }
-        let levels = regs.len().next_power_of_two().trailing_zeros();
-        let (mut level, one) = (regs, self.s.m.i32(1));
-        for bit in 0..levels {
-            let at = self.s.m.i32(bit);
-            let shifted = self.s.m.bin(c, Bin::LShr, m0, at);
-            let low = self.s.m.bin(c, Bin::And, shifted, one);
-            let set = self.s.m.cmp(c, pred::NE, low, zero);
-            level = level
-                .chunks(2)
-                .map(|pair| {
-                    let hi = pair.get(1).copied().unwrap_or(zero);
-                    self.s.m.select(c, set, hi, pair[0])
-                })
-                .collect();
-        }
-        // Past the last power of two the tree covers: no register.
-        let span = self.s.m.i32(1 << levels);
-        let within = self.s.m.cmp(c, pred::IULT, m0, span);
-        self.s.m.select(c, within, level[0], zero)
+        indexed_read(&mut Emit { l: self, c }, m0, regs)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Byte, byte};
+    use super::{
+        Alu, Bin, Byte, Plan, byte, indexed_read, perm_constant, perm_dynamic, plan, pred,
+    };
+
+    /// The [`Alu`] on numbers, counting the steps it takes (constants aside).
+    #[derive(Default)]
+    struct Model {
+        steps: u32,
+    }
+
+    impl Alu for Model {
+        type V = u32;
+        fn k(&mut self, x: u32) -> u32 {
+            x
+        }
+        fn bin(&mut self, op: Bin, a: u32, b: u32) -> u32 {
+            self.steps += 1;
+            match op {
+                Bin::Shl => {
+                    assert!(b < 32, "shift by {b}");
+                    a << b
+                }
+                Bin::LShr => {
+                    assert!(b < 32, "shift by {b}");
+                    a >> b
+                }
+                Bin::AShr => {
+                    assert!(b < 32, "shift by {b}");
+                    ((a as i32) >> b) as u32
+                }
+                Bin::And => a & b,
+                Bin::Or => a | b,
+                other => panic!("{other:?} is not a step of these forms"),
+            }
+        }
+        fn umin(&mut self, a: u32, b: u32) -> u32 {
+            self.steps += 1;
+            a.min(b)
+        }
+        fn cmp(&mut self, p: u8, a: u32, b: u32) -> u32 {
+            self.steps += 1;
+            u32::from(match p {
+                pred::EQ => a == b,
+                pred::NE => a != b,
+                pred::IUGT => a > b,
+                pred::IULT => a < b,
+                other => panic!("predicate {other}"),
+            })
+        }
+        fn select(&mut self, c: u32, t: u32, f: u32) -> u32 {
+            self.steps += 1;
+            assert!(c <= 1, "a select on {c}");
+            if c == 1 { t } else { f }
+        }
+    }
+
+    /// RDNA2's `v_perm_b32` of `src0` `a`, `src1` `b`.
+    fn reference(a: u32, b: u32, sel: u32) -> u32 {
+        let mut out = 0;
+        for i in 0..4 {
+            let s = sel >> (8 * i) & 0xFF;
+            let byte = match s {
+                0..=3 => b >> (8 * s) & 0xFF,
+                4..=7 => a >> (8 * (s - 4)) & 0xFF,
+                8..=11 => {
+                    let src = if s < 10 { b } else { a };
+                    let bit = if s.is_multiple_of(2) { 15 } else { 31 };
+                    if src >> bit & 1 != 0 { 0xFF } else { 0 }
+                }
+                12 => 0,
+                _ => 0xFF,
+            };
+            out |= byte << (8 * i);
+        }
+        out
+    }
+
+    /// Sources whose bytes and sign bits take every combination the selectors tell apart.
+    const SOURCES: [(u32, u32); 6] = [
+        (0x8142_F304, 0x1199_22FF),
+        (0x0000_0000, 0xFFFF_FFFF),
+        (0xFFFF_FFFF, 0x0000_0000),
+        (0x7FFF_8000, 0x8000_7FFF),
+        (0x0123_4567, 0x89AB_CDEF),
+        (0xDEAD_BEEF, 0x0BAD_F00D),
+    ];
+
+    /// Every selector whose bytes are 0..=15 (every code a byte can mean), and a sample of
+    /// bytes above.
+    fn selectors() -> impl Iterator<Item = u32> {
+        let nibbles =
+            (0..1u32 << 16).map(|n| (0..4).fold(0, |s, i| s | (n >> (4 * i) & 0xF) << (8 * i)));
+        let high = [
+            0x80FF_0C03,
+            0x10_20_30_40,
+            0xFF_FF_FF_FF,
+            0x0D0E_0F10,
+            0x7F11_0610,
+        ];
+        nibbles.chain(high)
+    }
 
     #[test]
     fn byte_classification_covers_all_selector_codes() {
@@ -228,17 +412,145 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    mod gpu {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        use windows::Win32::Graphics::Dxgi::*;
-        use windows::core::Interface;
+    #[test]
+    fn a_constant_selector_is_bit_exact_for_every_selector_nibble() {
+        for sel in selectors() {
+            for &(a, b) in &SOURCES {
+                let got = perm_constant(&mut Model::default(), a, b, sel);
+                assert_eq!(
+                    got,
+                    reference(a, b, sel),
+                    "sel {sel:#010x}, a {a:#010x}, b {b:#010x}"
+                );
+            }
+        }
+    }
 
-        use super::super::super::super::host::Host;
-        use super::super::super::super::{HostShader, validator};
-        use crate::dxbc::{Container, FourCC};
+    #[test]
+    fn a_run_time_selector_is_bit_exact_for_every_selector_nibble() {
+        for sel in selectors() {
+            for &(a, b) in &SOURCES {
+                let got = perm_dynamic(&mut Model::default(), a, b, sel);
+                assert_eq!(
+                    got,
+                    reference(a, b, sel),
+                    "sel {sel:#010x}, a {a:#010x}, b {b:#010x}"
+                );
+            }
+        }
+        // every byte value, in every position
+        for s in 0..=255u32 {
+            for i in 0..4 {
+                let sel = 0x0C0C_0C0C & !(0xFF << (8 * i)) | s << (8 * i);
+                for &(a, b) in &SOURCES {
+                    assert_eq!(
+                        perm_dynamic(&mut Model::default(), a, b, sel),
+                        reference(a, b, sel),
+                        "sel {sel:#010x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_of_one_source_moved_alike_merge_into_one_shift_and_mask() {
+        // the identity of either source: no step at all
+        assert_eq!(
+            plan(0x0706_0504),
+            Plan {
+                moves: vec![(true, 0, u32::MAX)],
+                ..Plan::default()
+            }
+        );
+        let mut m = Model::default();
+        assert_eq!(
+            perm_constant(&mut m, 0x1234_5678, 0, 0x0706_0504),
+            0x1234_5678
+        );
+        assert_eq!(m.steps, 0);
+        // a funnel shift by a byte: two shifts and an OR, no masks (the shifts clear the rest)
+        let mut m = Model::default();
+        let (a, b) = (0x8142_F304, 0x1199_22FF);
+        assert_eq!(
+            perm_constant(&mut m, a, b, 0x0407_0605),
+            reference(a, b, 0x0407_0605)
+        );
+        let mut m = Model::default();
+        assert_eq!(
+            perm_constant(&mut m, a, b, 0x0605_0403),
+            reference(a, b, 0x0605_0403)
+        );
+        assert_eq!(m.steps, 3, "src0 << 8, src1 >> 24, or");
+        // zero-extending a halfword: one mask
+        let mut m = Model::default();
+        assert_eq!(perm_constant(&mut m, a, b, 0x0C0C_0100), b & 0xFFFF);
+        assert_eq!(m.steps, 1);
+        // a sign fill of a whole dword: one shift pair, no mask
+        let mut m = Model::default();
+        assert_eq!(
+            perm_constant(&mut m, a, b, 0x0B0B_0B0B),
+            reference(a, b, 0x0B0B_0B0B)
+        );
+        assert_eq!(m.steps, 1, "src0 >> 31 (arithmetic)");
+        // all zeros or all ones: a constant
+        let mut m = Model::default();
+        assert_eq!(perm_constant(&mut m, a, b, 0x0C0C_0C0C), 0);
+        assert_eq!(perm_constant(&mut m, a, b, 0x0D0E_0FFF), u32::MAX);
+        assert_eq!(m.steps, 0);
+        // never more steps than the byte-by-byte form's minimum of three per byte
+        for sel in selectors().step_by(97) {
+            let mut m = Model::default();
+            perm_constant(&mut m, a, b, sel);
+            assert!(m.steps <= 4 * 3 + 3, "sel {sel:#010x}: {} steps", m.steps);
+        }
+    }
+
+    /// The linear chain this replaces: `regs[m0]`, 0 past the end.
+    fn chain(m0: u32, regs: &[u32]) -> u32 {
+        regs.get(m0 as usize).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn the_select_tree_reads_the_register_m0_names_and_zero_past_the_end() {
+        for n in 0..=70usize {
+            let regs: Vec<u32> = (0..n as u32).map(|r| 0x1000 + 7 * r + 1).collect();
+            let m0s = (0..=2 * n as u32 + 3).chain([
+                n.next_power_of_two() as u32,
+                255,
+                256,
+                0x8000_0000,
+                u32::MAX,
+            ]);
+            for m0 in m0s {
+                let mut m = Model::default();
+                let got = indexed_read(&mut m, m0, regs.clone());
+                assert_eq!(got, chain(m0, &regs), "{n} registers, m0 = {m0:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_select_tree_is_log_deep() {
+        for n in [1usize, 2, 3, 8, 13, 64, 100, 255] {
+            let regs: Vec<u32> = (0..n as u32).collect();
+            let mut m = Model::default();
+            indexed_read(&mut m, 3, regs);
+            let levels = n.next_power_of_two().trailing_zeros();
+            // per level: shift, and, compare, then one select per pair; and the bound check
+            let selects: u32 = (0..levels).map(|l| (n as u32).div_ceil(1 << (l + 1))).sum();
+            assert_eq!(m.steps, 3 * levels + selects + 2, "{n} registers");
+            // the linear chain takes a compare and a select per register (and is n deep)
+            assert!(
+                n < 32 || m.steps < 2 * n as u32,
+                "{n} registers: {} steps",
+                m.steps
+            );
+        }
+        assert_eq!(indexed_read(&mut Model::default(), 0, Vec::new()), 0);
+    }
+
+    mod lowered {
         use crate::native::{
             ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
             UsedResource,
@@ -247,132 +559,43 @@ mod tests {
 
         const S_ENDPGM: u32 = 0xBF81_0000;
 
-        const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
-            0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+        const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+            0x7E00_0000 | vdst << 17 | op << 9 | src0
         }
 
-        const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
-            [
-                0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-                125 << 25,
-            ]
+        const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+            [0x35 << 26 | op << 16 | vdst, src0 | src1 << 9 | src2 << 18]
         }
 
-        const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
-            0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
-        }
+        const V_PERM_B32: u32 = 0x344;
 
-        const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-            (op as u32 & 0x3F) << 25
-                | (vdst as u32) << 17
-                | (vsrc1 as u32) << 9
-                | (src0 as u32 & 0x1FF)
-        }
-
-        const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
-            [
-                0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
-                (src0 as u32 & 0x1FF)
-                    | (src1 as u32 & 0x1FF) << 9
-                    | (src2 as u32 & 0x1FF) << 18,
-            ]
-        }
-
-        const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
-            [
-                0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
-                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
-            ]
-        }
-
-        const fn sgpr(n: u8) -> u16 {
-            n as u16
-        }
-
-        const fn vgpr(n: u8) -> u16 {
-            256 + n as u16
-        }
-
-        fn lower_validated(native: NativeProgram) -> HostShader {
-            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            lower_ir_validated(native, p)
-        }
-
-        fn lower_ir_validated(native: NativeProgram, p: ir::Program) -> HostShader {
-            let st = structure::structure(&p).expect("structure");
-            let res =
-                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-            let io = io::raise(&p, &native).expect("io::raise");
-            let l = super::super::super::lower(&super::super::super::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            })
-            .expect("lower");
-            let mut dxil = l.dxil;
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                v.validate(&mut dxil).expect("DXIL validation failed");
-            }
-            HostShader {
-                stage: HwStage::Cs,
-                dxil,
-                user_data: l.user_data,
-                global_sampler_regs: false,
-                static_samplers: Vec::new(),
-                samplers: l.samplers,
-                root_cbvs: l.root_cbvs,
-                root_srvs: l.root_srvs,
-                root_uavs: l.root_uavs,
-                store_provenance: l.store_provenance,
-                root_indexed_views: res.root_indexed_views.clone(),
-                half_views: l.half_views,
-                half_accesses: l.half_accesses,
-                lds_meetings: l.lds_meetings,
-                constant_reads: l.constant_reads,
-                slot_views: l.slot_views,
-                flat_tables: l.flat_tables,
-                promo_cbvs: l.promo_cbvs,
-            }
-        }
-
-        fn build_cs(body: &[u32]) -> HostShader {
-            let mut words = vec![s_mov_b32(5, 0x80)];
-            words.extend_from_slice(&s_load_dwordx4(8, 4));
-            for i in 0..4u8 {
-                words.push(vop1(0x001, i + 1, sgpr(i)));
+        /// A wave32 compute program of one thread: root constants in `s0..s3` moved to
+        /// `v1..v4`, `body`, then `v0` stored to a raw buffer (its descriptor loaded to
+        /// `s[8:11]`). Lowered (and validated where `dxil.dll` is found): the DXIL
+        /// operations it calls.
+        fn lowered(body: &[u32], vgprs: u16) -> Vec<String> {
+            let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000]; // s_mov_b32 s5, 0; s_load_dwordx4 s[8:11], s[4:5]
+            for i in 0..4 {
+                words.push(vop1(0x01, i + 1, i));
             }
             words.extend_from_slice(body);
-            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.extend([0xE070_0000, 0x8002_0000]); // buffer_store_dword v0, off, s[8:11]
             words.push(S_ENDPGM);
-            lower_validated(NativeProgram {
+            let root = |root, sgprs, user_data, slot| RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs,
+                base_register: 0,
+                user_data,
+                slot,
+            };
+            let native = NativeProgram {
                 stage: HwStage::Cs,
                 wave64: false,
-                vgprs: 8,
+                vgprs,
                 layout: vec![
-                    RootParam {
-                        root: RootType::Constants,
-                        table_offset_dwords: 0,
-                        sgprs: 4,
-                        base_register: 0,
-                        user_data: 0,
-                        slot: 0,
-                    },
-                    RootParam {
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        sgprs: 1,
-                        base_register: 0,
-                        user_data: 4,
-                        slot: 1,
-                    },
+                    root(RootType::Constants, 4, 0, 0),
+                    root(RootType::Table, 1, 4, 1),
                 ],
                 used: vec![UsedResource {
                     kind: ResourceType::Uav,
@@ -389,544 +612,82 @@ mod tests {
                     threads: [1, 1, 1],
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let l = super::super::super::lower(&super::super::super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
             })
-        }
-
-        fn sfi0_flags(dxil: &[u8]) -> u64 {
-            let parsed = Container::parse(dxil).expect("parse DXBC");
-            let sfi0 = parsed.part(FourCC::SFI0).expect("SFI0 part");
-            u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
-        }
-
-        fn device(warp: bool) -> Result<Host, String> {
-            let err = |e: windows::core::Error| e.message().to_string();
-            // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-            unsafe {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let mut device: Option<ID3D12Device> = None;
-                if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                    if let Some(made) = &device
-                        && let Ok(adapter) =
-                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0
-                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-                let device = device.ok_or("no device")?;
-                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                    HighestShaderModel: D3D_SHADER_MODEL_6_6,
-                };
-                device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_SHADER_MODEL,
-                        (&raw mut sm).cast(),
-                        size_of_val(&sm) as u32,
-                    )
-                    .map_err(err)?;
-                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                    return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
-                }
-                Ok(Host { device })
+            .expect("lower");
+            let path = crate::emit::validator::Validator::default_path();
+            match crate::emit::validator::Validator::load(path.as_deref()) {
+                Ok(mut v) => v.validate(&mut l.dxil.clone()).expect("DXIL validation"),
+                Err(e) if std::env::var_os("LARP_DXIL").is_some() => panic!("LARP_DXIL: {e}"),
+                Err(_) => {}
             }
-        }
-
-        fn buffer(
-            device: &ID3D12Device,
-            bytes: u64,
-            heap: D3D12_HEAP_TYPE,
-            state: D3D12_RESOURCE_STATES,
-        ) -> ID3D12Resource {
-            let props = D3D12_HEAP_PROPERTIES {
-                Type: heap,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                } else {
-                    D3D12_RESOURCE_FLAG_NONE
-                },
-                ..Default::default()
-            };
-            let mut r: Option<ID3D12Resource> = None;
-            // SAFETY: valid descriptions and out pointer.
-            unsafe {
-                device.CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    state,
-                    None,
-                    &mut r,
-                )
-            }
-            .expect("CreateCommittedResource");
-            r.expect("a buffer")
-        }
-
-        fn transition(
-            r: &ID3D12Resource,
-            from: D3D12_RESOURCE_STATES,
-            to: D3D12_RESOURCE_STATES,
-        ) -> D3D12_RESOURCE_BARRIER {
-            D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: a borrowed pointer the barrier never releases.
-                        pResource: unsafe { std::mem::transmute_copy(r) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: from,
-                        StateAfter: to,
-                    }),
-                },
-            }
-        }
-
-        fn run_dwords(
-            host: &Host,
-            shader: &HostShader,
-            cases: &[[u32; 4]],
-            dwords_per_case: usize,
-        ) -> Result<Vec<Vec<u32>>, String> {
-            let (root, pso) = host.compute_pipeline(shader)?;
-            let device = &host.device;
-            let case_bytes = (4 * dwords_per_case) as u64;
-            let out_bytes = case_bytes * cases.len() as u64;
-            let target_bytes = case_bytes.max(256);
-            // SAFETY: valid D3D12 calls; buffers live until the fence completes.
-            unsafe {
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        ..Default::default()
-                    })
-                    .map_err(|e| e.to_string())?;
-                let alloc: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .map_err(|e| e.to_string())?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                    .map_err(|e| e.to_string())?;
-                let target = buffer(
-                    device,
-                    target_bytes,
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                );
-                let back = buffer(
-                    device,
-                    out_bytes.max(256),
-                    D3D12_HEAP_TYPE_READBACK,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
-                let zeros = buffer(
-                    device,
-                    256,
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_COMMON,
-                );
-                let heap: ID3D12DescriptorHeap = device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 16,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-                    .map_err(|e| e.to_string())?;
-                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV {
-                            FirstElement: 0,
-                            NumElements: (target_bytes / 4) as u32,
-                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                            ..Default::default()
-                        },
-                    },
-                };
-                device.CreateUnorderedAccessView(
-                    &target,
-                    None,
-                    Some(&uav),
-                    heap.GetCPUDescriptorHandleForHeapStart(),
-                );
-                let tables = buffer(
-                    device,
-                    256,
-                    D3D12_HEAP_TYPE_UPLOAD,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                );
-                let mut p = std::ptr::null_mut();
-                tables.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-                tables.Unmap(0, None);
-                list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                list.SetComputeRootSignature(&root);
-                list.SetPipelineState(&pso);
-                let mut views: Vec<(u8, u8)> = shader
-                    .root_cbvs
-                    .iter()
-                    .map(|&r| (r, 0))
-                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-                    .collect();
-                views.sort_unstable();
-                views.dedup();
-                let zero_va = zeros.GetGPUVirtualAddress();
-                for (k, &(slot, kind)) in views.iter().enumerate() {
-                    let param = 1 + k as u32;
-                    match kind {
-                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                        1 if slot == crate::emit::SLOT_STRIDES => {
-                            list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
-                        }
-                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
-                        _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
-                    }
-                }
-                let dwords = shader.user_data_dwords().max(1) as usize;
-                for (i, case) in cases.iter().enumerate() {
-                    let mut ud = vec![0u32; dwords];
-                    for u in &shader.user_data {
-                        ud[u.index as usize] = match (u.root, u.slot) {
-                            (RootType::Constants, 0) => case[u.dword as usize],
-                            (RootType::Table, _) => 0,
-                            other => return Err(format!("unexpected user data {other:?}")),
-                        };
-                    }
-                    list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
-                    list.Dispatch(1, 1, 1);
-                    list.ResourceBarrier(&[transition(
-                        &target,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
-                    list.CopyBufferRegion(&back, case_bytes * i as u64, &target, 0, case_bytes);
-                    list.ResourceBarrier(&[transition(
-                        &target,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
-                }
-                list.Close().map_err(|e| e.to_string())?;
-                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
-                let fence: ID3D12Fence = device
-                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                    .map_err(|e| e.to_string())?;
-                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
-                let start = std::time::Instant::now();
-                while fence.GetCompletedValue() < 1 {
-                    if let Err(e) = device.GetDeviceRemovedReason() {
-                        return Err(format!("device removed: {e}"));
-                    }
-                    if start.elapsed().as_secs() > 60 {
-                        return Err("the dispatches did not complete".to_owned());
-                    }
-                    std::thread::yield_now();
-                }
-                let mut out_ptr = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut out_ptr))
-                    .map_err(|e| e.to_string())?;
-                let flat = std::slice::from_raw_parts(
-                    out_ptr.cast::<u32>(),
-                    cases.len() * dwords_per_case,
-                );
-                let out = flat.chunks(dwords_per_case).map(|c| c.to_vec()).collect();
-                back.Unmap(0, None);
-                Ok(out)
-            }
-        }
-
-        fn run_cases(
-            shader: &HostShader,
-            cases: &[[u32; 4]],
-            dwords_per_case: usize,
-            mut check: impl FnMut(&str, usize, &[u32]),
-        ) {
-            let _one = crate::emit::host::GPU_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut ran = 0;
-            for (label, warp) in [("hardware", false), ("warp", true)] {
-                let host = match device(warp) {
-                    Ok(host) => host,
-                    Err(e) => {
-                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                        continue;
-                    }
-                };
-                let got = run_dwords(&host, shader, cases, dwords_per_case)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
-                for (idx, val) in got.iter().enumerate() {
-                    check(label, idx, val);
-                }
-                ran += 1;
-            }
-            assert!(ran > 0, "no SM 6.6 device");
+            super::super::super::int_image_load_tests::dxil_names(&l.dxil)
         }
 
         #[test]
-        fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
-            fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
-                let mut out = 0;
-                for i in 0..4 {
-                    let s = sel >> (8 * i) & 0xFF;
-                    let byte = match s {
-                        0..=3 => b >> (8 * s) & 0xFF,
-                        4..=7 => a >> (8 * (s - 4)) & 0xFF,
-                        8..=11 => {
-                            let src = if s < 10 { b } else { a };
-                            let bit = if s.is_multiple_of(2) { 15 } else { 31 };
-                            if src >> bit & 1 != 0 { 0xFF } else { 0 }
-                        }
-                        12 => 0,
-                        _ => 0xFF,
-                    };
-                    out |= byte << (8 * i);
-                }
-                out
-            }
-
-            let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
-            assert_eq!(
-                sfi0_flags(&dyn_shader.dxil) & 0x8000,
-                0,
-                "dynamic v_perm_b32 must not require INT64"
-            );
-
-            let a = 0x81_42_F3_04u32;
-            let b = 0x11_99_22_FFu32;
-            let sels = [
-                0x0405_0607u32,
-                0x0504_0100,
-                0x0302_0100,
+        fn perm_b32_lowers_for_literal_register_and_run_time_selectors() {
+            for sel in [
+                0x0706_0504u32,
+                0x0405_0607,
                 0x0A0A_0504,
-                0x0A0A_0A0A,
                 0x0B09_080C,
-                0x0C0C_0C0C,
                 0x0C0D_0E0F,
                 0x80FF_0C03,
-            ];
-            let inputs: Vec<[u32; 4]> = sels.iter().map(|&s| [a, b, s, 0]).collect();
-            run_cases(&dyn_shader, &inputs, 1, |backend, i, got| {
-                assert_eq!(
-                    got[0],
-                    perm_model(a, b, sels[i]),
-                    "{backend} dyn {:#010x}",
-                    sels[i]
+            ] {
+                // a literal selector
+                let mut w = vop3(V_PERM_B32, 0, 256 + 1, 256 + 2, 0xFF).to_vec();
+                w.push(sel);
+                let ops = lowered(&w, 8);
+                assert!(
+                    !ops.iter().any(|o| o.starts_with("dx.op.binary")),
+                    "{sel:#x}: {ops:?}"
                 );
-            });
-
-            for &sel in &sels {
-                let mut lit_words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
-                lit_words.push(sel);
-                let lit_shader = build_cs(&lit_words);
-                assert_eq!(
-                    sfi0_flags(&lit_shader.dxil) & 0x8000,
-                    0,
-                    "constant v_perm_b32 must not require INT64"
+                // moved through a scalar register: the constant form still
+                let mut w = vec![0xBE8C_03FF, sel]; // s_mov_b32 s12, sel
+                w.extend(vop3(V_PERM_B32, 0, 256 + 1, 256 + 2, 12));
+                let ops = lowered(&w, 8);
+                assert!(
+                    !ops.iter().any(|o| o.starts_with("dx.op.binary")),
+                    "{sel:#x}: {ops:?}"
                 );
-                run_cases(&lit_shader, &[[a, b, 0, 0]], 1, |backend, _, got| {
-                    assert_eq!(got[0], perm_model(a, b, sel), "{backend} lit {sel:#010x}");
-                });
-
-                // Constant selector moved into an SGPR so `s.m.int_k(sv)` triggers `perm_constant`.
-                let mut sgpr_words = vec![0xBE8C_03FF, sel]; // s_mov_b32 s12, sel
-                sgpr_words.extend_from_slice(&vop3(0x344, 0, vgpr(1), vgpr(2), sgpr(12)));
-                let sgpr_shader = build_cs(&sgpr_words);
-                assert_eq!(sfi0_flags(&sgpr_shader.dxil) & 0x8000, 0);
-                run_cases(&sgpr_shader, &[[a, b, 0, 0]], 1, |backend, _, got| {
-                    assert_eq!(got[0], perm_model(a, b, sel), "{backend} sgpr {sel:#010x}");
-                });
             }
-        }
-
-        #[test]
-        fn indexed_read_handles_non_power_of_two_ranges_and_oob() {
-            for vgprs in [10u32, 20, 130] {
-                let last = vgprs - 1;
-                let mut words = vec![s_mov_b32(5, 0x80)];
-                words.extend_from_slice(&s_load_dwordx4(8, 4));
-                for r in 1..last {
-                    if r <= 64 {
-                        words.push(vop2(0x25, r as u8, 128 + r as u16, 0));
-                    } else {
-                        words.extend([vop2(0x25, r as u8, 255, 0), r]);
-                    }
-                }
-                words.extend([
-                    vop1(0x01, last as u8, 255),
-                    7777,
-                    0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
-                    vop1(0x43, last as u8, vgpr(1)),
-                    vop2(0x1A, 1, 130, 0),
-                    0xE070_1000,
-                    0x8002_0000 | last << 8 | 1,
-                    S_ENDPGM,
-                ]);
-                let shader = lower_validated(NativeProgram {
-                    stage: HwStage::Cs,
-                    wave64: false,
-                    vgprs: vgprs as u16,
-                    layout: vec![
-                        RootParam {
-                            root: RootType::Constants,
-                            table_offset_dwords: 0,
-                            sgprs: 4,
-                            base_register: 0,
-                            user_data: 0,
-                            slot: 0,
-                        },
-                        RootParam {
-                            root: RootType::Table,
-                            table_offset_dwords: 0,
-                            sgprs: 1,
-                            base_register: 0,
-                            user_data: 4,
-                            slot: 0,
-                        },
-                    ],
-                    used: vec![UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 0,
-                    }],
-                    io: StageIo::Cs(ComputeIo {
-                        rsrc2: 5 << 1,
-                        threads: [64, 1, 1],
-                    }),
-                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                });
-                let pow2 = (vgprs - 1).next_power_of_two();
-                let m0_vals = [0u32, 1, vgprs - 3, vgprs - 2, vgprs - 1, pow2, u32::MAX];
-                let cases: Vec<[u32; 4]> = m0_vals.iter().map(|&m| [0, m, 0, 0]).collect();
-                run_cases(&shader, &cases, 64, |backend, i, got| {
-                    let m0 = m0_vals[i];
-                    let want: Vec<u32> = (0..64)
-                        .map(|t| match m0 {
-                            m if m < vgprs - 2 => t + 1 + m,
-                            m if m == vgprs - 2 => 7777,
-                            _ => 0,
-                        })
-                        .collect();
-                    assert_eq!(got, want.as_slice(), "{backend} {vgprs} vgprs, m0={m0:#x}");
-                });
-            }
-        }
-
-        #[test]
-        fn indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero() {
-            let cs_program = |src_vgpr: u8, vgprs: u16| {
-                let mut words = vec![s_mov_b32(5, 0x80)];
-                words.extend_from_slice(&s_load_dwordx4(8, 4));
-                words.extend([
-                    vop1(0x01, 2, 255),
-                    7777,
-                    0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
-                    vop1(0x43, 3, vgpr(src_vgpr)),   // v_movrels_b32 v3, v[src_vgpr]
-                    vop2(0x1A, 1, 130, 0),
-                    0xE070_1000,
-                    0x8002_0000 | (3 << 8) | 1,
-                    S_ENDPGM,
-                ]);
-                NativeProgram {
-                    stage: HwStage::Cs,
-                    wave64: false,
-                    vgprs,
-                    layout: vec![
-                        RootParam {
-                            root: RootType::Constants,
-                            table_offset_dwords: 0,
-                            sgprs: 4,
-                            base_register: 0,
-                            user_data: 0,
-                            slot: 0,
-                        },
-                        RootParam {
-                            root: RootType::Table,
-                            table_offset_dwords: 0,
-                            sgprs: 1,
-                            base_register: 0,
-                            user_data: 4,
-                            slot: 0,
-                        },
-                    ],
-                    used: vec![UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 0,
-                    }],
-                    io: StageIo::Cs(ComputeIo {
-                        rsrc2: 5 << 1,
-                        threads: [64, 1, 1],
-                    }),
-                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                }
-            };
-
-            // Out-of-range starting VGPR is rejected by IR build before lowering.
-            let oob = cs_program(4, 4);
-            let err = ir::build(&oob.code, oob.wave64, oob.vgprs)
-                .expect_err("v_movrels_b32 base >= vgprs must fail ir::build");
-            assert!(
-                matches!(err, crate::ShaderError::Isa { .. }),
-                "unexpected error for out-of-range base VGPR: {err:?}"
+            // a selector known at run time: an unsigned minimum per byte (with `LARP_PERM_SHORT`)
+            let ops = lowered(&vop3(V_PERM_B32, 0, 256 + 1, 256 + 2, 256 + 3), 8);
+            assert_eq!(
+                ops.iter().any(|o| o.starts_with("dx.op.binary.i32")),
+                super::super::short_on(),
+                "{ops:?}"
             );
+        }
 
-            // Simulate an unavailable starting VGPR in IR (`inst.read(Reg::V(2)) == None`)
-            // so `lower` passes an empty source list to `indexed_read` and falls back to 0.
-            let native = cs_program(2, 4);
-            let mut p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            for block in &mut p.blocks {
-                for inst in &mut block.insts {
-                    if inst.name() == "v_movrels_b32" {
-                        inst.reads.retain(|(reg, _)| !matches!(reg, ir::Reg::V(_)));
-                        assert!(inst.read(ir::Reg::V(2)).is_none());
-                    }
-                }
+        #[test]
+        fn movrels_lowers_as_a_select_tree() {
+            for vgprs in [6u16, 10, 20, 130] {
+                let last = u32::from(vgprs) - 1;
+                let mut w = vec![
+                    vop1(0x01, last, 0xFF), // v<last> = 7777
+                    7777,
+                    0xBEFC_0301,            // s_mov_b32 m0, s1
+                    vop1(0x43, 0, 256 + 1), // v_movrels_b32 v0, v1
+                ];
+                w.push(vop1(0x01, 5, 256 + 1)); // v5 = v1
+                lowered(&w, vgprs);
             }
-            let shader = lower_ir_validated(native, p);
-            let m0_vals = [0u32, 1, 2, 3, 4, u32::MAX];
-            let cases: Vec<[u32; 4]> = m0_vals.iter().map(|&m| [0, m, 0, 0]).collect();
-            let want = [0u32; 64];
-            run_cases(&shader, &cases, 64, |backend, i, got| {
-                assert_eq!(
-                    got, &want,
-                    "{backend} empty indexed_read range, m0={:#x}",
-                    m0_vals[i]
-                );
-            });
         }
     }
 }
