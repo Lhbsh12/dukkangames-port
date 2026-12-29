@@ -21,7 +21,28 @@ permissions:
   contents: write
 
 jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Check if release tag is already published
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          raw=$(gh release view "$RELEASE_TAG" -R "${{ github.repository }}" --json isDraft 2>/dev/null || true)
+          if [ -n "$raw" ] && echo "$raw" | grep -q '"isDraft":false'; then
+            echo "Release $RELEASE_TAG is already published; skipping CI build & publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-release:
+    needs: check-release
+    if: needs.check-release.outputs.skip != 'true'
     runs-on: windows-latest
     env:
       ENABLE_AUTHENTICODE: ${{ vars.ENABLE_AUTHENTICODE || 'false' }}
@@ -47,8 +68,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: 'pnpm'
-          cache-dependency-path: launcher/pnpm-lock.yaml
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.1
