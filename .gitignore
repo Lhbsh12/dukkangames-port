@@ -49,5 +49,7 @@ __pycache__/
 .env
 .env.*
 *.tsv
+!crates/larp-hle/src/modules/achievements/names/*.tsv
 *.jsonl
+!crates/larp-gpu/src/uber_builtin.jsonl
 tools/arabic/*.bin
