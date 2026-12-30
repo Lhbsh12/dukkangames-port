@@ -786,7 +786,7 @@ pub fn screenshot_folder() -> &'static str {
     match wanted(Target::Ours(Ours::ScreenshotFolder)) {
         Some(1.0) => "pictures",
         Some(2.0) => "captures",
-        _ => "tequila",
+        _ => "dukkan",
     }
 }
 

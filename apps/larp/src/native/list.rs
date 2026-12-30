@@ -252,7 +252,7 @@ pub(crate) struct Made {
 pub(crate) fn make(from: &[PathBuf], given: Option<&[u8]>, game: Option<&Path>, out: &Path) -> Result<Option<Made>> {
     let (mut all, mut have, mut refused) = (Vec::new(), HashSet::new(), 0);
     let lists = from.iter().filter(|list| list.is_file()).map(|list| read(list));
-    for list in lists.chain(given.map(|given| parse(given).context("the list this tequila.exe carries"))) {
+    for list in lists.chain(given.map(|given| parse(given).context("the list this DukkanGamesEngine.exe carries"))) {
         let (some, not) = list?;
         refused += not;
         all.extend(some.into_iter().filter(|record| have.insert(record.clone())));
@@ -305,7 +305,7 @@ fn clean(data: &[u8]) -> Result<Vec<Record>> {
         bytes.extend(&record.bytes);
     }
     if refused > 0 || bytes != data || !all.is_sorted_by(|a, b| a.bytes < b.bytes) {
-        bail!("it is not as `tequila pipeline-list --carry` makes it");
+        bail!("it is not as `DukkanGamesEngine pipeline-list --carry` makes it");
     }
     Ok(all)
 }

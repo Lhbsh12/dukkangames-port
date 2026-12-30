@@ -951,8 +951,8 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             list
         }
         PageId::About => vec![
-            row("Tequila", crate::panels::f1::base::gpu::build_name()),
-            row("Project", "git.gtahub.st/trustno1/tequila"),
+            row("DukkanGames", crate::panels::f1::base::gpu::build_name()),
+            row("Website", "dukkangames.com"),
             row("Back", ""),
         ],
         PageId::Rename => vec![row("Profile name", &format!("{}|", u.typing))],
@@ -1234,7 +1234,7 @@ pub(super) fn decorate(s: &State, v: &mut View) {
     v.expert = false;
     // The tools are a page of their own, not the simple view: its title says so (Expert
     // stays as it was underneath; anth_iv, 12-17).
-    v.title = "TEQUILA TOOLS".to_owned();
+    v.title = "DUKKANGAMES TOOLS".to_owned();
     v.graph.clear();
     let data = entries(s, page);
     let at = u.cursor.min(data.len() - 1);

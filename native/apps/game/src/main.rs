@@ -29,6 +29,8 @@ fn main() -> ExitCode {
     }
 }
 
+const GAME_ICON_BYTES: &[u8] = include_bytes!("../../../../apps/larp/resources/game-icon.ico");
+
 /// Writes the program, unless it is there already.
 fn make(exe: &Path, out: &Path, name: &str) -> Result<(), String> {
     let of = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
@@ -38,15 +40,19 @@ fn make(exe: &Path, out: &Path, name: &str) -> Result<(), String> {
         return Err(format!("{} is not the build of the game this is for (its BLAKE3 is {hash}, not {})", exe.display(), title::BUILD));
     }
     let fmp = std::env::var_os("TEQUILA_FMP_PAIR").is_some();
-    let made = program::make_with_mod_tls(&bytes, *hash.as_bytes(), name, &program::windows_has, fmp)?;
-    println!("asks Windows for {} functions, us for {}", made.from_windows, made.from_us);
-    if std::fs::read(out).is_ok_and(|there| there == made.bytes) {
+    if !fmp && program::is_up_to_date_and_branded(out, *hash.as_bytes(), name) {
         println!("{} is up to date", out.display());
         return Ok(());
     }
+    let made = program::make_with_mod_tls(&bytes, *hash.as_bytes(), name, &program::windows_has, fmp)?;
+    println!("asks Windows for {} functions, us for {}", made.from_windows, made.from_us);
     // (Whole or not at all.)
     let new = out.with_extension("new");
     std::fs::write(&new, &made.bytes).map_err(|e| of(&new, e))?;
+    if let Err(err) = program::apply_branding_resources(&new, GAME_ICON_BYTES) {
+        let _ = std::fs::remove_file(&new);
+        return Err(err);
+    }
     std::fs::rename(&new, out).map_err(|e| of(out, e))?;
     println!("wrote {} ({} bytes)", out.display(), made.bytes.len());
     Ok(())

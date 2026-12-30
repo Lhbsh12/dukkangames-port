@@ -24,8 +24,8 @@ fn folder() -> Option<PathBuf> {
 
 fn folder_for(set: Option<&str>, profile: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
     match set.map(str::trim).unwrap_or_default() {
-        "" | "tequila" => home.map(|home| home.join("screenshots")),
-        "pictures" => profile.map(|own| own.join("Pictures").join("Tequila")),
+        "" | "dukkan" | "tequila" => home.map(|home| home.join("screenshots")),
+        "pictures" => profile.map(|own| own.join("Pictures").join("DukkanGames")),
         "captures" => profile.map(|own| own.join("Videos").join("Captures")),
         path => Some(PathBuf::from(path)),
     }
@@ -33,7 +33,7 @@ fn folder_for(set: Option<&str>, profile: Option<PathBuf>, home: Option<PathBuf>
 
 /// A name nothing in `folder` has yet, for a picture taken at `time`.
 fn name(folder: &Path, time: &str) -> Option<PathBuf> {
-    let of = |n| folder.join(if n == 0 { format!("Tequila_{time}.png") } else { format!("Tequila_{time}_{n}.png") });
+    let of = |n| folder.join(if n == 0 { format!("DukkanGames_{time}.png") } else { format!("DukkanGames_{time}_{n}.png") });
     (0..1000).map(of).find(|path| !path.exists())
 }
 
@@ -171,8 +171,8 @@ mod tests {
     #[test]
     fn it_goes_where_darners_go() {
         let of = |set| folder_for(set, Some("U".into()), Some("H".into())).unwrap();
-        assert_eq!([of(None), of(Some(" ")), of(Some("tequila"))], [(); 3].map(|()| Path::new("H").join("screenshots")));
-        assert_eq!(of(Some("pictures")), Path::new("U").join("Pictures").join("Tequila"));
+        assert_eq!([of(None), of(Some(" ")), of(Some("dukkan")), of(Some("tequila"))], [(); 4].map(|()| Path::new("H").join("screenshots")));
+        assert_eq!(of(Some("pictures")), Path::new("U").join("Pictures").join("DukkanGames"));
         assert_eq!(of(Some("captures")), Path::new("U").join("Videos").join("Captures"));
         assert_eq!(of(Some(r"D:\Shots")), Path::new(r"D:\Shots"));
         assert_eq!(folder_for(None, Some("U".into()), None), None);
@@ -180,12 +180,12 @@ mod tests {
 
     #[test]
     fn a_second_one_has_a_name_of_its_own() {
-        let folder = std::env::temp_dir().join(format!("tequila-shots-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("dukkan-shots-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let first = name(&folder, "2026-12-17_16-35-12").unwrap();
-        assert_eq!(first.file_name().unwrap(), "Tequila_2026-12-17_16-35-12.png");
+        assert_eq!(first.file_name().unwrap(), "DukkanGames_2026-12-17_16-35-12.png");
         std::fs::write(&first, b"").unwrap();
-        assert_eq!(name(&folder, "2026-12-17_16-35-12").unwrap().file_name().unwrap(), "Tequila_2026-12-17_16-35-12_1.png");
+        assert_eq!(name(&folder, "2026-12-17_16-35-12").unwrap().file_name().unwrap(), "DukkanGames_2026-12-17_16-35-12_1.png");
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(time().len(), 19);
     }

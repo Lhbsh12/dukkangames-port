@@ -479,6 +479,7 @@ mod gdi {
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    pub(super) const APP_ICON_ICO: &[u8] = include_bytes!("../../../../launcher/src-tauri/icons/icon.ico");
     /// The client area at 96 dots an inch.
     pub(super) const SIZE: (i32, i32) = (600, 276);
     const MARGIN: i32 = 26;
@@ -488,6 +489,121 @@ mod gdi {
     const GAP: i32 = 12;
     const BIG: i32 = 14;
     const FACE: &str = "Segoe UI";
+
+    /// Picks the best image slice from an `.ico` buffer for `desired_px`: smallest entry >= `desired_px`,
+    /// otherwise the largest entry available; ties prefer PNG/32bpp.
+    pub(super) fn parse_ico_best_entry(ico: &[u8], desired_px: i32) -> Option<&[u8]> {
+        if ico.len() < 6 {
+            return None;
+        }
+        let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+        let kind = u16::from_le_bytes([ico[2], ico[3]]);
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        if reserved != 0 || kind != 1 || count == 0 {
+            return None;
+        }
+        let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+        if dir_end > ico.len() {
+            return None;
+        }
+        let mut best: Option<((bool, i32, bool, u16), &[u8])> = None;
+        for i in 0..count {
+            let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let w = if entry[0] == 0 { 256 } else { i32::from(entry[0]) };
+            let h = if entry[1] == 0 { 256 } else { i32::from(entry[1]) };
+            let size = w.max(h);
+            let bpp = u16::from_le_bytes([entry[6], entry[7]]);
+            let len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            let Some(end) = off.checked_add(len) else { continue };
+            if len == 0 || end > ico.len() {
+                continue;
+            }
+            let slice = &ico[off..end];
+            let is_png = slice.starts_with(b"\x89PNG\r\n\x1a\n");
+            let ge_desired = size >= desired_px;
+            let dist = if ge_desired { -(size - desired_px) } else { size };
+            let key = (ge_desired, dist, is_png, bpp);
+            if best.is_none_or(|(prev, _)| key > prev) {
+                best = Some((key, slice));
+            }
+        }
+        best.map(|(_, slice)| slice)
+    }
+
+    fn load_embedded_icon(desired_px: i32) -> HICON {
+        // SAFETY: `entry_bytes` lives through `CreateIconFromResourceEx`; fallback uses the executable's embedded icon resource 1.
+        unsafe {
+            if let Some(entry_bytes) = parse_ico_best_entry(APP_ICON_ICO, desired_px) {
+                let icon = CreateIconFromResourceEx(
+                    entry_bytes.as_ptr(),
+                    entry_bytes.len() as u32,
+                    1,
+                    0x0003_0000,
+                    desired_px,
+                    desired_px,
+                    LR_DEFAULTCOLOR,
+                );
+                if !icon.is_null() {
+                    return icon;
+                }
+            }
+            let instance = GetModuleHandleW(std::ptr::null());
+            LoadIconW(instance, 1 as *const u16)
+        }
+    }
+
+    fn theme() -> &'static Theme {
+        static THEME: OnceLock<Theme> = OnceLock::new();
+        THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()))
+    }
+
+    /// GDI's COLORREF.
+    fn col([r, g, b]: Rgb) -> u32 {
+        u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn dpi() -> i32 {
+        // SAFETY: a plain query.
+        (unsafe { GetDpiForSystem() } as i32).max(96)
+    }
+
+    pub(super) fn scaled(v: i32) -> i32 {
+        v * dpi() / 96
+    }
+
+    fn rect(at: [i32; 4]) -> RECT {
+        RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
+    }
+
+    /// # Safety
+    /// A plain creation; whoever calls deletes it.
+    unsafe fn font(size: i32, bold: bool) -> HFONT {
+        // SAFETY: the name has its end and lives through the call.
+        unsafe { CreateFontW(-scaled(size), 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, wide(FACE).as_ptr()) }
+    }
+
+    /// The width of `what` as [`text`] draws it on a button, at 96 dots an inch.
+    fn label_width(what: &str) -> i32 {
+        // SAFETY: a screen DC taken and given back here; the font is selected out and deleted.
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            let font = font(BIG, true);
+            let old = SelectObject(dc, font);
+            let w = wide(what);
+            let mut extent = SIZE_T { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut extent);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            extent.cx * 96 / dpi()
+        }
+    }
+
 
     fn theme() -> &'static Theme {
         static THEME: OnceLock<Theme> = OnceLock::new();
@@ -634,7 +750,7 @@ mod gdi {
             gradient(dc, &RECT { bottom: scaled(3), ..*client }, client.right, theme.stops());
             SetBkMode(dc, TRANSPARENT as i32);
             text(dc, look.title, [MARGIN, 18, right, 48], (22, true), theme.fg, DT_LEFT);
-            text(dc, "Tequila", [MARGIN, 18, right, 48], (13, true), theme.accent, DT_RIGHT);
+            text(dc, "DukkanGames", [MARGIN, 18, right, 48], (13, true), theme.accent, DT_RIGHT);
             text(dc, &step, [MARGIN, 56, right, 78], (15, false), if p.finished { theme.ok } else { theme.fg }, DT_LEFT);
             let bar = rect([MARGIN, 88, right, 98]);
             let radius = (bar.bottom - bar.top) / 2;
@@ -732,15 +848,19 @@ mod gdi {
 
     /// Shows the window and returns once it is gone: the work ended, or a choice was made. Without a window it waits for the work's end.
     pub(super) fn show() {
-        // SAFETY: a window of our own class on this thread, with its message loop.
+        // SAFETY: a window of our own class on this thread, with its message loop and embedded icons cleaned up after exit.
         let made = unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
-            let class = wide("TequilaNative");
+            let big_icon = load_embedded_icon(32);
+            let small_icon = load_embedded_icon(16);
+            let class = wide("DukkanGamesNative");
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(proc),
                 hInstance: instance,
+                hIcon: big_icon,
+                hIconSm: small_icon,
                 hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
                 lpszClassName: class.as_ptr(),
                 ..std::mem::zeroed()
@@ -751,11 +871,17 @@ mod gdi {
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let (none, title) = (std::ptr::null_mut(), wide("Tequila"));
+            let (none, title) = (std::ptr::null_mut(), wide("DukkanGames"));
             let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, x.max(0), y.max(0), w, h, none, none, instance, std::ptr::null());
             if hwnd.is_null() {
                 println!("native         the window could not be made ({}): it goes on without", std::io::Error::last_os_error());
             } else {
+                if !big_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
+                }
+                if !small_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+                }
                 SetTimer(hwnd, 1, 250, None);
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
@@ -764,6 +890,12 @@ mod gdi {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+            if !big_icon.is_null() {
+                DestroyIcon(big_icon);
+            }
+            if !small_icon.is_null() {
+                DestroyIcon(small_icon);
             }
             !hwnd.is_null()
         };
@@ -958,6 +1090,14 @@ mod tests {
         assert_eq!([resolve(0, true), resolve(0, false)], [Resolved::Finished; 2]);
         assert_eq!([resolve(1, false), resolve(1, true)], [Resolved::PlayNow, Resolved::Finished]);
         assert_eq!([resolve(2, false), resolve(2, true)], [Resolved::Quit; 2]);
+    }
+
+    #[test]
+    fn embedded_icon_parses_for_titlebar_and_taskbar() {
+        let big = gdi::parse_ico_best_entry(gdi::APP_ICON_ICO, 32).expect("32px icon entry");
+        let small = gdi::parse_ico_best_entry(gdi::APP_ICON_ICO, 16).expect("16px icon entry");
+        assert!(!big.is_empty());
+        assert!(!small.is_empty());
     }
 
     #[test]

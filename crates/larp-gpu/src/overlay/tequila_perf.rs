@@ -31,20 +31,20 @@ use super::theme::{GlassTheme, blend, rgba};
 use crate::framewarp::{OverlayStats as FrameWarpStats, WarpState};
 use crate::hostmem::Pool;
 
-/// Embedded high-DPI Chrome Tequila script logo (`320×156` premultiplied RGBA,
-/// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
-const TEQUILA_LOGO_W: u32 = 320;
-const TEQUILA_LOGO_H: u32 = 156;
-static TEQUILA_LOGO_ZLIB: &[u8] = include_bytes!("tequila_logo.rgba.zlib");
+/// Embedded high-DPI DukkanGames Port logo (`320×156` premultiplied RGBA,
+/// zlib-compressed from `launcher/src/assets/dukkan-mark.png`).
+const DUKKAN_LOGO_W: u32 = 320;
+const DUKKAN_LOGO_H: u32 = 156;
+static DUKKAN_LOGO_ZLIB: &[u8] = include_bytes!("dukkan_logo.rgba.zlib");
 
-fn tequila_logo_pixels() -> &'static [[u8; 4]] {
+fn dukkan_logo_pixels() -> &'static [[u8; 4]] {
     static PIXELS: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
     PIXELS.get_or_init(|| {
-        let count = (TEQUILA_LOGO_W as usize) * (TEQUILA_LOGO_H as usize);
+        let count = (DUKKAN_LOGO_W as usize) * (DUKKAN_LOGO_H as usize);
         let mut raw = vec![0u8; count * 4];
         let (out, rc) = zlib_rs::decompress_slice(
             &mut raw,
-            TEQUILA_LOGO_ZLIB,
+            DUKKAN_LOGO_ZLIB,
             zlib_rs::InflateConfig::default(),
         );
         if rc != zlib_rs::ReturnCode::Ok || out.len() != count * 4 {
@@ -1143,9 +1143,9 @@ pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &Glas
 }
 
 fn draw_logo(canvas: &mut Canvas, x: f32, cy: f32, h: f32) -> Rect {
-    let w = h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
+    let w = h * (DUKKAN_LOGO_W as f32 / DUKKAN_LOGO_H as f32);
     let rect = Rect::new(x, cy - h * 0.5, w, h);
-    canvas.draw_premul_rgba_bilinear(rect, TEQUILA_LOGO_W, TEQUILA_LOGO_H, tequila_logo_pixels());
+    canvas.draw_premul_rgba_bilinear(rect, DUKKAN_LOGO_W, DUKKAN_LOGO_H, dukkan_logo_pixels());
     rect
 }
 
@@ -1278,7 +1278,7 @@ fn label_value(
 
 fn paint_header(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
-    let logo_w = (if snap.mode == HudMode::Simple { 14.0 } else { 16.0 }) * s * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
+    let logo_w = (if snap.mode == HudMode::Simple { 14.0 } else { 16.0 }) * s * (DUKKAN_LOGO_W as f32 / DUKKAN_LOGO_H as f32);
     let left = r.x + logo_w + 10.0 * s;
     let font = 9.5 * s;
     let stamp = if snap.mode == HudMode::Simple {
@@ -2561,7 +2561,7 @@ pub(crate) mod tests {
         assert!(vram.budget_mark_frac.is_some(), "over-budget must draw DXGI budget tick");
         snap.vram = Some(vram);
 
-        for preset in ["sunset", "ember", "obsidian", "paper", "zinc", "chalk", "ink"] {
+        for preset in ["dukkan", "sunset", "ember", "obsidian", "paper", "zinc", "chalk", "ink"] {
             let theme = GlassTheme::from_palette(OverlayPalette::parse(preset));
             let (canvas, _) =
                 render_perf_hud_with_layout(&snap, 1920, 1080, 96, 1080, 100, &theme)

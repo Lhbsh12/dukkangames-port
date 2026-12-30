@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioSessionManager, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
@@ -351,7 +351,12 @@ unsafe fn begin_with(
     let mut answer = begin(output, worn);
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
-        guard((), || named.into_iter().for_each(say_what));
+        if let Some(device) = named {
+            guard((), || {
+                say_what(device);
+                brand_session(device);
+            });
+        }
         became(this, guard(Now::Plays, || now_on(named)));
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
@@ -534,6 +539,42 @@ fn stereo_for(id: Option<String>) {
     *lock(&STEREO) = Some(id);
 }
 
+/// The output whose audio session was already branded here, so we do not repeat COM calls on every re-init.
+static BRANDED: Mutex<Option<String>> = Mutex::new(None);
+
+fn fallback_ico() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let beside = dir.join("game-icon.ico");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    let root = dir.parent()?.join("game-icon.ico");
+    root.is_file().then_some(root)
+}
+
+/// Best-effort WASAPI session display name and icon for the active output device.
+fn brand_session(device: &IMMDevice) {
+    let id = id_of(device);
+    {
+        let mut branded = lock(&BRANDED);
+        if id.is_some() && *branded == id {
+            return;
+        }
+        *branded = id;
+    }
+    // SAFETY: Windows' interfaces on a thread with an active COM audio device.
+    unsafe {
+        let Ok(manager) = device.Activate::<IAudioSessionManager>(CLSCTX_ALL, None) else { return };
+        let Ok(control) = manager.GetAudioSessionControl(None, 0) else { return };
+        let event = GUID::zeroed();
+        let _ = control.SetDisplayName(&HSTRING::from("Grand Theft Auto 6"), &event);
+        if let Some(icon) = fallback_ico() {
+            let _ = control.SetIconPath(&HSTRING::from(icon.as_os_str()), &event);
+        }
+    }
+}
+
 /// What an output says of itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Output {
@@ -615,6 +656,7 @@ fn elsewhere(
                 tracing::info!("sound: plays on {} in stereo", output.name());
                 say_what(named);
                 stereo_for(output.id.clone());
+                guard((), || brand_session(named));
                 return (answer, now_on(Some(named)));
             }
         }
@@ -644,6 +686,7 @@ fn elsewhere(
         if yes(answer) {
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             say_what(&devices[at]);
+            guard((), || brand_session(&devices[at]));
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
             return (answer, right.map_or_else(|| now_on(Some(&devices[at])), Now::Elsewhere));

@@ -167,15 +167,83 @@ mod imp {
         }
     }
 
+    fn load_icon_file(path: &Path, size: u32) -> Option<isize> {
+        use std::os::windows::ffi::OsStrExt;
+        if !path.is_file() {
+            return None;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: NUL-terminated UTF-16 file path passed to LoadImageW.
+        let handle = unsafe {
+            wm::LoadImageW(
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                wm::IMAGE_ICON,
+                size as i32,
+                size as i32,
+                wm::LR_LOADFROMFILE,
+            )
+        };
+        (!handle.is_null()).then_some(handle as isize)
+    }
+
+    fn load_icon_resource(size: u32) -> Option<isize> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        // SAFETY: current module handle and integer resource ID 1 (RT_GROUP_ICON).
+        let handle = unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            wm::LoadImageW(
+                module,
+                1usize as *const u16,
+                wm::IMAGE_ICON,
+                size as i32,
+                size as i32,
+                wm::LR_DEFAULTCOLOR,
+            )
+        };
+        (!handle.is_null()).then_some(handle as isize)
+    }
+
+    fn embedded_or_file_icons(sizes: [u32; 2]) -> Option<([isize; 2], &'static str)> {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
+        let parent_dir = exe_dir.as_deref().and_then(|p| p.parent().map(Path::to_owned));
+
+        // 1. Optional customer override: title-icon.ico beside exe or parent folder
+        for dir in [&exe_dir, &parent_dir].into_iter().flatten() {
+            let path = dir.join("title-icon.ico");
+            if let (Some(big), Some(small)) = (load_icon_file(&path, sizes[0]), load_icon_file(&path, sizes[1])) {
+                return Some(([big, small], "title-icon.ico"));
+            }
+        }
+
+        // 2. Embedded Win32 RT_GROUP_ICON resource ID 1 in the current executable
+        if let (Some(big), Some(small)) = (load_icon_resource(sizes[0]), load_icon_resource(sizes[1])) {
+            return Some(([big, small], "embedded resource"));
+        }
+
+        // 3. Bundled game-icon.ico beside exe or parent folder
+        for dir in [&exe_dir, &parent_dir].into_iter().flatten() {
+            let path = dir.join("game-icon.ico");
+            if let (Some(big), Some(small)) = (load_icon_file(&path, sizes[0]), load_icon_file(&path, sizes[1])) {
+                return Some(([big, small], "game-icon.ico"));
+            }
+        }
+
+        None
+    }
+
     fn run(window: HWND, game: &Path) -> Result<(), String> {
         // SAFETY: plain questions; Windows takes any number for a window.
         let [big, small] = unsafe {
             let dpi = GetDpiForWindow(window).max(96);
             [wm::SM_CXICON, wm::SM_CXSMICON].map(|which| GetSystemMetricsForDpi(which, dpi).max(16) as u32)
         };
-        let [large, little] = icons(game, [big, small])?;
+        let ([large, little], source) = match embedded_or_file_icons([big, small]) {
+            Some((pair, source)) => (pair, source),
+            None => (icons(game, [big, small])?, "MicrosoftGame.Config"),
+        };
         if apply(window, [large, little]) {
-            tracing::info!("window: it has the game's own icon, {big} and {small} pixels wide");
+            tracing::info!("window: it has the game's own icon ({source}), {big} and {small} pixels wide");
         }
         Ok(())
     }

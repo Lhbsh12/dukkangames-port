@@ -1472,7 +1472,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "f10_style",
         page: Page::Picture,
         label: "F10 menu style",
-        about: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies at once.",
+        about: "DukkanGames: Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies at once.",
         target: Target::F10Style,
         choices: TitleChoices::Fixed(F10_STYLES),
         when: When::Now,

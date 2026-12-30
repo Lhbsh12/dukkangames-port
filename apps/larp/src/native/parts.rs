@@ -23,7 +23,7 @@ impl Part {
     pub(super) fn bytes(&self) -> Result<Vec<u8>> {
         let bytes = inflate(self.packed).with_context(|| format!("unpacking {}", self.name))?;
         if blake3::hash(&bytes).to_hex().as_str() != self.hash {
-            bail!("{} is damaged in this tequila.exe", self.name);
+            bail!("{} is damaged in this DukkanGamesEngine.exe", self.name);
         }
         Ok(bytes)
     }
@@ -57,7 +57,7 @@ pub(super) fn write(folder: &Path, parts: &[Part]) -> Result<Vec<&'static str>> 
         written.push(part.name);
     }
     if let Some(missing) = [LIBRARY, MAKER].into_iter().find(|name| !folder.join(name).is_file()) {
-        bail!("{} lacks {missing}, and this tequila.exe does not carry it", folder.display());
+        bail!("{} lacks {missing}, and this DukkanGamesEngine.exe does not carry it", folder.display());
     }
     Ok(written)
 }
@@ -116,7 +116,7 @@ fn put_runtime(to: &Path, ours: Option<Vec<u8>>) -> Result<()> {
         Some(core) if have.as_ref() == Some(&core) => Ok(()),
         Some(core) => std::fs::create_dir_all(to).and_then(|()| super::put(&file, &core)).with_context(|| format!("writing {}", file.display())),
         None if have.is_some_and(|core| version(&core) == Some(DIRECT3D)) => Ok(()),
-        None => bail!("Microsoft's D3D12\\D3D12Core.dll 1.{DIRECT3D} is not beside tequila.exe"),
+        None => bail!("Microsoft's D3D12\\D3D12Core.dll 1.{DIRECT3D} is not beside DukkanGamesEngine.exe"),
     }
 }
 

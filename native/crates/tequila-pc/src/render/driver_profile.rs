@@ -25,7 +25,7 @@ const RBAR_MIN_SIZE: u64 = 1 << 30;
 const DWORD: u32 = 0;
 const BINARY: u32 = 1;
 /// The profile a program without one gets.
-const PROFILE: &str = "Tequila";
+const PROFILE: &str = "DukkanGames";
 
 /// Answers of the driver's that mean something here.
 const NO_SUCH_SETTING: i32 = -160;

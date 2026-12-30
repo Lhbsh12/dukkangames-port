@@ -1,12 +1,10 @@
-//! Theme palette and Glassmorphism design tokens for Tequila in-game overlays.
+//! Theme palette and Glassmorphism design tokens for DukkanGames Port in-game overlays.
 //!
-//! Mirrors the Tequila launcher's CSS design tokens (`launcher/src/theme.css`,
-//! `launcher/src/tequila-ui.css`, `launcher/src/shell.css`), defaulting to the
-//! signature **Sunset** theme (deep midnight navy glass, Vice Sunset pink/coral
-//! & warm Tequila amber accents, ice-blue glass borders, and the Chrome-Pink-Cobalt
-//! top horizon beam) while preserving 100% compatibility with every
-//! `LARP_OVERLAY_THEME` preset (`sunset`/`tequila`, `ember`, `obsidian`, `paper`,
-//! `zinc`, `chalk`, `ink`) and custom `key=#rrggbb` token overrides.
+//! Mirrors the DukkanGames Port launcher's CSS design tokens, defaulting to the
+//! signature **Dukkan** theme (deep midnight navy glass & Dukkan gold accents)
+//! while preserving compatibility with every `LARP_OVERLAY_THEME` preset
+//! (`dukkan`, `sunset`, `ember`, `obsidian`, `paper`, `zinc`, `chalk`, `ink`)
+//! and custom `key=#rrggbb` token overrides.
 
 use std::sync::OnceLock;
 
@@ -26,7 +24,7 @@ pub(crate) mod metrics {
 }
 
 /// Base 13-token palette shared by every in-game overlay (F9 performance HUD,
-/// F10 Tequila settings menu, pipeline progress bar, and advisor alerts).
+/// F10 DukkanGames Port settings menu, pipeline progress bar, and advisor alerts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OverlayPalette {
     pub(crate) name: &'static str,
@@ -78,7 +76,25 @@ pub(crate) fn luma([r, g, b]: [u8; 3]) -> f32 {
 }
 
 impl OverlayPalette {
-    /// The Tequila launcher's default theme ("sunset").
+    /// DukkanGames Studio Pro default theme ("dukkan").
+    pub(crate) const DUKKAN: Self = Self {
+        name: "DUKKAN",
+        bg: [0x05, 0x08, 0x11],
+        bg_elevated: [0x0b, 0x10, 0x20],
+        surface: [0x11, 0x18, 0x2e],
+        surface_hover: [0x19, 0x23, 0x42],
+        border: [0x22, 0x2e, 0x52],
+        border_strong: [0x3b, 0x4e, 0x82],
+        fg: [0xf4, 0xf6, 0xfb],
+        fg_muted: [0xa6, 0xb4, 0xd4],
+        fg_subtle: [0x6e, 0x7d, 0xa3],
+        accent: [0xf5, 0xb7, 0x31],
+        ok: [0x34, 0xd3, 0x99],
+        warn: [0xfb, 0xbf, 0x24],
+        danger: [0xf8, 0x71, 0x71],
+    };
+
+    /// Sunset theme ("sunset").
     pub(crate) const SUNSET: Self = Self {
         name: "SUNSET",
         bg: [0x07, 0x14, 0x2b],
@@ -200,6 +216,7 @@ impl OverlayPalette {
 
     pub(crate) fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "dukkan" | "dukkangames" => Some(Self::DUKKAN),
             "sunset" | "tequila" => Some(Self::SUNSET),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
@@ -212,7 +229,7 @@ impl OverlayPalette {
     }
 
     pub(crate) fn parse(spec: &str) -> Self {
-        let mut p = Self::SUNSET;
+        let mut p = Self::DUKKAN;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -543,7 +560,7 @@ pub(crate) fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::SUNSET)
+            .unwrap_or(OverlayPalette::DUKKAN)
     })
 }
 

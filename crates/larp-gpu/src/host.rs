@@ -2741,8 +2741,8 @@ impl DeviceFailure {
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
-                "Tequila requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
-            code => format!("Tequila could not initialize Direct3D 12 (0x{code:08X})."),
+                "DukkanGames requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
+            code => format!("DukkanGames could not initialize Direct3D 12 (0x{code:08X})."),
         }
     }
 }
@@ -2784,15 +2784,15 @@ mod device_startup_tests {
         let slot = OnceLock::<Result<(), String>>::new();
         assert!(initialize_once(&slot, || Err(failure(0x8000_4005))).ok().is_none());
         let required = initialize_once(&slot, || panic!("retried failed device creation"));
-        assert_eq!(required, Err("Tequila could not initialize Direct3D 12 (0x80004005)."));
+        assert_eq!(required, Err("DukkanGames could not initialize Direct3D 12 (0x80004005)."));
     }
 
     #[test]
     fn only_the_feature_check_diagnoses_missing_barriers() {
         let mut unsupported = failure(0x887a_0004);
-        assert_eq!(unsupported.startup_message(), "Tequila could not initialize Direct3D 12 (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "DukkanGames could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert_eq!(unsupported.startup_message(), "Tequila requires Direct3D 12 enhanced barriers (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "DukkanGames requires Direct3D 12 enhanced barriers (0x887A0004).");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
@@ -2828,7 +2828,7 @@ mod device_startup_tests {
     #[test]
     fn a_caller_waits_for_a_device_being_made_on_another_thread_and_gets_its_result() {
         for (made, expected) in
-            [(true, Ok(&42)), (false, Err("Tequila could not initialize Direct3D 12 (0x80004005)."))]
+            [(true, Ok(&42)), (false, Err("DukkanGames could not initialize Direct3D 12 (0x80004005)."))]
         {
             let slot = OnceLock::new();
             let (begun, begins) = std::sync::mpsc::channel();
@@ -21805,10 +21805,16 @@ impl Meter {
             // SAFETY: a window handle and a buffer of that length.
             let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
             buffer.truncate(n.max(0) as usize);
+            let is_america = String::from_utf16_lossy(&buffer)
+                .trim()
+                .eq_ignore_ascii_case("America");
+            if buffer.is_empty() || is_america {
+                buffer = "Grand Theft Auto 6".encode_utf16().collect();
+            }
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | DukkanGames {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -24286,12 +24292,41 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let icon_res = PCWSTR(std::ptr::without_provenance(1));
+        let big_icon = LoadImageW(
+            Some(instance.into()),
+            icon_res,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .ok()
+        .filter(|h| !h.is_invalid())
+        .or_else(|| LoadIconW(Some(instance.into()), icon_res).ok())
+        .unwrap_or_default();
+        let small_icon = LoadImageW(
+            Some(instance.into()),
+            icon_res,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .ok()
+        .filter(|h| !h.is_invalid())
+        .or_else(|| LoadIconW(Some(instance.into()), icon_res).ok())
+        .unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: big_icon,
+            hIconSm: small_icon,
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -24302,10 +24337,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("Grand Theft Auto 6"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -24315,7 +24350,25 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        if !big_icon.is_invalid() {
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big_icon.0 as isize)));
+        }
+        if !small_icon.is_invalid() {
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small_icon.0 as isize)));
+        }
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: *mut std::ffi::c_void,
+                dw_attribute: u32,
+                pv_attribute: *const std::ffi::c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd.0, 20, (&raw const dark).cast(), size_of::<i32>() as u32);
+        Ok(hwnd)
     }
 }
 

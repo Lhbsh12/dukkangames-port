@@ -566,7 +566,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "screenshot_folder",
         store: Store::Menu,
-        values: &[("tequila", "look.shot_folder.tequila"), ("pictures", "look.shot_folder.pictures"), ("captures", "look.shot_folder.captures")],
+        values: &[("dukkan", "look.shot_folder.tequila"), ("pictures", "look.shot_folder.pictures"), ("captures", "look.shot_folder.captures")],
         first: Some("LARP_SCREENSHOT_DIR"),
     },
     Start {

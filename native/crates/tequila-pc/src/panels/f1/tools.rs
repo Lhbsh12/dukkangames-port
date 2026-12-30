@@ -65,7 +65,7 @@ pub(super) fn folder_choices(cache: bool) -> Vec<(String, String)> {
     static DRIVES: OnceLock<Vec<(char, u64)>> = OnceLock::new();
     let mut all = vec![(String::new(), t(if cache { "look.cache_folder.default" } else { "look.home_folder.default" }).to_owned())];
     for &(letter, free_gb) in DRIVES.get_or_init(fixed_drives) {
-        let path = if cache { format!("{letter}:\\tequila-cache") } else { format!("{letter}:\\tequila") };
+        let path = if cache { format!("{letter}:\\dukkan-cache") } else { format!("{letter}:\\dukkan") };
         let shown = crate::panels::f1::base::core::i18n::format("look.folder.free", &[&path, &free_gb]);
         all.push((path, shown));
     }
@@ -510,7 +510,7 @@ static ZIP_DONE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// ZIP LOGS FOR A BUG REPORT, on a thread of its own so the game keeps drawing; the zip is shown in File Explorer.
 pub(super) fn zip_logs(s: &mut State) {
-    let started = std::thread::Builder::new().name("tequila-log-zip".to_owned()).spawn(move || {
+    let started = std::thread::Builder::new().name("dukkan-log-zip".to_owned()).spawn(move || {
         let note = match &crate::player::zip_logs() {
             Ok(zip) => {
                 tracing::info!("settings       menu: logs zipped for a report: {}", zip.display());

@@ -234,6 +234,24 @@ fn post_warmup_mimalloc_collect() {
     }
 }
 
+/// Registers an explicit taskbar AppUserModelID so Windows groups the game
+/// window and icon under `DukkanGames.GTAVI`.
+#[cfg(windows)]
+fn set_app_user_model_id() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        let app_id: Vec<u16> = "DukkanGames.GTAVI\0".encode_utf16().collect();
+        // SAFETY: `app_id` is a valid NUL-terminated UTF-16 string.
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+        }
+    });
+}
+
 /// Branding marker checked by release/artifact gates on Classic builds.
 #[cfg(feature = "classic-only")]
 #[used]
@@ -456,6 +474,8 @@ include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
 fn main() -> Result<()> {
     #[cfg(feature = "classic-only")]
     std::hint::black_box(CLASSIC_BRAND);
+    #[cfg(windows)]
+    set_app_user_model_id();
     let purge_delay = tune_mimalloc_purge_delay();
     #[cfg(feature = "classic-only")]
     {

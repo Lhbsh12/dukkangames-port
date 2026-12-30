@@ -253,7 +253,7 @@ pub(crate) fn status() -> String {
     ];
     let now = NOW.load(Relaxed);
     if now == Now::Turns as u8 {
-        let by = if BY_NVIDIA.load(Relaxed) { "NVIDIA's library" } else { "Tequila's own warp" };
+        let by = if BY_NVIDIA.load(Relaxed) { "NVIDIA's library" } else { "DukkanGames' own warp" };
         return format!("On: {by} turned the last picture by {:.2}°, for {:.1} ms.", f32::from_bits(DEGREES.load(Relaxed)), f32::from_bits(AGE.load(Relaxed)));
     }
     WORDS.get(usize::from(now)).copied().unwrap_or_default().into()

@@ -172,7 +172,7 @@ fn in_front() -> bool {
 }
 
 fn make() -> Option<HWND> {
-    let class: Vec<u16> = "tequila-building".encode_utf16().chain([0]).collect();
+    let class: Vec<u16> = "dukkan-building".encode_utf16().chain([0]).collect();
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());

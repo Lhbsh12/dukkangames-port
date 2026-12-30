@@ -243,8 +243,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) fn own_runtime() {
     let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
     match beside.as_deref().map(parts::own_runtime) {
-        Some(Ok(true)) => tracing::info!("Direct3D: D3D12\\D3D12Core.dll was missing beside tequila.exe, or another version, and is there now"),
-        Some(Err(why)) => tracing::warn!("Direct3D: D3D12\\D3D12Core.dll beside tequila.exe: {why:#}"),
+        Some(Ok(true)) => tracing::info!("Direct3D: D3D12\\D3D12Core.dll was missing beside DukkanGamesEngine.exe, or another version, and is there now"),
+        Some(Err(why)) => tracing::warn!("Direct3D: D3D12\\D3D12Core.dll beside DukkanGamesEngine.exe: {why:#}"),
         _ => {}
     }
 }
@@ -281,7 +281,7 @@ static MAKING_FIRST: Look = Look {
     play: "Start classic",
     play_about: "Start classic keeps what is made and starts the classic version this time.",
 };
-/// The same where a file of an earlier Tequila is there, which will do.
+/// The same where a file of an earlier DukkanGames Engine is there, which will do.
 static UPDATING: Look = Look {
     title: "Preparing the game",
     about: "The game's shaders here were made by another Tequila. This one makes its own.",
@@ -349,7 +349,7 @@ pub(crate) fn start(run: &Run) -> Start {
 }
 
 fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start> {
-    let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
+    let beside = std::env::current_exe()?.parent().context("the folder of DukkanGamesEngine.exe")?.to_owned();
     let folder = beside.join("native");
     prepare::stop_later(&folder);
     let title = run.game.parent().context("the game's folder")?;
@@ -358,7 +358,7 @@ fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start
     let standalone = matches!(action, Action::Prepare(_));
     let _ = chosen(std::env::var(ENGINE).ok().as_deref(), kept(&menu, "engine").as_deref());
     if parts::PARTS.is_empty() && !folder.is_dir() {
-        bail!("this tequila.exe does not carry it, and there is no {}", folder.display());
+        bail!("this DukkanGamesEngine.exe does not carry native parts, and there is no {}", folder.display());
     }
     println!("engine         native");
     let asked = |variable: &str, file: &Path, key: &str| std::env::var(variable).ok().filter(|v| !v.trim().is_empty()).or_else(|| kept(file, key));
@@ -368,7 +368,7 @@ fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start
     };
     let options = card::options(&settings_text(&settings), std::env::var("LARP_CVV").ok().as_deref(), std::env::var("LARP_ADAPTER").ok().as_deref());
     let own = std::env::var_os("LARP_LOG_FILE").map(PathBuf::from).filter(|log| log.is_absolute());
-    let logs = Logs { log: log_beside(own.as_deref().unwrap_or(&settings.with_file_name("logs").join("tequila.log"))), said_here: own.is_none() };
+    let logs = Logs { log: log_beside(own.as_deref().unwrap_or(&settings.with_file_name("logs").join("dukkan.log"))), said_here: own.is_none() };
     let start = Native { run, title, beside: &beside, folder: &folder, logs: &logs, config, threads, options };
     match start.go(standalone) {
         // (Two games would write over each other's saves.)
@@ -753,10 +753,10 @@ fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job,
         if !will_do {
             return Err(why);
         }
-        println!("native         {names}: that of an earlier Tequila stays in use: {why:#}");
+        println!("native         {names}: that of an earlier DukkanGames Port stays in use: {why:#}");
         return Ok(Next::On(0));
     }
-    println!("native         made from the game's files now{}: {names}", if will_do { ", for it is of an earlier Tequila" } else { "" });
+    println!("native         made from the game's files now{}: {names}", if will_do { ", for it is of an earlier DukkanGames Port" } else { "" });
     let mut other = Command::new(std::env::current_exe()?);
     other.arg("native-make").args([game, folder]).args([source.build, source.by]);
     let look = if standalone {
@@ -772,7 +772,7 @@ fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job,
     Ok(match window::show(other, look, (0, usize::from(job.no_room().is_none()))) {
         Outcome::Finished(Ok(ended)) if ended.success() => Next::On(missing.len()),
         Outcome::Finished(ended) if will_do => {
-            println!("native         {names}: that of an earlier Tequila stays in use: {}", failed(ended));
+            println!("native         {names}: that of an earlier DukkanGames Port stays in use: {}", failed(ended));
             Next::On(0)
         }
         Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),

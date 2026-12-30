@@ -8,6 +8,9 @@
 
 use larp_pe::layout::{self, dir, read_u32};
 use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 /// Our library, beside the program, and the function of it the program begins with.
 pub const LIBRARY: &str = "tequila_native.dll";
@@ -476,7 +479,10 @@ unsafe fn read(base: usize) -> Option<Own> {
     let image = Mapped { base, size: word(opt + 56)?.max(sections_end) };
     let data = sections.iter().find(|s| s.name.as_bytes() == &DATA[..7])?;
     let kept: Kept = image.word(data.rva)?;
-    if kept.magic != MAGIC || kept.sections as usize + 2 != sections.len() {
+    if kept.magic != MAGIC
+        || sections.get(kept.sections as usize).is_none_or(|s| s.name.as_bytes() != &DATA[..7])
+        || kept.sections as usize + 2 > sections.len()
+    {
         return None;
     }
     let story = match kept.story_count {
@@ -562,6 +568,514 @@ impl Mapped {
         }
         Some(modules)
     }
+}
+
+const RT_ICON: *const u16 = 3 as *const u16;
+const RT_GROUP_ICON: *const u16 = 14 as *const u16;
+const RT_VERSION: *const u16 = 16 as *const u16;
+const LANG_EN_US: u16 = 0x0409;
+const BRAND_FILE_DESCRIPTION: &str = "Grand Theft Auto 6";
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn push_align4(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+}
+
+fn push_utf16z(buf: &mut Vec<u8>, text: &str) {
+    for unit in text.encode_utf16().chain(Some(0)) {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn version_node(key: &str, w_type: u16, w_value_len: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    buf.extend_from_slice(&w_value_len.to_le_bytes());
+    buf.extend_from_slice(&w_type.to_le_bytes());
+    push_utf16z(&mut buf, key);
+    if !value.is_empty() {
+        push_align4(&mut buf);
+        buf.extend_from_slice(value);
+    }
+    for child in children {
+        push_align4(&mut buf);
+        buf.extend_from_slice(child);
+    }
+    let len = buf.len() as u16;
+    buf[0..2].copy_from_slice(&len.to_le_bytes());
+    buf
+}
+
+fn build_version_info() -> Vec<u8> {
+    let fixed: [u32; 13] = [
+        0xFEEF_04BD, // dwSignature
+        0x0001_0000, // dwStrucVersion
+        0x0001_0000, // dwFileVersionMS (1.0)
+        0x0000_0000, // dwFileVersionLS (0.0)
+        0x0001_0000, // dwProductVersionMS (1.0)
+        0x0000_0000, // dwProductVersionLS (0.0)
+        0x0000_003F, // dwFileFlagsMask
+        0x0000_0000, // dwFileFlags
+        0x0004_0004, // dwFileOS (VOS_NT_WINDOWS32)
+        0x0000_0001, // dwFileType (VFT_APP)
+        0x0000_0000, // dwFileSubtype
+        0x0000_0000, // dwFileDateMS
+        0x0000_0000, // dwFileDateLS
+    ];
+    let mut fixed_bytes = Vec::with_capacity(52);
+    for word in fixed {
+        fixed_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    let entries = [
+        ("CompanyName", "DukkanGames"),
+        ("FileDescription", BRAND_FILE_DESCRIPTION),
+        ("FileVersion", "1.0.0.0"),
+        ("InternalName", "Grand Theft Auto 6"),
+        ("OriginalFilename", "Grand Theft Auto 6.exe"),
+        ("ProductName", "Grand Theft Auto 6"),
+        ("ProductVersion", "1.0.0.0"),
+    ];
+    let string_nodes: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|(k, v)| {
+            let units: Vec<u16> = v.encode_utf16().chain(Some(0)).collect();
+            let mut value_bytes = Vec::with_capacity(units.len() * 2);
+            for unit in &units {
+                value_bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            version_node(k, 1, units.len() as u16, &value_bytes, &[])
+        })
+        .collect();
+    let string_table = version_node("040904b0", 1, 0, &[], &string_nodes);
+    let string_file_info = version_node("StringFileInfo", 1, 0, &[], &[string_table]);
+
+    let translation = [0x09u8, 0x04, 0xB0, 0x04]; // 0x0409, 0x04B0 LE
+    let var_node = version_node("Translation", 0, translation.len() as u16, &translation, &[]);
+    let var_file_info = version_node("VarFileInfo", 1, 0, &[], &[var_node]);
+
+    version_node("VS_VERSION_INFO", 0, fixed_bytes.len() as u16, &fixed_bytes, &[string_file_info, var_file_info])
+}
+
+struct IconResource {
+    id: u16,
+    data: Vec<u8>,
+}
+
+fn parse_ico(ico: &[u8]) -> Result<(Vec<IconResource>, Vec<u8>), String> {
+    if ico.len() < 6 {
+        return Err("icon file is too short".to_owned());
+    }
+    let reserved = read_u16(ico, 0).ok_or("icon header truncated")?;
+    let icon_type = read_u16(ico, 2).ok_or("icon header truncated")?;
+    let count = read_u16(ico, 4).ok_or("icon header truncated")?;
+    if reserved != 0 || icon_type != 1 || count == 0 {
+        return Err("invalid ICO header".to_owned());
+    }
+    let dir_end = 6usize
+        .checked_add(usize::from(count).checked_mul(16).ok_or("icon directory overflow")?)
+        .ok_or("icon directory overflow")?;
+    if ico.len() < dir_end {
+        return Err("icon directory is truncated".to_owned());
+    }
+    let mut icons = Vec::with_capacity(usize::from(count));
+    let mut group = Vec::with_capacity(6 + usize::from(count) * 14);
+    group.extend_from_slice(&ico[0..6]);
+    for i in 0..usize::from(count) {
+        let entry_at = 6 + i * 16;
+        let bytes_in_res = read_u32(ico, entry_at + 8).ok_or("icon entry truncated")? as usize;
+        let image_offset = read_u32(ico, entry_at + 12).ok_or("icon entry truncated")? as usize;
+        let image_end = image_offset.checked_add(bytes_in_res).ok_or("icon image offset overflow")?;
+        let data = ico.get(image_offset..image_end).ok_or_else(|| format!("icon image {i} extends past end of file"))?;
+        let id = u16::try_from(i + 1).map_err(|_| "too many icon entries")?;
+        group.extend_from_slice(&ico[entry_at..entry_at + 12]);
+        group.extend_from_slice(&id.to_le_bytes());
+        icons.push(IconResource { id, data: data.to_vec() });
+    }
+    Ok((icons, group))
+}
+
+fn align_up_u32(value: u32, align: u32) -> Result<u32, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("invalid PE alignment: {align}"));
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| "PE alignment overflow".to_owned())
+}
+
+fn align_up_usize(value: usize, align: usize) -> Result<usize, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("invalid PE alignment: {align}"));
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| "PE alignment overflow".to_owned())
+}
+
+fn append_dir_header(buf: &mut Vec<u8>, id_entries: u16) {
+    buf.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    buf.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    buf.extend_from_slice(&0u16.to_le_bytes()); // MajorVersion
+    buf.extend_from_slice(&0u16.to_le_bytes()); // MinorVersion
+    buf.extend_from_slice(&0u16.to_le_bytes()); // NumberOfNamedEntries
+    buf.extend_from_slice(&id_entries.to_le_bytes()); // NumberOfIdEntries
+}
+
+fn append_dir_entry(buf: &mut Vec<u8>, id: u32, offset: u32, is_dir: bool) {
+    let encoded = if is_dir { offset | 0x8000_0000 } else { offset };
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.extend_from_slice(&encoded.to_le_bytes());
+}
+
+fn append_rsrc_section(pe: &[u8], icons: &[IconResource], group_icon: &[u8], version_info: &[u8]) -> Result<Vec<u8>, String> {
+    const RSRC_NAME: &[u8; 8] = b".rsrc\0\0\0";
+    const RSRC_CHARACTERISTICS: u32 = 0x4000_0040; // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    const DIR_HEADER_SIZE: usize = 16;
+    const DIR_ENTRY_SIZE: usize = 8;
+    const DATA_ENTRY_SIZE: usize = 16;
+
+    if pe.get(0..2) != Some(b"MZ") {
+        return Err("missing MZ header".to_owned());
+    }
+    let pe_off = read_u32(pe, 0x3C).ok_or("missing PE header offset")? as usize;
+    if pe.get(pe_off..pe_off.checked_add(4).ok_or("PE header offset overflow")?) != Some(b"PE\0\0") {
+        return Err("missing PE signature".to_owned());
+    }
+    let file_off = pe_off.checked_add(4).ok_or("COFF header offset overflow")?;
+    let opt_off = file_off.checked_add(20).ok_or("optional header offset overflow")?;
+    let num_sections = usize::from(read_u16(pe, file_off + 2).ok_or("missing section count")?);
+    let opt_size = usize::from(read_u16(pe, file_off + 16).ok_or("missing optional header size")?);
+    if opt_size < 112 + 3 * 8 {
+        return Err("PE32+ optional header is too small for resource directory".to_owned());
+    }
+    let magic = read_u16(pe, opt_off).ok_or("missing optional header magic")?;
+    if magic != 0x020B {
+        return Err(format!("expected PE32+ image (0x20B), got {magic:#x}"));
+    }
+    let section_align = read_u32(pe, opt_off + 32).ok_or("missing SectionAlignment")?;
+    let file_align = read_u32(pe, opt_off + 36).ok_or("missing FileAlignment")?;
+    let size_of_image = read_u32(pe, opt_off + 56).ok_or("missing SizeOfImage")?;
+    let headers_len = read_u32(pe, opt_off + 60).ok_or("missing SizeOfHeaders")? as usize;
+    if headers_len > pe.len() {
+        return Err("SizeOfHeaders exceeds file size".to_owned());
+    }
+    let num_data_dirs = read_u32(pe, opt_off + 108).ok_or("missing NumberOfRvaAndSizes")?;
+    if num_data_dirs <= 2 {
+        return Err("PE has fewer than 3 data directories".to_owned());
+    }
+    let data_dirs_off = opt_off.checked_add(112).ok_or("data directory offset overflow")?;
+    let rsrc_dir_off = data_dirs_off + 2 * 8;
+    let existing_rsrc_rva = read_u32(pe, rsrc_dir_off).ok_or("missing resource directory RVA")?;
+    let existing_rsrc_size = read_u32(pe, rsrc_dir_off + 4).ok_or("missing resource directory size")?;
+    if existing_rsrc_rva != 0 || existing_rsrc_size != 0 {
+        return Err("PE already has a non-empty resource data directory".to_owned());
+    }
+
+    let table_off = opt_off.checked_add(opt_size).ok_or("section table offset overflow")?;
+    let new_table_end = num_sections
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(SECTION))
+        .and_then(|bytes| table_off.checked_add(bytes))
+        .ok_or("section table overflow")?;
+    if new_table_end > headers_len {
+        return Err("no room in PE headers for trailing .rsrc section header".to_owned());
+    }
+    for i in 0..num_sections {
+        let sec_off = table_off + i * SECTION;
+        if pe.get(sec_off..sec_off + 8) == Some(RSRC_NAME.as_slice()) {
+            return Err("PE already has a .rsrc section".to_owned());
+        }
+    }
+    if num_sections == usize::from(u16::MAX) {
+        return Err("PE section count overflow".to_owned());
+    }
+
+    let rsrc_rva = align_up_u32(size_of_image, section_align)?;
+    let rsrc_file_off_usize = align_up_usize(pe.len(), usize::try_from(file_align).map_err(|_| "invalid FileAlignment")?)?;
+    let rsrc_file_off = u32::try_from(rsrc_file_off_usize).map_err(|_| "PE file offset exceeds u32")?;
+
+    let mut sorted_icons: Vec<&IconResource> = icons.iter().collect();
+    sorted_icons.sort_by_key(|icon| icon.id);
+    for pair in sorted_icons.windows(2) {
+        if pair[0].id == pair[1].id {
+            return Err(format!("duplicate icon resource ID {}", pair[0].id));
+        }
+    }
+
+    let mut groups: Vec<(u32, Vec<(u32, &[u8])>)> = Vec::with_capacity(3);
+    if !sorted_icons.is_empty() {
+        groups.push((
+            u32::from(RT_ICON as usize as u16),
+            sorted_icons.iter().map(|icon| (u32::from(icon.id), icon.data.as_slice())).collect(),
+        ));
+    }
+    if !group_icon.is_empty() {
+        groups.push((u32::from(RT_GROUP_ICON as usize as u16), vec![(1, group_icon)]));
+    }
+    if !version_info.is_empty() {
+        groups.push((u32::from(RT_VERSION as usize as u16), vec![(1, version_info)]));
+    }
+    if groups.is_empty() {
+        return Err("no branding resources to embed".to_owned());
+    }
+
+    // 3-level PE .rsrc layout: root -> type -> ID -> language -> IMAGE_RESOURCE_DATA_ENTRY -> payloads.
+    let mut cursor = DIR_HEADER_SIZE + groups.len() * DIR_ENTRY_SIZE;
+    let mut name_dir_offs = Vec::with_capacity(groups.len());
+    for (_, entries) in &groups {
+        name_dir_offs.push(cursor);
+        cursor = cursor
+            .checked_add(DIR_HEADER_SIZE + entries.len() * DIR_ENTRY_SIZE)
+            .ok_or(".rsrc size overflow")?;
+    }
+    let mut lang_dir_offs = Vec::with_capacity(groups.len());
+    for (_, entries) in &groups {
+        let mut group_offs = Vec::with_capacity(entries.len());
+        for _ in entries {
+            group_offs.push(cursor);
+            cursor = cursor.checked_add(DIR_HEADER_SIZE + DIR_ENTRY_SIZE).ok_or(".rsrc size overflow")?;
+        }
+        lang_dir_offs.push(group_offs);
+    }
+    let mut data_entry_offs = Vec::with_capacity(groups.len());
+    for (_, entries) in &groups {
+        let mut group_offs = Vec::with_capacity(entries.len());
+        for _ in entries {
+            group_offs.push(cursor);
+            cursor = cursor.checked_add(DATA_ENTRY_SIZE).ok_or(".rsrc size overflow")?;
+        }
+        data_entry_offs.push(group_offs);
+    }
+    let mut payload_offs = Vec::with_capacity(groups.len());
+    for (_, entries) in &groups {
+        let mut group_offs = Vec::with_capacity(entries.len());
+        for (_, data) in entries {
+            cursor = align_up_usize(cursor, 8)?;
+            group_offs.push(cursor);
+            cursor = cursor.checked_add(data.len()).ok_or(".rsrc size overflow")?;
+        }
+        payload_offs.push(group_offs);
+    }
+
+    let rsrc_vsize = u32::try_from(cursor).map_err(|_| ".rsrc section exceeds u32")?;
+    let rsrc_raw_size = align_up_u32(rsrc_vsize, file_align)?;
+    let new_size_of_image = align_up_u32(rsrc_rva.checked_add(rsrc_vsize).ok_or("SizeOfImage overflow")?, section_align)?;
+
+    let mut rsrc = Vec::with_capacity(cursor);
+    let root_count = u16::try_from(groups.len()).map_err(|_| "too many resource types")?;
+    append_dir_header(&mut rsrc, root_count);
+    for (g, (type_id, _)) in groups.iter().enumerate() {
+        let off = u32::try_from(name_dir_offs[g]).map_err(|_| ".rsrc offset exceeds u32")?;
+        append_dir_entry(&mut rsrc, *type_id, off, true);
+    }
+    for (g, (_, entries)) in groups.iter().enumerate() {
+        let count = u16::try_from(entries.len()).map_err(|_| "too many resource IDs")?;
+        append_dir_header(&mut rsrc, count);
+        for (e, (res_id, _)) in entries.iter().enumerate() {
+            let off = u32::try_from(lang_dir_offs[g][e]).map_err(|_| ".rsrc offset exceeds u32")?;
+            append_dir_entry(&mut rsrc, *res_id, off, true);
+        }
+    }
+    for (g, (_, entries)) in groups.iter().enumerate() {
+        for e in 0..entries.len() {
+            append_dir_header(&mut rsrc, 1);
+            let off = u32::try_from(data_entry_offs[g][e]).map_err(|_| ".rsrc offset exceeds u32")?;
+            append_dir_entry(&mut rsrc, u32::from(LANG_EN_US), off, false);
+        }
+    }
+    for (g, (_, entries)) in groups.iter().enumerate() {
+        for (e, (_, data)) in entries.iter().enumerate() {
+            let payload_off = u32::try_from(payload_offs[g][e]).map_err(|_| ".rsrc offset exceeds u32")?;
+            let data_rva = rsrc_rva.checked_add(payload_off).ok_or(".rsrc data RVA overflow")?;
+            let data_len = u32::try_from(data.len()).map_err(|_| "resource exceeds u32 size")?;
+            rsrc.extend_from_slice(&data_rva.to_le_bytes());
+            rsrc.extend_from_slice(&data_len.to_le_bytes());
+            rsrc.extend_from_slice(&0u32.to_le_bytes()); // CodePage
+            rsrc.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+        }
+    }
+    for (g, (_, entries)) in groups.iter().enumerate() {
+        for (e, (_, data)) in entries.iter().enumerate() {
+            rsrc.resize(payload_offs[g][e], 0);
+            rsrc.extend_from_slice(data);
+        }
+    }
+    debug_assert_eq!(rsrc.len(), cursor);
+
+    let total_len = rsrc_file_off_usize
+        .checked_add(usize::try_from(rsrc_raw_size).map_err(|_| ".rsrc raw size overflow")?)
+        .ok_or("output PE size overflow")?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(pe);
+    out.resize(rsrc_file_off_usize, 0);
+    out.extend_from_slice(&rsrc);
+    out.resize(total_len, 0);
+
+    let sec_off = table_off + num_sections * SECTION;
+    out[sec_off..sec_off + SECTION].fill(0);
+    out[sec_off..sec_off + 8].copy_from_slice(RSRC_NAME);
+    out[sec_off + 8..sec_off + 12].copy_from_slice(&rsrc_vsize.to_le_bytes());
+    out[sec_off + 12..sec_off + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+    out[sec_off + 16..sec_off + 20].copy_from_slice(&rsrc_raw_size.to_le_bytes());
+    out[sec_off + 20..sec_off + 24].copy_from_slice(&rsrc_file_off.to_le_bytes());
+    out[sec_off + 36..sec_off + 40].copy_from_slice(&RSRC_CHARACTERISTICS.to_le_bytes());
+
+    let new_num_sections = (num_sections + 1) as u16;
+    out[file_off + 2..file_off + 4].copy_from_slice(&new_num_sections.to_le_bytes());
+    out[opt_off + 56..opt_off + 60].copy_from_slice(&new_size_of_image.to_le_bytes());
+    out[rsrc_dir_off..rsrc_dir_off + 4].copy_from_slice(&rsrc_rva.to_le_bytes());
+    out[rsrc_dir_off + 4..rsrc_dir_off + 8].copy_from_slice(&rsrc_vsize.to_le_bytes());
+    out[opt_off + 64..opt_off + 68].fill(0); // Zero PE CheckSum
+
+    Ok(out)
+}
+
+/// Embeds PE `VERSIONINFO` metadata and `RT_ICON` / `RT_GROUP_ICON` resources into `exe_path`
+/// by appending a trailing `.rsrc` section without moving any existing section or data directory.
+pub fn apply_branding_resources(exe_path: &Path, icon_ico: &[u8]) -> Result<(), String> {
+    let (icons, group_icon) = parse_ico(icon_ico)?;
+    let version_info = build_version_info();
+    let pe = std::fs::read(exe_path).map_err(|e| format!("failed to read {}: {e}", exe_path.display()))?;
+    let branded = append_rsrc_section(&pe, &icons, &group_icon, &version_info)?;
+
+    let parent = exe_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = exe_path.file_name().ok_or_else(|| format!("invalid executable path: {}", exe_path.display()))?;
+    let temp_path = parent.join(format!(
+        ".{}.brand-{}-{:?}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if let Err(err) = std::fs::write(&temp_path, &branded) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("failed to write temporary branded executable {}: {err}", temp_path.display()));
+    }
+    if let Err(err) = std::fs::rename(&temp_path, exe_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("failed to replace {}: {err}", exe_path.display()));
+    }
+    Ok(())
+}
+
+fn read_version_string(exe_path: &Path, sub_block: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+
+    let wide = wide_path(exe_path);
+    let mut handle = 0u32;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` has length `size`.
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), handle, size, buf.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let sub: Vec<u16> = sub_block.encode_utf16().chain(Some(0)).collect();
+    let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut val_len = 0u32;
+    // SAFETY: `buf` contains valid version info data and `sub` is NUL-terminated UTF-16.
+    if unsafe { VerQueryValueW(buf.as_ptr().cast(), sub.as_ptr(), &mut val_ptr, &mut val_len) } == 0 || val_ptr.is_null() || val_len == 0 {
+        return None;
+    }
+    // SAFETY: `VerQueryValueW` points into `buf` for `val_len` UTF-16 code units.
+    let units = unsafe { std::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize) };
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    Some(String::from_utf16_lossy(&units[..end]))
+}
+
+/// Returns whether `exe_path` has the expected `FileDescription` version string and `RT_GROUP_ICON` resource ID `1`.
+pub fn has_branding_resources(exe_path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW};
+
+    if read_version_string(exe_path, r"\StringFileInfo\040904b0\FileDescription").as_deref() != Some(BRAND_FILE_DESCRIPTION) {
+        return false;
+    }
+    let wide = wide_path(exe_path);
+    // SAFETY: `wide` is NUL-terminated UTF-16; datafile mapping runs no code.
+    let hmod = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE) };
+    if hmod.is_null() {
+        return false;
+    }
+    // SAFETY: `hmod` is loaded as a datafile; resource IDs are integers.
+    let found = unsafe { FindResourceW(hmod, 1 as *const u16, RT_GROUP_ICON) };
+    // SAFETY: release the module handle opened above.
+    unsafe { FreeLibrary(hmod) };
+    !found.is_null()
+}
+
+fn read_kept_from_file(exe_path: &Path) -> Option<([u8; 32], String)> {
+    let mut file = std::fs::File::open(exe_path).ok()?;
+    let mut head = vec![0u8; 0x1000];
+    let n = file.read(&mut head).ok()?;
+    head.truncate(n);
+
+    let file_off = layout::file_header_offset(&head)?;
+    let opt_off = layout::optional_header_offset(&head)?;
+    let num_sections = usize::from(read_u16(&head, file_off + 2)?);
+    let table_off = opt_off.checked_add(usize::from(read_u16(&head, file_off + 16)?))?;
+    let table_end = table_off.checked_add(num_sections.checked_mul(SECTION)?)?;
+    if table_end > head.len() {
+        head.resize(table_end, 0);
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut head).ok()?;
+    }
+
+    let mut data_section: Option<(usize, u32, u32, u32)> = None;
+    for i in 0..num_sections {
+        let row = table_off + i * SECTION;
+        let name = head.get(row..row + 8)?;
+        if name == DATA {
+            let rva = read_u32(&head, row + 12)?;
+            let file_size = read_u32(&head, row + 16)?;
+            let file_offset = read_u32(&head, row + 20)?;
+            data_section = Some((i, rva, file_size, file_offset));
+            break;
+        }
+    }
+    let (data_index, data_rva, data_file_size, data_file_offset) = data_section?;
+    if (data_file_size as usize) < size_of::<Kept>() {
+        return None;
+    }
+
+    let mut kept_bytes = [0u8; size_of::<Kept>()];
+    file.seek(SeekFrom::Start(u64::from(data_file_offset))).ok()?;
+    file.read_exact(&mut kept_bytes).ok()?;
+    // SAFETY: `Kept` is `#[repr(C)]` plain data with no invalid bit patterns.
+    let kept: Kept = unsafe { kept_bytes.as_ptr().cast::<Kept>().read_unaligned() };
+    if kept.magic != MAGIC || kept.sections as usize != data_index || kept.sections as usize + 2 > num_sections {
+        return None;
+    }
+
+    let name_rel = kept.name.checked_sub(data_rva)?;
+    if name_rel >= data_file_size {
+        return None;
+    }
+    let max_len = (data_file_size - name_rel).min(1024) as usize;
+    let mut name_buf = vec![0u8; max_len];
+    file.seek(SeekFrom::Start(u64::from(data_file_offset.checked_add(name_rel)?))).ok()?;
+    file.read_exact(&mut name_buf).ok()?;
+    let end = name_buf.iter().position(|&b| b == 0)?;
+    let name = String::from_utf8(name_buf[..end].to_vec()).ok()?;
+    Some((kept.hash, name))
+}
+
+/// Fast pre-write check: returns `true` when `exe_path` already contains a matching `.pcdata` `Kept` header
+/// (`expected_hash` and `expected_name`) and has the embedded branding resources (`VERSIONINFO` + `RT_GROUP_ICON`).
+pub fn is_up_to_date_and_branded(exe_path: &Path, expected_hash: [u8; 32], expected_name: &str) -> bool {
+    read_kept_from_file(exe_path).is_some_and(|(hash, name)| hash == expected_hash && name == expected_name) && has_branding_resources(exe_path)
 }
 
 #[cfg(test)]
@@ -748,6 +1262,158 @@ mod tests {
         assert!(!windows_has("api-ms-win-core-synch-l1-1-0.dll", &name("NoSuchFunction")));
         assert!(windows_has("WS2_32.dll", &ImportSymbol::Ordinal(115)));
         assert!(!windows_has("no-such-library.dll", &name("SetEvent")));
+    }
+
+    const GAME_ICON_BYTES: &[u8] = include_bytes!("../../../../../apps/larp/resources/game-icon.ico");
+
+    fn pe_import_dir_and_sections(pe: &[u8]) -> Result<([u8; 8], Vec<([u8; 8], u32)>), String> {
+        let pe_off = read_u32(pe, 0x3C).ok_or("missing PE offset")? as usize;
+        let file_off = pe_off.checked_add(4).ok_or("PE header overflow")?;
+        let num_sections = usize::from(read_u16(pe, file_off + 2).ok_or("missing section count")?);
+        let opt_size = usize::from(read_u16(pe, file_off + 16).ok_or("missing optional header size")?);
+        let opt_off = file_off.checked_add(20).ok_or("optional header overflow")?;
+        let import_off = opt_off.checked_add(112 + 8).ok_or("import directory overflow")?;
+        let import_bytes: [u8; 8] = pe
+            .get(import_off..import_off + 8)
+            .ok_or("import directory truncated")?
+            .try_into()
+            .unwrap();
+        let table_off = opt_off.checked_add(opt_size).ok_or("section table overflow")?;
+        let mut sections = Vec::with_capacity(num_sections);
+        for i in 0..num_sections {
+            let sec_off = table_off.checked_add(i * SECTION).ok_or("section header overflow")?;
+            let name: [u8; 8] = pe
+                .get(sec_off..sec_off + 8)
+                .ok_or("section name truncated")?
+                .try_into()
+                .unwrap();
+            let rva = read_u32(pe, sec_off + 12).ok_or("section RVA truncated")?;
+            sections.push((name, rva));
+        }
+        Ok((import_bytes, sections))
+    }
+
+    #[test]
+    fn apply_and_verify_branding_resources() {
+        use windows_sys::Win32::UI::Shell::ExtractIconExW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+        let temp = std::env::temp_dir().join(format!("tequila-brand-{}-{:?}.exe", std::process::id(), std::thread::current().id()));
+        let current = std::env::current_exe().expect("current_exe");
+        std::fs::copy(&current, &temp).expect("copy current_exe");
+
+        let mut branded_bytes = Vec::new();
+        let res = (|| -> Result<(), String> {
+            let before = std::fs::read(&temp).map_err(|e| format!("read before branding: {e}"))?;
+            let (before_import, before_sections) = pe_import_dir_and_sections(&before)?;
+            let before_pcdata_rva = before_sections.iter().find(|(name, _)| name == DATA).map(|&(_, rva)| rva);
+
+            apply_branding_resources(&temp, GAME_ICON_BYTES)?;
+
+            let after = std::fs::read(&temp).map_err(|e| format!("read after branding: {e}"))?;
+            let (after_import, after_sections) = pe_import_dir_and_sections(&after)?;
+            if after_import != before_import {
+                return Err(format!("DataDirectory[1] (IMPORT) changed: {before_import:?} -> {after_import:?}"));
+            }
+            if after_sections.len() != before_sections.len() + 1 {
+                return Err(format!("unexpected section count: {} -> {}", before_sections.len(), after_sections.len()));
+            }
+            for (i, (before_sec, after_sec)) in before_sections.iter().zip(after_sections.iter()).enumerate() {
+                if before_sec != after_sec {
+                    return Err(format!("section {i} shifted: {before_sec:?} -> {after_sec:?}"));
+                }
+            }
+            if let Some(expected_rva) = before_pcdata_rva {
+                let actual_rva = after_sections.iter().find(|(name, _)| name == DATA).map(|&(_, rva)| rva);
+                if actual_rva != Some(expected_rva) {
+                    return Err(format!(".pcdata RVA changed: {expected_rva:#x} -> {actual_rva:?}"));
+                }
+            }
+            if after_sections.last().map(|(name, _)| name) != Some(b".rsrc\0\0\0") {
+                return Err(format!("last section is not .rsrc: {:?}", after_sections.last()));
+            }
+            branded_bytes = after;
+
+            if !has_branding_resources(&temp) {
+                return Err("has_branding_resources returned false after apply".to_owned());
+            }
+            let desc = read_version_string(&temp, r"\StringFileInfo\040904b0\FileDescription");
+            if desc.as_deref() != Some("Grand Theft Auto 6") {
+                return Err(format!("unexpected FileDescription: {desc:?}"));
+            }
+            let company = read_version_string(&temp, r"\StringFileInfo\040904b0\CompanyName");
+            if company.as_deref() != Some("DukkanGames") {
+                return Err(format!("unexpected CompanyName: {company:?}"));
+            }
+            let wide = wide_path(&temp);
+            let mut large = std::ptr::null_mut();
+            let mut small = std::ptr::null_mut();
+            // SAFETY: `wide` is NUL-terminated UTF-16 and output pointers are valid.
+            let count = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1) };
+            // SAFETY: destroy any returned icon handles.
+            unsafe {
+                if !large.is_null() {
+                    DestroyIcon(large);
+                }
+                if !small.is_null() {
+                    DestroyIcon(small);
+                }
+            }
+            if count == 0 {
+                return Err("ExtractIconExW found no icons".to_owned());
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&temp);
+        res.unwrap();
+        let _ = ImageInfo::parse(&branded_bytes).expect("ImageInfo::parse failed after branding");
+    }
+
+    #[test]
+    fn read_accepts_trailing_rsrc_section_after_pcdata() {
+        let original = small_program();
+        let info = ImageInfo::parse(&original).unwrap();
+        let made = make(&original, [7; 32], "Seven (d7)", &windows_has).unwrap();
+        let made_info = ImageInfo::parse(&made.bytes).unwrap();
+
+        let file_off = layout::file_header_offset(&made.bytes).unwrap();
+        let opt_off = layout::optional_header_offset(&made.bytes).unwrap();
+        let headers_len = read_u32(&made.bytes, opt_off + 60).unwrap() as usize;
+        let num_sections = usize::from(read_u16(&made.bytes, file_off + 2).unwrap());
+        let table_off = opt_off + usize::from(read_u16(&made.bytes, file_off + 16).unwrap());
+        assert!(table_off + (num_sections + 1) * SECTION <= 0x1000, "no room in header page for trailing .rsrc");
+
+        let rsrc_rva = made_info.size_of_image.next_multiple_of(0x1000);
+        let rsrc_vsize = 0x200u32;
+        let total_size = (rsrc_rva + 0x1000) as usize;
+        let mut image = vec![0u8; total_size];
+        image[..headers_len].copy_from_slice(&made.bytes[..headers_len]);
+        for s in &made_info.sections {
+            let src_start = s.file_offset as usize;
+            let src_end = src_start + s.file_size as usize;
+            let dst_start = s.rva as usize;
+            let dst_end = dst_start + s.file_size as usize;
+            if src_end <= made.bytes.len() && dst_end <= image.len() {
+                image[dst_start..dst_end].copy_from_slice(&made.bytes[src_start..src_end]);
+            }
+        }
+
+        // Append a trailing `.rsrc` section after `.pcdata` and `.pccode` in memory (no temp PE rewrite on disk).
+        let rsrc_row = table_off + num_sections * SECTION;
+        image[rsrc_row..rsrc_row + 8].copy_from_slice(b".rsrc\0\0\0");
+        image[rsrc_row + 8..rsrc_row + 12].copy_from_slice(&rsrc_vsize.to_le_bytes());
+        image[rsrc_row + 12..rsrc_row + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+        image[rsrc_row + 16..rsrc_row + 20].copy_from_slice(&rsrc_vsize.to_le_bytes());
+        image[rsrc_row + 36..rsrc_row + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        image[file_off + 2..file_off + 4].copy_from_slice(&((num_sections + 1) as u16).to_le_bytes());
+        image[opt_off + 56..opt_off + 60].copy_from_slice(&(total_size as u32).to_le_bytes());
+
+        // SAFETY: `image` is a valid in-memory PE layout covering `0x1000` header bytes and all mapped section RVAs.
+        let own = unsafe { read(image.as_ptr() as usize) }.expect("read() should accept trailing .rsrc section after .pcdata");
+        assert_eq!(own.hash, [7; 32]);
+        assert_eq!(own.name, "Seven (d7)");
+        assert_eq!(own.info.sections.len(), info.sections.len());
     }
 
     #[test]

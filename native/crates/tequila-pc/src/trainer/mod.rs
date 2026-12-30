@@ -725,7 +725,7 @@ fn key_edges(bound: &[(usize, u16)], before: &[u8], down: &[u8]) -> (Vec<usize>,
 
 /// `trainer.ini`'s text: each switch's state and each option's key.
 pub fn config_text(switches: u128, keys: &[u16], key_name: impl Fn(u8) -> String) -> String {
-    let mut out = String::from("; Tequila's trainer (F1 > Trainer): Don't tempt me, the switches, then the key of each option.\n");
+    let mut out = String::from("; DukkanGames's trainer (F1 > Trainer): Don't tempt me, the switches, then the key of each option.\n");
     out.push_str("[trainer]\n; on: F1 has no Trainer tab and the trainer does nothing. Set it to off here to have them back.\n");
     out.push_str(&format!("dont_tempt_me = {}\n", if locked() { "on" } else { "off" }));
     out.push_str("[switches]\n");

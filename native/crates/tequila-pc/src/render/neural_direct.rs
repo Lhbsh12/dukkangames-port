@@ -67,7 +67,7 @@ pub(super) fn wanted() -> bool {
 /// Loaded once, from `file`, or why not.
 pub(super) fn get(device: &ID3D12Device, file: Option<PathBuf>) -> Result<&'static Direct, String> {
     static DIRECT: OnceLock<Result<Direct, String>> = OnceLock::new();
-    DIRECT.get_or_init(|| load(device, &file.ok_or("Tequila's file is not there")?)).as_ref().map_err(Clone::clone)
+    DIRECT.get_or_init(|| load(device, &file.ok_or("DukkanGames' file is not there")?)).as_ref().map_err(Clone::clone)
 }
 
 fn load(device: &ID3D12Device, file: &Path) -> Result<Direct, String> {
@@ -77,7 +77,7 @@ fn load(device: &ID3D12Device, file: &Path) -> Result<Direct, String> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut open, &mut bytes).map_err(|e| say(&e.to_string()))?;
     if !known(&bytes) {
-        return Err(say("it is not the file Tequila knows"));
+        return Err(say("it is not the file DukkanGames knows"));
     }
     drop(bytes);
     // (Beside this program: the player's folder with the file stays as it is.)

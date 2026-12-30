@@ -329,11 +329,18 @@ extern "system" fn create(
     let (_, all, work) = first_screen();
     let at = if whole { all } else { ordinary_on(&work) };
     let [w, h] = size(&at);
+    const GAME_WINDOW_TITLE: &[u8] = b"Grand Theft Auto 6\0";
+    let _ = name;
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
-    // SAFETY: the engine's class and name; a window of the thread that asks for it.
-    let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    // SAFETY: the engine's class and our NUL-terminated title; a window of the thread that asks for it.
+    let window = unsafe {
+        CreateWindowExA(more, class, GAME_WINDOW_TITLE.as_ptr(), style, at.left, at.top, w, h, none, none, instance, std::ptr::null())
+    };
     if !window.is_null() {
+        let wide_title: Vec<u16> = "Grand Theft Auto 6\0".encode_utf16().collect();
+        // SAFETY: valid newly created window and NUL-terminated UTF-16 title.
+        unsafe { SetWindowTextW(window, wide_title.as_ptr()) };
         WHOLE.store(whole, Release);
         remember_screen(its_screen(window));
         WINDOW.store(window as isize, Release);

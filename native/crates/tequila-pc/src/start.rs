@@ -66,7 +66,7 @@ fn tell(why: &str) {
     // SAFETY: plain calls, with texts that have an end.
     unsafe {
         if GetStdHandle(STD_ERROR_HANDLE).is_null() {
-            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Tequila"));
+            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Grand Theft Auto 6"));
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), name.as_ptr(), MB_OK | MB_ICONERROR);
         }
     }

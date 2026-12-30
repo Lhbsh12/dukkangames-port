@@ -129,7 +129,7 @@ pub(super) fn says(pack: &Pack) {
     if asked.all || !asked.some.is_empty() {
         let without: Vec<_> = asked.some.iter().filter(|&hash| !there.iter().any(|(h, _)| h == hash)).map(|hash| format!("{hash:016x}")).collect();
         let without = if without.is_empty() { String::new() } else { format!("; the pack has none of the title's for {}", without.join(", ")) };
-        tracing::info!("PC renderer: {} of the title's own programs run in the place of Tequila's{without}", there.len());
+        tracing::info!("PC renderer: {} of the title's own programs run in the place of DukkanGames'{without}", there.len());
     }
     let native: Vec<_> = pack.of_form(NATIVE).map(|(hash, _)| hash).collect();
     if !native.is_empty() {
@@ -139,11 +139,11 @@ pub(super) fn says(pack: &Pack) {
     if SHADOW_FAILS.load(Relaxed) && BLACKWELL_SHADOWS.iter().any(|&hash| !asked.wants(hash)) {
         let missing = BLACKWELL_SHADOWS.iter().any(|&hash| !there.iter().any(|&(h, _)| h == hash));
         let which = if !missing { "the title's own runs" } else { "the pack has no other, and shadows may be wrong" };
-        tracing::warn!("PC renderer: this driver makes Tequila's programs for the sun's shadow wrong on this card: {which}");
+        tracing::warn!("PC renderer: this driver makes DukkanGames' programs for the sun's shadow wrong on this card: {which}");
     }
     for hash in crashed() {
         let which = if there.iter().any(|&(h, _)| h == hash) { "the title's own runs (LARP_SHADOW_CRASH_FALLBACK=0: none)" } else { "the pack has no other, and shadows may stand in blocks" };
-        tracing::warn!("PC renderer: this driver's compiler crashes on Tequila's program {hash:016x} for the sun's shadow: {which}");
+        tracing::warn!("PC renderer: this driver's compiler crashes on DukkanGames' program {hash:016x} for the sun's shadow: {which}");
     }
 }
 

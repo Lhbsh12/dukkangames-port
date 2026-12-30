@@ -158,8 +158,32 @@ fn ours(base: usize) -> Vec<Ours> {
     lists.concat()
 }
 
+/// Registers a stable AppUserModelID before any window or WASAPI audio session starts.
+fn register_app_user_model_id() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        const APP_ID: &[u16] = &[
+            b'D' as u16, b'u' as u16, b'k' as u16, b'k' as u16, b'a' as u16, b'n' as u16,
+            b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, b'.' as u16,
+            b'G' as u16, b'T' as u16, b'A' as u16, b'V' as u16, b'I' as u16, 0,
+        ];
+        // SAFETY: static NUL-terminated UTF-16 string passed to Windows shell32.
+        let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(APP_ID.as_ptr()) };
+        if hr >= 0 {
+            tracing::debug!("shell: AppUserModelID set to DukkanGames.GTAVI");
+        } else {
+            tracing::warn!("shell: SetCurrentProcessExplicitAppUserModelID failed: {hr:#010x}");
+        }
+    });
+}
+
 /// What the process asks of Windows for as long as it runs. On its first thread, before there is a window.
 pub fn process() {
+    register_app_user_model_id();
     threads::process();
 }
 

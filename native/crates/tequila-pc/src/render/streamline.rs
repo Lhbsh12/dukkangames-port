@@ -561,7 +561,7 @@ fn by_name(backend: Option<&str>) -> bool {
 
 fn stays_out(backend: Option<&str>, unfinished: bool) -> Option<&'static str> {
     match backend.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "ngx" | "tequila" => Some("Tequila's own frame generation was selected"),
+        "ngx" | "tequila" => Some("DukkanGames' own frame generation was selected"),
         _ if unfinished => Some("the last start with Streamline ended early. Pick Streamline again in the menu to retry"),
         _ => None,
     }

@@ -777,7 +777,7 @@ impl Pack {
                 return Err("RenoDX constants on an unknown shader".into());
             }
             if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
-                tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
+                tracing::info!("PC renderer: the pack is of an older DukkanGames Port, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
             }
             if (stage, entry.form) == (Stage::Compute, USUAL) {
                 super::recorder::lamp_history::add_words(entry.hash, &mut read);

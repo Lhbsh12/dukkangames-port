@@ -165,7 +165,7 @@ fn size(folder: &Path) -> u64 {
 /// Whether they can be made here: this program knows how, and the disk has room for them.
 pub(super) fn can(folder: &Path, source: &Source, steps: &[&Step]) -> Result<()> {
     if let Some(step) = steps.iter().find(|step| step.make.is_none()) {
-        bail!("native\\{} is missing, and this tequila.exe cannot make it from the game's files yet", step.file);
+        bail!("native\\{} is missing, and this DukkanGamesEngine.exe cannot make it from the game's files yet", step.file);
     }
     let needs = steps.iter().map(|step| step.room.saturating_sub(size(&step.work(folder, source)))).sum::<u64>();
     super::room_for(folder, needs, "its files")

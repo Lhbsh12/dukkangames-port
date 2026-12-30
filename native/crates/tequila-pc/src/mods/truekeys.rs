@@ -117,7 +117,7 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
             match load(&path, base, size_of_image) {
                 Err(code) => {
                     let meaning = super::error_meaning(code).unwrap_or("Windows says no more");
-                    tracing::warn!(path = %path.display(), error = code, "TrueKeys: failed to load: {meaning}. The game starts without it, with Tequila's own mouse and keyboard");
+                    tracing::warn!(path = %path.display(), error = code, "TrueKeys: failed to load: {meaning}. The game starts without it, with DukkanGames' own mouse and keyboard");
                 }
                 Ok(()) if !before && lookup_turned(base) => {
                     tracing::info!("TrueKeys: loaded and started (its own log is truekeys.log in the game's folder)");
@@ -126,7 +126,7 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
                 }
                 Ok(()) => {
                     let other = if before { "another mod has changed what it starts from" } else { "its truekeys.log may say why" };
-                    tracing::warn!("TrueKeys: loaded, but it did not start ({other}). Tequila's own mouse and keyboard stay on; LARP_TRUEKEYS=1 turns them off");
+                    tracing::warn!("TrueKeys: loaded, but it did not start ({other}). DukkanGames' own mouse and keyboard stay on; LARP_TRUEKEYS=1 turns them off");
                     if asked == Some(true) {
                         tequila_input::yield_to_truekeys("LARP_TRUEKEYS=1");
                     }

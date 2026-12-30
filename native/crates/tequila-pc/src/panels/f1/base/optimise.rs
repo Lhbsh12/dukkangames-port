@@ -718,7 +718,7 @@ impl Job {
 
     pub fn render(&self) -> String {
         let mut out =
-            String::from("; Tequila's F1 benchmark in progress. Deleted when it ends.\n[job]\n");
+            String::from("; DukkanGames's F1 benchmark in progress. Deleted when it ends.\n[job]\n");
         out += &format!(
             "goal = {}\nseries_s = {}\nback_to = {}\n",
             self.goal,

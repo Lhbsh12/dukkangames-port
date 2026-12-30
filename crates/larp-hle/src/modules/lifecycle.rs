@@ -148,6 +148,102 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Applies DukkanGames window title, embedded/disk icon, and immersive dark
+/// titlebar to a newly created title window.
+fn apply_shell_identity(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    // SAFETY: operates on the newly created `hwnd` owned by this thread.
+    unsafe {
+        let _ = wm::SetWindowTextW(hwnd, w!("Grand Theft Auto 6"));
+
+        let module = GetModuleHandleW(std::ptr::null());
+        let icon_res = std::ptr::without_provenance::<u16>(1);
+        let load_icon = |cx_metric: wm::SYSTEM_METRICS_INDEX, cy_metric: wm::SYSTEM_METRICS_INDEX| -> wm::HICON {
+            let cx = wm::GetSystemMetrics(cx_metric);
+            let cy = wm::GetSystemMetrics(cy_metric);
+            let h = wm::LoadImageW(module, icon_res, wm::IMAGE_ICON, cx, cy, wm::LR_DEFAULTCOLOR);
+            if !h.is_null() {
+                return h as wm::HICON;
+            }
+            let mut path_buf = [0u16; 512];
+            let len = GetModuleFileNameW(module, path_buf.as_mut_ptr(), path_buf.len() as u32) as usize;
+            if len > 0 && len < path_buf.len() {
+                let exe = std::path::PathBuf::from(String::from_utf16_lossy(&path_buf[..len]));
+                if let Some(dir) = exe.parent() {
+                    let ico_path = dir.join("game-icon.ico");
+                    if ico_path.is_file() {
+                        let mut wide: Vec<u16> = ico_path.to_string_lossy().encode_utf16().collect();
+                        wide.push(0);
+                        let h = wm::LoadImageW(
+                            std::ptr::null_mut(),
+                            wide.as_ptr(),
+                            wm::IMAGE_ICON,
+                            cx,
+                            cy,
+                            wm::LR_LOADFROMFILE,
+                        );
+                        if !h.is_null() {
+                            return h as wm::HICON;
+                        }
+                    }
+                }
+            }
+            std::ptr::null_mut()
+        };
+
+        let big = load_icon(wm::SM_CXICON, wm::SM_CYICON);
+        if !big.is_null() {
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HICON, big as isize);
+            let mut ignored: usize = 0;
+            wm::SendMessageTimeoutW(
+                hwnd,
+                wm::WM_SETICON,
+                wm::ICON_BIG as usize,
+                big as isize,
+                wm::SMTO_ABORTIFHUNG,
+                500,
+                &raw mut ignored,
+            );
+        }
+
+        let small = load_icon(wm::SM_CXSMICON, wm::SM_CYSMICON);
+        if !small.is_null() {
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HICONSM, small as isize);
+            let mut ignored: usize = 0;
+            wm::SendMessageTimeoutW(
+                hwnd,
+                wm::WM_SETICON,
+                wm::ICON_SMALL as usize,
+                small as isize,
+                wm::SMTO_ABORTIFHUNG,
+                500,
+                &raw mut ignored,
+            );
+        }
+
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: HWND,
+                dw_attribute: u32,
+                pv_attribute: *const c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -160,6 +256,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    apply_shell_identity(hwnd);
 }
 
 extern "system" fn window_proc(
