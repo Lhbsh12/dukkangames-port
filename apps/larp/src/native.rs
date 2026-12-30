@@ -59,9 +59,13 @@ mod preflight {
         other.arg("native-card").env("LARP_CVV", if options.cvv || card::driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
         if let Some(n) = options.adapter {
-            other.env("LARP_ADAPTER", format!("#{n}"));
+            other.env("LARP_ADAPTER", format!("#{n}")).env_remove(card::ADAPTER_LUID);
         } else {
             other.env_remove("LARP_ADAPTER");
+            match std::env::var(card::ADAPTER_LUID) {
+                Ok(val) if card::parse_luid(&val).is_ok() => other.env(card::ADAPTER_LUID, val.trim()),
+                _ => other.env_remove(card::ADAPTER_LUID),
+            };
         }
         let mut other = other.spawn().context("asking the graphics card")?;
         let began = Instant::now();
@@ -238,6 +242,7 @@ const PROGRAMS: u64 = 512 << 20;
 /// So much of a disk is left alone unless the player says otherwise ([`spare`]).
 const SPARE: u64 = 4 << 30;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
 /// Puts Microsoft's Direct3D runtime beside `tequila.exe` where it is missing ([`parts::own_runtime`]). What goes wrong is said, and Windows decides.
 pub(crate) fn own_runtime() {
@@ -625,6 +630,7 @@ impl Native<'_> {
     }
 
     fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<Start> {
+        use std::os::windows::process::CommandExt;
         let mut run = Command::new(program);
         self.around(&mut run, luid);
         run.env("TEQUILA_MOD_OVERLAYS",overlays);
@@ -644,6 +650,7 @@ impl Native<'_> {
         if !self.logs.said_here {
             run.stdout(Stdio::null()).stderr(Stdio::null());
         }
+        run.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS);
         let tether = follow::Tether::new()?;
         tether.tie(&mut run);
         let mut running = run.spawn().with_context(|| format!("starting {}", program.display()))?;
@@ -834,6 +841,10 @@ pub(crate) fn helper() -> Option<i32> {
     let what = given.next()?;
     let what = what.to_str().filter(|what| what.starts_with("native-"))?.to_owned();
     let given: Vec<PathBuf> = given.map(PathBuf::from).collect();
+    if what == "native-card" && given.len() == 1 && given[0] == std::path::Path::new("--json") {
+        println!("{}", card::probe_json());
+        return Some(0);
+    }
     let dropped = matches!(&*what, "native-by" | "native-make") && without_classics_switch();
     larp_core::logging::init();
     if dropped {

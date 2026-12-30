@@ -190,6 +190,7 @@ impl Job {
 
     /// Has everything compiled that is missing; whether nothing is, afterwards, which is written down then.
     fn compile(&self, priority: u32, look: &dyn Fn(Far) -> bool) -> Result<bool> {
+        let _sleep = SleepLockGuard::new();
         let mut other = Command::new(&self.program);
         other.current_dir(self.folder()).env("LARP_PC_RENDER_COMPILE", self.threads.to_string());
         match &self.log {
@@ -212,6 +213,36 @@ impl Job {
     }
 }
 
+/// Prevents Windows system sleep during Stage-1/Stage-2 native preparation.
+pub(super) struct SleepLockGuard;
+
+impl SleepLockGuard {
+    pub(super) fn new() -> Self {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        // SAFETY: Win32 kernel32 call with valid documented flags.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for SleepLockGuard {
+    fn drop(&mut self) {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        // SAFETY: resets this thread's execution-state request on exit.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
 /// What there is to say of the list of pipelines the driver's compiler crashes on.
 fn broken(list: &str) -> Vec<String> {
     const TOLD: usize = 40;

@@ -2903,6 +2903,25 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    if let Some(raw) = std::env::var("LARP_PC_ADAPTER_LUID").ok().filter(|v| !v.trim().is_empty()) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 16 && trimmed.bytes().all(|c| c.is_ascii_hexdigit())
+            && let Ok(wanted) = u64::from_str_radix(trimmed, 16)
+        {
+            if let Some(pos) = adapters.iter().position(|(_, desc)| {
+                ((desc.AdapterLuid.HighPart as u64) << 32 | u64::from(desc.AdapterLuid.LowPart)) == wanted
+            }) {
+                let picked = adapters.remove(pos);
+                adapters.insert(0, picked);
+                tracing::info!(luid = %trimmed, "host device: pinned preferred adapter from LARP_PC_ADAPTER_LUID");
+            } else {
+                tracing::warn!(luid = %trimmed, "host device: LARP_PC_ADAPTER_LUID not found among adapters");
+            }
+        } else {
+            tracing::warn!(luid = %trimmed, "host device: ignoring invalid LARP_PC_ADAPTER_LUID (expected 16 hex digits)");
+        }
+    }
+
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {

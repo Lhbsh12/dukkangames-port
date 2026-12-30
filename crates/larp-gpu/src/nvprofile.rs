@@ -67,6 +67,10 @@ const GET_SETTING: u32 = 0x73BF_8338;
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+const RBAR_FEATURE_SETTING: u32 = 0x000F_00BA;
+const RBAR_OPTIONS_SETTING: u32 = 0x000F_00BB;
+const RBAR_SIZE_LIMIT_SETTING: u32 = 0x000F_00FF;
+const RBAR_SIZE_LIMIT_1GB_BYTES: [u8; 8] = (1u64 << 30).to_le_bytes();
 /// The shader heap size required for stable runtime operation, MiB and bytes.
 const REQUIRED_HEAP_MB: u32 = 2048;
 const REQUIRED_HEAP_BYTES: u32 = REQUIRED_HEAP_MB << 20; // 0x8000_0000
@@ -82,10 +86,12 @@ const MAX_DXCACHE_DIR_UTF16: usize = 230;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_RAMDISK: u32 = 6;
 const NVDRS_DWORD_TYPE: u32 = 0;
+const NVDRS_BINARY_TYPE: u32 = 1;
 const NVDRS_WSTRING_TYPE: u32 = 3;
+const NVAPI_BINARY_DATA_MAX: usize = 4096;
 
 /// The profile a program with none is put into.
-const PROFILE: &str = "larp";
+const PROFILE: &str = "DukkanGames";
 
 /// `NvAPI_Status` values with a meaning here.
 const SETTING_NOT_FOUND: i32 = -160;
@@ -124,7 +130,7 @@ struct Setting {
     version: u32,
     name: Text,
     id: u32,
-    /// `NVDRS_SETTING_TYPE`: 0 is a DWORD, 3 is a WSTRING.
+    /// `NVDRS_SETTING_TYPE`: 0 is a DWORD, 1 is BINARY, 3 is a WSTRING.
     kind: u32,
     location: u32,
     is_current_predefined: u32,
@@ -287,6 +293,24 @@ fn read_dword(src: &[u8; 4100]) -> u32 {
 fn write_dword(dst: &mut [u8; 4100], value: u32) {
     dst.fill(0);
     dst[..4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_binary(src: &[u8; 4100]) -> Option<&[u8]> {
+    let len = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
+    (len <= NVAPI_BINARY_DATA_MAX).then(|| &src[4..4 + len])
+}
+
+fn write_binary(dst: &mut [u8; 4100], data: &[u8]) -> Result<(), String> {
+    if data.len() > NVAPI_BINARY_DATA_MAX {
+        return Err(format!(
+            "binary setting length {} exceeds max {NVAPI_BINARY_DATA_MAX}",
+            data.len()
+        ));
+    }
+    dst.fill(0);
+    dst[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    dst[4..4 + data.len()].copy_from_slice(data);
+    Ok(())
 }
 
 fn encode_wstring(s: &str, dst: &mut [u8; 4100]) -> Result<(), String> {
@@ -541,6 +565,29 @@ fn set_dword(api: &Api, session: Handle, profile: Handle, id: u32, value: u32) -
     ok(unsafe { (api.set_setting)(session, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")
 }
 
+fn get_binary(api: &Api, session: Handle, profile: Handle, id: u32) -> Result<Option<Vec<u8>>, Refused> {
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    let status = unsafe { (api.get_setting)(session, profile, id, &mut *setting) };
+    match status {
+        0 if setting.kind == NVDRS_BINARY_TYPE => Ok(read_binary(&setting.current).map(<[u8]>::to_vec)),
+        0 => Err(format!("setting {id:#010x} is of type {}, not BINARY", setting.kind).into()),
+        SETTING_NOT_FOUND => Ok(None),
+        _ => Err(Refused { why: format!("NvAPI_DRS_GetSetting({id:#010x}): status {status}"), status }),
+    }
+}
+
+fn set_binary(api: &Api, session: Handle, profile: Handle, id: u32, value: &[u8]) -> Result<(), Refused> {
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    setting.id = id;
+    setting.kind = NVDRS_BINARY_TYPE;
+    write_binary(&mut setting.current, value)?;
+    // SAFETY: the session, the profile and the setting.
+    ok(unsafe { (api.set_setting)(session, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")
+}
+
 fn set_wstring(api: &Api, session: Handle, profile: Handle, id: u32, value: &str) -> Result<(), Refused> {
     let mut setting = zeroed::<Setting>();
     setting.version = crate::reflex::version::<Setting>();
@@ -551,12 +598,68 @@ fn set_wstring(api: &Api, session: Handle, profile: Handle, id: u32, value: &str
     ok(unsafe { (api.set_setting)(session, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")
 }
 
-/// Ensures the shader heap (2048 MiB) and isolated 16 GiB DXCache settings are
-/// in this program's profile (the module's comment), through `api`.
-fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> {
-    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+fn resolve_target_exe(exe: Option<&Path>) -> Result<PathBuf, String> {
+    let own = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let root = own.parent().ok_or("the program's folder is unknown")?;
+    let Some(given) = exe.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(root.join("native").join("tequila.exe"));
+    };
+    if given.is_absolute() || given.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        return Ok(given.to_path_buf());
+    }
+    let name = given.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if name.eq_ignore_ascii_case("tequila.exe") {
+        Ok(root.join("native").join("tequila.exe"))
+    } else {
+        Ok(root.join(given))
+    }
+}
+
+fn find_application_any(
+    api: &Api,
+    session: Handle,
+    full_path: &Path,
+    file_name: &str,
+    profile: &mut Handle,
+) -> Result<bool, Refused> {
+    let mut full = full_path
+        .to_str()
+        .and_then(text)
+        .ok_or("the program's path does not fit an NVAPI string")?;
+    let mut application = zeroed::<Application>();
+    application.version = crate::reflex::version::<Application>();
+    // SAFETY: the session, a terminated string of NVAPI's length, and out
+    // pointers for the profile and the application's record.
+    let found = unsafe {
+        (api.find_application_by_name)(session, full.as_mut_ptr(), profile, &mut *application)
+    };
+    if found == 0 {
+        return Ok(true);
+    }
+    if found != EXECUTABLE_NOT_FOUND {
+        ok(found, "NvAPI_DRS_FindApplicationByName")?;
+    }
+    let mut short = text(file_name).ok_or("the program's file name does not fit an NVAPI string")?;
+    let mut application2 = zeroed::<Application>();
+    application2.version = crate::reflex::version::<Application>();
+    // SAFETY: fallback lookup by executable file name.
+    let found2 = unsafe {
+        (api.find_application_by_name)(session, short.as_mut_ptr(), profile, &mut *application2)
+    };
+    if found2 == 0 {
+        Ok(true)
+    } else if found2 == EXECUTABLE_NOT_FOUND {
+        Ok(false)
+    } else {
+        ok(found2, "NvAPI_DRS_FindApplicationByName")?;
+        Ok(true)
+    }
+}
+
+/// Ensures the shader heap (default 2048 MiB) and isolated 16 GiB DXCache settings
+/// are in the target program's profile, through `api`.
+fn write_for(api: &Api, path: &Path, required_bytes: u32, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> {
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
-    let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
     let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
 
     let mut handle: Handle = std::ptr::null_mut();
@@ -569,13 +672,7 @@ fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> 
     // The profile the driver has for this program, else ours with the
     // program put into it.
     let mut profile: Handle = std::ptr::null_mut();
-    let mut application = zeroed::<Application>();
-    application.version = crate::reflex::version::<Application>();
-    // SAFETY: the session, a terminated string of NVAPI's length, and out
-    // pointers for the profile and the application's record.
-    let found =
-        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
-    let added = found == EXECUTABLE_NOT_FOUND;
+    let added = !find_application_any(api, session.handle, path, file, &mut profile)?;
     if added {
         let mut ours = text(PROFILE).expect("a short name");
         // SAFETY: the session, a terminated string and an out pointer.
@@ -597,8 +694,6 @@ fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> 
             unsafe { (api.create_application)(session.handle, profile, &mut *application) },
             "NvAPI_DRS_CreateApplication",
         )?;
-    } else {
-        ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
 
     // (Before anything is written: a write counts from the next start on.)
@@ -607,10 +702,38 @@ fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> 
 
     let mut changed = added;
     let before = get_dword(api, session.handle, profile, SHADER_HEAP_SETTING)?.unwrap_or(0);
-    let now = next_shader_heap(before).unwrap_or(before);
+    let now = if before != required_bytes { required_bytes } else { before };
     if now != before {
         set_dword(api, session.handle, profile, SHADER_HEAP_SETTING, now)?;
         changed = true;
+    }
+    for (id, value) in [
+        (RBAR_FEATURE_SETTING, 1),
+        (RBAR_OPTIONS_SETTING, 1),
+    ] {
+        if get_dword(api, session.handle, profile, id).ok().flatten() != Some(value) {
+            match set_dword(api, session.handle, profile, id, value) {
+                Ok(()) => changed = true,
+                Err(err) if err.status == INVALID_USER_PRIVILEGE => return Err(err),
+                Err(err) => {
+                    tracing::debug!(id = format_args!("{id:#010x}"), why = %err.why, "NVIDIA rBAR DWORD setting skipped");
+                }
+            }
+        }
+    }
+    if get_binary(api, session.handle, profile, RBAR_SIZE_LIMIT_SETTING)
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(RBAR_SIZE_LIMIT_1GB_BYTES.as_slice())
+    {
+        match set_binary(api, session.handle, profile, RBAR_SIZE_LIMIT_SETTING, &RBAR_SIZE_LIMIT_1GB_BYTES) {
+            Ok(()) => changed = true,
+            Err(err) if err.status == INVALID_USER_PRIVILEGE => return Err(err),
+            Err(err) => {
+                tracing::debug!(id = format_args!("{RBAR_SIZE_LIMIT_SETTING:#010x}"), why = %err.why, "NVIDIA rBAR binary setting skipped");
+            }
+        }
     }
 
     let explicit = dxcache_override.is_some();
@@ -668,13 +791,45 @@ pub enum Outcome {
     Refused { why: String, needs_administrator: bool },
 }
 
+struct ProfileQuery {
+    heap_bytes: Option<u32>,
+    rbar_enabled: bool,
+}
+
+fn query_for(api: &Api, path: &Path) -> Result<ProfileQuery, Refused> {
+    let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: an out pointer for the session's handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: the session.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+    let mut profile: Handle = std::ptr::null_mut();
+    if !find_application_any(api, session.handle, path, file, &mut profile)? {
+        return Ok(ProfileQuery { heap_bytes: None, rbar_enabled: false });
+    }
+    let heap_bytes = get_dword(api, session.handle, profile, SHADER_HEAP_SETTING)?;
+    let rbar_enabled = get_dword(api, session.handle, profile, RBAR_FEATURE_SETTING).ok().flatten() == Some(1)
+        && get_dword(api, session.handle, profile, RBAR_OPTIONS_SETTING).ok().flatten() == Some(1)
+        && get_binary(api, session.handle, profile, RBAR_SIZE_LIMIT_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(RBAR_SIZE_LIMIT_1GB_BYTES.as_slice());
+    Ok(ProfileQuery { heap_bytes, rbar_enabled })
+}
+
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
-    ensure_with_dxcache(None)
+    let Ok(path) = std::env::current_exe() else {
+        return Outcome::Refused { why: "the program's path is unknown".to_owned(), needs_administrator: false };
+    };
+    ensure_for(&path, REQUIRED_HEAP_BYTES, None)
 }
 
-fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
+/// Ensures `required_bytes` shader heap and optional DXCache path in the profile of `path`.
+pub fn ensure_for(path: &Path, required_bytes: u32, dxcache_override: Option<PathBuf>) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -687,7 +842,7 @@ fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api, dxcache_override) {
+    match write_for(&api, path, required_bytes, dxcache_override) {
         Ok(done) if !done.changed => Outcome::Set(done.now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -732,8 +887,8 @@ pub(crate) fn apply() {
             dxcache_max_mb = DEFAULT_DXCACHE_MB,
             why,
             "NVIDIA driver profile: the shader heap / DXCache settings are not set, and writing them needs \
-             administrator rights: run `larp nvprofile` as administrator once (the package's configure.cmd does, \
-             with one prompt), or set them by hand in this program's profile (NVIDIA Profile Inspector)"
+             administrator rights: run DukkanGames Port as Administrator once (or run `DukkanGamesEngine.exe \
+             nvprofile` elevated) to apply the NVIDIA DRS profile, or set them manually in NVIDIA Profile Inspector"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
@@ -746,27 +901,106 @@ pub(crate) fn apply() {
     }
 }
 
-/// `larp nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the settings are set (now or before), 1 a step failed, 2 the
-/// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
+/// Formats a configured or unset shader heap stdout line matching `pcsetup::parse_nvprofile_heap_mb`.
+fn format_heap_line(target: &str, bytes: Option<u32>) -> String {
+    match bytes {
+        Some(b) => format!("{target}: profile \"{PROFILE}\", shader heap {} MiB ({b:#010x})", b >> 20),
+        None => format!("{target}: shader heap not set (the driver's 512 MiB)"),
+    }
+}
+
+fn format_rbar_line(target: &str, enabled: bool) -> String {
+    format!("{target}: rbar {}", if enabled { "enabled" } else { "unset" })
+}
+
 pub fn command() -> i32 {
-    command_with_dxcache(None)
+    command_with(None, None, None)
 }
 
 /// Apply the profile for the calling user's DXCache even when UAC changes accounts.
 pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
-    let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure_with_dxcache(dxcache_override) {
+    command_with(Some(REQUIRED_HEAP_BYTES >> 20), None, dxcache_override)
+}
+
+/// Classic-only `DukkanGamesClassic.exe nvprofile [--status] [--mb <N>] [--exe <path>] [--dxcache-dir <path>]`.
+/// Defaults target to the running executable (`DukkanGamesClassic.exe`), queries only when `status_only` is set,
+/// and applies `2048 MiB` otherwise.
+pub fn command_for_classic(
+    mb: Option<u32>,
+    exe: Option<&Path>,
+    status_only: bool,
+    dxcache_dir: Option<PathBuf>,
+) -> i32 {
+    let own = match exe {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                println!("NVIDIA driver profile: the program's path: {e}");
+                return 1;
+            }
+        },
+    };
+    if status_only {
+        command_with(None, Some(&own), None)
+    } else {
+        command_with(Some(mb.unwrap_or(REQUIRED_HEAP_BYTES >> 20)), Some(&own), dxcache_dir)
+    }
+}
+
+/// `DukkanGamesEngine.exe nv-profile [--mb <N>] [--exe <path_or_name>] [--dxcache-dir <path>]`.
+/// Default target: `<root>\native\tequila.exe` at `2048 MiB`; query-only when both `--mb` and `--dxcache-dir` are omitted.
+/// Exit codes: `0` ok/written, `1` error, `2` UAC required, `3` non-NVIDIA.
+pub fn command_with(mb: Option<u32>, exe: Option<&Path>, dxcache_dir: Option<PathBuf>) -> i32 {
+    let path = match resolve_target_exe(exe) {
+        Ok(p) => p,
+        Err(why) => {
+            println!("NVIDIA driver profile: {why}");
+            return 1;
+        }
+    };
+    let target = path.display().to_string();
+    if mb.is_none() && dxcache_dir.is_none() {
+        if cfg!(test) {
+            println!("NVIDIA driver profile: nothing to set here (driver profile changes disabled in GPU tests)");
+            return 3;
+        }
+        if crate::host::on_wine() {
+            println!("NVIDIA driver profile: nothing to set here (under Wine, whose driver has no settings database)");
+            return 3;
+        }
+        let api = match load() {
+            Ok(api) => api,
+            Err(why) => {
+                println!("NVIDIA driver profile: nothing to set here ({why})");
+                return 3;
+            }
+        };
+        return match query_for(&api, &path) {
+            Ok(query) => {
+                println!("{}", format_heap_line(&target, query.heap_bytes));
+                println!("{}", format_rbar_line(&target, query.rbar_enabled));
+                0
+            }
+            Err(Refused { why, .. }) => {
+                println!("NVIDIA driver profile: could not query {target} ({why})");
+                1
+            }
+        };
+    }
+    let mb = mb.unwrap_or(REQUIRED_HEAP_BYTES >> 20);
+    if mb == 0 || mb >= 4096 {
+        println!("NVIDIA driver profile: invalid --mb {mb} (expected 1..4095)");
+        return 1;
+    }
+    let required_bytes = mb << 20;
+    match ensure_for(&path, required_bytes, dxcache_dir) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
         Outcome::Set(now) => {
-            println!(
-                "NVIDIA driver profile: shader heap ({SHADER_HEAP_SETTING:#010x} = {now:#010x}) \
-                 and DXCache settings are set for {path}"
-            );
+            println!("{}", format_heap_line(&target, Some(now)));
             0
         }
         Outcome::Written(Done {
@@ -779,6 +1013,7 @@ pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
             dxcache_max_now,
             changed: _,
         }) => {
+            println!("{}", format_heap_line(&target, Some(now)));
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             let dxcache_note = match dxcache_path {
                 Some(dir) => {
@@ -794,7 +1029,7 @@ pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
                 None => String::new(),
             };
             println!(
-                "NVIDIA driver profile: settings written for {path}{profile} ({SHADER_HEAP_SETTING:#010x}: \
+                "NVIDIA driver profile: settings written for {target}{profile} ({SHADER_HEAP_SETTING:#010x}: \
                  {before:#010x} -> {now:#010x}{dxcache_note})"
             );
             0
@@ -935,6 +1170,56 @@ mod tests {
     fn ensure_outside_repo_rejects_worktree_path() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("dxcache");
         assert!(ensure_outside_repo(&inside).is_err());
+    }
+
+    #[test]
+    fn format_heap_line_matches_pcsetup_parser_contract() {
+        assert_eq!(
+            format_heap_line(r"C:\Port\native\tequila.exe", Some(2048 << 20)),
+            "C:\\Port\\native\\tequila.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)"
+        );
+        assert_eq!(
+            format_heap_line(r"C:\Port\native\tequila.exe", None),
+            "C:\\Port\\native\\tequila.exe: shader heap not set (the driver's 512 MiB)"
+        );
+    }
+
+    #[test]
+    fn binary_setting_round_trips_rbar_1gb_little_endian() {
+        let mut buf = [0xAAu8; 4100];
+        write_binary(&mut buf, &RBAR_SIZE_LIMIT_1GB_BYTES).unwrap();
+        assert_eq!(&buf[0..4], &[8, 0, 0, 0]);
+        assert_eq!(&buf[4..12], &[0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00]);
+        assert!(buf[12..].iter().all(|&b| b == 0));
+        assert_eq!(read_binary(&buf), Some(&RBAR_SIZE_LIMIT_1GB_BYTES[..]));
+
+        let too_big = vec![0u8; NVAPI_BINARY_DATA_MAX + 1];
+        assert!(write_binary(&mut buf, &too_big).is_err());
+
+        buf[0..4].copy_from_slice(&((NVAPI_BINARY_DATA_MAX + 1) as u32).to_le_bytes());
+        assert_eq!(read_binary(&buf), None);
+    }
+
+    #[test]
+    fn format_rbar_line_matches_pcsetup_parser_contract() {
+        assert_eq!(
+            format_rbar_line(r"C:\Port\native\tequila.exe", true),
+            r"C:\Port\native\tequila.exe: rbar enabled"
+        );
+        assert_eq!(
+            format_rbar_line(r"C:\Port\native\tequila.exe", false),
+            r"C:\Port\native\tequila.exe: rbar unset"
+        );
+    }
+
+    #[test]
+    fn default_target_exe_points_to_native_tequila_exe() {
+        let default = resolve_target_exe(None).unwrap();
+        assert!(default.ends_with(Path::new("native").join("tequila.exe")), "{default:?}");
+        let by_name = resolve_target_exe(Some(Path::new("tequila.exe"))).unwrap();
+        assert!(by_name.ends_with(Path::new("native").join("tequila.exe")), "{by_name:?}");
+        let explicit = resolve_target_exe(Some(Path::new(r"C:\Port\native\tequila.exe"))).unwrap();
+        assert_eq!(explicit, PathBuf::from(r"C:\Port\native\tequila.exe"));
     }
 
     #[cfg(windows)]

@@ -380,6 +380,9 @@ enum Command {
     /// With `--native`, prepares the native PC version's shaders and pipelines instead.
     PrepareShaders {
         paths: Vec<PathBuf>,
+        /// Match the console selected for gameplay (sets LARP_CONSOLE when omitted).
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Also warm host D3D12 pipelines for each translated shader (alias for full).
         #[arg(long, conflicts_with = "prepare_mode")]
         pipelines: bool,
@@ -445,12 +448,20 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Put NVIDIA's shader heap setting into this program's driver profile
-    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// Put NVIDIA's shader heap setting into the target program's driver profile
+    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set/queried, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
-    // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile {
+        /// Check the NVIDIA shader heap setting without modifying it.
+        #[arg(long)]
+        status: bool,
+        /// Target shader heap size in MiB (e.g. 2048). Omit to query current state on Native.
+        #[arg(long)]
+        mb: Option<u32>,
+        /// Target executable path or filename (defaults to native\tequila.exe on Native, or the running Classic executable).
+        #[arg(long)]
+        exe: Option<PathBuf>,
         /// Use this user's DXCache folder even when elevation changes LOCALAPPDATA.
         #[arg(long, value_name = "PATH")]
         dxcache_dir: Option<PathBuf>,
@@ -584,11 +595,20 @@ fn main() -> Result<()> {
         }
         Command::PrepareShaders {
             paths,
+            console,
             pipelines,
             prepare_mode,
             jobs,
             native,
         } => {
+            if let Some(model) = console {
+                let value = match model {
+                    Console::SeriesX => "series-x",
+                    Console::SeriesS => "series-s",
+                };
+                // SAFETY: called on the single main thread before worker threads spawn.
+                unsafe { std::env::set_var("LARP_CONSOLE", value) };
+            }
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             native::own_runtime();
@@ -601,6 +621,33 @@ fn main() -> Result<()> {
                     eprintln!("DukkanGamesClassic.exe is Classic-only and does not prepare Native shaders.");
                     std::process::exit(2);
                 }
+                #[cfg(windows)]
+                let _sleep_lock = {
+                    const ES_CONTINUOUS: u32 = 0x8000_0000;
+                    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+                    unsafe extern "system" {
+                        fn SetThreadExecutionState(es_flags: u32) -> u32;
+                    }
+                    struct SleepLockGuard;
+                    impl SleepLockGuard {
+                        fn acquire() -> Self {
+                            // SAFETY: toggles standard execution-state sleep prevention for this thread.
+                            unsafe {
+                                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                            }
+                            Self
+                        }
+                    }
+                    impl Drop for SleepLockGuard {
+                        fn drop(&mut self) {
+                            // SAFETY: restores normal sleep policy when shader preparation ends.
+                            unsafe {
+                                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                            }
+                        }
+                    }
+                    SleepLockGuard::acquire()
+                };
                 let mode = prepare_mode.unwrap_or(if pipelines {
                     translate::PrepareMode::Full
                 } else {
@@ -666,10 +713,17 @@ fn main() -> Result<()> {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
-        Command::Nvprofile { dxcache_dir } => {
-            let status = larp_hle::nvprofile::command_with_dxcache(dxcache_dir);
+        Command::Nvprofile { status, mb, exe, dxcache_dir } => {
+            #[cfg(feature = "classic-only")]
+            let exit = larp_hle::nvprofile::command_for_classic(mb, exe.as_deref(), status, dxcache_dir);
+            #[cfg(not(feature = "classic-only"))]
+            let exit = {
+                let effective_mb = if status { None } else { mb };
+                let effective_dx = if status { None } else { dxcache_dir };
+                larp_hle::nvprofile::command_with(effective_mb, exe.as_deref(), effective_dx)
+            };
             larp_core::logging::flush();
-            std::process::exit(status)
+            std::process::exit(exit)
         }
     }
 }
@@ -710,21 +764,38 @@ mod tests {
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None }), "{name}");
+            let cli = Cli::try_parse_from(["DukkanGamesEngine", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(matches!(cli.command, Command::Nvprofile { status: false, mb: None, exe: None, dxcache_dir: None }), "{name}");
             let dir = r"C:\Users\User A\AppData\Local\larp\dxcache";
-            let cli = Cli::try_parse_from(["tequila", name, "--dxcache-dir", dir]).unwrap();
-            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: Some(path) } if path == PathBuf::from(dir)));
-            assert!(Cli::try_parse_from(["tequila", name, "--dxcache-dir"]).is_err());
-            let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
+            let cli_args = Cli::try_parse_from([
+                "DukkanGamesEngine",
+                name,
+                "--mb",
+                "2048",
+                "--exe",
+                r"C:\Port\native\tequila.exe",
+                "--dxcache-dir",
+                dir,
+            ])
+            .unwrap_or_else(|e| panic!("{name} args: {e}"));
+            assert!(
+                matches!(
+                    &cli_args.command,
+                    Command::Nvprofile { status: false, mb: Some(2048), exe: Some(_), dxcache_dir: Some(path) }
+                        if path == std::path::Path::new(dir)
+                ),
+                "{name}"
+            );
+            assert!(Cli::try_parse_from(["DukkanGamesEngine", name, "--dxcache-dir"]).is_err());
+            let help = Cli::try_parse_from(["DukkanGamesEngine", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
-        assert!(Cli::try_parse_from(["vodka", "nv_profile"]).is_err());
+        assert!(Cli::try_parse_from(["DukkanGamesEngine", "nv_profile"]).is_err());
     }
 
     #[test]
     fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["vodka", "--help"]).err().expect("top-level help");
+        let help = Cli::try_parse_from(["DukkanGamesEngine", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");

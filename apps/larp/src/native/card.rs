@@ -352,17 +352,13 @@ fn without_rebar(build: Option<u32>, windows: WindowsUpload, why: &Refusal) -> b
 
 /// What to do about it, for the player: it goes behind the card's name.
 fn turn_rebar_on(vendor: u32) -> String {
-    let (see, card) = match vendor {
-        NVIDIA => (
-            "NVIDIA Control Panel, Help, System Information has to say \"Resizable BAR: Yes\"",
-            " RTX 30 cards may need NVIDIA's firmware update for it as well, and RTX 20 cards and older do not have it.",
-        ),
-        0x1002 => ("AMD Software calls it Smart Access Memory and has to show it as on", " Radeon RX 5000 cards and older may not have it."),
-        _ => ("the graphics driver's own program shows whether it is on", ""),
+    let card = match vendor {
+        NVIDIA => " RTX 20 cards and older do not support Direct Native.",
+        0x1002 => " Radeon RX 5000 cards and older may not support it.",
+        _ => "",
     };
     format!(
-        "runs without Resizable BAR, and the Native version needs it. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
-         Then look whether it works: {see}. If it is on in the BIOS and does not work, update the BIOS.{card} Until then the game runs in Classic."
+        "does not expose CPU-visible GPU memory (>256 MiB) for Direct Native on this configuration.{card} Use Classic Compatibility Engine instead."
     )
 }
 
@@ -371,7 +367,7 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
     let mut text = String::new();
     match build {
         Some(build) if build < ITSELF && refused => text.push_str(&format!(
-            "Windows build {build} (before 11 24H2) has GPU upload heaps only in Developer Mode: turn it on in Windows Settings, For developers, with Resizable BAR on in the BIOS. "
+            "Windows build {build} (before 11 24H2) exposes GPU upload heaps only when Developer Mode is enabled in Windows Settings. "
         )),
         Some(build) if build < ITSELF => text.push_str(&format!("Windows build {build} is below build {ITSELF} (11 24H2), which has GPU upload heaps by itself. ")),
         _ => {}
@@ -383,14 +379,13 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
         WindowsUpload::Supported | WindowsUpload::Astray => unreachable!(),
     }
     match why {
-        Refusal::OtherVendor => text.push_str("Check Resizable BAR in the BIOS and the graphics driver."),
+        Refusal::OtherVendor => text.push_str("Resizable BAR or an updated graphics driver is required."),
         Refusal::NotRequested => text.push_str("NVIDIA's driver was not asked for it (LARP_CVV=0)."),
         Refusal::Driver(error) => text.push_str(&format!("NVIDIA's driver could not be asked for it ({error}).")),
         Refusal::Status(-104) => text.push_str("NVIDIA's driver does not offer it either: NVAPI_NOT_SUPPORTED (-104)."),
         Refusal::Status(code) => text.push_str(&format!("NVIDIA's driver does not offer it either: NvAPI_D3D12_QueryCpuVisibleVidmem returned {code}.")),
-        Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is not active. It has to be on in the BIOS, and the card's own firmware has to support it.", bytes >> 20)),
+        Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is unavailable.", bytes >> 20)),
     }
-    text.push_str(" You can continue in Classic.");
     text
 }
 
@@ -613,6 +608,461 @@ impl Can {
     }
 }
 
+fn format_luid(id: u64) -> String {
+    format!("{id:016x}")
+}
+
+/// Extracts NVIDIA's user-mode driver version (e.g. `621.47`) from DXGI `a.b.c.d`.
+fn nvidia_version(umd: u64) -> (u32, u32) {
+    let c = ((umd >> 16) & 0xffff) as u32;
+    let d = (umd & 0xffff) as u32;
+    let joined = (c % 10) * 10000 + d;
+    (joined / 100, joined % 100)
+}
+
+fn format_driver_version(vendor_id: u32, umd: Option<u64>) -> String {
+    let Some(raw) = umd else {
+        return String::new();
+    };
+    if vendor_id == NVIDIA {
+        let (major, minor) = nvidia_version(raw);
+        format!("{major}.{minor:02}")
+    } else {
+        format!("umd:{raw:016x}")
+    }
+}
+
+fn query_driver_version(adapter: &IDXGIAdapter1, vendor_id: u32) -> String {
+    // SAFETY: plain DXGI interface version query on a live adapter.
+    let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .ok()
+        .map(|raw| raw as u64);
+    format_driver_version(vendor_id, umd)
+}
+
+const CFG_RES_TYPE_MASK: u32 = 0x0000_001F;
+const CFG_RES_TYPE_IGNORED_BIT: u32 = 0x0000_8000;
+const CFG_RES_TYPE_MEM: u32 = 1;
+const CFG_RES_TYPE_MEM_LARGE: u32 = 7;
+
+fn is_pci_memory_resource_id(res_id: u32) -> bool {
+    if (res_id & CFG_RES_TYPE_IGNORED_BIT) != 0 {
+        return false;
+    }
+    matches!(res_id & CFG_RES_TYPE_MASK, CFG_RES_TYPE_MEM | CFG_RES_TYPE_MEM_LARGE)
+}
+
+/// Reads the GPU's largest allocated PCIe memory BAR span (including 64-bit `ResType_MemLarge`)
+/// via `cfgmgr32.dll`. Works across NVIDIA, AMD, and Intel on Windows 10 and Windows 11 without
+/// requiring Agility SDK or NVAPI (immune to NVAPI `-104` on Windows 10).
+#[cfg(windows)]
+pub(crate) fn probe_pci_large_bar_bytes(vendor_id: u32, device_id: u32) -> Option<u64> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+    type GetDevIdListSizeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type GetDevIdListW = unsafe extern "system" fn(*const u16, *mut u16, u32, u32) -> u32;
+    type LocateDevNodeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type GetFirstLogConf = unsafe extern "system" fn(*mut usize, u32, u32) -> u32;
+    type GetNextResDes = unsafe extern "system" fn(*mut usize, usize, u32, *mut u32, u32) -> u32;
+    type GetResDesDataSize = unsafe extern "system" fn(*mut u32, usize, u32) -> u32;
+    type GetResDesData = unsafe extern "system" fn(usize, *mut u8, u32, u32) -> u32;
+    type FreeHandle = unsafe extern "system" fn(usize) -> u32;
+
+    struct CfgMgr {
+        get_list_size: GetDevIdListSizeW,
+        get_list: GetDevIdListW,
+        locate: LocateDevNodeW,
+        first_log_conf: GetFirstLogConf,
+        next_res_des: GetNextResDes,
+        res_data_size: GetResDesDataSize,
+        res_data: GetResDesData,
+        free_res_des: FreeHandle,
+        free_log_conf: FreeHandle,
+    }
+
+    static API: std::sync::LazyLock<Option<CfgMgr>> = std::sync::LazyLock::new(|| unsafe {
+        let dll = LoadLibraryExW(windows_sys::w!("cfgmgr32.dll"), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if dll.is_null() {
+            return None;
+        }
+        Some(CfgMgr {
+            get_list_size: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDevIdListSizeW>(
+                GetProcAddress(dll, c"CM_Get_Device_ID_List_SizeW".as_ptr().cast())?,
+            ),
+            get_list: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDevIdListW>(
+                GetProcAddress(dll, c"CM_Get_Device_ID_ListW".as_ptr().cast())?,
+            ),
+            locate: std::mem::transmute::<unsafe extern "system" fn() -> isize, LocateDevNodeW>(
+                GetProcAddress(dll, c"CM_Locate_DevNodeW".as_ptr().cast())?,
+            ),
+            first_log_conf: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetFirstLogConf>(
+                GetProcAddress(dll, c"CM_Get_First_Log_Conf".as_ptr().cast())?,
+            ),
+            next_res_des: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetNextResDes>(
+                GetProcAddress(dll, c"CM_Get_Next_Res_Des".as_ptr().cast())?,
+            ),
+            res_data_size: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetResDesDataSize>(
+                GetProcAddress(dll, c"CM_Get_Res_Des_Data_Size".as_ptr().cast())?,
+            ),
+            res_data: std::mem::transmute::<unsafe extern "system" fn() -> isize, GetResDesData>(
+                GetProcAddress(dll, c"CM_Get_Res_Des_Data".as_ptr().cast())?,
+            ),
+            free_res_des: std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeHandle>(
+                GetProcAddress(dll, c"CM_Free_Res_Des_Handle".as_ptr().cast())?,
+            ),
+            free_log_conf: std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeHandle>(
+                GetProcAddress(dll, c"CM_Free_Log_Conf_Handle".as_ptr().cast())?,
+            ),
+        })
+    });
+    let api = API.as_ref()?;
+
+    if vendor_id == 0 {
+        return None;
+    }
+
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+    const CM_GETIDLIST_FILTER_CLASS: u32 = 0x0000_0200;
+    const ALLOC_LOG_CONF: u32 = 2;
+    const RES_TYPE_ALL: u32 = 0;
+
+    let display_guid: Vec<u16> = "{4d36e968-e325-11ce-bfc1-08002be10318}\0".encode_utf16().collect();
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    let mut len: u32 = 0;
+    if unsafe { (api.get_list_size)(&mut len, display_guid.as_ptr(), flags) } != 0 || len < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    if unsafe { (api.get_list)(display_guid.as_ptr(), buf.as_mut_ptr(), len, flags) } != 0 {
+        return None;
+    }
+
+    let exact_pat = format!("ven_{vendor_id:04x}&dev_{device_id:04x}");
+    let vendor_pat = format!("ven_{vendor_id:04x}&");
+    let mut exact_ids = Vec::new();
+    let mut vendor_ids = Vec::new();
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        let s = String::from_utf16_lossy(slice);
+        let lower = s.to_ascii_lowercase();
+        if device_id != 0 && lower.contains(&exact_pat) {
+            exact_ids.push(s);
+        } else if lower.contains(&vendor_pat) {
+            vendor_ids.push(s);
+        }
+    }
+    let candidates = if !exact_ids.is_empty() { exact_ids } else { vendor_ids };
+
+    let mut max_bar: Option<u64> = None;
+    for id in candidates {
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dev_inst: u32 = 0;
+        if unsafe { (api.locate)(&mut dev_inst, wide.as_ptr(), 0) } != 0 {
+            continue;
+        }
+        let mut log_conf: usize = 0;
+        if unsafe { (api.first_log_conf)(&mut log_conf, dev_inst, ALLOC_LOG_CONF) } != 0 {
+            continue;
+        }
+        let mut cur = log_conf;
+        loop {
+            let mut next: usize = 0;
+            let mut res_id: u32 = 0;
+            let rc = unsafe { (api.next_res_des)(&mut next, cur, RES_TYPE_ALL, &mut res_id, 0) };
+            if cur != log_conf {
+                unsafe {
+                    (api.free_res_des)(cur);
+                }
+            }
+            if rc != 0 {
+                break;
+            }
+            cur = next;
+            if is_pci_memory_resource_id(res_id) {
+                let mut sz: u32 = 0;
+                if unsafe { (api.res_data_size)(&mut sz, cur, 0) } == 0 && sz >= 32 {
+                    let mut data = vec![0u8; sz as usize];
+                    if unsafe { (api.res_data)(cur, data.as_mut_ptr(), sz, 0) } == 0
+                        && let (Ok(start_bytes), Ok(end_bytes)) = (data[8..16].try_into(), data[16..24].try_into())
+                    {
+                        let start = u64::from_le_bytes(start_bytes);
+                        let end = u64::from_le_bytes(end_bytes);
+                        if end >= start {
+                            let span = end.saturating_sub(start).saturating_add(1);
+                            max_bar = Some(max_bar.map_or(span, |prev| prev.max(span)));
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            (api.free_log_conf)(log_conf);
+        }
+    }
+    max_bar
+}
+
+#[cfg(not(windows))]
+pub(crate) fn probe_pci_large_bar_bytes(_vendor_id: u32, _device_id: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn dev_mode_enabled() -> bool {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    let mut value: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    // SAFETY: valid HKEY, static NUL-terminated UTF-16 strings, and sized u32 output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows_sys::w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"),
+            windows_sys::w!("AllowDevelopmentWithoutDevLicense"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && size == size_of::<u32>() as u32 && value == 1
+}
+
+#[cfg(not(windows))]
+fn dev_mode_enabled() -> bool {
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeStatus {
+    Ready,
+    DevModeNeeded,
+    CompatOnly,
+}
+
+impl NativeStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::DevModeNeeded => "dev_mode_needed",
+            Self::CompatOnly => "compat_only",
+        }
+    }
+}
+
+pub(crate) fn classify_native_status(
+    windows_build: u32,
+    dev_mode_enabled: bool,
+    gpu_upload_supported: bool,
+    nvapi_cvv_bytes: u64,
+    pci_bar_bytes: u64,
+    can_lacks: &[&str],
+) -> NativeStatus {
+    if can_lacks.is_empty() && (gpu_upload_supported || nvapi_cvv_bytes > LITTLE) {
+        return NativeStatus::Ready;
+    }
+    if windows_build > 0
+        && windows_build < ITSELF
+        && !dev_mode_enabled
+        && can_lacks.is_empty()
+        && pci_bar_bytes > LITTLE
+    {
+        return NativeStatus::DevModeNeeded;
+    }
+    NativeStatus::CompatOnly
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_probe_json(
+    status: NativeStatus,
+    gpu: &str,
+    vendor_id: u32,
+    device_id: u32,
+    windows_build: u32,
+    dev_mode_enabled: bool,
+    gpu_upload_supported: bool,
+    nvapi_cvv_bytes: u64,
+    pci_bar_bytes: u64,
+    can_lacks: &[&str],
+    reason: &str,
+    adapter_luid: &str,
+    driver_version: &str,
+) -> String {
+    let lacks_json = can_lacks
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schema\":1,\"status\":\"{}\",\"gpu\":\"{}\",\"vendorId\":{vendor_id},\"deviceId\":{device_id},\"windowsBuild\":{windows_build},\"devModeEnabled\":{dev_mode_enabled},\"gpuUploadSupported\":{gpu_upload_supported},\"nvapiCvvBytes\":{nvapi_cvv_bytes},\"pciBarBytes\":{pci_bar_bytes},\"canLacks\":[{lacks_json}],\"reason\":\"{}\",\"adapterLuid\":\"{}\",\"driverVersion\":\"{}\"}}",
+        status.as_str(),
+        json_escape(gpu),
+        json_escape(reason),
+        json_escape(adapter_luid),
+        json_escape(driver_version),
+    )
+}
+
+pub(crate) fn compat_only_json(windows_build: u32, dev_mode_enabled: bool, reason: &str) -> String {
+    format_probe_json(
+        NativeStatus::CompatOnly,
+        "",
+        0,
+        0,
+        windows_build,
+        dev_mode_enabled,
+        false,
+        0,
+        0,
+        &[],
+        reason,
+        "0000000000000000",
+        "",
+    )
+}
+
+pub(crate) fn probe_json() -> String {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+    let build = windows_build().unwrap_or(0);
+    let dev_mode = dev_mode_enabled();
+    ask_windows();
+    let options = options("", std::env::var("LARP_CVV").ok().as_deref(), std::env::var("LARP_ADAPTER").ok().as_deref());
+    let adapters = match in_turn(options.adapter) {
+        Ok(list) => list,
+        Err(why) => return compat_only_json(build, dev_mode, &why),
+    };
+    let Some((adapter, desc)) = adapters.first() else {
+        return compat_only_json(build, dev_mode, "No compatible Direct3D 12 graphics card was found.");
+    };
+    let gpu = name_of(desc);
+    let vendor_id = desc.VendorId;
+    let device_id = desc.DeviceId;
+    let expected_luid = luid(desc.AdapterLuid);
+    let adapter_luid = format_luid(expected_luid);
+    let driver_version = query_driver_version(adapter, vendor_id);
+    let pci_bar_bytes = probe_pci_large_bar_bytes(vendor_id, device_id).unwrap_or(0);
+
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a live hardware adapter and room for one device.
+    let made = unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device) };
+    let Some(device) = made.ok().and(device) else {
+        return format_probe_json(
+            NativeStatus::CompatOnly,
+            &gpu,
+            vendor_id,
+            device_id,
+            build,
+            dev_mode,
+            false,
+            0,
+            pci_bar_bytes,
+            &[],
+            "Could not create a Direct3D 12 device on this graphics card.",
+            &adapter_luid,
+            &driver_version,
+        );
+    };
+
+    // SAFETY: plain query on the device created for the selected adapter.
+    let actual_luid = luid(unsafe { device.GetAdapterLuid() });
+    if expected_luid != actual_luid {
+        return format_probe_json(
+            NativeStatus::CompatOnly,
+            &gpu,
+            vendor_id,
+            device_id,
+            build,
+            dev_mode,
+            false,
+            0,
+            pci_bar_bytes,
+            &[],
+            "Direct3D opened a different graphics adapter than selected.",
+            &adapter_luid,
+            &driver_version,
+        );
+    }
+
+    let can = Can::of(&device, true);
+    let can_lacks = can.lacks();
+    let upload_state = windows_upload(&device);
+    let gpu_upload_supported = upload_state == WindowsUpload::Supported;
+    let nvapi_result = if vendor_id == NVIDIA && driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) {
+        seen(&device)
+    } else if vendor_id != NVIDIA {
+        Err(Refusal::OtherVendor)
+    } else {
+        Err(Refusal::NotRequested)
+    };
+    let nvapi_cvv_bytes = match &nvapi_result {
+        Ok((bytes, _)) => *bytes,
+        Err(_) => 0,
+    };
+
+    let status = classify_native_status(build, dev_mode, gpu_upload_supported, nvapi_cvv_bytes, pci_bar_bytes, &can_lacks);
+    let reason = match status {
+        NativeStatus::Ready if gpu_upload_supported => "Windows GPU_UPLOAD heaps are available.".to_owned(),
+        NativeStatus::Ready => format!("NVIDIA CPU-visible VRAM ({} MiB) is available.", nvapi_cvv_bytes >> 20),
+        NativeStatus::DevModeNeeded => format!(
+            "Windows build {build} requires Developer Mode in Windows Settings to enable GPU upload heaps on this graphics card."
+        ),
+        NativeStatus::CompatOnly if !can_lacks.is_empty() => format!("This graphics card lacks {}.", can_lacks.join(", ")),
+        NativeStatus::CompatOnly => {
+            let refusal = match nvapi_result {
+                Err(why) => why,
+                Ok((bytes, _)) => Refusal::Small(bytes),
+            };
+            diagnostic(Some(build).filter(|&b| b > 0), REFUSED.load(Relaxed), upload_state, refusal)
+        }
+    };
+    format_probe_json(
+        status,
+        &gpu,
+        vendor_id,
+        device_id,
+        build,
+        dev_mode,
+        gpu_upload_supported,
+        nvapi_cvv_bytes,
+        pci_bar_bytes,
+        &can_lacks,
+        &reason,
+        &adapter_luid,
+        &driver_version,
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -740,28 +1190,94 @@ pub(crate) mod tests {
     #[test]
     fn windows_build_and_nvapi_status_are_independent() {
         let of = |build, windows, why| diagnostic(build, false, windows, why);
+        let assert_no_banned = |msg: &str| {
+            let lower = msg.to_ascii_lowercase();
+            assert!(!lower.contains("bios"), "unexpected BIOS in: {msg}");
+            assert!(!lower.contains("vbios"), "unexpected VBIOS in: {msg}");
+            assert!(!lower.contains("firmware"), "unexpected firmware in: {msg}");
+            assert!(!lower.contains("above 4g"), "unexpected Above 4G in: {msg}");
+            assert!(!lower.contains("csm"), "unexpected CSM in: {msg}");
+            assert!(!lower.contains("classic"), "unexpected Classic in: {msg}");
+        };
         let why = of(Some(19045), WindowsUpload::Missing, Refusal::Status(-104));
         assert!(why.contains("Windows build 19045 is below build 26080"));
-        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && why.contains("Classic"));
+        assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)"));
         assert!(!why.contains("Resizable BAR") && !why.contains("Developer Mode"));
+        assert_no_banned(&why);
         let mode = diagnostic(Some(19045), true, WindowsUpload::Missing, Refusal::Status(-104));
-        assert!(mode.contains("Windows build 19045") && mode.contains("Developer Mode") && mode.contains("Resizable BAR"));
+        assert!(mode.contains("Windows build 19045") && mode.contains("Developer Mode"));
+        assert_no_banned(&mode);
         let off = of(Some(19045), WindowsUpload::Missing, Refusal::NotRequested);
         assert!(off.contains("19045") && off.contains("not asked") && off.contains("LARP_CVV=0"));
         assert!(!off.contains("-104"));
+        assert_no_banned(&off);
         for build in [None, Some(26080), Some(26300)] {
             let failed = of(build, WindowsUpload::QueryFailed(0x80070057_u32 as i32), Refusal::Status(-5));
             assert!(failed.contains("query failed") && failed.contains("0x80070057") && failed.contains("-5"));
             assert!(!failed.contains("below") && !failed.contains("-104"));
+            assert_no_banned(&failed);
             let little = of(build, WindowsUpload::Missing, Refusal::Small(LITTLE));
-            assert!(little.contains("256 MiB") && little.contains("BIOS") && little.contains("Resizable BAR"));
+            assert!(little.contains("256 MiB") && little.contains("Resizable BAR"));
             assert!(!little.contains("query failed"));
+            assert_no_banned(&little);
         }
         let other = of(Some(26100), WindowsUpload::Missing, Refusal::OtherVendor);
         assert!(!other.contains("NVIDIA") && !other.contains("LARP_CVV"));
+        assert_no_banned(&other);
         let masked = of(None, WindowsUpload::Masked, Refusal::Driver("no entry point".into()));
         assert!(masked.contains("LARP_PC_RENDER_GPU_UPLOAD") && masked.contains("no entry point"));
+        assert_no_banned(&masked);
         assert!(windows_build().is_some_and(|build| build > 0));
+    }
+
+    #[test]
+    fn classify_native_status_is_fail_closed() {
+        // Win11 24H2+ (26300) ReBAR OFF -> compat_only
+        assert_eq!(classify_native_status(26300, false, false, 0, LITTLE, &[]), NativeStatus::CompatOnly);
+        // Win11 23H2 (22631) NVAPI CVV > 256 MiB without Dev Mode -> ready
+        assert_eq!(classify_native_status(22631, false, false, LITTLE + 1, 0, &[]), NativeStatus::Ready);
+        // Win10/11 < 26080 with pci_bar_bytes > 256 MiB and !dev_mode_enabled -> dev_mode_needed
+        assert_eq!(classify_native_status(19045, false, false, 0, LITTLE + 1, &[]), NativeStatus::DevModeNeeded);
+        assert_eq!(classify_native_status(22631, false, false, 0, 8 << 30, &[]), NativeStatus::DevModeNeeded);
+        // Same build with dev mode enabled but still no upload/CVV -> compat_only
+        assert_eq!(classify_native_status(19045, true, false, 0, 8 << 30, &[]), NativeStatus::CompatOnly);
+        // Non-empty can_lacks -> compat_only even with upload or large BAR
+        assert_eq!(classify_native_status(26300, true, true, 8 << 30, 8 << 30, &["mesh shaders"]), NativeStatus::CompatOnly);
+        assert_eq!(classify_native_status(19045, false, false, 0, 8 << 30, &["mesh shaders"]), NativeStatus::CompatOnly);
+        // Error/missing values (0) -> compat_only
+        assert_eq!(classify_native_status(0, false, false, 0, 0, &[]), NativeStatus::CompatOnly);
+        assert_eq!(classify_native_status(0, false, false, 0, 8 << 30, &[]), NativeStatus::CompatOnly);
+        assert_eq!(classify_native_status(26300, false, false, LITTLE, LITTLE, &[]), NativeStatus::CompatOnly);
+        // Windows GPU_UPLOAD supported with empty can_lacks -> ready
+        assert_eq!(classify_native_status(26300, false, true, 0, 0, &[]), NativeStatus::Ready);
+    }
+
+    #[test]
+    fn compat_only_json_includes_fallback_luid_and_driver_version() {
+        let json = compat_only_json(0, false, "Probe failed");
+        assert!(json.contains("\"schema\":1"));
+        assert!(json.contains("\"status\":\"compat_only\""));
+        assert!(json.contains("\"adapterLuid\":\"0000000000000000\""));
+        assert!(json.contains("\"driverVersion\":\"\""));
+    }
+
+    #[test]
+    fn format_luid_outputs_16_lowercase_hex_digits() {
+        assert_eq!(format_luid(0), "0000000000000000");
+        assert_eq!(format_luid(0x0000_0001_0000_ab12), "000000010000ab12");
+    }
+
+    #[test]
+    fn format_driver_version_handles_nvidia_non_nvidia_and_missing() {
+        // 32.0.16.2147 -> NVIDIA 621.47
+        let nv_umd = (32u64 << 48) | (16u64 << 16) | 2147u64;
+        assert_eq!(format_driver_version(NVIDIA, Some(nv_umd)), "621.47");
+        assert_eq!(
+            format_driver_version(0x1002, Some(0x001f_0000_520a_1234)),
+            "umd:001f0000520a1234"
+        );
+        assert_eq!(format_driver_version(NVIDIA, None), "");
+        assert_eq!(format_driver_version(0x8086, None), "");
     }
 
     #[test]
@@ -775,7 +1291,15 @@ pub(crate) mod tests {
         assert!(!without_rebar(Some(19045), Missing, &Refusal::Status(-104)) && !without_rebar(None, Missing, &Refusal::Status(-104)));
         assert!(!without_rebar(Some(26300), Masked, &Refusal::Status(-104)) && !without_rebar(Some(26300), QueryFailed(-1), &Refusal::Status(-104)));
         let text = turn_rebar_on(NVIDIA);
-        assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20", "Classic"].iter().all(|part| text.contains(part)));
+        let lower = text.to_lowercase();
+        assert!(["CPU-visible GPU memory", ">256 MiB", "Direct Native", "RTX 20", "Classic Compatibility Engine"].iter().all(|part| text.contains(part)));
+        assert!(
+            !lower.contains("bios")
+                && !lower.contains("vbios")
+                && !lower.contains("firmware")
+                && !lower.contains("above 4g")
+                && !lower.contains("csm")
+        );
         // One line: the launcher takes the reason from a line of the log.
         assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains(['\n', '\r'])));
         assert!(!turn_rebar_on(0x1002).contains("NVIDIA"));
