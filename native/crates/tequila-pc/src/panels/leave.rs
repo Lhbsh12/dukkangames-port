@@ -1,4 +1,4 @@
-//! The question before the game ends, which the pause menu's "Exit Game" row asks ([`crate::achievements::pause`]). While it is up the pads, keys
+//! The question before the game ends, which the pause menu's "Exit Game" row asks ([`super::pause`]). While it is up the pads, keys
 //! and mouse are ours, as with the other panels.
 //!
 //! Enter or A confirms, Esc or B goes back, and either prompt can be clicked. The press that opened the question does not confirm it.
@@ -216,7 +216,7 @@ fn local_clock(at: SystemTime) -> Option<String> {
 }
 
 pub(crate) fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
-    use crate::achievements::text;
+    use super::pause::text;
     let Some((clock, minutes)) = saved.and_then(|(at, minutes)| Some((local_clock(at)?, minutes))) else {
         return text("exit_game.autosave_unavailable");
     };
@@ -337,7 +337,7 @@ impl Shown {
         // (The game has ended or the player stays: either way it goes. Without a picture nobody would see it: it waits.)
         let visible = !picture.contains(&0);
         self.pane = now.filter(|_| visible).and_then(|(device, _, autosave)| {
-            let text = crate::achievements::text;
+            let text = super::pause::text;
             let words = [text("exit_game.question"), text("exit_game.warning"), autosave_text(autosave), text("look.reset.yes"), text("look.reset.no")];
             let em = scale(picture);
             let width = picture[0].min(8192);

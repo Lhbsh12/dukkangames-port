@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::page::{ACCENT, CHOSEN, EDGE, How, LINE, Page, QUIET, Side, TEXT};
+use super::page::{ACCENT, How, LINE, Page, QUIET, Side, TEXT};
 use super::paint::{Canvas, paint};
 
 /// What the player wants.
@@ -84,6 +84,8 @@ static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
 static STALE: AtomicBool = AtomicBool::new(false);
+/// Stage-2 "Play now" is hard-blocked in DukkanGames Port so preparation is Quit-only.
+const ALLOW_STAGE2_PLAY_NOW: bool = false;
 /// When set by the launcher, progress is written into this directory instead of opening a Win32 window.
 const EMBED_ENV: &str = "TEQUILA_NATIVE_EMBED_DIR";
 static EMBED: AtomicBool = AtomicBool::new(false);
@@ -302,7 +304,8 @@ fn write_embed(dir: &Path, is: &Now, force: bool) {
     } else {
         String::new()
     };
-    let can_play_now = !is.begins && !is.hastens;
+    let can_play_now = ALLOW_STAGE2_PLAY_NOW && !is.begins && !is.hastens;
+    let play_label = if ALLOW_STAGE2_PLAY_NOW { "Play now" } else { "" };
     let [title, why, then] = is.words();
     let payload = format!(
         "{{\"phase\":\"waiting\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":false,\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":{},\"hastens\":{}}}",
@@ -313,7 +316,7 @@ fn write_embed(dir: &Path, is: &Now, force: bool) {
         json_esc(&doing_line),
         percent,
         can_play_now,
-        json_esc("Play now"),
+        json_esc(play_label),
         json_esc(then),
         is.begins,
         is.hastens,
@@ -359,7 +362,7 @@ fn page(now: &Now, over: Spot) -> Page {
     page.more(SIZE_OF[1]);
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "TEQUILA", How::of(ACCENT).em(0.8).bold());
+    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO 6", How::of(ACCENT).em(0.8).bold());
     let [title, why, then] = now.words();
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
@@ -381,13 +384,9 @@ fn page(now: &Now, over: Spot) -> Page {
         page.words([MARGIN, BUTTON[0][1] - 0.1], [ROOM, BUTTON[1][1] + 0.3], what, How::of(TEXT).wrap());
         return page;
     }
-    page.fill(BUTTON[0], BUTTON[1], if over == Spot::Button { ACCENT } else { EDGE });
-    let [[x, y], [w, h]] = BUTTON;
-    if over != Spot::Button {
-        page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
-    }
-    page.words([x, y], [w, h], "Play now", How::of(TEXT).bold().at(Side::Middle));
-    page.words([x + w + 1.2, y - 0.1], [ROOM - w - 1.2, h + 0.3], then, How::of(QUIET).em(0.88).wrap());
+    // Stage-2 "Play now" is disabled in DukkanGames Port (Quit-only prep window).
+    page.words([MARGIN, BUTTON[0][1] - 0.1], [ROOM, BUTTON[1][1] + 0.3], "Please wait for preparation to finish, or close this window to quit.", How::of(QUIET).em(0.88).wrap());
+    let _ = then;
     page
 }
 
@@ -431,7 +430,7 @@ pub(super) fn em(window: HWND) -> f32 {
 
 fn make() -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("tequila-waiting"), wide("Tequila"));
+    let (class, name) = (wide("dukkan-waiting"), wide("Grand Theft Auto 6"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());
@@ -500,7 +499,7 @@ fn over_is(window: HWND, spot: Spot) {
 
 fn no_button() -> bool {
     let n = now().0;
-    n.begins || n.hastens
+    !ALLOW_STAGE2_PLAY_NOW || n.begins || n.hastens
 }
 
 fn wants(what: Wish) {
@@ -544,7 +543,7 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
         WM_LBUTTONUP => {
             let was = DOWN.swap(Spot::None as u8, Release);
             match on(place(lparam)) {
-                Spot::Button if was == Spot::Button as u8 => wants(Wish::GoOn),
+                Spot::Button if was == Spot::Button as u8 && !no_button() => wants(Wish::GoOn),
                 // SAFETY: a message for this thread's window.
                 Spot::Close if was == Spot::Close as u8 => _ = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) },
                 _ => {}
@@ -572,16 +571,17 @@ mod tests {
     fn it_says_how_far_it_is_and_how_long_it_takes() {
         let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, hastens: false, loads: false };
         let text = page(&is, Spot::None).text().join("|");
-        for part in ["43 %", "about 6 minutes left", "Play now"] {
+        for part in ["43 %", "about 6 minutes left"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        assert!(!text.contains("Play now"), "{text}");
         let long = |s| how_long(Some(Duration::from_secs(s)));
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
         assert_eq!([long(1799), long(1800), long(1801), long(5400)], ["about 30 minutes left", "about 30 minutes left", "", ""]);
         assert_eq!(how_long(Some(Duration::from_millis(1_800_001))), "");
-        // How far it is stays where no time is told.
+        // How far it is stays where no time is told (Play now remains blocked in DukkanGames Port).
         let text = page(&Now { left: Some(Duration::from_secs(1801)), ..is }, Spot::None).text().join("|");
-        assert!(text.contains("43 %") && text.contains("Play now") && !text.contains(" left"), "{text}");
+        assert!(text.contains("43 %") && !text.contains("Play now") && !text.contains(" left"), "{text}");
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
@@ -601,7 +601,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         write_embed(&dir, &Now { part: 0.42, left: Some(Duration::from_secs(120)), begins: false, hastens: false, loads: false }, true);
         let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
-        assert!(raw.contains("\"phase\":\"waiting\"") && raw.contains("\"percent\":42") && raw.contains("\"canPlayNow\":true"), "{raw}");
+        assert!(raw.contains("\"phase\":\"waiting\"") && raw.contains("\"percent\":42") && raw.contains("\"canPlayNow\":false"), "{raw}");
         write_embed(&dir, &Now { part: 1.0, left: None, begins: true, hastens: false, loads: false }, true);
         let raw2 = std::fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(raw2.contains("\"begins\":true") && raw2.contains("\"canPlayNow\":false"), "{raw2}");
@@ -638,8 +638,7 @@ mod tests {
         assert_eq!(wish(), Wish::Wait);
         send(WM_LBUTTONDOWN, 0, middle(BUTTON));
         send(WM_LBUTTONUP, 0, middle(BUTTON));
-        assert_eq!(wish(), Wish::GoOn);
-        wants(Wish::Wait);
+        assert_eq!(wish(), Wish::Wait);
         // A key that was down before the window came is not for it.
         send(WM_KEYDOWN, usize::from(VK_RETURN), 1 << 30);
         assert_eq!(wish(), Wish::Wait);

@@ -354,10 +354,9 @@ pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usi
     }
 }
 
-/// What comes of a `choice` made when the work had `ended` or not. "Play now" after the end is not a stop: everything was made.
-fn resolve(choice: u8, ended: bool) -> Resolved {
+/// What comes of a `choice` made when the work had `ended` or not. Early "Play now" is hard-blocked until preparation completes.
+fn resolve(choice: u8, _ended: bool) -> Resolved {
     match choice {
-        1 if !ended => Resolved::PlayNow,
         2 => Resolved::Quit,
         _ => Resolved::Finished,
     }
@@ -481,12 +480,11 @@ mod gdi {
 
     pub(super) const APP_ICON_ICO: &[u8] = include_bytes!("../../../../launcher/src-tauri/icons/icon.ico");
     /// The client area at 96 dots an inch.
-    pub(super) const SIZE: (i32, i32) = (600, 276);
+    pub(super) const SIZE: (i32, i32) = (620, 296);
     const MARGIN: i32 = 26;
-    /// The row of the buttons, right-aligned: top and bottom, the room left and right of a label, the gap between them, and the labels' size.
-    const ROW: [i32; 2] = [222, 256];
+    /// The row of the buttons, right-aligned: top and bottom, the room left and right of a label, and the labels' size.
+    const ROW: [i32; 2] = [240, 274];
     const PAD: i32 = 20;
-    const GAP: i32 = 12;
     const BIG: i32 = 14;
     const FACE: &str = "Segoe UI";
 
@@ -604,69 +602,11 @@ mod gdi {
         }
     }
 
-
-    fn theme() -> &'static Theme {
-        static THEME: OnceLock<Theme> = OnceLock::new();
-        THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()))
-    }
-
-    /// GDI's COLORREF.
-    fn col([r, g, b]: Rgb) -> u32 {
-        u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
-
-    fn dpi() -> i32 {
-        // SAFETY: a plain query.
-        (unsafe { GetDpiForSystem() } as i32).max(96)
-    }
-
-    pub(super) fn scaled(v: i32) -> i32 {
-        v * dpi() / 96
-    }
-
-    fn rect(at: [i32; 4]) -> RECT {
-        RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
-    }
-
-    /// # Safety
-    /// A plain creation; whoever calls deletes it.
-    unsafe fn font(size: i32, bold: bool) -> HFONT {
-        // SAFETY: the name has its end and lives through the call.
-        unsafe { CreateFontW(-scaled(size), 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, wide(FACE).as_ptr()) }
-    }
-
-    /// The width of `what` as [`text`] draws it on a button, at 96 dots an inch.
-    fn label_width(what: &str) -> i32 {
-        // SAFETY: a screen DC taken and given back here; the font is selected out and deleted.
-        unsafe {
-            let dc = GetDC(std::ptr::null_mut());
-            let font = font(BIG, true);
-            let old = SelectObject(dc, font);
-            let w = wide(what);
-            let mut extent = SIZE_T { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut extent);
-            SelectObject(dc, old);
-            DeleteObject(font);
-            ReleaseDC(std::ptr::null_mut(), dc);
-            extent.cx * 96 / dpi()
-        }
-    }
-
-    /// The places of the buttons (96 dpi; left, top, right, bottom): optional primary button ("Play now"), and quit.
-    fn buttons(look: &Look) -> (Option<[i32; 4]>, [i32; 4]) {
+    /// The places of the buttons (96 dpi; left, top, right, bottom): "Play now" is hard-blocked, so only "Quit" is shown.
+    pub(super) fn buttons(_look: &Look) -> (Option<[i32; 4]>, [i32; 4]) {
         let right = SIZE.0 - MARGIN;
-        let quit_label = if look.play.is_empty() { "Cancel" } else { "Quit" };
-        if look.play.is_empty() {
-            let quit = [right - label_width(quit_label) - 2 * PAD, ROW[0], right, ROW[1]];
-            return (None, quit);
-        }
-        let play = [right - label_width(look.play) - 2 * PAD, ROW[0], right, ROW[1]];
-        let quit = [play[0] - GAP - label_width(quit_label) - 2 * PAD, ROW[0], play[0] - GAP, ROW[1]];
-        (Some(play), quit)
+        let quit = [right - label_width("Quit") - 2 * PAD, ROW[0], right, ROW[1]];
+        (None, quit)
     }
 
     /// The button at a point of the client area (pixels): 1 on without, 2 quit, 0 none.
@@ -737,6 +677,21 @@ mod gdi {
         }
     }
 
+    /// # Safety
+    /// `dc` is a device context to draw into.
+    unsafe fn text_wrap(dc: HDC, what: &str, at: [i32; 4], (size, bold): (i32, bool), colour: Rgb, format: u32) {
+        // SAFETY: the texts have their ends and live through the calls; the font is selected out before it is deleted.
+        unsafe {
+            let font = font(size, bold);
+            let old = SelectObject(dc, font);
+            SetTextColor(dc, col(colour));
+            let mut r = rect(at);
+            DrawTextW(dc, wide(what).as_ptr(), -1, &mut r, format | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            DeleteObject(font);
+        }
+    }
+
     /// Everything the window shows.
     ///
     /// # Safety
@@ -762,18 +717,12 @@ mod gdi {
             });
             text(dc, &count, [MARGIN, 106, right, 128], (15, false), theme.fg, DT_LEFT);
             text(dc, &doing, [MARGIN, 128, right, 148], (13, false), theme.warn, DT_LEFT);
-            text(dc, look.about, [MARGIN, 160, right, 180], (13, false), theme.fg_muted, DT_LEFT);
-            text(dc, look.play_about, [MARGIN, 180, right, 200], (13, false), theme.fg_muted, DT_LEFT);
-            let (play, quit) = buttons(look);
+            text_wrap(dc, look.about, [MARGIN, 156, right, 194], (13, false), theme.fg_muted, DT_LEFT);
+            text_wrap(dc, look.play_about, [MARGIN, 196, right, 234], (13, false), theme.fg_muted, DT_LEFT);
+            let (_, quit) = buttons(look);
             let corner = scaled(8);
-            if let Some(play) = play {
-                let ground = if hover == 1 { mix(theme.accent, theme.fg, 0.25) } else { theme.accent };
-                rounded(dc, &rect(play), corner, || fill(dc, &rect(play), ground));
-                text(dc, look.play, play, (BIG, true), theme.on_accent(), DT_CENTER);
-            }
-            let quit_label = if look.play.is_empty() { "Cancel" } else { "Quit" };
             rounded(dc, &rect(quit), corner, || fill(dc, &rect(quit), if hover == 2 { theme.border } else { theme.surface_hover }));
-            text(dc, quit_label, quit, (BIG, true), theme.fg, DT_CENTER);
+            text(dc, "Quit", quit, (BIG, true), theme.fg, DT_CENTER);
         }
     }
 
@@ -944,9 +893,8 @@ mod embed {
         let (step_line, count_line, doing_line) = lines(p, now);
         let indeterminate = !p.finished && (p.step == 0 || p.total == 0);
         let percent = if indeterminate { 0 } else { p.percent().min(100) };
-        let can_play_now = !p.finished && !look.play.is_empty();
         let payload = format!(
-            "{{\"phase\":\"prepare\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":{},\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":false,\"hastens\":false}}",
+            "{{\"phase\":\"prepare\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":{},\"canPlayNow\":false,\"playLabel\":{},\"playAbout\":{},\"begins\":false,\"hastens\":false}}",
             json_esc(look.title),
             json_esc(look.about),
             json_esc(&step_line),
@@ -954,7 +902,6 @@ mod embed {
             json_esc(&doing_line),
             percent,
             indeterminate,
-            can_play_now,
             json_esc(look.play),
             json_esc(look.play_about),
         );
@@ -989,16 +936,9 @@ mod embed {
             write_state(dir, look, &p, Instant::now());
             if let Ok(action) = std::fs::read_to_string(dir.join("action.txt")) {
                 let _ = std::fs::remove_file(dir.join("action.txt"));
-                match action.trim() {
-                    "play" if !look.play.is_empty() => {
-                        CHOICE.store(1, Ordering::Relaxed);
-                        break;
-                    }
-                    "quit" => {
-                        CHOICE.store(2, Ordering::Relaxed);
-                        break;
-                    }
-                    _ => {}
+                if action.trim() == "quit" {
+                    CHOICE.store(2, Ordering::Relaxed);
+                    break;
                 }
             }
             if ENDED.load(Ordering::Relaxed) || CHOICE.load(Ordering::Relaxed) != 0 {
@@ -1088,7 +1028,7 @@ mod tests {
     #[test]
     fn a_choice_and_the_end_make_the_outcome() {
         assert_eq!([resolve(0, true), resolve(0, false)], [Resolved::Finished; 2]);
-        assert_eq!([resolve(1, false), resolve(1, true)], [Resolved::PlayNow, Resolved::Finished]);
+        assert_eq!([resolve(1, false), resolve(1, true)], [Resolved::Finished; 2]);
         assert_eq!([resolve(2, false), resolve(2, true)], [Resolved::Quit; 2]);
     }
 
@@ -1098,6 +1038,22 @@ mod tests {
         let small = gdi::parse_ico_best_entry(gdi::APP_ICON_ICO, 16).expect("16px icon entry");
         assert!(!big.is_empty());
         assert!(!small.is_empty());
+    }
+
+    #[test]
+    fn early_play_now_is_hard_blocked() {
+        const TEST_LOOK: Look = Look {
+            title: "Preparing the game",
+            about: "Testing",
+            play: "Play now",
+            play_about: "Testing",
+        };
+        assert!(gdi::buttons(&TEST_LOOK).0.is_none());
+        assert_eq!(resolve(1, false), Resolved::Finished);
+        assert_eq!(resolve(2, false), Resolved::Quit);
+        for look in [&super::super::MAKING, &super::super::MAKING_FIRST, &super::super::UPDATING, &super::super::PREPARING] {
+            assert!(look.play.is_empty(), "expected empty play label for: {}", look.about);
+        }
     }
 
     #[test]
@@ -1127,10 +1083,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = after(&[&step_line(1, 2, PIPELINES, (50, 100), Some((40000, 80000)))]);
-        for (look, can_play) in [(&super::super::PREPARING, true), (&super::super::PREPARE_PIPELINES, false), (&super::super::PREPARE_MAKING, false)] {
+        for look in [&super::super::PREPARING, &super::super::PREPARE_PIPELINES, &super::super::PREPARE_MAKING] {
             embed::write_state(&dir, look, &p, Instant::now());
             let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
-            assert!(state.contains(&format!("\"canPlayNow\":{can_play}")) && state.contains("\"begins\":false"), "{state}");
+            assert!(state.contains("\"canPlayNow\":false") && state.contains("\"begins\":false"), "{state}");
         }
         embed::write_starting(&dir, &super::super::PREPARING);
         let starting = std::fs::read_to_string(dir.join("state.json")).unwrap();

@@ -338,16 +338,6 @@ pub(crate) mod firstperson {
     }
 }
 
-pub(crate) mod achievements {
-    pub(crate) fn enabled() -> bool {
-        true
-    }
-
-    // (Darner's place for it; so far only `start` asks for it, by its own path.)
-    #[allow(unused_imports)]
-    pub(crate) use crate::achievements::pause;
-}
-
 pub(crate) mod awake {
     pub(crate) fn set_live() {}
 }

@@ -56,7 +56,7 @@ mod preflight {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut other = Command::new(std::env::current_exe()?);
-        other.arg("native-card").env("LARP_CVV", if options.cvv || card::driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
+        other.arg("native-card").env("LARP_CVV", if options.cvv || card::driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
         if let Some(n) = options.adapter {
             other.env("LARP_ADAPTER", format!("#{n}")).env_remove(card::ADAPTER_LUID);
@@ -218,6 +218,8 @@ use window::{Look, Outcome};
 /// Which version starts: native-only in DukkanGames Port v1.0.
 const DEFAULT: Engine = Engine::Native;
 const ENGINE: &str = "LARP_ENGINE";
+/// Stage-2 "Play now" bypass is locked off in v1.0 (`ALLOW_STAGE2_PLAY_NOW = false`).
+const ALLOW_STAGE2_PLAY_NOW: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Engine {
@@ -275,29 +277,29 @@ pub(crate) enum Start {
 
 static MAKING: Look = Look {
     title: "Preparing the game",
-    about: "Made once from your own game files. It all stays on this PC.",
-    play: "Start classic",
-    play_about: "Start classic keeps what is made and starts the classic version this time.",
+    about: "Built once from your game files and saved locally on this PC.",
+    play: "",
+    play_about: "The game starts automatically once preparation finishes.",
 };
 /// The same where no list of pipelines is there yet.
 static MAKING_FIRST: Look = Look {
     title: "Preparing the game",
-    about: "Made once from your own game files. This first session may stutter; later ones less.",
-    play: "Start classic",
-    play_about: "Start classic keeps what is made and starts the classic version this time.",
+    about: "Built once from your game files on this PC.",
+    play: "",
+    play_about: "The game starts automatically once preparation finishes.",
 };
 /// The same where a file of an earlier DukkanGames Engine is there, which will do.
 static UPDATING: Look = Look {
     title: "Preparing the game",
-    about: "The game's shaders here were made by another Tequila. This one makes its own.",
-    play: "Play now",
-    play_about: "Play now keeps what is made and uses the old shaders; the next start goes on.",
+    about: "Updating shaders for this DukkanGames Engine version.",
+    play: "",
+    play_about: "This runs once and launches automatically when finished.",
 };
 static PREPARING: Look = Look {
     title: "Preparing the game",
-    about: "Built once, so the game does not stop to make them while you play.",
-    play: "Play now",
-    play_about: "Play now keeps what is built; the rest is built after you close the game.",
+    about: "Building shader pipelines once for smooth, stutter-free gameplay.",
+    play: "",
+    play_about: "The game starts automatically when building finishes.",
 };
 
 /// Standalone shader/pipeline preparation (without launching the game afterward).
@@ -559,8 +561,8 @@ impl Native<'_> {
                     Outcome::Finished(Ok(ended)) if ended.success() => later = first.then_some(true),
                     Outcome::Finished(ended) if standalone => bail!("not every pipeline was made: {}", failed(ended)),
                     Outcome::Finished(ended) => println!("native         not every pipeline was made before play: {}", failed(ended)),
-                    Outcome::PlayNow => later = Some(true),
-                    Outcome::Quit => {
+                    Outcome::PlayNow if ALLOW_STAGE2_PLAY_NOW => later = Some(true),
+                    Outcome::PlayNow | Outcome::Quit => {
                         window::clear_embed();
                         return Ok(Start::Over(0));
                     }
@@ -783,10 +785,7 @@ fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job,
             Next::On(0)
         }
         Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),
-        Outcome::PlayNow if standalone => Next::Quit,
-        Outcome::PlayNow if will_do => Next::On(0),
-        Outcome::PlayNow => Next::Quit,
-        Outcome::Quit => Next::Quit,
+        Outcome::PlayNow | Outcome::Quit => Next::Quit,
     })
 }
 

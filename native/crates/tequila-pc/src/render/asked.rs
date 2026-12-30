@@ -12,7 +12,7 @@
 //! * The object is another texture's as well: then so is what is known of it.
 //!
 //! So every object counts as one whose address is known, except where the engine's function for a texture's memory says that it took that itself. This is
-//! asked here, behind the two calls of that function which make the engine's own textures. (Not at its entry: others compare that, `trophy.rs`.)
+//! asked here, behind the two calls of that function which make the engine's own textures. (Not at its entry: others compare that.)
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 

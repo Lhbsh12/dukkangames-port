@@ -1,4 +1,4 @@
-//! Words that come over the picture by themselves for a few seconds: a picture taken, what a key did. (A trophy has its own: [`super::trophy`].)
+//! Words that come over the picture by themselves for a few seconds: a picture taken, what a key did.
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -321,7 +321,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["+display_mode", "+hdr", "+dolby_vision", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side"]),
-            ("look.section.achievements", &["+achievements"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
             (
                 "look.section.sound",
@@ -3927,16 +3926,6 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 
 /// The size [`show`] first paints the menu at, to learn whether it can be painted.
 const PROBE: (u32, u32) = (1280, 720);
-
-/// Opens the menu where it was (the pause menu's Darner menu entry,
-/// `crate::panels::f1::base::achievements::pause`).
-// (The pause menu has no such entry here yet.)
-#[allow(dead_code)]
-pub(super) fn open_from_pause(s: &mut State) {
-    menu::open_now(s);
-    settle_top(s);
-    show(s);
-}
 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).

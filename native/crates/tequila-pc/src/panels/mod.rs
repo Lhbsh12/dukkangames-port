@@ -1,12 +1,9 @@
 //! Panels of ours over the picture (`docs/PC_RENDER.md`, "Panels"): how the game runs (F3, F9: [`overlay`]) and the player's settings (F1, or F10).
 //!
-//! Tequila's own are in [`tequila`]: F9, F10, F11. The others here come with the imported menu ([`f1`]), and only if that is asked for, but for notices
-//! and the achievements' page.
+//! Tequila's own are in [`tequila`]: F9, F10, F11. The others here come with the imported menu ([`f1`]), and only if that is asked for, but for notices.
 //!
 //! A thread of its own has them. The thread hears the keys from the window, reads the pads, does what the
 //! player wants, and paints a panel anew when something on it has changed. The renderer asks with every picture what lies over it: a look at one number as long as nothing does.
-pub(crate) mod awards;
-mod awards_glyphs;
 pub(crate) mod building;
 pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
@@ -19,8 +16,8 @@ mod overlay;
 mod page;
 mod paint;
 mod quick_card;
+pub(crate) mod pause;
 pub(crate) mod tequila;
-pub(crate) mod trophy;
 pub(crate) mod waiting;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -36,7 +33,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{render, rows, screenshot, settings};
-use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
 use notice::Notices;
@@ -80,7 +76,7 @@ enum Event {
     Menu,
     /// The window is no longer in front: no key is held any more as far as it hears.
     Away,
-    /// The achievements' page is to be looked at again.
+    /// The Exit Game question is to be looked at again.
     Page,
     /// A mouse button went down while Tequila's menu is open.
     Click(tequila::Click),
@@ -135,9 +131,9 @@ pub(crate) fn pc() -> String {
     format!("{}; {all:.1} GiB of memory, {free:.1} free, {kept:.1} with the page file; Windows build {windows}", overlay::pc())
 }
 
-/// The menu or the achievements' page is open: pads, keys and the mouse are its own.
+/// The menu or the Exit Game question is open: pads, keys and the mouse are its own.
 pub fn open() -> bool {
-    OPEN.load(Relaxed) || awards_page::is_open() || leave::is_open()
+    OPEN.load(Relaxed) || leave::is_open()
 }
 
 /// As if the player had opened the menu, or closed it.
@@ -161,7 +157,7 @@ pub(crate) fn open_menu() {
     }
 }
 
-/// The achievements' page was opened, or shows something else.
+/// The Exit Game question was opened, or shows something else.
 pub(crate) fn page_changed() {
     tell(Event::Page);
 }
@@ -180,7 +176,6 @@ pub(crate) fn is_first_person_key(wparam: usize, lparam: isize) -> bool {
 fn for_overlay(vk: usize, menu_open: bool, imported: bool) -> bool {
     is_overlay_key(vk) && !(imported && (0x70..=0x73).contains(&vk)) && (!menu_open || (0x70..=0x7B).contains(&vk))
 }
-
 fn more_figures() {
     if !tequila::others() {
         return tequila::more_figures();
@@ -360,7 +355,7 @@ pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
             _ => {}
         }
     }
-    if leaving || !tequila::others() && !awards_page::is_open() {
+    if leaving || !tequila::others() {
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
             && !mnk::capturing_rebind()
             && let Some(click) = tequila::click(window, lparam, matches!(message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK))
@@ -445,21 +440,6 @@ fn wanted_of_pad(now: &pad::PadState) -> u32 {
     buttons | far(now.left_y, f1::DOWN, f1::UP) | far(now.left_x, f1::LEFT, f1::RIGHT)
 }
 
-/// What a wish for the menu means on the achievements' page.
-fn there(what: u32) -> Option<Go> {
-    let of = [
-        (f1::UP, Go::Up),
-        (f1::DOWN, Go::Down),
-        (f1::LEFT, Go::PageBefore),
-        (f1::RIGHT, Go::PageAfter),
-        (f1::CONFIRM, Go::Pin),
-        (f1::BACK, Go::Back),
-        (f1::PREV_PAGE, Go::TabBefore),
-        (f1::NEXT_PAGE, Go::TabAfter),
-    ];
-    of.into_iter().find(|&(bit, _)| what & bit != 0).map(|(_, go)| go)
-}
-
 /// What the thread has.
 #[derive(Default)]
 struct Panels {
@@ -468,19 +448,12 @@ struct Panels {
     pad: u32,
     /// What the menu was when it was painted last ([`f1::overlay::changed`]).
     menu: u64,
-    /// The achievements' page as it was painted last.
-    awards: Option<awards::HubView>,
-    /// What the pad held there.
-    held: u32,
-    /// When a direction that is held on a pad counts again on that page.
-    again: Option<Instant>,
     /// The figures: how much of them is painted, and when they are painted anew.
     figures: u8,
     load: Option<Load>,
     overlay: overlay::Overlay,
     next: Option<Instant>,
     notices: Notices,
-    trophies: trophy::Trophies,
     /// What limits the frames is painted.
     limits: bool,
     /// The frame rate is, while there are no figures.
@@ -489,8 +462,8 @@ struct Panels {
     card: quick_card::Card,
     /// The question before the game ends, as it was painted last.
     leaving: leave::Shown,
-    /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
-    painted: [Option<Arc<Pane>>; 6],
+    /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames or the frame rate.
+    painted: [Option<Arc<Pane>>; 5],
     /// Tequila's, over them; and whether the renderer has not got them all yet.
     ours: Vec<Arc<Pane>>,
     stale: bool,
@@ -511,7 +484,6 @@ impl Panels {
             let look = if open() { Self::OPEN } else { Self::CLOSED };
             let next = self.next.into_iter().chain(self.notices.until()).min();
             let wait = next.map_or(look, |next| next.saturating_duration_since(Instant::now()).min(look));
-            let wait = self.trophies.soon().map_or(wait, |soon| soon.min(wait));
             let event = heard.recv_timeout(wait);
             let event = match event {
                 Ok(event) => Some(event),
@@ -523,7 +495,6 @@ impl Panels {
             while let Ok(event) = heard.try_recv() {
                 self.turn(Some(event), Instant::now());
             }
-            self.stale |= self.trophies.turn(self.picture, open(), Instant::now());
             self.lay();
         }
     }
@@ -534,7 +505,6 @@ impl Panels {
         let another = std::mem::replace(&mut self.picture, picture) != picture;
         let figures = FIGURES.load(Relaxed);
         let asked = matches!(event, Some(Event::Menu));
-        let of_page = matches!(event, Some(Event::Page));
         let event_key = match event {
             Some(Event::Key { vk, down: true }) => Some((vk, self.keys.contains(&vk))),
             _ => None,
@@ -576,27 +546,21 @@ impl Panels {
             self.pad = pads.buttons;
             let held = wanted_of_pad(&pads);
             self.leaving.ask(event_key.and_then(|(vk, again)| (!again).then_some(vk)), held, click, picture);
-        } else if awards_page::is_open() && !OPEN.load(Relaxed) {
-            self.ask_awards(event_key, now);
         } else {
             self.ask_menu(asked);
         }
-        // (Its pictures come later than the page.)
-        let awards = awards_page::shown();
-        let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
-        self.awards = awards;
         let leave_changed = self.leaving.repaint(picture, another);
         self.stale |= leave_changed;
         let menu = if others { f1::overlay::changed() } else { 0 };
         let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || others && another && open();
         // (Without a picture nobody would see it: it waits.)
         let notice_changed = picture[0] != 0 && (self.notices.turn(now) || another);
-        if !leave_changed && !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
+        if !leave_changed && !menu_changed && !figures_due && !notice_changed && !another_kind {
             return;
         }
         (self.figures, self.limits) = (figures, limits);
         if rate != self.rate.is_some() {
-            (self.rate, self.painted[5]) = (rate.then(Default::default), None);
+            (self.rate, self.painted[4]) = (rate.then(Default::default), None);
         }
         if picture[0] == 0 {
             return;
@@ -605,9 +569,6 @@ impl Panels {
             let began = Instant::now();
             self.painted[0] = f1::overlay::painted((picture[0], picture[1])).map(Arc::new);
             tracing::debug!("panels: the menu is painted in {:.1} ms", began.elapsed().as_secs_f32() * 1000.0);
-        }
-        if awards_changed {
-            self.painted[4] = self.awards.as_ref().and_then(|view| awards::paint(view, picture)).map(Arc::new);
         }
         if notice_changed {
             self.painted[2] = self.notices.page().and_then(|page| self.paint(&page, 1.0, Place::Below));
@@ -632,7 +593,7 @@ impl Panels {
                 self.load.get_or_insert_with(Load::default).fill(&mut numbers, now);
             }
             if let Some(line) = &mut self.rate {
-                self.painted[5] = line.pane(numbers.frame, numbers.shown, picture);
+                self.painted[4] = line.pane(numbers.frame, numbers.shown, picture);
             }
             let [place, other] = if settings::panel_left() { [Place::Left, Place::Right] } else { [Place::Right, Place::Left] };
             if figures > 0 {
@@ -659,8 +620,7 @@ impl Panels {
         if !std::mem::take(&mut self.stale) {
             return;
         }
-        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).chain(self.leaving.pane()).cloned().collect();
-        panes.extend(self.trophies.pane(&panes, self.picture));
+        let panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).chain(self.leaving.pane()).cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
@@ -680,35 +640,6 @@ impl Panels {
             f1::from_pad(self.keys.is_empty());
         }
         OPEN.store(f1::input_with_state(held, pads.buttons, &self.keys), Relaxed);
-    }
-
-    /// The keys and pads on the achievements' page. `key`: one that went down, and whether it was down already.
-    fn ask_awards(&mut self, key: Option<(u8, bool)>, now: Instant) {
-        const AROUND: u32 = f1::UP | f1::DOWN | f1::LEFT | f1::RIGHT;
-        if let Some((vk, again)) = key
-            && let Some(what) = there(if vk == 0x08 { f1::BACK } else { wanted(&[vk]) })
-            && (!again || wanted(&[vk]) & AROUND != 0)
-        {
-            awards_page::go(what, false);
-        }
-        let pads = tequila_input::pads_now();
-        let held = wanted_of_pad(&pads);
-        // (What was held while the page opened was meant for the game.)
-        let before = if self.awards.is_none() { held } else { self.held };
-        self.held = held;
-        self.pad = pads.buttons;
-        let mut what = held & !before;
-        if what & AROUND != 0 {
-            self.again = Some(now + Duration::from_millis(350));
-        } else if held & AROUND == 0 {
-            self.again = None;
-        } else if self.again.is_some_and(|at| now >= at) {
-            self.again = Some(now + Duration::from_millis(90));
-            what |= held & AROUND;
-        }
-        if let Some(what) = there(what) {
-            awards_page::go(what, true);
-        }
     }
 
     /// A panel for the picture as it is; `scale`: of the usual size of its text.

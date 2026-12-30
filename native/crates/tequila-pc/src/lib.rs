@@ -10,14 +10,12 @@
 //!   (`tequila-input`, `tequila-sound`).
 //! * [`engine`]: what is changed in the engine itself: mistakes of its own, sizes, and what the settings ask of it. [`settings`]: the player's file.
 //!   [`scale`]: the size it draws in.
-//! * [`panels`]: figures and the settings' menu over the picture.
-//!   `achievements`: the game's, kept on this PC. `screenshot`: the key for one.
+//! * [`panels`]: figures and the settings' menu over the picture. `screenshot`: the key for one.
 //! * [`trainer`]: options that change the play, by the title's own script functions ([`scripthook`]).
 //! * [`scene`]: scripted scenes for tests. [`mods`]: libraries of others beside the program.
 //!
 //!
 //! [`title`] names the build all addresses are of; [`d3d`] is what every caller of Direct3D shares.
-mod achievements;
 mod advice;
 mod arabic;
 pub mod d3d;

@@ -21,8 +21,6 @@ mod tequila_perf;
 mod tequila_ui;
 #[path = "../../../../crates/larp-gpu/src/overlay/theme.rs"]
 mod theme;
-#[path = "../../../../crates/larp-gpu/src/overlay/trophy.rs"]
-pub mod trophy;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

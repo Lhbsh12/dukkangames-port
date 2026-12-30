@@ -10,7 +10,6 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("cutscene_bars", "LARP_CUTSCENE_BARS", &[]),
     ("aniso", "LARP_ANISO", &[]),
     ("tearing", "LARP_NO_TEARING", &[("0", "1"), ("1", "0")]),
-    ("achievements", "LARP_ACHIEVEMENTS", &[]),
     ("dlc_owned", "LARP_DLC_OWNED", &[]),
     ("record_guard", "LARP_RECORD_GUARD", &[]),
     ("recording_threads", "LARP_SUBRENDER_WORKERS", &[("title", "5")]),

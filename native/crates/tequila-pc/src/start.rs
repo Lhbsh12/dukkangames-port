@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{achievements, advice, arabic, engine, impulse, mods, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer};
+use crate::{advice, arabic, engine, impulse, mods, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer};
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -242,7 +242,7 @@ fn set_up() -> Result<Option<usize>, String> {
     let game = game(&at)?;
     session::begins(&game, &at.data);
     engine::fast_startup::before_device(&is, base, image.info());
-    let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
+    let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: panels::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
     // Only the recording setup touches the title image here. All later hooks must see the moved arrays.
     let began = Instant::now();
     let recording = || {
@@ -282,7 +282,6 @@ fn set_up() -> Result<Option<usize>, String> {
         render::install(base, &places)?;
         panels::install();
         advice::begins();
-        achievements::install(base, &game.storage);
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
@@ -293,7 +292,6 @@ fn set_up() -> Result<Option<usize>, String> {
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         arabic::install(base, image.info().size_of_image as usize);
         tequila_input::install(base, host)?;
-        achievements::tell_of_steps();
         scripthook::install(title::BUILD, base);
         engine::fast_startup::install(&is, base, image.info())?;
         trainer::install(base);
@@ -328,15 +326,15 @@ fn set_up() -> Result<Option<usize>, String> {
     // Load NativeQuit after every plugin so exit_game sees it only when active.
     // SAFETY: the title image is mapped and nothing of it has run yet.
     unsafe { engine::install_exit_game(base) };
-    // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
-    if achievements::pause::asked() || achievements::pause::exit_wanted() {
+    // Restore Pause Menu Exit Game row only (Trophies/Achievements remain omitted in DukkanGames Port).
+    if panels::pause::exit_wanted() {
         let size = image.info().size_of_image as usize;
         if watched {
             // SAFETY: nothing of the title runs yet; the image stays mapped.
-            unsafe { achievements::pause::install_later(base, size) };
+            unsafe { panels::pause::install_later(base, size) };
         } else {
             // SAFETY: nothing of the title runs yet.
-            unsafe { achievements::pause::install(base, size) };
+            unsafe { panels::pause::install(base, size) };
         }
     }
     system::ends_with_its_start();
