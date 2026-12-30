@@ -403,11 +403,17 @@ fn error_meaning(code: u32) -> Option<&'static str> {
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `mods` beside the executable.
+/// `mods` beside the executable (unless `LARP_MODS_DIR_ONLY=1` is set).
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
+    let custom = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty());
+    let only = std::env::var("LARP_MODS_DIR_ONLY")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    if let Some(dir) = custom {
         dirs.push(PathBuf::from(dir));
+        if only {
+            return dirs;
+        }
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
         if !dirs.contains(&dir) {
@@ -486,17 +492,60 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
+fn load_native_controls() -> bool {
+    let Some(path) = std::env::var_os("LARP_NATIVE_CONTROLS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    else {
+        return false;
+    };
+    match load_library(&path) {
+        Ok(()) => {
+            let name = file_stem(&path);
+            tracing::info!(mod_name = %name, path = %path.display(), "native controls loaded");
+            true
+        }
+        Err(code) => {
+            let name = file_stem(&path);
+            tracing::warn!(mod_name = %name, path = %path.display(), error = code, "native controls failed to load");
+            false
+        }
+    }
+}
+
+fn strip_duplicate_controls(plan: &mut ModPlan) {
+    let is_native_input = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("native_input.dll"))
+    };
+    plan.early.retain(|p| !is_native_input(p));
+    plan.deferred.retain_mut(|entry| match entry {
+        DeferredEntry::Library(p) => !is_native_input(p),
+        DeferredEntry::Host { dll, asis } => {
+            asis.retain(|p| !is_native_input(p));
+            !is_native_input(dll)
+        }
+    });
+}
+
 /// Loads early proxy DLLs ([`EARLY_PROXIES`]) immediately, turns off the
 /// job-system hooks that clash with mods when mods are present
 /// ([`quiet_job_hooks`]), and returns the deferred native mods and plugin hosts
 /// to load right before the title starts.
-/// Does nothing when `LARP_NO_MODS=1` or an `all-off.txt` marker exists.
+/// Always loads `LARP_NATIVE_CONTROLS` (even under `all-off.txt` / `LARP_NO_MODS=1`)
+/// and skips duplicate `native_input.dll` from mod folders.
 pub fn load_early() -> DeferredMods {
+    let controls_loaded = load_native_controls();
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return DeferredMods::default();
     }
-    let plan = plan_from(&mod_dirs());
+    let mut plan = plan_from(&mod_dirs());
+    if controls_loaded {
+        strip_duplicate_controls(&mut plan);
+    }
     if let Some(marker) = plan.off {
         report(ModEvent::Off(marker));
         return DeferredMods::default();

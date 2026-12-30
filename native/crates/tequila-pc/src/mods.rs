@@ -44,10 +44,10 @@
 //! not start: then [`blamed`] names the proxies and the mods, and what VISE loaded from `native\plugins`.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod bbc;
 mod homestead;
@@ -89,6 +89,13 @@ pub(crate) fn generic_data_rpf_watch() -> bool {
         ANY_LOADED.load(Ordering::Acquire),
     )
 }
+
+/// Set when JF PC Native Controls (`native_input.dll`) was loaded via [`load_controls`].
+/// Tracked separately from [`LOADED`] so CPU job hooks stay enabled.
+static CONTROLS_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// File name of the bundled JF PC Native Controls DLL for deduplication.
+const NATIVE_CONTROLS_DLL: &str = "native_input.dll";
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -543,12 +550,130 @@ impl Drop for PeSizeRestore {
     }
 }
 
-/// Checks if VISE (`vise_core.dll`) is already loaded (via `xinput1_4.dll`) or exists beside root
-/// `tequila.exe`, hands it the mapped `(base, mapped_size_of_image)` via `vise_core_set_game_image`,
-/// and calls `vise_core_bootstrap(root_dir)` if it was loaded directly without the proxy.
-/// Returns `true` if VISE is active in the process.
+/// Result of checking/performing VISE proxy & core handoff for active mod directories.
+struct ViseHandoff {
+    present: bool,
+    owner_dirs: Vec<PathBuf>,
+    preloaded: HashSet<String>,
+}
+
+/// Checks whether `dir` directly contains an active (non-`disabled\`) VISE entry (`xinput1_4.dll` or `vise_core.dll`).
+fn dir_has_vise(dir: &Path) -> bool {
+    dir.join("xinput1_4.dll").is_file() || dir.join("vise_core.dll").is_file()
+}
+
+/// Finds the active `vise_core.dll` path (and its parent directory) to load when not already in memory:
+/// first checking each active mods folder in search order, then falling back to `<root>\vise_core.dll`.
+fn find_vise_core_candidate(active_dirs: &[PathBuf], root_dir: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    for dir in active_dirs {
+        let candidate = dir.join("vise_core.dll");
+        if candidate.is_file() {
+            return Some((candidate, dir.clone()));
+        }
+    }
+    let root = root_dir?;
+    let candidate = root.join("vise_core.dll");
+    candidate.is_file().then(|| (candidate, root.to_path_buf()))
+}
+
 #[cfg(windows)]
-fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -> bool {
+fn module_dir(module: *mut std::ffi::c_void) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, filename: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `module` is a live HMODULE and `buf` is a writable UTF-16 buffer of `buf.len()` units.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    PathBuf::from(OsString::from_wide(&buf[..len])).parent().map(Path::to_path_buf)
+}
+
+#[cfg(windows)]
+fn preload_mods_vise_proxy(
+    active_dirs: &[PathBuf],
+    root_dir: Option<&Path>,
+    program: Option<&Path>,
+    already_loaded: bool,
+    compat: bool,
+    compat_path: bool,
+) -> (Vec<String>, bool, Option<PathBuf>) {
+    if already_loaded || !compat {
+        return (Vec::new(), already_loaded, None);
+    }
+    let root_exe = root_dir.map(|root| root.join("tequila.exe"));
+    for dir in active_dirs {
+        let proxy = dir.join("xinput1_4.dll");
+        if !proxy.is_file() {
+            continue;
+        }
+        if program.is_some_and(|p| p == dir) {
+            // Inside `native\`: Windows or root proxy handled it, or load_from loads it.
+            continue;
+        }
+        let _path_guard = if compat_path {
+            root_exe.as_deref().map(host_name::apply_path)
+        } else {
+            None
+        };
+        match load_library_ex(&proxy, compat) {
+            Ok(()) => {
+                tracing::info!(
+                    path = %proxy.display(),
+                    peb_ldr_redirect = compat_path && root_exe.is_some(),
+                    "mods: pre-loaded VISE proxy xinput1_4.dll from mods directory"
+                );
+                return (vec!["xinput1_4.dll".to_owned()], true, Some(dir.clone()));
+            }
+            Err(code) => {
+                tracing::warn!(path = %proxy.display(), error = code, "mods: failed to pre-load xinput1_4.dll from mods directory");
+            }
+        }
+    }
+    (Vec::new(), false, None)
+}
+
+#[cfg(not(windows))]
+fn preload_mods_vise_proxy(
+    _active_dirs: &[PathBuf],
+    _root_dir: Option<&Path>,
+    _program: Option<&Path>,
+    already_loaded: bool,
+    _compat: bool,
+    _compat_path: bool,
+) -> (Vec<String>, bool, Option<PathBuf>) {
+    (Vec::new(), already_loaded, None)
+}
+
+/// Prefers the original title `SizeOfImage` (e.g. `0xB06D000`) over the expanded mapped size
+/// when passing the HUSTLER2 image size to VISE.
+fn compute_vise_handoff_size(original_size_of_image: u32, mapped_size: u64) -> u64 {
+    if original_size_of_image != 0 {
+        u64::from(original_size_of_image)
+    } else {
+        mapped_size
+    }
+}
+
+/// Checks if VISE (`vise_core.dll`) is already loaded (via `xinput1_4.dll`) or exists in active
+/// `mods` directories or beside root `tequila.exe`, hands it `(base, original_size_of_image)`
+/// (falling back to `mapped_size` if `original_size_of_image == 0`) via `vise_core_set_game_image`
+/// (and `ViceHook.dll` if loaded & exporting it), and calls `vise_core_bootstrap(actual_vise_dir)`
+/// ONLY if `vise_core.dll` was loaded directly without `xinput1_4.dll`.
+#[cfg(windows)]
+fn vise_handoff(
+    base: usize,
+    original_size_of_image: u32,
+    root_dir: Option<&Path>,
+    active_dirs: &[PathBuf],
+    vise_proxy_loaded: bool,
+    compat_path: bool,
+    preloaded_proxy_dir: Option<PathBuf>,
+) -> ViseHandoff {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -560,73 +685,161 @@ fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -
     type SetGameImageFn = unsafe extern "C" fn(*const c_void, u64);
     type BootstrapFn = unsafe extern "C" fn(*const u16) -> i32;
 
+    let mut owner_dirs = Vec::new();
+    if let Some(dir) = preloaded_proxy_dir {
+        owner_dirs.push(dir);
+    }
+    let mut preloaded = HashSet::new();
+
     let core_name: Vec<u16> = "vise_core.dll".encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated ASCII module name.
     let mut core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
     let mut loaded_directly = false;
+    let mut actual_vise_dir: Option<PathBuf> = (!core.is_null()).then(|| module_dir(core)).flatten();
 
     if core.is_null()
-        && let Some(root) = root_dir
+        && let Some((candidate, vise_dir)) = find_vise_core_candidate(active_dirs, root_dir)
     {
-        let candidate = root.join("vise_core.dll");
-        if candidate.is_file() {
-            let _path_guard = if compat_path_enabled() && host_name::configured().is_none() {
-                Some(host_name::apply_path(&root.join("tequila.exe")))
-            } else {
-                None
-            };
-            match load_library_ex(&candidate, true) {
-                Ok(()) => {
-                    core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
-                    loaded_directly = !core.is_null();
-                    tracing::info!(path = %candidate.display(), "mods: loaded vise_core.dll directly from tequila root");
+        let _path_guard = if compat_path {
+            root_dir.map(|root| host_name::apply_path(&root.join("tequila.exe")))
+        } else {
+            None
+        };
+        match load_library_ex(&candidate, true) {
+            Ok(()) => {
+                core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
+                loaded_directly = !core.is_null();
+                if loaded_directly {
+                    actual_vise_dir = Some(vise_dir.clone());
+                    preloaded.insert("vise_core.dll".to_owned());
+                    if active_dirs.contains(&vise_dir) && !owner_dirs.contains(&vise_dir) {
+                        owner_dirs.push(vise_dir);
+                    }
+                    tracing::info!(path = %candidate.display(), "mods: loaded vise_core.dll directly");
                 }
-                Err(code) => {
-                    tracing::warn!(path = %candidate.display(), error = code, "mods: failed to load vise_core.dll from tequila root");
-                }
+            }
+            Err(code) => {
+                tracing::warn!(path = %candidate.display(), error = code, "mods: failed to load vise_core.dll");
+            }
+        }
+    } else if !core.is_null() {
+        preloaded.insert("vise_core.dll".to_owned());
+        if let Some(dir) = actual_vise_dir.as_ref().filter(|d| active_dirs.contains(d))
+            && !owner_dirs.contains(dir)
+        {
+            owner_dirs.push(dir.clone());
+        }
+        for dir in active_dirs {
+            if dir_has_vise(dir) && !owner_dirs.contains(dir) {
+                owner_dirs.push(dir.clone());
             }
         }
     }
 
     if core.is_null() {
-        return vise_proxy_loaded;
+        return ViseHandoff { present: vise_proxy_loaded, owner_dirs, preloaded };
     }
 
     let Some(mapped_size) = (base != 0).then(|| mapped_image_size(base)).flatten() else {
         tracing::warn!("mods: VISE detected but mapped SizeOfImage could not be read");
-        return true;
+        return ViseHandoff { present: true, owner_dirs, preloaded };
+    };
+    let handoff_size = compute_vise_handoff_size(original_size_of_image, mapped_size);
+
+    if original_size_of_image != 0 && mapped_size > u64::from(original_size_of_image) {
+        match u32::try_from(mapped_size) {
+            Ok(mapped_u32) => match patch_pe_size_of_image(base, original_size_of_image) {
+                Ok(()) => {
+                    tracing::info!(
+                        original_size = format_args!("{original_size_of_image:#x}"),
+                        mapped_size = format_args!("{mapped_u32:#x}"),
+                        "mods: set PE SizeOfImage to original_size_of_image for VISE compatibility (kept for async bootstrap)"
+                    );
+                }
+                Err(why) => {
+                    tracing::warn!(error = %why, "mods: could not set PE SizeOfImage for VISE handoff");
+                }
+            },
+            Err(_) => {}
+        }
+    }
+
+    let call_set_game_image = |module: *mut c_void, label: &str| {
+        // SAFETY: VISE ABI export with exact C signature (`void(const void*, uint64_t)`).
+        unsafe {
+            let set_img = GetProcAddress(module, c"vise_core_set_game_image".as_ptr().cast());
+            if !set_img.is_null() {
+                let set_img: SetGameImageFn = std::mem::transmute(set_img);
+                set_img(base as *const c_void, handoff_size);
+                tracing::info!(
+                    module = label,
+                    base = format_args!("{base:#x}"),
+                    handoff_size = format_args!("{handoff_size:#x}"),
+                    original_size = format_args!("{original_size_of_image:#x}"),
+                    mapped_size = format_args!("{mapped_size:#x}"),
+                    "mods: handed HUSTLER2 image to vise_core_set_game_image"
+                );
+                true
+            } else {
+                false
+            }
+        }
     };
 
-    // SAFETY: VISE ABI exports with exact C signatures (see VISE core/src/core_dll.cpp).
-    unsafe {
-        let set_img = GetProcAddress(core, c"vise_core_set_game_image".as_ptr().cast());
-        if !set_img.is_null() {
-            let set_img: SetGameImageFn = std::mem::transmute(set_img);
-            set_img(base as *const c_void, mapped_size);
-            tracing::info!(base = format_args!("{base:#x}"), mapped_size = format_args!("{mapped_size:#x}"), "mods: handed HUSTLER2 image to vise_core_set_game_image");
-        } else {
-            tracing::warn!("mods: vise_core.dll has no vise_core_set_game_image export");
-        }
-        if loaded_directly
-            && let Some(root) = root_dir
-        {
+    if !call_set_game_image(core, "vise_core.dll") {
+        tracing::warn!("mods: vise_core.dll has no vise_core_set_game_image export");
+    }
+
+    let vicehook_name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut vicehook_called = false;
+    // SAFETY: NUL-terminated UTF-16 module name.
+    let vicehook = unsafe { GetModuleHandleW(vicehook_name.as_ptr()) };
+    if !vicehook.is_null() {
+        vicehook_called = call_set_game_image(vicehook, "ViceHook.dll");
+    }
+
+    if loaded_directly
+        && !vise_proxy_loaded
+        && let Some(vise_dir) = actual_vise_dir.as_deref().or(root_dir)
+    {
+        // SAFETY: VISE ABI export `int vise_core_bootstrap(const wchar_t*)`.
+        unsafe {
             let bootstrap = GetProcAddress(core, c"vise_core_bootstrap".as_ptr().cast());
             if !bootstrap.is_null() {
                 let bootstrap: BootstrapFn = std::mem::transmute(bootstrap);
-                let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                let rc = bootstrap(root_wide.as_ptr());
-                tracing::info!(root = %root.display(), rc, "mods: called vise_core_bootstrap");
+                let dir_wide: Vec<u16> = vise_dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let rc = bootstrap(dir_wide.as_ptr());
+                tracing::info!(vise_dir = %vise_dir.display(), rc, "mods: called vise_core_bootstrap");
             } else {
                 tracing::warn!("mods: vise_core.dll has no vise_core_bootstrap export");
             }
         }
+        if !vicehook_called {
+            let vicehook = unsafe { GetModuleHandleW(vicehook_name.as_ptr()) };
+            if !vicehook.is_null() {
+                let _ = call_set_game_image(vicehook, "ViceHook.dll");
+            }
+        }
     }
-    true
+
+    ViseHandoff { present: true, owner_dirs, preloaded }
 }
 
 #[cfg(not(windows))]
-fn vise_handoff(_base: usize, _root_dir: Option<&Path>, vise_proxy_loaded: bool) -> bool {
-    vise_proxy_loaded
+fn vise_handoff(
+    _base: usize,
+    _original_size_of_image: u32,
+    _root_dir: Option<&Path>,
+    _active_dirs: &[PathBuf],
+    vise_proxy_loaded: bool,
+    _compat_path: bool,
+    preloaded_proxy_dir: Option<PathBuf>,
+) -> ViseHandoff {
+    ViseHandoff {
+        present: vise_proxy_loaded,
+        owner_dirs: preloaded_proxy_dir.into_iter().collect(),
+        preloaded: HashSet::new(),
+    }
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -651,9 +864,20 @@ fn is_external_input_mod_name(name: &str) -> bool {
 /// happened to each. In a folder with a plugin host, the `.asi` files wait
 /// for the host's result: left to the host once it has loaded, else loaded
 /// after it, as without a host.
-fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehook::Pending, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehook::Pending, load: impl FnMut(&Path) -> Result<(), u32>, event: impl FnMut(ModEvent)) {
+    let folders = folders.into_iter().map(|(order, files)| (false, order, files)).collect();
+    load_folders_with(folders, &HashSet::new(), pending, load, event);
+}
+
+fn load_folders_with(
+    folders: Vec<(bool, Vec<String>, Vec<PathBuf>)>,
+    preloaded: &HashSet<String>,
+    pending: &mut vicehook::Pending,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = preloaded.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         match load(&path) {
             Ok(()) => {
@@ -666,8 +890,27 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehoo
             }
         }
     };
-    for (order, mut files) in folders {
+    for (vise_owned, order, mut files) in folders {
         larp_modman::apply_order(&order, &mut files);
+        if vise_owned {
+            let vise_host = files
+                .iter()
+                .find(|p| lower(p).is_some_and(|n| matches!(n.as_str(), "vise_core.dll" | "xinput1_4.dll" | "vicehook.dll")))
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("vise_core.dll"));
+            for path in files {
+                let Some(name) = lower(&path) else { continue };
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                if name == "vicehook.dll" || has_ext(&path, "asi") {
+                    event(ModEvent::LeftToHost { asi: path, host: vise_host.clone() });
+                } else {
+                    load_one(path, &mut event);
+                }
+            }
+            continue;
+        }
         // Claim names in search order before planning either loading phase.
         files.retain(|p| lower(p).is_some_and(|n| seen.insert(n)));
         let host = files.iter().find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()))).cloned();
@@ -697,13 +940,42 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehoo
 }
 
 /// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
-/// the disabled ones and the counts. An `all-off.txt` in any of the folders
-/// turns all of them off. Folders that are missing or empty report nothing.
+/// the disabled ones and the counts. An `all-off.txt` in one folder turns
+/// off only that folder, leaving other folders active. Folders that are missing
+/// or empty report nothing.
 /// `homestead_first`: it is before all others of the first folder, whatever that one's load order says.
-fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first: bool, early_pair: Option<usize>, load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
-    if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
-        event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
-        return;
+fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first: bool, early_pair: Option<usize>, load: impl FnMut(&Path) -> Result<(), u32>, event: impl FnMut(ModEvent)) {
+    load_from_with(pending, dirs, &HashSet::new(), &[], homestead_first, early_pair, load, event);
+}
+
+fn load_from_with(
+    pending: &mut vicehook::Pending,
+    dirs: &[PathBuf],
+    preloaded: &HashSet<String>,
+    vise_owner_dirs: &[PathBuf],
+    homestead_first: bool,
+    early_pair: Option<usize>,
+    load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) {
+    let effective_preloaded;
+    let preloaded = if CONTROLS_LOADED.load(Ordering::Acquire) && !preloaded.iter().any(|n| should_skip_duplicate_controls(n, true)) {
+        effective_preloaded = {
+            let mut set = preloaded.clone();
+            set.insert(NATIVE_CONTROLS_DLL.to_owned());
+            set
+        };
+        &effective_preloaded
+    } else {
+        preloaded
+    };
+    let mut active_dirs = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if larp_modman::is_all_off(dir) {
+            event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+        } else {
+            active_dirs.push(dir.clone());
+        }
     }
     let skip_truekeys = larp_modman::truekeys::asked() == Some(false);
     let files_in = |dir: &Path| {
@@ -724,29 +996,35 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
         }
         files
     };
-    let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
-    if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
+    let mut folders: Vec<_> = active_dirs
+        .iter()
+        .map(|dir| {
+            let vise_owned = vise_owner_dirs.contains(dir);
+            (vise_owned, larp_modman::read_order(dir), files_in(dir))
+        })
+        .collect();
+    if let Some((_, order, _)) = folders.first_mut().filter(|_| homestead_first) {
         homestead::first(order);
     }
-    for (dir,(order,files)) in dirs.iter().zip(&mut folders) {
-        let (mut profiles,_) = larp_modman::compat::profiles(dir);
-        let auto=larp_modman::catalog::detect(dir,&profiles);
-        profiles.extend(auto.into_iter().filter(|m| !m.off && !m.script && m.reason.is_none() && !m.profile.requires.is_empty()).map(|m|m.profile));
+    for (dir, (_, order, files)) in active_dirs.iter().zip(&mut folders) {
+        let (mut profiles, _) = larp_modman::compat::profiles(dir);
+        let auto = larp_modman::catalog::detect(dir, &profiles);
+        profiles.extend(auto.into_iter().filter(|m| !m.off && !m.script && m.reason.is_none() && !m.profile.requires.is_empty()).map(|m| m.profile));
         if !profiles.is_empty() {
-            larp_modman::apply_order(order,files);
-            if let Err(why)=larp_modman::compat::order(files,&profiles){tracing::warn!("mods: {why}")}
-            *order=files.iter().filter_map(|p|p.file_name()?.to_str().map(str::to_owned)).collect();
+            larp_modman::apply_order(order, files);
+            if let Err(why) = larp_modman::compat::order(files, &profiles) { tracing::warn!("mods: {why}") }
+            *order = files.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect();
         }
     }
     if early_pair.is_some() {
-        for (_, files) in &mut folders {
+        for (_, _, files) in &mut folders {
             files.retain(|p| !fmp_library(p));
         }
     }
-    for (_,files) in &mut folders { files.retain(|p| !truekeys_mod::defer(p)); }
+    for (_, _, files) in &mut folders { files.retain(|p| !truekeys_mod::defer(p)); }
     let (mut loaded, mut failed) = early_pair.map_or((0, 0), |n| (n, FMP_FILES.len() - n));
     let (mut left, mut disabled) = (0, 0);
-    load_folders(folders, pending, load, |e| {
+    load_folders_with(folders, preloaded, pending, load, |e| {
         match e {
             ModEvent::Loaded(_) => loaded += 1,
             ModEvent::Failed(..) => failed += 1,
@@ -755,7 +1033,7 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
         }
         event(e);
     });
-    for dir in dirs {
+    for dir in &active_dirs {
         let mut files = files_in(&dir.join(larp_modman::DISABLED_DIR));
         files.sort();
         for path in files {
@@ -797,9 +1075,18 @@ fn beside_of(program: &Path, name: &str, there: impl Fn(&Path) -> bool) -> PathB
     if !there(&tequilas) && there(&own) { own } else { tequilas }
 }
 
+/// Whether `LARP_MODS_DIR_ONLY` restricts mod discovery strictly to `LARP_MODS_DIR`.
+fn mods_dir_only() -> bool {
+    std::env::var("LARP_MODS_DIR_ONLY")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` beside `tequila.exe`; and `mods` beside this program, whose
-/// folder is `program`.
-fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
+/// folder is `program`. When `only` is `true` and `named` is `Some`, only `named` is returned.
+fn dirs_of_with(named: Option<PathBuf>, program: Option<&Path>, only: bool) -> Vec<PathBuf> {
+    if only && let Some(dir) = named {
+        return vec![dir];
+    }
     let beside = [program.and_then(tequilas), program].into_iter().flatten().map(|dir| dir.join("mods"));
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in named.into_iter().chain(beside) {
@@ -808,6 +1095,13 @@ fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` beside `tequila.exe`; and `mods` beside this program, whose
+/// folder is `program`.
+#[allow(dead_code)]
+fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
+    dirs_of_with(named, program, false)
 }
 
 /// Loads classic drop-in proxy DLLs (`xinput1_4.dll`, `winmm.dll`, `dinput8.dll`, `version.dll`)
@@ -840,6 +1134,36 @@ fn load_root_proxies(program: &Path, compat: bool, compat_path: bool) -> (Vec<St
         }
     }
     (loaded, xinput_loaded)
+}
+
+/// Whether a mod file named `name` should be skipped because JF PC Native Controls
+/// is already loaded via [`load_controls`].
+fn should_skip_duplicate_controls(name: &str, controls_loaded: bool) -> bool {
+    controls_loaded && name.eq_ignore_ascii_case(NATIVE_CONTROLS_DLL)
+}
+
+/// Loads JF PC Native Controls (`native_input.dll`) when `LARP_NATIVE_CONTROLS` points
+/// to an existing DLL. Runs independently of `LARP_NO_MODS` / `mods/all-off.txt` and
+/// does not record into [`LOADED`], so CPU job hooks stay enabled.
+/// Adapted from Nerr/larp-nerr (`GPL-3.0-or-later`).
+pub fn load_controls() -> bool {
+    let Some(path) = std::env::var_os("LARP_NATIVE_CONTROLS").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    match load_library_ex(&path, true) {
+        Ok(()) => {
+            CONTROLS_LOADED.store(true, Ordering::Release);
+            tracing::info!(path = %path.display(), "native controls: JF PC Native Controls loaded (CPU job hooks preserved)");
+            true
+        }
+        Err(code) => {
+            tracing::warn!(path = %path.display(), error = code, "native controls: failed to load JF PC Native Controls");
+            false
+        }
+    }
 }
 
 const FMP_FILES: [&str; 2] = ["sixm_host.dll", "sixm.dll"];
@@ -1169,27 +1493,42 @@ fn fastermp_requires_both_libraries() {
 /// classic PE header compat otherwise), and loads the `.dll` and `.asi` mods ([`dirs_of`],
 /// [`load_folders`]) unless `LARP_NO_MODS=1`.
 pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) -> (vicehook::Pending, bbc::Pending) {
-    let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
-    let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
-    let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return Default::default();
     }
-    if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
-        report(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+    let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
+    let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
+    let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let only = mods_dir_only();
+    let dirs = dirs_of_with(folder("LARP_MODS_DIR"), program.as_deref(), only);
+    let mut active_dirs = Vec::with_capacity(dirs.len());
+    let mut off_markers = Vec::new();
+    for dir in &dirs {
+        if larp_modman::is_all_off(dir) {
+            off_markers.push(dir.join(larp_modman::OFF_MARKER));
+        } else {
+            active_dirs.push(dir.clone());
+        }
+    }
+    if !off_markers.is_empty()
+        && active_dirs.iter().all(|dir| !dir.is_dir() || larp_modman::mod_files(dir).unwrap_or_default().is_empty())
+    {
+        for marker in off_markers {
+            report(ModEvent::Off(marker));
+        }
         // (VISE and its own plugins are there all the same.)
         title_size::hold(process_base(), original_size_of_image, title_size::wanted());
         return Default::default();
     }
+    let primary_all_off = !only && root_dir.as_deref().is_some_and(|root| larp_modman::is_all_off(&root.join("mods")));
     let pair_dir = folder("TEQUILA_FMP_PAIR").filter(|p| {
-        fmp_pair_dir(&dirs).is_some_and(|d| std::path::absolute(d).ok().as_ref() == Some(p))
+        fmp_pair_dir(&active_dirs).is_some_and(|d| std::path::absolute(d).ok().as_ref() == Some(p))
     });
     let compat = compat_enabled();
     let compat_path = compat && compat_path_enabled() && host_name::configured().is_none();
     if compat {
-        for dir in root_dir.iter().chain(&dirs) {
+        for dir in root_dir.iter().filter(|_| !primary_all_off).chain(&active_dirs) {
             add_dll_dir(dir);
         }
     }
@@ -1209,7 +1548,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     // The size the header says now, before the compatibility header changes it for a while.
     let mapped_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
     let _name = host_name::apply();
-    let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
+    let mut homestead = homestead::layout(program.as_deref(), &active_dirs).filter(|_| compat);
     if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
         tracing::info!("mods: Homestead is loaded in its turn, and nobody waits for it (TEQUILA_HOMESTEAD_START=0)");
         homestead = None;
@@ -1223,30 +1562,70 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     let bridge = homestead == Some(homestead::Layout::Bridge);
     let compat_path = compat_path && !bridge;
-    let (proxies, vise_proxy_loaded) = match program.as_deref() {
-        Some(prog) => load_root_proxies(prog, compat, compat_path),
-        None => (Vec::new(), false),
+    let (mut proxies, root_xinput_loaded) = match program.as_deref() {
+        Some(prog) if !primary_all_off => load_root_proxies(prog, compat, compat_path),
+        _ => (Vec::new(), false),
     };
+    let (mods_vise_loaded, vise_proxy_loaded, preloaded_proxy_dir) = if primary_all_off || bridge {
+        (Vec::new(), false, None)
+    } else {
+        preload_mods_vise_proxy(
+            &active_dirs,
+            root_dir.as_deref(),
+            program.as_deref(),
+            root_xinput_loaded,
+            compat,
+            compat_path,
+        )
+    };
+    proxies.extend(mods_vise_loaded);
     let mut paths: Vec<PathBuf> = pair_dir.iter().flat_map(|dir| initial.iter().map(|name| dir.join(name))).collect();
     let mut loaded = Loaded { proxies, mods: initial };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
 
-    let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| f.iter().any(|p| early_pair.is_none() || !fmp_library(p))));
-    let vise_present = if bridge {
+    let has_mod_files = compat && active_dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| f.iter().any(|p| early_pair.is_none() || !fmp_library(p))));
+    let handoff = if bridge {
         // (The loader in the mods folder starts it. Ours would be a second host.)
-        true
-    } else if compat && base != 0 {
-        vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
+        ViseHandoff {
+            present: true,
+            owner_dirs: preloaded_proxy_dir.into_iter().collect(),
+            preloaded: HashSet::new(),
+        }
+    } else if compat && base != 0 && !primary_all_off {
+        vise_handoff(
+            base,
+            original_size_of_image,
+            root_dir.as_deref(),
+            &active_dirs,
+            vise_proxy_loaded,
+            compat_path,
+            preloaded_proxy_dir,
+        )
     } else {
-        vise_proxy_loaded
+        ViseHandoff {
+            present: vise_proxy_loaded,
+            owner_dirs: preloaded_proxy_dir.into_iter().collect(),
+            preloaded: HashSet::new(),
+        }
     };
+    let mut preloaded: HashSet<String> = loaded.proxies.iter().map(|s| s.to_ascii_lowercase()).collect();
+    preloaded.extend(handoff.preloaded);
+    for name in &preloaded {
+        if !loaded.proxies.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            loaded.mods.push(name.clone());
+        }
+    }
+    if CONTROLS_LOADED.load(Ordering::Acquire) {
+        preloaded.insert(NATIVE_CONTROLS_DLL.to_owned());
+    }
+    let vise_present = handoff.present;
     let mut _pe_size_guard = if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref().or(bridge.then_some("1")), vise_present) {
         classic_window(base, original_size_of_image, original_entry_rva)
     } else { None };
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
-    let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
+    let mut start = homestead.and_then(|_| active_dirs.first()).map(|d| homestead::Start::before(d));
     let mut bbc = bbc::Pending::default();
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
@@ -1287,7 +1666,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     let mut pending = vicehook::Pending::new(
         compat && (vise_present || module_loaded("vise_core.dll")), program.as_deref(), root_dir.as_deref(), compat_path,
     );
-    load_from(&mut pending, &dirs, homestead.is_some(), early_pair, load_one, |event| {
+    load_from_with(&mut pending, &dirs, &preloaded, &handoff.owner_dirs, homestead.is_some(), early_pair, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             if let Some(name) = path.file_name() {
                 let name = name.to_string_lossy();
@@ -2056,12 +2435,19 @@ mod tests {
     }
 
     #[test]
-    fn the_off_marker_of_any_folder_turns_every_folder_off() {
+    fn the_off_marker_only_disables_the_folder_that_contains_it() {
         let temp = Temp::new("off");
-        temp.write("one/a.dll", "");
+        let a = temp.write("one/a.dll", "");
         temp.write("two/b.dll", "");
         let marker = temp.write("two/all-off.txt", "");
-        assert_eq!(from(&[&temp.0.join("one"), &temp.0.join("two")], &[]), vec![ModEvent::Off(marker)]);
+        assert_eq!(
+            from(&[&temp.0.join("one"), &temp.0.join("two")], &[]),
+            vec![
+                ModEvent::Off(marker),
+                ModEvent::Loaded(a),
+                ModEvent::Summary { loaded: 1, failed: 0, disabled: 0 },
+            ]
+        );
     }
 
     #[test]
@@ -2160,5 +2546,168 @@ mod tests {
         assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x0b07_3000);
         head[0x100..0x104].copy_from_slice(b"NOPE");
         assert!(super::patch_pe_size_of_image_bytes(&mut head, 0x0b07_3000).is_err());
+    }
+
+    #[test]
+    fn vise_in_mods_dir_is_found_and_deduplicated_without_double_loading() {
+        let temp = Temp::new("vise-mods");
+        let root = temp.0.join("root");
+        let mods_dir = root.join("mods");
+        let xinput = temp.write("root/mods/xinput1_4.dll", "");
+        let vise_core = temp.write("root/mods/vise_core.dll", "");
+        let vicehook = temp.write("root/mods/ViceHook.dll", "");
+        let vise_menu = temp.write("root/mods/vise-menu.asi", "");
+        let mango_menu = temp.write("root/mods/MangoMenu.asi", "");
+        let extra_dll = temp.write("root/mods/custom.dll", "");
+        temp.write("root/mods/disabled/off.asi", "");
+        temp.write("root/vise_core.dll", "");
+
+        let (found_core, found_dir) = super::find_vise_core_candidate(&[mods_dir.clone()], Some(&root)).unwrap();
+        assert_eq!(found_core, vise_core);
+        assert_eq!(found_dir, mods_dir);
+
+        let mut preloaded = std::collections::HashSet::new();
+        preloaded.insert("xinput1_4.dll".to_owned());
+        preloaded.insert("vise_core.dll".to_owned());
+
+        let mut actual_loads = Vec::new();
+        let mut events = Vec::new();
+        super::load_from_with(
+            &mut super::vicehook::Pending::new(false, None, None, false),
+            &[mods_dir.clone()],
+            &preloaded,
+            &[mods_dir],
+            false,
+            None,
+            |p| {
+                actual_loads.push(p.to_path_buf());
+                Ok(())
+            },
+            |e| events.push(e),
+        );
+
+        assert_eq!(actual_loads, vec![extra_dll.clone()]);
+        assert!(!actual_loads.contains(&xinput));
+        assert!(!actual_loads.contains(&vise_core));
+        assert!(!actual_loads.contains(&vicehook));
+        assert!(!actual_loads.contains(&vise_menu));
+        assert!(!actual_loads.contains(&mango_menu));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi == &vicehook)));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi == &vise_menu)));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi == &mango_menu)));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Loaded(p) if p == &extra_dll)));
+    }
+
+    #[test]
+    fn disabled_and_all_off_prevent_vise_discovery_before_handoff() {
+        let temp = Temp::new("vise-off");
+        let root = temp.0.join("root");
+        let off_mods = temp.0.join("off-mods");
+        temp.write("off-mods/disabled/xinput1_4.dll", "");
+        temp.write("off-mods/disabled/vise_core.dll", "");
+        assert!(!super::dir_has_vise(&off_mods));
+        assert!(super::find_vise_core_candidate(&[off_mods.clone()], None).is_none());
+
+        let marker = temp.write("off-mods/all-off.txt", "");
+        temp.write("off-mods/xinput1_4.dll", "");
+        temp.write("off-mods/vise_core.dll", "");
+        assert!(larp_modman::is_all_off(&off_mods));
+        let active: Vec<PathBuf> = [off_mods.clone()].into_iter().filter(|d| !larp_modman::is_all_off(d)).collect();
+        assert!(super::find_vise_core_candidate(&active, None).is_none());
+        let mut events = Vec::new();
+        super::load_from_with(
+            &mut super::vicehook::Pending::new(false, None, None, false),
+            &[off_mods],
+            &std::collections::HashSet::new(),
+            &[],
+            false,
+            None,
+            |p| panic!("unexpected load of {}", p.display()),
+            |e| events.push(e),
+        );
+        assert_eq!(events, vec![ModEvent::Off(marker)]);
+
+        let root_core = temp.write("root/vise_core.dll", "");
+        let (found_core, found_dir) = super::find_vise_core_candidate(&active, Some(&root)).unwrap();
+        assert_eq!(found_core, root_core);
+        assert_eq!(found_dir, root);
+    }
+
+    #[test]
+    fn vise_handoff_size_prefers_original_size_of_image() {
+        assert_eq!(super::compute_vise_handoff_size(0x0b06_d000, 0x0b07_3000), 0x0b06_d000);
+        assert_eq!(super::compute_vise_handoff_size(0, 0x0b07_3000), 0x0b07_3000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pe_size_restore_guard_restores_size_of_image_on_drop() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: allocates a synthetic RW page formatted as a minimal PE header and verifies Drop restoration.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let head = std::slice::from_raw_parts_mut(page as *mut u8, 0x1000);
+            let e_lfanew: u32 = 0x100;
+            head[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+            head[0x100..0x104].copy_from_slice(b"PE\0\0");
+            super::patch_pe_size_of_image_bytes(head, 0x0b07_3000).unwrap();
+            assert_eq!(super::mapped_image_size(page), Some(0x0b07_3000));
+
+            {
+                super::patch_pe_size_of_image(page, 0x0b06_d000).unwrap();
+                let _guard = super::PeSizeRestore { base: page, mapped_size: 0x0b07_3000 };
+                assert_eq!(super::mapped_image_size(page), Some(0x0b06_d000));
+            }
+            assert_eq!(super::mapped_image_size(page), Some(0x0b07_3000));
+            let _ = VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn skips_duplicate_native_controls_when_loaded() {
+        assert!(super::should_skip_duplicate_controls("native_input.dll", true));
+        assert!(super::should_skip_duplicate_controls("NATIVE_INPUT.DLL", true));
+        assert!(!super::should_skip_duplicate_controls("native_input.dll", false));
+        assert!(!super::should_skip_duplicate_controls("other.dll", true));
+
+        let temp = Temp::new("controls-dedup");
+        let mods_dir = temp.0.join("mods");
+        let dup = temp.write("mods/NATIVE_INPUT.DLL", "");
+        let extra = temp.write("mods/extra.dll", "");
+        let mut preloaded = std::collections::HashSet::new();
+        preloaded.insert(super::NATIVE_CONTROLS_DLL.to_owned());
+        let mut actual_loads = Vec::new();
+        super::load_from_with(
+            &mut super::vicehook::Pending::new(false, None, None, false),
+            &[mods_dir],
+            &preloaded,
+            &[],
+            false,
+            None,
+            |p| {
+                actual_loads.push(p.to_path_buf());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(actual_loads, vec![extra]);
+        assert!(!actual_loads.contains(&dup));
+    }
+
+    #[test]
+    fn dirs_of_with_only_ignores_default_mods_folders() {
+        let named = PathBuf::from("C:/temp/isolated-mods");
+        let program = Path::new("C:/game/native");
+        let both = super::dirs_of_with(Some(named.clone()), Some(program), false);
+        assert!(both.len() >= 2);
+        assert_eq!(both[0], named);
+
+        let isolated = super::dirs_of_with(Some(named.clone()), Some(program), true);
+        assert_eq!(isolated, vec![named]);
+
+        // Without a named folder, `only` safely falls back to the default search dirs.
+        let fallback = super::dirs_of_with(None, Some(program), true);
+        assert!(!fallback.is_empty());
     }
 }
