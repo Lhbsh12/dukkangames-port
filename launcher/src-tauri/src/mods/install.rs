@@ -17,51 +17,38 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use larp_modman::{DISABLED_DIR, OFF_MARKER, ORDER_FILE, REMOVED_DIR, mod_kind};
+use larp_modman::{
+    ARABIC_DATA_DIR, DISABLED_DIR, MANIFESTS_DIR, OFF_MARKER, ORDER_FILE, REMOVED_DIR, mod_kind,
+};
 use tempfile::TempDir;
 use zip::ZipArchive;
 
 use super::pe;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Limits {
-    pub(crate) files: usize,
-    pub(crate) bytes: u64,
+struct Limits {
+    files: usize,
+    bytes: u64,
 }
 
-pub(crate) const LIMITS: Limits = Limits {
-    files: 20_000,
-    bytes: 16 * 1024 * 1024 * 1024,
+const LIMITS: Limits = Limits {
+    files: 4000,
+    bytes: 2 * 1024 * 1024 * 1024,
 };
 
-pub(crate) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
-pub(crate) const PROGRAMS: &[&str] = &[
+const COMPANIONS_STASH_DIR: &str = ".companions";
+pub(super) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
+const PROGRAMS: &[&str] = &[
     "exe", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js", "reg", "lnk",
 ];
-const DOCUMENTS: &[&str] = &[
-    "md", "markdown", "mdx", "rst", "pdf", "url", "html", "htm", "rtf",
-];
+const DOCUMENTS: &[&str] = &["md", "pdf", "url", "html", "htm", "rtf"];
 const DOCUMENT_NAMES: &[&str] = &[
     "readme",
     "read me",
-    "read_me",
-    "read-me",
     "license",
     "licence",
     "changelog",
-    "change log",
-    "change-log",
-    "change_log",
     "credits",
-];
-/// Lists of checksums that releases ship to verify a download. Exact names:
-/// they are never part of a mod, and two mods' lists would collide.
-const CHECKSUM_LISTS: &[&str] = &[
-    "sha1sums",
-    "sha256sums",
-    "sha512sums",
-    "md5sums",
-    "checksums",
 ];
 
 /// What an install did, or with `conflicts`, what it would replace.
@@ -75,16 +62,16 @@ pub struct Outcome {
 
 /// One file to copy; `rel` is its place in `mods\`, with `/` between folders.
 #[derive(Clone, Debug)]
-pub(crate) struct Item {
-    pub(crate) from: PathBuf,
-    pub(crate) rel: String,
+struct Item {
+    from: PathBuf,
+    rel: String,
 }
 
 #[derive(Default)]
-pub(crate) struct Plan {
-    pub(crate) mods: Vec<Item>,
-    pub(crate) files: Vec<Item>,
-    pub(crate) notes: Vec<String>,
+struct Plan {
+    mods: Vec<Item>,
+    files: Vec<Item>,
+    notes: Vec<String>,
 }
 
 pub fn install(dir: &Path, sources: &[PathBuf], overwrite: bool) -> Result<Outcome> {
@@ -101,6 +88,14 @@ fn install_within(
     ensure!(!sources.is_empty(), "Nothing was selected");
     let mut staged = Vec::new();
     let plan = plan(dir, sources, limits, &mut staged)?;
+
+    for item in plan.mods.iter().chain(&plan.files) {
+        ensure!(
+            !is_protected_builtin_rel(&item.rel),
+            "{} is a built-in or managed file and cannot be overwritten",
+            item.rel
+        );
+    }
 
     let mut outcome = Outcome {
         notes: plan.notes,
@@ -171,7 +166,16 @@ fn install_within(
 
 /// Removes a mod like `larp_modman::remove`, and moves its settings
 /// (`Name.ini` and so on) and its folder (`Name\`) to `removed\` too.
+/// Refuses built-in Standard Mods and Arabic localization files.
 pub fn remove(dir: &Path, name: &str) -> Result<()> {
+    ensure!(
+        !super::is_protected_standard_file(name),
+        "{name} is a built-in mod and cannot be removed"
+    );
+    ensure!(
+        !larp_modman::is_arabic_managed(name),
+        "{name} is managed by Arabic Localization and cannot be removed"
+    );
     larp_modman::remove(dir, name)?;
     let stem = stem(name);
     let shared = larp_modman::list(dir)?
@@ -182,13 +186,16 @@ pub fn remove(dir: &Path, name: &str) -> Result<()> {
     }
     for entry in fs::read_dir(dir)?.flatten() {
         let own = entry.file_name().to_string_lossy().into_owned();
-        let kind = entry.file_type()?;
-        let belongs = if kind.is_dir() {
+        let meta = entry.path().symlink_metadata()?;
+        if crate::saves::linked(&meta) {
+            continue;
+        }
+        let belongs = if meta.is_dir() {
             same(&own, stem)
         } else {
-            kind.is_file() && same(self::stem(&own), stem) && has_extension(&own, SETTINGS)
+            meta.is_file() && same(self::stem(&own), stem) && has_extension(&own, SETTINGS)
         };
-        if belongs && !is_reserved(&own) {
+        if belongs && !is_reserved(&own) && !is_protected_builtin_rel(&own) {
             move_to_removed(dir, &entry.path())
                 .with_context(|| format!("{name} was removed, but {own} could not be moved"))?;
         }
@@ -214,7 +221,7 @@ fn plan(
             .symlink_metadata()
             .with_context(|| format!("{name} could not be read"))?;
         ensure!(
-            !meta.file_type().is_symlink(),
+            !crate::saves::linked(&meta),
             "{name} is a link; choose the file it leads to"
         );
         let is_zip = meta.is_file() && has_extension(&name, &["zip"]);
@@ -275,6 +282,11 @@ fn plan(
         }
         let installed = larp_modman::list(dir)?;
         for item in loose {
+            ensure!(
+                !is_protected_builtin_rel(&item.rel),
+                "{} is a built-in or managed file and cannot be overwritten",
+                item.rel
+            );
             let owner = plan
                 .mods
                 .iter()
@@ -303,7 +315,7 @@ fn plan(
 
 /// Sorts the files of one archive, folder or selection into mods and the files
 /// they need, starting from the folder that holds the mods.
-pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<()> {
+fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<()> {
     let mut good = Vec::new();
     let mut refused = Vec::new();
     for (index, item) in files.iter().enumerate() {
@@ -313,6 +325,13 @@ pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<(
         let file = file_part(&item.rel);
         if is_engine_file(file) {
             refused.push((index, format!("{file} is part of a game engine, not a mod")));
+            continue;
+        }
+        if is_protected_builtin_rel(file) {
+            refused.push((
+                index,
+                format!("{file} is a built-in or managed mod and cannot be overwritten"),
+            ));
             continue;
         }
         match pe::inspect(&item.from).with_context(|| format!("{file} could not be read"))? {
@@ -355,6 +374,11 @@ pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<(
         let Some(rel) = below(&item.rel, &root) else {
             continue;
         };
+        if is_reserved(rel.split('/').next().unwrap_or_default()) {
+            plan.notes
+                .push(format!("Skipped {rel}: DukkanGames Port uses that name itself."));
+            continue;
+        }
         if let Some((_, why)) = refused.iter().find(|(at, _)| *at == index) {
             plan.notes.push(format!("Skipped: {why}."));
             continue;
@@ -370,9 +394,8 @@ pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<(
             programs += 1;
         } else if is_document(file) || is_clutter(rel) {
             // Not needed by the mod.
-        } else if is_reserved(rel.split('/').next().unwrap_or_default()) {
-            plan.notes
-                .push(format!("Skipped {rel}: Tequila uses that name itself."));
+        } else if is_protected_builtin_rel(rel) {
+            bail!("{rel} is a built-in or managed file and cannot be overwritten");
         } else {
             nested += usize::from(mod_kind(&item.from).is_some());
             plan.files.push(item);
@@ -380,7 +403,7 @@ pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<(
     }
     if programs > 0 {
         plan.notes.push(format!(
-            "{name}: programs and scripts were skipped ({programs}). Tequila only installs mod files."
+            "{name}: programs and scripts were skipped ({programs}). DukkanGames Port only installs mod files."
         ));
     }
     if nested > 0 {
@@ -421,7 +444,7 @@ fn check_source(dir: &Path, source: &Path, name: &str) -> Result<()> {
 }
 
 /// Every file in `folder`, without following links.
-pub(crate) fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec<Item>> {
+fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec<Item>> {
     let mut found = Vec::new();
     let mut open = vec![(folder.to_owned(), String::new())];
     while let Some((folder, prefix)) = open.pop() {
@@ -432,14 +455,14 @@ pub(crate) fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{name} holds a file name that cannot be read"))?;
             let rel = format!("{prefix}{own}");
-            let kind = entry.file_type()?;
-            ensure!(!kind.is_symlink(), "{name} holds a link ({rel})");
+            let meta = entry.path().symlink_metadata()?;
+            ensure!(!crate::saves::linked(&meta), "{name} holds a link ({rel})");
             safe_path(&rel).with_context(|| format!("{name} cannot be installed"))?;
-            if kind.is_dir() {
+            if meta.is_dir() {
                 spend(budget, 0, name)?;
                 open.push((entry.path(), format!("{rel}/")));
             } else {
-                spend(budget, entry.metadata()?.len(), name)?;
+                spend(budget, meta.len(), name)?;
                 found.push(Item {
                     from: entry.path(),
                     rel,
@@ -451,7 +474,7 @@ pub(crate) fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec
     Ok(found)
 }
 
-pub(crate) fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
+fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
     ensure!(budget.files > 0, "{name} holds too many files to be a mod");
     ensure!(budget.bytes >= bytes, "{name} is too large to be a mod");
     budget.files -= 1;
@@ -463,7 +486,7 @@ pub(crate) fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
 
 /// Unpacks an archive into a new temporary folder. All entries are checked
 /// before the first is written.
-pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<TempDir> {
+fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<TempDir> {
     let not_opened = || format!("{name} could not be opened. It may be damaged");
     let mut archive =
         ZipArchive::new(File::open(source).with_context(not_opened)?).with_context(not_opened)?;
@@ -485,11 +508,6 @@ pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<Te
         let is_dir = entry.is_dir() || raw.ends_with(['/', '\\']);
         let rel = safe_path(raw.strip_suffix(['/', '\\']).unwrap_or(&raw)).with_context(bad)?;
         spend(budget, if is_dir { 0 } else { entry.size() }, name)?;
-        // Validate and count every entry, but never unpack documentation or
-        // OS metadata. Their Windows aliases must not block a real payload.
-        if !is_dir && (is_document(file_part(&rel)) || is_clutter(&rel)) {
-            continue;
-        }
         ensure!(
             seen.insert(rel.to_lowercase()),
             "{}: {rel} is in it twice",
@@ -501,7 +519,7 @@ pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<Te
     }
 
     let folder = tempfile::Builder::new()
-        .prefix("tequila-mod-")
+        .prefix("dukkan-mod-")
         .tempdir()
         .context("Creating a temporary folder")?;
     for (index, rel, size) in entries {
@@ -523,7 +541,7 @@ pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<Te
 }
 
 /// A path that stays inside its folder on Windows, with `/` between folders.
-pub(crate) fn safe_path(raw: &str) -> Result<String> {
+fn safe_path(raw: &str) -> Result<String> {
     let parts: Vec<&str> = raw.split(['/', '\\']).collect();
     for part in &parts {
         let safe = !part.is_empty()
@@ -561,7 +579,7 @@ fn is_device(name: &str) -> bool {
 
 /// `larp-modman` refuses to change a mods folder inside the game folder. This
 /// is the same check, for the files that do not go through it.
-pub(crate) fn check_writable(dir: &Path) -> Result<()> {
+fn check_writable(dir: &Path) -> Result<()> {
     for folder in [
         dir.to_owned(),
         dir.join(DISABLED_DIR),
@@ -574,21 +592,21 @@ pub(crate) fn check_writable(dir: &Path) -> Result<()> {
             .or_else(|| real.and_then(|real| larp_modman::game_folder_of(&real)));
         ensure!(
             inside.is_none(),
-            "The mods folder is inside the game folder, where Tequila never writes"
+            "The mods folder is inside the game folder, where DukkanGames Port never writes"
         );
     }
     Ok(())
 }
 
 /// The place of `rel` in the mods folder, refused if a link is on the way.
-pub(crate) fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
+fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     let mut path = dir.to_owned();
     for part in rel.split('/') {
         path.push(part);
         if let Ok(meta) = path.symlink_metadata() {
             ensure!(
-                !meta.file_type().is_symlink(),
-                "{} is a link; Tequila does not write through links",
+                !crate::saves::linked(&meta),
+                "{} is a link; DukkanGames Port does not write through links",
                 path.display()
             );
         }
@@ -596,113 +614,7 @@ pub(crate) fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// A junction needs no administrator rights, unlike a symlink.
-#[cfg(all(test, windows))]
-pub(crate) fn junction(link: &Path, target: &Path) {
-    fs::create_dir_all(target).unwrap();
-    fs::create_dir_all(link.parent().unwrap()).unwrap();
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .args([link, target])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "no junction at {}", link.display());
-}
-
-/// Whether `root/name` is a `mods`, `plugins` or `scripts` folder that the
-/// player keeps elsewhere and linked in, such as to share it with another
-/// launcher. Such a link may be followed; one into the game folder may not.
-pub(crate) fn linked_content_folder(root: &Path, name: &str) -> Result<bool> {
-    let folder = root.join(name);
-    if !["mods", "plugins", "scripts"]
-        .iter()
-        .any(|content| same(content, name))
-        || !folder
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        return Ok(false);
-    }
-    let real = fs::canonicalize(&folder)
-        .with_context(|| format!("{} is a link that leads nowhere", folder.display()))?;
-    ensure!(
-        real.is_dir() && larp_modman::game_folder_of(&real).is_none(),
-        "{} must lead to a folder outside the game folder",
-        folder.display()
-    );
-    Ok(true)
-}
-
-/// `target` from the installation folder, through a linked content folder.
-pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
-    if let Some((folder, rest)) = rel.split_once('/')
-        && linked_content_folder(root, folder)?
-    {
-        return target(&root.join(folder), rest);
-    }
-    target(root, rel)
-}
-
-/// VISE loads its plugins from `plugins\`, so as on the Mods page an `.asi` it would load that
-/// lies in `mods\` itself goes there, with the settings named after it.
-pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
-    move_to_plugins(items, |_, file| Ok(super::pe::vise_plugin(file)?))
-}
-
-/// An `.asi` follows the copy that `plugins\` has, or had from this mod (`owned`; it may be
-/// switched off now), so that there is only ever one. With VISE installed, ViceHook plugins go
-/// there too; without it ViceHook reads them from `mods\`.
-pub(crate) fn follow_plugins(root: &Path, items: &[Item], owned: &[&str]) -> Result<Vec<Item>> {
-    let mut items = items.to_vec();
-    let vise = [root.to_owned(), root.join("native")]
-        .iter()
-        .any(|dir| dir.join("vise_core.dll").is_file());
-    move_to_plugins(&mut items, |name, file| {
-        let there = format!("plugins/{name}");
-        if root.join("plugins").join(name).is_file() || owned.iter().any(|path| same(path, &there)) {
-            return Ok(true);
-        }
-        Ok(vise
-            && super::pe::inspect(file)?
-                .is_ok_and(|needs| needs.iter().any(|dll| same(dll, "vicehook.dll"))))
-    })?;
-    let mut seen = HashSet::new();
-    for item in &items {
-        ensure!(seen.insert(item.rel.to_lowercase()), "The mod holds {} twice", item.rel);
-    }
-    Ok(items)
-}
-
-fn move_to_plugins(
-    items: &mut [Item],
-    is_plugin: impl Fn(&str, &Path) -> Result<bool>,
-) -> Result<()> {
-    let loose = |rel: &str| {
-        let name = rel.strip_prefix("mods/")?;
-        (!name.contains('/')).then(|| name.to_owned())
-    };
-    let stem = |name: &str| name.rsplit_once('.').map(|(stem, _)| stem.to_lowercase());
-    let mut plugins = HashSet::new();
-    for item in items.iter() {
-        if let Some(name) = loose(&item.rel)
-            && has_extension(&name, &["asi"])
-            && is_plugin(&name, &item.from).with_context(|| format!("{name} could not be read"))?
-        {
-            plugins.extend(stem(&name));
-        }
-    }
-    for item in items {
-        if let Some(name) = loose(&item.rel)
-            && has_extension(&name, &["asi", "ini", "json", "toml"])
-            && stem(&name).is_some_and(|stem| plugins.contains(&stem))
-        {
-            item.rel = format!("plugins/{name}");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
+fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
     let parent = target.parent().context("No folder to copy into")?;
     let missing: Vec<PathBuf> = parent
         .ancestors()
@@ -733,7 +645,7 @@ pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: 
 
 /// Moves a file or folder of the mods folder to `removed\`, numbering it
 /// rather than replacing an earlier one, as `larp-modman` does for mods.
-pub(crate) fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
+fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
     let removed = dir.join(REMOVED_DIR);
     fs::create_dir_all(&removed)?;
     let name = display_name(path);
@@ -753,7 +665,7 @@ pub(crate) fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
     Ok(kept)
 }
 
-pub(crate) enum Step {
+enum Step {
     File(PathBuf),
     Folder(PathBuf),
     /// Where a replaced file was, and where it is now.
@@ -762,12 +674,12 @@ pub(crate) enum Step {
 
 /// Takes back an install that fails half way, unless `keep` is called.
 #[derive(Default)]
-pub(crate) struct Undo {
-    pub(crate) steps: Vec<Step>,
+struct Undo {
+    steps: Vec<Step>,
 }
 
 impl Undo {
-    pub(crate) fn keep(&mut self) {
+    fn keep(&mut self) {
         self.steps.clear();
     }
 }
@@ -804,7 +716,7 @@ fn same_content(a: &Path, b: &Path) -> Result<bool> {
 
 // ------------------------------------------------------------------- names --
 
-pub(crate) fn same(a: &str, b: &str) -> bool {
+fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -815,11 +727,11 @@ fn display_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn stem(name: &str) -> &str {
+pub(super) fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
-pub(crate) fn file_part(rel: &str) -> &str {
+fn file_part(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
@@ -841,29 +753,63 @@ fn below<'a>(rel: &'a str, root: &str) -> Option<&'a str> {
     same(head, root).then(|| rest.strip_prefix('/')).flatten()
 }
 
-pub(crate) fn has_extension(name: &str, extensions: &[&str]) -> bool {
+pub(super) fn has_extension(name: &str, extensions: &[&str]) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, own)| extensions.iter().any(|other| same(own, other)))
 }
 
-/// Names that `docs/mods.md` gives a meaning in the mods folder.
-pub(crate) fn is_reserved(name: &str) -> bool {
-    [ORDER_FILE, OFF_MARKER, DISABLED_DIR, REMOVED_DIR]
-        .iter()
-        .any(|reserved| same(name, reserved))
+/// Names that `docs/mods.md` and DukkanGames Port reserve in the mods folder.
+pub(super) fn is_reserved(name: &str) -> bool {
+    [
+        ORDER_FILE,
+        OFF_MARKER,
+        DISABLED_DIR,
+        REMOVED_DIR,
+        COMPANIONS_STASH_DIR,
+        ARABIC_DATA_DIR,
+        MANIFESTS_DIR,
+    ]
+    .iter()
+    .any(|reserved| same(name, reserved))
 }
 
-pub(crate) fn is_document(file: &str) -> bool {
+/// Built-in Standard Mods, runtime companions, and managed Arabic localization
+/// paths that user installers must never overwrite or delete.
+pub(super) fn is_protected_builtin_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches("./");
+    if larp_modman::is_arabic_managed(trimmed)
+        || matches!(
+            trimmed,
+            "xinput1_4.dll"
+                | "vise-menu.asi"
+                | "mangomenu.asi"
+                | "vicehook.dll"
+                | "vise_core.dll"
+                | "vise-bundle.json"
+                | "locales/ar.json"
+                | "profiles"
+                | "mangomenu"
+                | "arabic_data"
+                | ".companions"
+        )
+    {
+        return true;
+    }
+    ["profiles/", "mangomenu/", "arabic_data/", ".companions/"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_document(file: &str) -> bool {
     let stem = stem(file).to_ascii_lowercase();
-    let text = !file.contains('.') || has_extension(file, &["txt"]);
     has_extension(file, DOCUMENTS)
-        || (text
-            && (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
-                || CHECKSUM_LISTS.contains(&stem.as_str())))
+        || (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
+            && (!file.contains('.') || has_extension(file, &["txt"])))
 }
 
 /// Files that Windows and macOS leave in folders and archives.
-pub(crate) fn is_clutter(rel: &str) -> bool {
+fn is_clutter(rel: &str) -> bool {
     let file = file_part(rel);
     rel.split('/').any(|part| same(part, "__MACOSX"))
         || file.starts_with("._")
@@ -873,14 +819,16 @@ pub(crate) fn is_clutter(rel: &str) -> bool {
 }
 
 /// Files an engine brings itself, which would clash with it as a mod. The
-/// graphics and controller proxies are not listed: Tequila loads those.
-pub(crate) fn is_engine_file(file: &str) -> bool {
+/// graphics and controller proxies are not listed: DukkanGames Port loads those.
+fn is_engine_file(file: &str) -> bool {
     let file = file.to_ascii_lowercase();
     [
         "sdl3.dll",
         "d3d12core.dll",
         "d3d12sdklayers.dll",
         "vise_core.dll",
+        "vicehook.dll",
+        "tequila_native.dll",
     ]
     .contains(&file.as_str())
         || (file.ends_with(".dll") && (file.starts_with("sl.") || file.starts_with("amd_ags")))

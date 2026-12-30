@@ -1,32 +1,42 @@
-export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
-
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab =
-  | 'graphics'
-  | 'upscaling'
-  | 'raytracing'
-  | 'hdrfx'
-  | 'world'
-  | 'interface'
-  | 'sound'
-  | 'keybinds'
-  | 'game'
-  | 'advanced'
-  | 'debug'
-/** An output of Windows': its name for it, and the one people see. */
-export interface AudioOutput {
-  id: string
-  name: string
-}
-
+export type SettingsTab = 'graphics' | 'hdr' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type TunePresetId =
+  | '6gb-vram'
+  | '8gb-vram'
+  | '10gb-vram'
+  | '12gb-vram'
+  | '16gb-vram'
+  | '24gb-vram'
+  | 'custom'
+export type TuneCardId = Exclude<TunePresetId, 'custom'>
+export type TuneMode = TunePresetId
+export type VramResolutionSlug = '720p' | '1080p' | '2k' | '4k'
+export type GpuTier = 'rtx50' | 'rtx40' | 'rtx2030' | 'fallback'
+export type CpuTier = 'low' | 'mid' | 'high'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
-export type PresetId = 'sunset' | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
-export type BackendPresetId = 'sunset' | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
+export type ArabicMode = 'off' | 'subtitles' | 'full'
+export type ArabicFont = 'ibm_plex' | 'thmanyah_sans' | 'thmanyah_serif' | 'tahoma'
+
+export interface ArabicModStatus {
+  installed: boolean
+  activeMode: ArabicMode
+  activeFont: ArabicFont
+  missingCount: number
+  modsDir?: string | null
+  repaired?: boolean
+}
+
+export interface ArabicProgress {
+  stage: string
+  message: string
+  bytes: number
+  total: number | null
+}
 
 export interface Paths {
   gameDir: string
@@ -35,100 +45,62 @@ export interface Paths {
   cacheDir: string
   bindings: string
   shaderReplace: string
+  modsDir: string
 }
 
 export interface LaunchOptions {
-  engine: string
   console: string
   resolution: string
-  /** Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`). */
-  display: string
   skipIntro: boolean
-  fastStartup: boolean
   streamBudget: number | null
   cardBudget: number | null
-  keptMipsMb: number | null
-  texturePolicy: string | null
-  quadPrewarm: boolean
-  rainBarriers: string | null
-  amdFoliageFix: boolean
-  /** Native with DLSS or DLAA. On by default. */
-  fineHair: boolean
-  rdna2ShadowFix: boolean
-  /** Native's early texture trimming. Off by default. */
-  memoryGovernor: boolean
-  fsrFgMotion: boolean
-  waterSparkles: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
-  rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
-  /** Water in Ray Reconstruction's inputs. Off by default. */
-  rrWater: boolean
-  /** What the DLSS INT8 package generates frames with: `dlss` or `xess`. */
-  dlssInt8FgEngine: string
   rt: string
-  rrForce: boolean
-  /** Stricter texture pacing in Native. Off is the usual pacing, not none. */
-  smoothTurns: boolean
-  /** Native: fill gaps at camera cuts with DLSS frame generation. */
-  fgFillGaps: boolean
   mipBias: number | null
   subrenderWorkers: number
-  cpuProfile: string
   lazyPipelines: boolean
   perfOverlay: boolean
-  hidePipelineBanner: boolean
-  trophies: boolean
-  trophySize: string
-  trophyPlace: string
-  trophyVolume: string
-  keyboardMouse: boolean
-  /** A combination of controller buttons opens and closes the native menu. Off by default. */
-  padMenu: boolean
-  /** Such as `LB+RB`, or empty. */
-  padMenuChord: string
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
-  steadyLight: boolean
-  /** The Debug tab's text, one variable to a line. */
-  debugVars: string
-  rtFarObjects: boolean
-  consoleDetail: boolean
-  sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
-  xboxLed: string
-  xboxTriggers: boolean
   dsHaptics: boolean
-  dsSpeaker: 'off' | 'police' | 'all'
-  dsPhoneCalls: boolean
-  dsPs5Feel: string
-  dsHapticsGainDb: number | null
+  dsSpeaker: boolean
+  dsSpeakerReviewed: boolean
+  keyboardMouse: boolean
   dsSpeakerGainDb: number | null
+  dsHapticsGainDb: number | null
+  dsPoliceRadio: boolean
+  dsPs5Feel: 'auto' | 'on' | 'off' | string
   dsHapticsLog: boolean
+  xboxLed: string
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
-  /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
-  xemfgStandalone: boolean
-  /** The 3× or 4× of Frame Generation that XeMFG holds at 2×, for the time after it. Empty: none. */
-  fgBeforeXemfg: string
-  /** OptiScaler v10 + dlssg-to-xefg + Intel XeSS Multi-Frame Generation (2×–6×) for RTX 20/30. */
-  optiscalerXefg: boolean
-  /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */
-  optiscalerXefgMultiplier: number
-  /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
-  fgCamera: string
-  /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
-  frameCap: string
-  /** Updates may also be the pre-release builds of Ememas07/tequila. Opt-in. */
-  allowDevUpdates: boolean
+  keptMipsMb: number | null
+  prepareMode: 'full' | 'balanced' | 'fast'
+  hidePipelineBanner: boolean
+  autoMinimize: boolean
+  gameLanguage: string
+  rainFix: boolean
+  gpuCrashDiagnostics: boolean
+  dsInput: 'auto' | 'native' | 'sdl'
+  shaderReplaceMode: 'auto' | 'native' | 'pack'
+  cpuCoresPolicy: 'fast' | 'tiers' | 'title' | 'spread' | 'free'
+  nvapiCvv: boolean
+  memoryMode: 'auto' | 'low_ram'
+  frameGenerator: 'auto' | 'dlss' | 'fsr' | 'mvfg' | 'ditto' | 'xess' | 'skodar'
+  dualsenseSpeaker?: boolean
+  overlayLegacy: boolean
+  pcControlsMode?: 'jf_native' | 'classic'
+  engine?: 'auto' | 'classic' | 'native'
 }
 
 export interface Theme {
@@ -136,38 +108,60 @@ export interface Theme {
   colors: Values
 }
 
-export interface DiscordRpcConfig {
-  enabled: boolean
-  clientId: string
-  configUrl?: string
-  showActivity: boolean
-  showPlaytime?: boolean
-}
-
-export interface DiscordRpcStatus {
-  state: 'starting' | 'disabled' | 'needs-app-id' | 'waiting' | 'connected'
-  message: string
-  appIdSource: 'custom' | 'built-in' | 'server' | null
-  details: string | null
-  activityState: string | null
-  startedAt: number | null
-  gameRunning: boolean
-  telemetryAvailable: boolean
-  onMission: boolean
-  coords: [number, number, number] | null
-  region: string | null
-  travel: string | null
-  regionsFile: string
-}
-
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
-  language?: string
-  discord?: DiscordRpcConfig
-  showPlaytime?: boolean
+  simpleMode: boolean
+  autoTuneMode: TuneMode
+  v10TuneMode?: TunePresetId | string | null
+  vramResolutions?: Record<string, string>
+  vramTierOverrides?: Record<string, Values>
+  autoTunedSignature: string
+  arabicMode: ArabicMode
+  arabicFont: ArabicFont
+  updateChannel?: 'stable' | 'experimental' | string
+  activeProfile?: string | null
+  lastActiveEngine?: string | null
+  desktopShortcutsInitialized?: boolean
 }
+
+export interface HardwareProfile {
+  tier: GpuTier
+  cpuTier: CpuTier
+  cpuTuned?: boolean
+  isRtx: boolean
+  supportsMfgSelector: boolean
+  console: string
+  resolution: string
+  ultrawide: boolean | null
+  texture: string
+  upscaler: string
+  upscalerMode: string
+  dlssPreset: string
+  dlssInt8: string
+  frameGeneration: string
+  frameGenerator: string
+  useMfgUnlocker: boolean
+  reflex: string
+  drawScale: string
+  crowdDensity: string
+  trafficDensity: string
+  smallCullThreshold: string
+  frameRate: string
+  motionBlur: string
+  subrenderWorkers: number
+  asyncCompute: boolean
+  allowTearing: boolean
+  vsync: boolean
+  rainFix: boolean
+  upscalerSharpening: string
+  hdr: string
+  keptMipsMb?: number | null
+  streamBudget?: number | null
+  gameSettings?: Values
+}
+
 
 export interface Definition {
   key: string
@@ -179,47 +173,38 @@ export interface Definition {
   launchOnly: boolean
 }
 
-export interface Playtime {
-  totalSeconds: number
-  sessions: number
-  lastPlayedAt: number | null
-  lastSessionSeconds: number
-  activeSessionSeconds: number | null
-  sessionStartedAtMs: number | null
-}
-
 export interface Bootstrap {
   appVersion: string
+  updatesEnabled: boolean
+  language?: 'en' | 'ar'
+  audioMuted?: boolean
+  hasSavedConfig?: boolean
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
-  playtime: Playtime
-  autoPlay?: boolean
+  savesRecovered?: number
 }
 
-export interface ReleaseEntry {
-  tag: string
-  version: string
-  name: string
-  publishedAt: string
-  prerelease: boolean
-  assetUrl: string
-  assetSize: number
-  checksumsUrl: string
-  source: string
-  isCurrent: boolean
-  isNewer: boolean
-  /** A release candidate, by its tag. */
-  candidate: boolean
+export interface GameUpdateStatus {
+  updateAvailable: boolean
+  installedVersion: string | null
+  latestVersion: string
+  setupExeFound: boolean
 }
 
-export interface LaunchCommandPreview {
-  executable: string
-  args: string[]
-  env: [string, string][]
-  formatted: string
+export interface DriveSpaceRequirement {
+  drive: string
+  requiredBytes: number
+  freeBytes: number
+  shortageBytes: number
+  ok: boolean
+}
+
+export interface SpacePreflight {
+  ok: boolean
+  drives: DriveSpaceRequirement[]
 }
 
 export interface UpdateInfo {
@@ -232,7 +217,9 @@ export interface UpdateInfo {
   assetUrl: string | null
   assetSize: number | null
   checksumsUrl: string | null
+  checksumsSigUrl: string | null
   source?: string
+  spaceCheck?: SpacePreflight | null
 }
 
 export interface UpdateProgress {
@@ -242,77 +229,208 @@ export interface UpdateProgress {
   total: number | null
 }
 
-export interface CpuProfileValues {
-  workers: number
-  asyncCompute: boolean
+export interface ClassicRollbackStatus {
+  available: boolean
+  classicVersion: string
+  classicTag: string
+  confirmedUpgrade: boolean
+  hasClassicCache: boolean
+  capturedAtUnix: number | null
 }
 
-export interface CpuProfile extends CpuProfileValues {
-  id: string
-  label: string
+export interface PreviousUpdateStatus {
+  available: boolean
+  previousVersion: string
+  targetVersion: string
+  capturedAtUnix: number | null
+  legacyTargetVersion: string
+  switchMode: 'offline_rollback' | 'online_download'
 }
 
-export interface SupportBundle {
-  text: string
-  savedTo: string
+export interface NativeRebarStatus {
+  status: 'ready' | 'dev_mode_needed' | 'dev_mode_off' | 'compat_only' | 'rebar_off' | 'unsupported_gpu' | 'non_nvidia'
+  windowsBuild: number
+  needsDevMode: boolean
+  devModeEnabled: boolean
+  gpuName?: string | null
+  gpuTier: string
+  reason: string
+  adapterLuid?: string | null
+  driverVersion?: string | null
+  transientFailure?: boolean
+  uefiBoot?: boolean
+  firmwareYear?: number | null
+  isLaptop?: boolean
+  rebarCapableGpu?: boolean
+  rebarPlatformModern?: boolean
+  routingCase?: number
+  showOptionalRebarTip?: boolean
+  showWin11Note?: boolean
+  needsAutoDrsSetup?: boolean
 }
 
-export interface MonitorInfo {
-  index: number
-  name: string
-  width: number
-  height: number
-  primary: boolean
+export interface RebootStatus {
+  required: boolean
+  reasons: string[]
+  clearedAfterReboot: boolean
 }
+
+export interface ShaderDiskPreflight {
+  ok: boolean
+  engine: string
+  drive: string
+  freeBytes: number
+  requiredBytes: number
+  shortageBytes: number
+}
+
+export interface SingleUacOutcome {
+  applied: boolean
+  declined: boolean
+  actions: string[]
+  reboot: RebootStatus
+  probe: NativeRebarStatus | null
+  detail: string
+}
+
+export interface EngineCapabilities {
+  engine: string
+  arabic: boolean
+  vise: boolean
+  mango: boolean
+  jfNativeControls: boolean
+  mfgUnlocker: boolean
+  hdr: boolean
+  rayReconstruction: boolean
+  beerRr: boolean
+  rrPreset: boolean
+  nvapiCvv: boolean
+  steadyIndirectLight: boolean
+  farRtReflections: boolean
+  requiresDlssPath: boolean
+}
+
+export interface ClassicShaderPrepReceipt {
+  schema: number
+  status: string
+  engineBuildId: string
+  gpu: string
+  driverVersion: string
+  console: string
+  pipelines: number
+  createdUtc: string
+}
+
+export interface ClassicPrepProgress {
+  phase?: string
+  line?: string
+  message?: string
+  done?: number | null
+  total?: number | null
+  percent?: number | null
+}
+
+export interface ClassicPrepDone {
+  ok: boolean
+  pipelines: number
+  error?: string | null
+  cancelled?: boolean
+}
+
+export interface DualEngineStatus {
+  requestedEngine: string
+  activeEngine: string
+  fallbackReason: string | null
+  transientProbeFailure: boolean
+  probe: NativeRebarStatus
+  nativeReady: boolean
+  classicReady: boolean
+  classicReceipt: ClassicShaderPrepReceipt | null
+  canUpgradeToNative: boolean
+  classicExePresent: boolean
+  nativeCacheBytes: number
+  classicCacheBytes: number
+  legacyCacheBytes: number
+  nativeDiskHeadroomOk: boolean
+  classicDiskHeadroomOk: boolean
+  driver621FgWarning: boolean
+  driverVersion: string | null
+  capabilities: EngineCapabilities
+}
+
+export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
 
 export interface Hardware {
-  displayWidth: number | null
-  displayHeight: number | null
-  monitors: MonitorInfo[]
   gpu: string | null
-  vendorId: number | null
+  arch: GpuArch
+  vendorId?: number | null
   vramBytes: number | null
-  vramBudgetBytes: number | null
-  ramBytes: number | null
   logicalCores: number
+  cpu?: string | null
   os: string
-  developerModeTip: boolean
-  smtTip: { cores: number; logical: number } | null
-  cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
-  cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
-  cpuProfiles: CpuProfile[]
+  driver?: string | null
+  displayWidth?: number | null
+  displayHeight?: number | null
+  monitorMaxWidth?: number | null
+  monitorMaxHeight?: number | null
 }
 
 export interface ProcessStatus {
   kind: ProcessKind
   active: boolean
+  code?: string | null
   message: string
   done: number | null
   total: number | null
   failed: boolean
+  shaderVerified?: boolean | null
 }
 
-export interface NativeProgress {
-  phase: 'prepare' | 'waiting'
-  title: string
-  about: string
-  stepLine: string
-  countLine: string
-  doingLine: string
-  percent: number
-  indeterminate: boolean
-  canPlayNow: boolean
-  playLabel: string
-  playAbout: string
-  begins: boolean
-  hastens: boolean
+export type ShaderPrepReason =
+  | 'verified'
+  | 'missing_paths'
+  | 'never_prepared'
+  | 'cache_empty'
+  | 'gpu_changed'
+  | 'driver_changed'
+  | 'engine_updated'
+  | 'shader_replace_changed'
+  | 'game_changed'
+  | 'cache_dir_changed'
+
+export interface ShaderPrepStatus {
+  verified: boolean
+  reason: ShaderPrepReason
+  cacheHasEntries: boolean
+  completedAtUnix: number | null
+  spaceOk?: boolean
+  spaceDrive?: string | null
+  spaceFreeBytes?: number | null
+  spaceRequiredBytes?: number | null
+  spaceShortageBytes?: number | null
 }
+
+export type PlayGateReason =
+  | 'missing_paths'
+  | 'activation_required'
+  | 'activation_pc_mismatch'
+  | 'rebar_blocked'
+  | 'runtimes_installing'
+  | 'runtimes_missing'
+  | 'arabic_installing'
+  | 'playing'
+  | 'profile_running'
+  | 'shaders_compiling'
+  | 'shaders_checking'
+  | 'shaders_low_space'
+  | 'shaders_canceled'
+  | 'shaders_failed'
+  | 'shaders_needed'
+  | 'ready'
 
 export interface LogLine {
   source: string
   text: string
-  /** When it came, in milliseconds since 1970: while a game is in front the page gets its lines later. */
-  at?: number
 }
 
 export interface StoredLogLine extends LogLine {
@@ -325,11 +443,10 @@ export interface Package {
   title: string
   detail: string
   folder: string
+  optional: boolean
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
-  /** Files only an option of the package needs that are not there. */
-  extras: string[]
 }
 
 export interface RuntimeProgress {
@@ -349,6 +466,7 @@ export interface ShaderStats {
   total: number | null
   cached: number | null
   pipelines: number | null
+  pipelinesTotal: number | null
 }
 
 export interface LiveTelemetry {
@@ -358,6 +476,8 @@ export interface LiveTelemetry {
 }
 
 export interface Bindings {
+  enabled?: boolean
+  autoPadLayout?: boolean
   sensitivity: number
   nativeAim: boolean
   aimSensitivity: number
@@ -369,47 +489,74 @@ export interface Bindings {
   nativeActions: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
+  walkScale?: number
   keys: Record<string, string[]>
-  /** Unmanaged game and third-party settings preserved across saves. */
-  others: [string, string][]
+  others?: [string, string][]
   extraLines?: string[]
   extraKeys?: Record<string, string[]>
   warnings?: string[]
 }
 
-export interface BindingsPayload {
-  path: string
-  exists: boolean
-  bindings: Bindings
-}
+export type NativeStage = 'idle' | 'stage1' | 'stage2' | 'ready'
 
 export interface NativeState {
   folder: string
   missing: string[]
   running: boolean
   made: boolean
+  ready?: boolean
   madeBytes: number
   pipelineBytes: number
   freeBytes: number | null
+  cacheFreeBytes?: number | null
+  cacheNeededBytes?: number
+  stage?: NativeStage
+  allowStage2PlayNow?: boolean
+  lacksRoom?: boolean
+  neededBytes?: number
 }
 
-/** What "Clear Shader Cache" deleted. */
-export interface ClearedShaders {
-  removedFiles: number
-  freedBytes: number
-  locations: string[]
-  /** Files another program holds, which stay. */
-  failedFiles: number
+export interface NativeProgress {
+  phase: 'prepare' | 'waiting'
+  title: string
+  about: string
+  stepLine: string
+  countLine: string
+  doingLine: string
+  percent: number
+  indeterminate: boolean
+  canPlayNow: boolean
+  playLabel: string
+  playAbout: string
+  begins: boolean
+  hastens: boolean
 }
 
-/** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
+export interface SaveProfileInfo {
+  id: string
+  name: string
+  active: boolean
+  lastMission: string
+  storyPercent: number | null
+  isAutosave: boolean
+  updatedUnix: number
+  slots: number
+}
+
 export interface MfgStatus {
   found: boolean
   path: string | null
-  /** NVIDIA Streamline is there, without which a start does not use the file. */
   streamline: boolean
-  /** Intel's XeSS FG pair is installed and discoverable for XeMFG standalone. */
-  xessPair: boolean
+}
+
+export interface LaunchMode {
+  quickPlay: boolean
+}
+
+export interface BindingsPayload {
+  path: string
+  exists: boolean
+  bindings: Bindings
 }
 
 export interface SetupCheck {
@@ -420,8 +567,18 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
-  /** Game files: a folder near the chosen one that holds all of them. */
-  folder?: string | null
+}
+
+export interface BatchFixFailure {
+  id: string
+  error: string
+}
+
+export interface BatchFixReport {
+  applied: string[]
+  messages: Record<string, string>
+  failed: BatchFixFailure[]
+  rebootNeeded: boolean
 }
 
 export interface SaveSource {
@@ -431,89 +588,33 @@ export interface SaveSource {
   newest: number
 }
 
-export interface VkImportOptions {
-  saves: boolean
-  settings: boolean
-  bindings: boolean
-  launcherOptions: boolean
+export interface ActivationStatus {
+  valid: boolean
+  reason: string
+  codePrefix: string | null
+  activatedAt: string | null
+  receiptPath: string
 }
 
-export interface VkProfilePreview {
-  found: boolean
-  autoDetected: boolean
-  sourceDir: string
-  dataDir: string
-  sameAsCurrent: boolean
-  saveSlots: number
-  saveFiles: number
-  saveBytes: number
-  hasSettingsIni: boolean
-  hasBindingsIni: boolean
-  bindingsPath: string | null
-  hasLauncherConfig: boolean
-  detectedGameDir: string | null
-  detectedCacheDir: string | null
-  detectedOptionsSummary: string
+export interface PortActivationResult {
+  ok: boolean
+  status: string
+  activatedAt: string | null
+  retry: boolean
+  codePrefix: string | null
+  whatsappUrl: string | null
+  messageEn: string
+  messageAr: string
+  activation: ActivationStatus
 }
 
-export interface VkImportReport {
-  filesCopied: number
-  backupPath: string
-  importedSections: string[]
-  config: Config
-}
-
-// Adapted from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
-export interface TequilaImportOptions {
-  saves: boolean
-  mods: boolean
-  settings: boolean
-  bindings: boolean
-  launcherOptions: boolean
-  shaders: boolean
-}
-
-export interface TequilaInstallPreview {
-  found: boolean
-  autoDetected: boolean
-  sourceDir: string
-  installDir: string | null
-  dataDir: string
-  sameDataDir: boolean
-  sameInstallDir: boolean
-  saveSlots: number
-  saveFiles: number
-  saveBytes: number
-  modFiles: number
-  modBytes: number
-  settingsFiles: number
-  hasBindingsIni: boolean
-  bindingsPath: string | null
-  hasLauncherConfig: boolean
-  hasCompatibleShaders: boolean
-  shaderFiles: number
-  shaderBytes: number
-  shaderSummary: string
-  detectedGameDir: string | null
-  detectedOptionsSummary: string
-}
-
-export interface TequilaImportReport {
-  filesCopied: number
-  backupPath: string
-  importedSections: string[]
-  config: Config
-}
-
-export interface ReportEntry {
-  name: string
-  size: number
-}
-
-export interface ProblemReport {
-  name: string
-  size: number
-  files: ReportEntry[]
-  sessions: (number | null)[]
+export interface ChannelReleaseInfo {
+  channel: string
+  currentVersion: string
+  targetTag: string
+  targetVersion: string
+  available: boolean
+  requiresShaderPrep: boolean
   summary: string
+  publishedAt: string | null
 }

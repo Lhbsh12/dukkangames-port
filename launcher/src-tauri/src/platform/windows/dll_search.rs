@@ -1,4 +1,4 @@
-//! Ported from VK 1b58668 and b6eba2c (GPL-3.0-or-later).
+//! Ported from VODKA 1b58668 and b6eba2c (GPL-3.0-or-later).
 //! Keeps DLLs beside the launcher out of its process.
 //!
 //! The launcher often sits in a folder that also holds game mods: language
@@ -23,7 +23,7 @@ unsafe extern "system" {
 /// Call first in `main`, before anything can load a DLL or start a thread.
 pub(crate) fn restrict() {
     // SAFETY: documented process-local flag; unlike SetDllDirectoryW, this is
-    // not inherited by child processes, so tequila.exe keeps normal mod search.
+    // not inherited by child processes, so DukkanGamesEngine.exe keeps normal mod search.
     // If it fails, the launcher still runs with the import protection.
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -34,11 +34,14 @@ pub(crate) fn restrict() {
 mod tests {
     use super::*;
     use std::ffi::c_void;
-    use std::{fs, os::windows::process::CommandExt, path::PathBuf, process::Command};
+    use std::path::PathBuf;
+    #[cfg(target_env = "msvc")]
+    use std::{fs, os::windows::process::CommandExt, process::Command};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleFileNameW(module: *mut c_void, buffer: *mut u16, size: u32) -> u32;
+        #[cfg(target_env = "msvc")]
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
     }
@@ -51,7 +54,9 @@ mod tests {
         "version.dll",
         "dinput8.dll",
     ];
+    #[cfg(target_env = "msvc")]
     const PROBE: &str = "platform::windows::dll_search::tests::probe_beside_proxies";
+    #[cfg(target_env = "msvc")]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn module_path(module: *mut c_void) -> PathBuf {
@@ -63,6 +68,7 @@ mod tests {
     }
 
     /// `DependentLoadFlags` of this executable's PE load configuration.
+    #[cfg(target_env = "msvc")]
     fn dependent_load_flags() -> u16 {
         // SAFETY: the loader mapped and checked this module's headers, and the
         // MSVC runtime always emits a load configuration with this field.

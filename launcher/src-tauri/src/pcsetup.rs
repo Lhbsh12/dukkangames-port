@@ -8,19 +8,34 @@
 //! applied by the frontend, which owns the launcher config and settings.ini.
 
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
-    thread,
-    time::{Duration, Instant, SystemTime},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{config::{Config, GAME_EXE}, process::command};
+use crate::{
+    config::Config,
+    process::{command, encode_ps_utf16le_base64},
+};
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
+
+pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+
+fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,13 +59,11 @@ pub struct Check {
     pub admin: bool,
     /// The fix takes effect after a restart of Windows.
     pub reboot: bool,
-    /// (Game files) A folder near the chosen one that holds all of them.
-    pub folder: Option<PathBuf>,
 }
 
 impl Check {
     fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false, folder: None }
+        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
     }
     fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -62,132 +75,1066 @@ impl Check {
     }
 }
 
-/// Maximum pixel count considered "light" (1080p 16:9) for 7–10 GB cards.
-const MAX_LIGHT_PIXELS: u64 = 1920 * 1080;
-
-/// Parse `(width, height)` from strings like `"1920x1080"` or `"2560×1440"`.
-/// Returns `None` for `"default"`, `"auto"`, empty, or malformed values.
-fn parse_resolution(resolution: &str) -> Option<(u32, u32)> {
-    let (w, h) = resolution.trim().split_once(['x', 'X', '×'])?;
-    let w = w.trim().parse::<u32>().ok()?;
-    let h = h.trim().parse::<u32>().ok()?;
-    (w > 0 && h > 0).then_some((w, h))
+/// Hardware tier for automatic optimization across NVIDIA RTX generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuTier {
+    Rtx50,
+    Rtx40,
+    Rtx2030,
+    Fallback,
 }
 
-fn is_upscaler_name(upscaler: &str) -> bool {
-    matches!(
-        upscaler.trim().to_ascii_lowercase().as_str(),
-        "dlss" | "fsr" | "xess" | "dittosr" | "auto" | "default"
+/// Minimum DXGI VRAM (GiB) before recommending Series X (~11.7–11.9 GiB reports cleanly for 12 GB cards).
+pub const SERIES_X_MIN_VRAM_GB: f64 = 11.5;
+
+/// VRAM ceiling (GiB) identifying 6 GB-class GPUs that benefit from 2 levels down textures in Dukkan Special.
+pub const LOW_VRAM_GB: f64 = 7.5;
+
+/// CPU performance bracket for CPU-adaptive world scaling (§1.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CpuTier {
+    Low,
+    #[default]
+    Mid,
+    High,
+}
+
+/// Classifies the host CPU into Low (`1..=8` threads, non-X3D), Mid (`9..=19` threads or `0`/unknown),
+/// or High (`>= 20` threads or any AMD X3D).
+pub fn classify_cpu_tier(logical_cores: usize, cpu_brand: &str) -> CpuTier {
+    let lower = cpu_brand.to_ascii_lowercase();
+    if logical_cores >= 20 || lower.contains("x3d") {
+        CpuTier::High
+    } else if logical_cores > 0 && logical_cores <= 8 {
+        CpuTier::Low
+    } else {
+        CpuTier::Mid
+    }
+}
+
+/// Computes `(draw_scale, crowd_density, traffic_density, cpu_tuned)` by capping each card
+/// ceiling against the host CPU tier (`Low: 50/40/40`, `Mid: 80/65/65`, `High: 100/100/100`)
+/// and canonicalizing `100` -> `"default"`.
+///
+/// On `CpuTier::Low`, presets also cap `max_tex_upgrades_per_frame` to `"2"` to curb streaming
+/// CPU spikes.
+pub fn apply_cpu_world_caps(
+    cpu_tier: CpuTier,
+    draw_ceiling: u8,
+    crowd_ceiling: u8,
+    traffic_ceiling: u8,
+) -> (&'static str, &'static str, &'static str, bool) {
+    let (draw_cap, density_cap) = match cpu_tier {
+        CpuTier::Low => (50u8, 40u8),
+        CpuTier::Mid => (80u8, 65u8),
+        CpuTier::High => (100u8, 100u8),
+    };
+    let fmt_draw = |v: u8| -> &'static str {
+        match v {
+            20 => "20%",
+            30 => "30%",
+            40 => "40%",
+            50 => "50%",
+            60 => "60%",
+            70 => "70%",
+            80 => "80%",
+            90 => "90%",
+            _ => crate::settings::DEFAULT,
+        }
+    };
+    let fmt_density = |v: u8| -> &'static str {
+        match v {
+            0 => "0%",
+            10 => "10%",
+            25 => "25%",
+            40 => "40%",
+            50 => "50%",
+            65 => "65%",
+            75 => "75%",
+            85 => "85%",
+            _ => crate::settings::DEFAULT,
+        }
+    };
+    let eff_draw = draw_ceiling.min(draw_cap);
+    let eff_crowd = crowd_ceiling.min(density_cap);
+    let eff_traffic = traffic_ceiling.min(density_cap);
+    let cpu_tuned = draw_cap < draw_ceiling
+        || density_cap < crowd_ceiling
+        || density_cap < traffic_ceiling;
+    (
+        fmt_draw(eff_draw),
+        fmt_density(eff_crowd),
+        fmt_density(eff_traffic),
+        cpu_tuned,
     )
 }
 
-/// Whether `upscaler` with `upscaler_mode` actively reduces internal render
-/// resolution (DLAA / Native AA does not save VRAM).
-fn is_upscaler_active(upscaler: &str, upscaler_mode: &str) -> bool {
-    if upscaler_mode.trim().eq_ignore_ascii_case("native") {
-        return false;
+/// Complete recommended launch + graphics profile for detected hardware.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub tier: GpuTier,
+    pub cpu_tier: CpuTier,
+    pub cpu_tuned: bool,
+    pub is_rtx: bool,
+    pub supports_mfg_selector: bool,
+    pub console: &'static str,
+    pub resolution: &'static str,
+    pub ultrawide: Option<bool>,
+    pub texture: &'static str,
+    pub upscaler: &'static str,
+    pub upscaler_mode: &'static str,
+    pub dlss_preset: &'static str,
+    pub dlss_int8: &'static str,
+    pub frame_generation: &'static str,
+    pub frame_generator: &'static str,
+    pub use_mfg_unlocker: bool,
+    pub reflex: &'static str,
+    pub draw_scale: &'static str,
+    pub crowd_density: &'static str,
+    pub traffic_density: &'static str,
+    pub small_cull_threshold: &'static str,
+    pub frame_rate: &'static str,
+    pub motion_blur: &'static str,
+    pub subrender_workers: u8,
+    pub async_compute: bool,
+    pub allow_tearing: bool,
+    pub vsync: bool,
+    pub rain_fix: bool,
+    pub upscaler_sharpening: &'static str,
+    pub hdr: &'static str,
+    pub kept_mips_mb: Option<u64>,
+    pub stream_budget: Option<u64>,
+    pub game_settings: std::collections::BTreeMap<&'static str, &'static str>,
+}
+
+/// Classifies GPU model names across consumer & workstation NVIDIA RTX families.
+pub fn classify_gpu_tier(gpu: &str) -> GpuTier {
+    let lower = gpu.to_ascii_lowercase();
+    let is_50 = [
+        "rtx 50",
+        "rtx50",
+        "blackwell",
+        "rtx pro 6000",
+        "rtx pro 5000",
+        "rtx pro 4500",
+        "rtx pro 4000",
+        "rtx pro 2000",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_50 {
+        return GpuTier::Rtx50;
     }
-    is_upscaler_name(upscaler)
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let is_40 = [
+        "rtx 40",
+        "rtx40",
+        "rtx 6000 ada",
+        "rtx 5000 ada",
+        "rtx 4000 ada",
+        "rtx 3500 ada",
+        "rtx 2000 ada",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || words.iter().any(|&w| matches!(w, "ada" | "l40" | "l40s"));
+    if is_40 {
+        return GpuTier::Rtx40;
+    }
+    if lower.contains("rtx") {
+        return GpuTier::Rtx2030;
+    }
+    GpuTier::Fallback
+}
+
+/// Picks the VRAM card (`6gb-vram` / `8gb-vram` / `10gb-vram` / `12gb-vram` / `16gb-vram` / `24gb-vram`) for a GPU's VRAM in GiB.
+pub fn vram_card_for_gb(vram_gb: f64) -> &'static str {
+    if vram_gb <= 0.0 || vram_gb < 7.6 {
+        "6gb-vram"
+    } else if vram_gb < 9.6 {
+        "8gb-vram"
+    } else if vram_gb < 11.6 {
+        "10gb-vram"
+    } else if vram_gb < 15.0 {
+        "12gb-vram"
+    } else if vram_gb < 22.0 {
+        "16gb-vram"
+    } else {
+        "24gb-vram"
+    }
+}
+
+/// Normalizes canonical 6-card preset IDs and migrates legacy `autoTuneMode` values
+/// (`series-x` -> `12gb-vram`, `ps5-pro` -> `16gb-vram`, `dukkan-enhanced` -> VRAM-matched card).
+pub fn normalize_tune_mode_for_vram(mode: &str, vram_gb: f64) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "6gb-vram"
+        | "6gb"
+        | "6gb_vram"
+        | "low-pc"
+        | "low"
+        | "low_pc"
+        | "low-end"
+        | "dukkan-enhanced-visuals"
+        | "dukkan_enhanced_visuals"
+        | "dukkan-enhanced-3"
+        | "dukkan_enhanced_3"
+        | "enhanced-3"
+        | "enhanced3"
+        | "dukkan enhanced visuals"
+        | "dukkan enhanced 3" => "6gb-vram",
+        "8gb-vram"
+        | "8gb"
+        | "8gb_vram"
+        | "dukkan-enhanced-2"
+        | "dukkan_enhanced_2"
+        | "dukkan-enhanced-performance"
+        | "dukkan_enhanced_performance"
+        | "dukkan enhanced 2"
+        | "dukkan enhanced performance"
+        | "enhanced-2"
+        | "enhanced2"
+        | "1080p balanced"
+        | "1080p-balanced"
+        | "series-s"
+        | "balanced"
+        | "auto"
+        | "optimized"
+        | "xss"
+        | "xbox-s" => "8gb-vram",
+        "10gb-vram" | "10gb" | "10gb_vram" => "10gb-vram",
+        "12gb-vram"
+        | "12gb"
+        | "12gb_vram"
+        | "cinematic"
+        | "quality"
+        | "high-end"
+        | "high_end"
+        | "series-x"
+        | "xsx"
+        | "xbox-x" => "12gb-vram",
+        "16gb-vram" | "16gb" | "16gb_vram" | "ps5-pro" | "ps5pro" | "ps5_pro" => "16gb-vram",
+        "24gb-vram" | "24gb" | "24gb_vram" => "24gb-vram",
+        "custom" => "custom",
+        "dukkan-enhanced"
+        | "dukkan-enhanced-1"
+        | "dukkan_enhanced_1"
+        | "enhanced-1"
+        | "enhanced1"
+        | "dukkan-classic"
+        | "dukkan_classic"
+        | "dukkan enhanced"
+        | "dukkan enhanced 1"
+        | "dukkan classic"
+        | "smooth"
+        | "dukkan-special"
+        | "dukkan_special" => vram_card_for_gb(vram_gb),
+        _ => vram_card_for_gb(vram_gb),
+    }
+}
+
+/// Normalizes canonical and legacy `auto_tune_mode` preset identifiers:
+/// - `dukkan-enhanced-visuals` -> `6gb-vram`
+/// - `dukkan-enhanced-2` -> `8gb-vram`
+/// - `dukkan-enhanced` -> VRAM-picked card (`6gb-vram` .. `24gb-vram`)
+/// - `cinematic` / `series-x` -> `12gb-vram`
+/// - `ps5-pro` -> `16gb-vram`
+/// - `custom` -> preserved verbatim
+pub fn normalize_tune_mode(mode: &str) -> &'static str {
+    let vram_gb = if cfg!(test) {
+        0.0
+    } else {
+        crate::settings::detected_vram() as f64 / (1u64 << 30) as f64
+    };
+    normalize_tune_mode_for_vram(mode, vram_gb)
+}
+
+fn monitor_hint() -> Option<(u32, u32)> {
+    #[cfg(all(windows, not(test)))]
+    {
+        if let (Some(w), Some(h)) = crate::hardware::detect_monitor_max_resolution()
+            && w > 0
+            && h > 0
+        {
+            return Some((w, h));
+        }
+        None
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        None
+    }
+}
+
+/// Keys reset to `"default"` on every card apply so stale caps, quality overrides,
+/// or native model overrides from another card never stick when switching presets.
+const PRESET_RESET_KEYS: &[&str] = &[
+    // PLAYERS_OWN + native quality
+    "frame_generation",
+    "frame_generator",
+    "frame_rate",
+    "first_person",
+    "motion_blur",
+    "depth_of_field",
+    "reflex",
+    "draw_scale",
+    "rr_preset",
+    "dlss_preset",
+    // upscaling & ray tracing
+    "upscaler",
+    "upscaler_mode",
+    "ray_reconstruction",
+    "beer_rr",
+    "upscaler_sharpener",
+    "upscaler_sharpening",
+    "texture_detail",
+    "vrs_enabled",
+    "async_compute_enabled",
+    "heat_haze",
+    "perf_alerts",
+    // world & graphics quality
+    "crowd_density",
+    "traffic_density",
+    "small_cull_threshold",
+    "lod_scale",
+    "grass_lod",
+    "tex_lod_scale_global",
+    "vehicle_lod_bias",
+    "max_tex_upgrades_per_frame",
+    "ssro_sample_count",
+    "bvh_quality",
+    "rt_directional_shadows",
+    "rt_lod_light_shadows",
+    "rt_dynamic_shadows",
+    "global_illumination_quality",
+    "reflection_quality",
+    "mirror_quality",
+    "directional_shadow_quality",
+    "local_shadow_quality",
+    "shadow_soft_shadows",
+    "directional_screen_space_shadow_quality",
+    "desired_fps",
+    "lighting_quality",
+    "particle_quality",
+    "subsurface_scatter_quality",
+    "tessellation",
+    "volumetrics_quality",
+    "water_quality",
+    "alpha_transmission",
+    "damage_models_enabled",
+    "decal_quality",
+    "decoration_resolution_shift",
+    "deepsurface_quality",
+    "fur_display_quality",
+    "hair_gpu_memory_budget",
+    "hair_simulation_quality",
+    "imposter_quality",
+    "texture_streaming_quality",
+    "ped_max_texture_quality",
+    "ped_prop_max_texture_quality",
+    "pom_quality",
+    "shadow_alpha_shadow_quality",
+    "shadow_alpha_tinted_shadows",
+    "shadow_grass_shadows",
+    "shadow_long_shadows",
+    "shadow_particle_shadows",
+    "tree_quality",
+    "tree_tessellation_enabled",
+    "vehicle_max_texture_quality",
+    "vehicle_hd_count",
+    "volumetrics_lighting_quality",
+    "volumetrics_raymarch_resolution_unclamped",
+    "water_lighting_quality",
+    "water_reflection_ssr",
+    "water_simulation_quality",
+    "water_surface_wave_sim_quality",
+    "water_tessellation_quality",
+    "weapon_max_texture_quality",
+    "world_height_shadow_quality",
+    "map_msaa",
+    "timecycle_quality",
+];
+
+/// Target engine runtime for VRAM preset table selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetEngine {
+    #[default]
+    Native,
+    Classic,
+}
+
+impl PresetEngine {
+    pub fn from_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("classic") {
+            Self::Classic
+        } else {
+            Self::Native
+        }
+    }
+}
+
+/// Builds DukkanGames Port standard maximum-smoothness defaults across the 6 VRAM cards:
+/// `6gb-vram`, `8gb-vram`, `10gb-vram`, `12gb-vram`, `16gb-vram`, and `24gb-vram`.
+/// Switching `variant` (resolution pill slug) changes ONLY `resolution`.
+pub fn recommend_hardware_profile(
+    gpu: &str,
+    vram_gb: f64,
+    logical_cores: usize,
+    cpu_brand: &str,
+    mode: &str,
+    variant: Option<String>,
+) -> HardwareProfile {
+    recommend_hardware_profile_for_monitor_and_engine(
+        gpu,
+        vram_gb,
+        logical_cores,
+        cpu_brand,
+        mode,
+        variant,
+        monitor_hint(),
+        "native",
+    )
+}
+
+pub fn recommend_hardware_profile_for_monitor(
+    gpu: &str,
+    vram_gb: f64,
+    logical_cores: usize,
+    cpu_brand: &str,
+    mode: &str,
+    variant: Option<String>,
+    monitor_size: Option<(u32, u32)>,
+) -> HardwareProfile {
+    recommend_hardware_profile_for_monitor_and_engine(
+        gpu,
+        vram_gb,
+        logical_cores,
+        cpu_brand,
+        mode,
+        variant,
+        monitor_size,
+        "native",
+    )
+}
+
+pub fn recommend_hardware_profile_for_engine(
+    gpu: &str,
+    vram_gb: f64,
+    logical_cores: usize,
+    cpu_brand: &str,
+    mode: &str,
+    variant: Option<String>,
+    engine: &str,
+) -> HardwareProfile {
+    recommend_hardware_profile_for_monitor_and_engine(
+        gpu,
+        vram_gb,
+        logical_cores,
+        cpu_brand,
+        mode,
+        variant,
+        monitor_hint(),
+        engine,
+    )
+}
+
+pub fn recommend_hardware_profile_for_monitor_and_engine(
+    gpu: &str,
+    vram_gb: f64,
+    logical_cores: usize,
+    cpu_brand: &str,
+    mode: &str,
+    variant: Option<String>,
+    monitor_size: Option<(u32, u32)>,
+    engine: &str,
+) -> HardwareProfile {
+    use std::collections::BTreeMap;
+
+    let preset_engine = PresetEngine::from_str(engine);
+
+    let tier = classify_gpu_tier(gpu);
+    let cpu_tier = classify_cpu_tier(logical_cores, cpu_brand);
+    let is_rtx = matches!(tier, GpuTier::Rtx50 | GpuTier::Rtx40 | GpuTier::Rtx2030);
+    let lower_gpu = gpu.to_ascii_lowercase();
+    let is_amd = !is_rtx && (lower_gpu.contains("radeon") || lower_gpu.contains("amd"));
+    let is_intel = !is_rtx && !is_amd && (lower_gpu.contains("arc") || lower_gpu.contains("intel"));
+
+    let vendor_upscaler = if is_rtx {
+        Some("dlss")
+    } else if is_amd {
+        Some("fsr")
+    } else if is_intel {
+        Some("xess")
+    } else {
+        None
+    };
+    let vendor_reflex = if is_rtx { "on" } else { "off" };
+    let vendor_dlss_preset_12gb = match tier {
+        GpuTier::Rtx50 | GpuTier::Rtx40 => ("L", "l"),
+        GpuTier::Rtx2030 => ("K", "k"),
+        GpuTier::Fallback => ("default", "default"),
+    };
+
+    let resolved_mode = normalize_tune_mode_for_vram(mode, vram_gb);
+    let card_mode = if resolved_mode == "custom" {
+        vram_card_for_gb(vram_gb)
+    } else {
+        resolved_mode
+    };
+    let res_slug = crate::config::normalize_vram_resolution_for_monitor(
+        card_mode,
+        variant.as_deref(),
+        monitor_size,
+    );
+    // INVARIANT: `resolution` is the ONLY profile field derived from `res_slug` / `variant`.
+    let resolution = crate::config::resolution_slug_to_dims(res_slug);
+
+    let cap_tex_upgrades = |raw: &'static str| -> &'static str {
+        if matches!(cpu_tier, CpuTier::Low) && matches!(raw, "5" | "10" | "20" | "40") {
+            "2"
+        } else {
+            raw
+        }
+    };
+
+    let resolve_standard_fg = |allow_mfg_tier: bool| -> (&'static str, &'static str, bool, &'static str) {
+        if allow_mfg_tier && tier == GpuTier::Rtx50 {
+            ("4x", "dlss", false, "off")
+        } else if allow_mfg_tier && tier == GpuTier::Rtx40 {
+            ("3x", "dlss", true, "off")
+        } else if is_rtx || is_intel {
+            let int8 = if preset_engine == PresetEngine::Native && tier == GpuTier::Rtx2030 {
+                "l-int8"
+            } else {
+                "off"
+            };
+            ("2x", "xess", false, int8)
+        } else if is_amd {
+            ("2x", "fsr", false, "off")
+        } else {
+            ("off", "default", false, "off")
+        }
+    };
+
+    let mut game_settings: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for &key in PRESET_RESET_KEYS {
+        game_settings.insert(key, crate::settings::DEFAULT);
+    }
+    let (vrs_enabled, upscaler_sharpening) = if preset_engine == PresetEngine::Classic {
+        ("off", "0.2")
+    } else {
+        ("off", "0.3")
+    };
+    for (k, v) in [
+        ("display_mode", "borderless"),
+        ("hdr", "off"),
+        ("async_compute_enabled", "off"),
+        ("vrs_enabled", vrs_enabled),
+        ("upscaler_sharpener", "rcas"),
+        ("upscaler_sharpening", upscaler_sharpening),
+        ("motion_blur", "off"),
+        ("depth_of_field", "off"),
+        ("heat_haze", "off"),
+        ("reflex", vendor_reflex),
+        ("ray_reconstruction", "off"),
+        ("beer_rr", "off"),
+    ] {
+        game_settings.insert(k, v);
+    }
+
+    let (
+        console,
+        frame_rate,
+        upscaler_mode,
+        texture,
+        tex_stream,
+        (d_cap, c_cap, t_cap),
+        small_cull,
+        bvh_q,
+        ped_q,
+        ped_prop_q,
+        veh_q,
+        weapon_q,
+        hair_q,
+        dec_shift,
+        max_tex_up_raw,
+        grass_sh,
+        particle_sh,
+        long_sh,
+        vol_l_q,
+        ssro,
+        decal_q,
+        particle_q,
+        sun_dir_q,
+        use_rr,
+        allow_mfg_tier,
+        kept_mips_mb,
+        stream_budget,
+        dlss_pair,
+    ) = if preset_engine == PresetEngine::Classic {
+        // Classic Compatibility (BAR1 <= 256 MiB): generalized CleanSharp v4 baseline across all 6 cards.
+        // CPU/world/FX/shadow pacing stays locked (even if a customer pairs an i5-14400F with 24 GB VRAM);
+        // only VRAM-bound texture/memory knobs scale by card tier, and pill selection changes only resolution.
+        game_settings.insert("perf_alerts", "off");
+        let (
+            up_mode,
+            tex,
+            t_stream,
+            caps,
+            ped,
+            ped_p,
+            veh,
+            weap,
+            hair,
+            dec_s,
+            max_up,
+            km,
+            sb,
+        ) = match card_mode {
+            "6gb-vram" => (
+                "performance",
+                "2 levels down",
+                "low",
+                (40, 25, 25),
+                "low",
+                "low",
+                "low",
+                Some("low"),
+                "low",
+                "3",
+                "1",
+                Some(128),
+                Some(1500),
+            ),
+            "10gb-vram" => (
+                "quality",
+                "default",
+                "medium",
+                (50, 40, 40),
+                "medium",
+                "medium",
+                "high",
+                None,
+                "medium",
+                "1",
+                "2",
+                Some(640),
+                Some(3500),
+            ),
+            "12gb-vram" => (
+                "quality",
+                "default",
+                "medium",
+                (50, 40, 40),
+                "high",
+                "medium",
+                "high",
+                None,
+                "medium",
+                "1",
+                "2",
+                Some(768),
+                Some(4000),
+            ),
+            "16gb-vram" => (
+                "quality",
+                "default",
+                "high",
+                (50, 40, 40),
+                "high",
+                "high",
+                "ultra",
+                None,
+                "high",
+                "0",
+                "2",
+                Some(1024),
+                Some(5000),
+            ),
+            "24gb-vram" => (
+                "quality",
+                "default",
+                "high",
+                (50, 40, 40),
+                "ultra",
+                "ultra",
+                "ultra",
+                None,
+                "high",
+                "0",
+                "2",
+                Some(1536),
+                Some(6000),
+            ),
+            _ => (
+                // "8gb-vram": proven CleanSharp v4 winner (using valid engine values for cull/grass/tex_upgrades)
+                "quality",
+                "default",
+                "default",
+                (50, 40, 40),
+                "low",
+                "low",
+                "medium",
+                None,
+                "low",
+                "2",
+                "2",
+                Some(512),
+                Some(3000),
+            ),
+        };
+        let small_cull = if card_mode == "6gb-vram" { "4" } else { "2" };
+        (
+            "series-s",
+            "30",
+            up_mode,
+            tex,
+            t_stream,
+            caps,
+            small_cull,
+            "low",
+            ped,
+            ped_p,
+            veh,
+            weap,
+            hair,
+            dec_s,
+            max_up,
+            "low",
+            "off",
+            "off",
+            "low",
+            "1",
+            "low",
+            "low",
+            None,
+            false,
+            true,
+            km,
+            sb,
+            ("default", "default"),
+        )
+    } else {
+        // Direct Native (BAR1 > 256 MiB): generalized CleanSharp v4 CPU/world/FX lock across all 6 cards;
+        // vrs_enabled="off", upscaler_sharpening="0.3", perf_alerts="default", safe FG-OFF/2x on 6gb-vram,
+        // 40 FPS on 8..24gb-vram, Ray Reconstruction off across all cards to prevent mid-game DLSS rebuild freezes.
+        let (
+            con,
+            fps,
+            up_mode,
+            tex,
+            t_stream,
+            caps,
+            ped,
+            ped_p,
+            veh,
+            weap,
+            hair,
+            dec_s,
+            max_up,
+            mfg_tier,
+        ) = match card_mode {
+            "6gb-vram" => (
+                "series-s",
+                "30",
+                "performance",
+                "2 levels down",
+                "low",
+                (40, 25, 25),
+                "low",
+                "low",
+                "low",
+                Some("low"),
+                "low",
+                "3",
+                "1",
+                false,
+            ),
+            "10gb-vram" => (
+                "series-s",
+                "40",
+                "quality",
+                "default",
+                "medium",
+                (50, 40, 40),
+                "medium",
+                "medium",
+                "high",
+                None,
+                "medium",
+                "1",
+                "2",
+                true,
+            ),
+            "12gb-vram" => (
+                "series-s",
+                "40",
+                "quality",
+                "default",
+                "medium",
+                (50, 40, 40),
+                "high",
+                "medium",
+                "high",
+                None,
+                "medium",
+                "1",
+                "2",
+                true,
+            ),
+            "16gb-vram" => (
+                "series-x",
+                "40",
+                "quality",
+                "default",
+                "high",
+                (50, 40, 40),
+                "high",
+                "high",
+                "ultra",
+                None,
+                "high",
+                "0",
+                "2",
+                true,
+            ),
+            "24gb-vram" => (
+                "series-x",
+                "40",
+                "quality",
+                "default",
+                "high",
+                (50, 40, 40),
+                "ultra",
+                "ultra",
+                "ultra",
+                None,
+                "high",
+                "0",
+                "2",
+                true,
+            ),
+            _ => (
+                // "8gb-vram"
+                "series-s",
+                "40",
+                "quality",
+                "default",
+                "default",
+                (50, 40, 40),
+                "low",
+                "low",
+                "medium",
+                None,
+                "low",
+                "2",
+                "2",
+                true,
+            ),
+        };
+        let dlss = if is_rtx {
+            vendor_dlss_preset_12gb
+        } else {
+            ("default", "default")
+        };
+        let small_cull = if card_mode == "6gb-vram" { "4" } else { "2" };
+        (
+            con,
+            fps,
+            up_mode,
+            tex,
+            t_stream,
+            caps,
+            small_cull,
+            "low",
+            ped,
+            ped_p,
+            veh,
+            weap,
+            hair,
+            dec_s,
+            max_up,
+            "low",
+            "off",
+            "off",
+            "low",
+            "1",
+            "low",
+            "low",
+            None,
+            false,
+            mfg_tier,
+            None,
+            None,
+            dlss,
+        )
+    };
+
+    let (draw_scale, crowd_density, traffic_density, cpu_tuned) =
+        apply_cpu_world_caps(cpu_tier, d_cap, c_cap, t_cap);
+    let max_tex_upgrades = cap_tex_upgrades(max_tex_up_raw);
+    let (frame_generation, frame_generator, use_mfg_unlocker, dlss_int8) =
+        resolve_standard_fg(allow_mfg_tier);
+
+    for (k, v) in [
+        ("frame_rate", frame_rate),
+        ("draw_scale", draw_scale),
+        ("crowd_density", crowd_density),
+        ("traffic_density", traffic_density),
+        ("texture_detail", texture),
+        ("texture_streaming_quality", tex_stream),
+        ("small_cull_threshold", small_cull),
+        ("bvh_quality", bvh_q),
+        ("ped_max_texture_quality", ped_q),
+        ("ped_prop_max_texture_quality", ped_prop_q),
+        ("vehicle_max_texture_quality", veh_q),
+        ("hair_gpu_memory_budget", hair_q),
+        ("decoration_resolution_shift", dec_shift),
+        ("max_tex_upgrades_per_frame", max_tex_upgrades),
+        ("shadow_grass_shadows", grass_sh),
+        ("shadow_particle_shadows", particle_sh),
+        ("shadow_long_shadows", long_sh),
+        ("volumetrics_lighting_quality", vol_l_q),
+        ("ssro_sample_count", ssro),
+        ("decal_quality", decal_q),
+        ("particle_quality", particle_q),
+        ("ray_reconstruction", if use_rr { "on" } else { "off" }),
+        ("beer_rr", if use_rr { "on" } else { "off" }),
+    ] {
+        game_settings.insert(k, v);
+    }
+    if let Some(weap) = weapon_q {
+        game_settings.insert("weapon_max_texture_quality", weap);
+    }
+    if let Some(dir_q) = sun_dir_q {
+        for (k, v) in [
+            ("directional_shadow_quality", dir_q),
+            ("shadow_soft_shadows", "low"),
+            ("directional_screen_space_shadow_quality", "3"),
+            ("rt_directional_shadows", "low"),
+        ] {
+            game_settings.insert(k, v);
+        }
+    }
+    let out_upscaler = vendor_upscaler.unwrap_or("default");
+    let out_upscaler_mode = if vendor_upscaler.is_some() {
+        game_settings.insert("upscaler", out_upscaler);
+        game_settings.insert("upscaler_mode", upscaler_mode);
+        upscaler_mode
+    } else {
+        "default"
+    };
+    if frame_generator != "default" {
+        game_settings.insert("frame_generation", frame_generation);
+        game_settings.insert("frame_generator", frame_generator);
+    } else {
+        game_settings.insert("frame_generation", "off");
+    }
+    if is_rtx && preset_engine != PresetEngine::Classic {
+        game_settings.insert("dlss_preset", dlss_pair.1);
+    }
+
+    HardwareProfile {
+        tier,
+        cpu_tier,
+        cpu_tuned,
+        is_rtx,
+        supports_mfg_selector: true,
+        console,
+        resolution,
+        ultrawide: Some(false),
+        texture,
+        upscaler: out_upscaler,
+        upscaler_mode: out_upscaler_mode,
+        dlss_preset: dlss_pair.0,
+        dlss_int8,
+        frame_generation,
+        frame_generator,
+        use_mfg_unlocker,
+        reflex: vendor_reflex,
+        draw_scale,
+        crowd_density,
+        traffic_density,
+        small_cull_threshold: small_cull,
+        frame_rate,
+        motion_blur: "off",
+        subrender_workers: 0,
+        async_compute: false,
+        allow_tearing: true,
+        vsync: false,
+        rain_fix: true,
+        upscaler_sharpening,
+        hdr: "off",
+        kept_mips_mb,
+        stream_budget,
+        game_settings,
+    }
 }
 
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB, target `resolution` `(width, height)`, `upscaler`, and
-/// `upscaler_mode`:
-/// - `< 7 GB`: Series S, textures two levels down.
-/// - `7..11 GB`: Series S above 1920×1080 pixels (or unknown resolution)
-///   without active upscaling (native AA counts as unscaled); no forced
-///   warning at `<= 1920×1080` pixels or with downscaling upscaler active.
-/// - `>= 11 GB`: no restriction.
-/// (Suggested, never forced: the Setup tab applies it on request.)
-pub fn recommended_preset_for_ex(
-    vram_gb: f64,
-    resolution: Option<(u32, u32)>,
-    upscaler: &str,
-    upscaler_mode: &str,
-) -> Option<(&'static str, &'static str)> {
+/// `vram_gb` GiB: Series S with `2 levels down` below `LOW_VRAM_GB`, Series S
+/// with `default` below 11.5 GiB, and Series X from 11.5 GiB upward.
+pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
-    } else if vram_gb < 7.0 {
+    } else if vram_gb < LOW_VRAM_GB {
         Some(("series-s", "2 levels down"))
-    } else if vram_gb < 11.0 {
-        let light_res = resolution.is_some_and(|(w, h)| (w as u64) * (h as u64) <= MAX_LIGHT_PIXELS);
-        if light_res || is_upscaler_active(upscaler, upscaler_mode) {
-            None
-        } else {
-            Some(("series-s", "default"))
-        }
+    } else if vram_gb < SERIES_X_MIN_VRAM_GB {
+        Some(("series-s", "default"))
     } else {
-        None
+        Some(("series-x", "default"))
     }
-}
-
-/// Backward-compatible wrapper around [`recommended_preset_for_ex`] that assumes
-/// standard 16:9 width from `height` and a non-native upscaler mode.
-#[allow(dead_code)]
-pub fn recommended_preset_for(
-    vram_gb: f64,
-    height: Option<u32>,
-    upscaler: &str,
-) -> Option<(&'static str, &'static str)> {
-    recommended_preset_for_ex(vram_gb, height.map(|h| (1920, h)), upscaler, "")
-}
-
-/// Backward-compatible VRAM-only wrapper around [`recommended_preset_for_ex`].
-#[allow(dead_code)]
-pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
-    recommended_preset_for_ex(vram_gb, None, "off", "")
 }
 
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
 
-/// How long a small helper program may take before it is ended.
-const HELPER_LIMIT: Duration = Duration::from_secs(20);
-
-/// Runs a small helper program (no window, no administrator prompt) and ends it
-/// when it does not answer, so a check or a fix never stands for ever.
-fn within(child: &mut Command, limit: Duration) -> std::io::Result<ExitStatus> {
-    let mut child = child.spawn()?;
-    let from = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if from.elapsed() >= limit {
-            let _ = child.kill();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Windows did not answer in {} seconds. An antivirus may be holding it; try again.", limit.as_secs()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
+fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = command(program).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
-pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
+fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
 
-pub(crate) fn parse_reg_value(text: &str, name: &str) -> Option<String> {
+fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
-        let rest = line.strip_prefix(name)?;
+        let rest = if line.len() >= name.len()
+            && line.is_char_boundary(name.len())
+            && line[..name.len()].eq_ignore_ascii_case(name)
+        {
+            &line[name.len()..]
+        } else {
+            return None;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
         let rest = rest.trim_start();
         let (_kind, data) = rest.split_once(char::is_whitespace)?;
         Some(data.trim().to_owned())
     })
 }
 
-pub(crate) fn dword(data: &str) -> Option<u32> {
-    u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
+fn dword(data: &str) -> Option<u32> {
+    let trimmed = data.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
 }
 
 /// Lower-case image names of the running processes.
@@ -199,18 +1146,28 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
-fn elevated_powershell_command(script: &str) -> String {
-    let inner = crate::process::ps_single_quote(script);
+fn ps_single_quote(text: &str) -> String {
     format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner}; exit $p.ExitCode"
+        "'{}'",
+        text.replace('\'', "''")
+            .replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''")
+    )
+}
+
+pub(crate) fn elevated_wrapper_ps_script(encoded_inner: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
     )
 }
 
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let outer = elevated_powershell_command(script);
+    let inner = format!("$ErrorActionPreference = 'Stop'; {script}");
+    let encoded_inner = encode_ps_utf16le_base64(&inner);
+    let outer = elevated_wrapper_ps_script(&encoded_inner);
+    let encoded_outer = encode_ps_utf16le_base64(&outer);
     let status = command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded_outer])
         .status()
         .context("Starting PowerShell")?;
     if !status.success() {
@@ -219,72 +1176,59 @@ fn elevated_powershell(script: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs `script` in a single elevated PowerShell prompt and distinguishes UAC cancellation
+/// (`Ok(None)`, Win32 error `1223`) from normal/reboot-requested exit codes (`Ok(Some(code))`).
+pub(crate) fn elevated_powershell_status(script: &str) -> Result<Option<i32>> {
+    let inner = format!("$ErrorActionPreference = 'Stop'; {script}");
+    let encoded_inner = encode_ps_utf16le_base64(&inner);
+    let outer = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded_inner}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch [System.ComponentModel.Win32Exception] {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; exit 1 }} catch {{ exit 1 }}"
+    );
+    let encoded_outer = encode_ps_utf16le_base64(&outer);
+    let status = command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded_outer])
+        .status()
+        .context("Starting PowerShell")?;
+    match status.code() {
+        Some(1223) => Ok(None),
+        Some(code) => Ok(Some(code)),
+        None => Ok(Some(1)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Hardware facts
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub(crate) struct Facts {
-    pub(crate) gpu: String,
-    pub(crate) vendor: u32,
+struct Facts {
+    gpu: String,
+    vendor: u32,
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
-    pub(crate) nvidia_driver: Option<(u32, u32)>,
-    /// Windows' own number for the driver, of any maker.
-    pub(crate) driver_raw: Option<String>,
+    nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
 }
 
 #[cfg(windows)]
-pub(crate) fn facts() -> Facts {
-    use windows::Win32::{
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
-        System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+fn facts() -> Facts {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let gpu_info = crate::hardware::detect_gpu_driver();
+    let mut facts = Facts {
+        gpu: gpu_info.gpu,
+        vendor: gpu_info.vendor,
+        vram_gb: gpu_info.vram_bytes as f64 / (1u64 << 30) as f64,
+        nvidia_driver: gpu_info.nvidia_driver,
+        adapters: gpu_info.adapters,
+        ram_gb: 0.0,
     };
-    use windows::core::Interface;
-    let mut facts = Facts::default();
-    // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
     unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
-            if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-                let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while let Ok(a) = factory.EnumAdapters1(i) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            }
-            let hardware: Vec<_> = adapters
-                .into_iter()
-                .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
-                .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                // Real GPUs only: virtual display adapters (Parsec, remote
-                // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086))
-                .collect();
-            facts.adapters = hardware.len();
-            if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
-                facts.vendor = desc.VendorId;
-                facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                    let umd = umd as u64;
-                    facts.driver_raw = Some([48, 32, 16, 0].map(|by| (umd >> by & 0xffff).to_string()).join("."));
-                    if desc.VendorId == 0x10de {
-                        facts.nvidia_driver = Some(nvidia_version(umd));
-                    }
-                }
-            }
-        }
-        let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if GlobalMemoryStatusEx(&mut memory).is_ok() {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
@@ -293,17 +1237,20 @@ pub(crate) fn facts() -> Facts {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn facts() -> Facts {
-    Facts::default()
+fn facts() -> Facts {
+    let logical_cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let cpu_brand = crate::hardware::detect_cpu_brand().unwrap_or_default();
+    Facts {
+        cpu_tier: classify_cpu_tier(logical_cores, &cpu_brand),
+        ..Default::default()
+    }
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
+#[cfg(test)]
 fn nvidia_version(umd: u64) -> (u32, u32) {
-    let c = ((umd >> 16) & 0xffff) as u32;
-    let d = (umd & 0xffff) as u32;
-    let joined = (c % 10) * 10000 + d;
-    (joined / 100, joined % 100)
+    crate::hardware::nvidia_version(umd)
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
@@ -454,11 +1401,10 @@ fn check_gpu(facts: &Facts) -> Check {
         0x1002 => Check::new(
             "gpu",
             title,
-            Status::Warn,
-            format!("{vram}. TEQUILA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
-        )
-        .fix("Open LarpCity releases", false, false),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. TEQUILA is tuned and tested on NVIDIA only.")),
+            Status::Info,
+            format!("{vram} · AMD Radeon (Experimental)"),
+        ),
+        _ => Check::new("gpu", title, Status::Warn, vram),
     }
 }
 
@@ -466,75 +1412,285 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     let (major, minor) = facts.nvidia_driver?;
     let title = "NVIDIA driver";
     let detail = format!("Version {major}.{minor:02}.");
-    Some(if (major, minor) >= MIN_NVIDIA_DRIVER {
-        Check::new("driver", title, Status::Ok, detail)
-    } else {
+    Some(if (major, minor) < MIN_NVIDIA_DRIVER {
         Check::new(
             "driver",
             title,
             Status::Warn,
-            format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+            format!(
+                "{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.",
+                MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1
+            ),
         )
         .fix("Get the latest driver", false, false)
+    } else if classify_gpu_tier(&facts.gpu) == GpuTier::Rtx2030 && major < 580 {
+        Check::new(
+            "driver",
+            title,
+            Status::Info,
+            format!(
+                "{detail} NVIDIA R580+ (580.00 or newer) is recommended for smoother INT8 DLSS on RTX 20/30."
+            ),
+        )
+    } else {
+        Check::new("driver", title, Status::Ok, detail)
     })
 }
 
-fn check_preset(
-    facts: &Facts,
-    console: &str,
-    texture: &str,
-    resolution: &str,
-    upscaler: &str,
-    upscaler_mode: &str,
-) -> Option<Check> {
-    let parsed = parse_resolution(resolution);
-    let (want_console, want_texture) =
-        recommended_preset_for_ex(facts.vram_gb, parsed, upscaler, upscaler_mode)?;
-    let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
-    let wanted = if want_texture == "default" {
-        "Series S".to_owned()
-    } else {
-        "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
-    };
-    let reason = if want_texture == "default" {
-        let res = parsed
-            .map(|(w, h)| {
-                if (w as u64) * 9 == (h as u64) * 16 {
-                    format!(" at {h}p")
-                } else {
-                    format!(" at {w}×{h}")
-                }
-            })
-            .unwrap_or_default();
-        let up = if is_upscaler_name(upscaler) && upscaler_mode.trim().eq_ignore_ascii_case("native") {
-            " with native AA"
-        } else {
-            " without upscaling"
-        };
-        format!("{:.0} GB{res}{up}", facts.vram_gb)
-    } else {
-        format!("{:.0} GB", facts.vram_gb)
-    };
-    Some(if ok {
-        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {reason}: {wanted}."))
-    } else {
-        Check::new("preset", title, Status::Warn, format!("Recommended for {reason}: {wanted}."))
-            .fix("Apply recommended", false, false)
-    })
-}
-
-fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de || !exe.is_file() {
+fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &str) -> Option<Check> {
+    if facts.vram_gb <= 0.0 {
         return None;
     }
+    let title = "Settings for your VRAM";
+    let normalized = normalize_tune_mode_for_vram(auto_tune_mode, facts.vram_gb);
+    let recommended_card = vram_card_for_gb(facts.vram_gb);
+
+    if normalized == "custom" {
+        return Some(Check::new(
+            "preset",
+            title,
+            Status::Info,
+            format!("Using Custom preset on {:.0} GB VRAM.", facts.vram_gb),
+        ));
+    }
+
+    // < 11 GiB guard on 12GB+ cards (Series X texture pool is 6236 MiB).
+    if matches!(normalized, "12gb-vram" | "16gb-vram" | "24gb-vram") && facts.vram_gb < 11.0 {
+        return Some(
+            Check::new(
+                "preset",
+                title,
+                Status::Warn,
+                format!(
+                    "Preset {normalized} targets 11+ GB GPUs. Recommended for {:.0} GB: {recommended_card}.",
+                    facts.vram_gb
+                ),
+            )
+            .fix("Apply recommended", false, false),
+        );
+    }
+
+    let (want_console, want_texture) = match normalized {
+        "6gb-vram" => ("series-s", "2 levels down"),
+        "8gb-vram" | "10gb-vram" | "12gb-vram" => ("series-s", "default"),
+        "16gb-vram" | "24gb-vram" => ("series-x", "default"),
+        _ => recommended_preset(facts.vram_gb)?,
+    };
+
+    let texture_ok = match want_texture {
+        "default" => true,
+        "1 level down" => matches!(texture, "1 level down" | "2 levels down"),
+        "2 levels down" => texture == "2 levels down",
+        other => texture == other,
+    };
+    let vram_fit_ok = match normalized {
+        "24gb-vram" if facts.vram_gb < 22.0 => false,
+        "16gb-vram" if facts.vram_gb < 15.0 => false,
+        "10gb-vram" if facts.vram_gb < 9.0 => false,
+        "8gb-vram" if facts.vram_gb < 7.0 => false,
+        _ => true,
+    };
+    let console_ok = match normalized {
+        // Classic uses series-s on all 6 cards for 0-stutter pacing; Direct Native uses series-x on 16/24 GB.
+        "12gb-vram" | "16gb-vram" | "24gb-vram" => matches!(console, "series-s" | "series-x"),
+        _ => console == want_console,
+    };
+    let ok = vram_fit_ok && console_ok && texture_ok;
+    let wanted = if want_texture == "default" {
+        if want_console == "series-x" {
+            "Series X".to_owned()
+        } else {
+            "Series S".to_owned()
+        }
+    } else if want_texture == "2 levels down" {
+        "Series S and Texture Detail −2 levels".to_owned()
+    } else {
+        "Series S and Texture Detail −1 level".to_owned()
+    };
+    Some(if ok {
+        Check::new(
+            "preset",
+            title,
+            Status::Ok,
+            format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb),
+        )
+    } else {
+        Check::new(
+            "preset",
+            title,
+            Status::Warn,
+            format!("Recommended for {:.0} GB: {wanted} ({recommended_card}).", facts.vram_gb),
+        )
+        .fix("Apply recommended", false, false)
+    })
+}
+
+/// Parses `DukkanGamesEngine.exe nv-profile --exe <root>\native\tequila.exe` output.
+/// Returns `Some(Some(mb))` if configured, `Some(None)` if not set, or `None` if unreadable.
+pub(crate) fn parse_nvprofile_heap_mb(stdout: &str) -> Option<Option<u32>> {
+    let mut min_mb: Option<u32> = None;
+    let mut saw_unset = false;
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("shader heap not set") {
+            saw_unset = true;
+            continue;
+        }
+        if let Some(idx) = lower.find("shader heap ") {
+            let after = &lower[idx + "shader heap ".len()..];
+            if let Some(mb_text) = after.split_whitespace().next()
+                && let Ok(mb) = mb_text.parse::<u32>()
+            {
+                min_mb = Some(min_mb.map_or(mb, |prev| prev.min(mb)));
+            }
+        }
+    }
+    if saw_unset {
+        Some(None)
+    } else {
+        min_mb.map(Some)
+    }
+}
+
+fn native_program_target(root: &Path) -> PathBuf {
+    root.join(crate::native::FOLDER).join(crate::native::PROGRAM)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NvProfileStatus {
+    pub heap_mb: Option<u32>,
+    pub rbar_enabled: bool,
+}
+
+pub(crate) fn parse_nvprofile_status(stdout: &str) -> Option<NvProfileStatus> {
+    let heap_mb = parse_nvprofile_heap_mb(stdout)?;
+    let mut rbar_enabled = true;
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains(": rbar unset") {
+            rbar_enabled = false;
+        } else if lower.contains(": rbar enabled") {
+            rbar_enabled = true;
+        }
+    }
+    Some(NvProfileStatus { heap_mb, rbar_enabled })
+}
+
+pub(crate) fn query_nvprofile_status(exe: &Path, root: &Path) -> Option<NvProfileStatus> {
+    let target = native_program_target(root);
+    let out = command(exe)
+        .current_dir(root)
+        .args(["nv-profile", "--exe", &target.to_string_lossy()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_nvprofile_status(&stdout)
+}
+
+pub(crate) fn query_nvprofile_heap_mb(exe: &Path, root: &Path) -> Option<Option<u32>> {
+    query_nvprofile_status(exe, root).map(|s| s.heap_mb)
+}
+
+pub(crate) fn query_classic_nvprofile_status(classic_exe: &Path, root: &Path) -> Option<Option<u32>> {
+    let out = command(classic_exe)
+        .current_dir(root)
+        .args(["nvprofile", "--status"])
+        .output()
+        .ok()?;
+    let code = out.status.code();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if code == Some(3) || (code != Some(0) && code != Some(2) && stdout.trim().is_empty()) {
+        return None;
+    }
+    parse_nvprofile_heap_mb(&stdout)
+}
+
+pub fn query_classic_nvprofile_heap_mb(classic_exe: &Path, root: &Path) -> Option<u32> {
+    query_classic_nvprofile_status(classic_exe, root).flatten()
+}
+
+fn check_nvprofile(facts: &Facts, config: &Config, root: &Path) -> Option<Check> {
+    if facts.vendor != 0x10de {
+        return None;
+    }
+    let exe = &config.paths.larp_exe;
     let title = "NVIDIA shader cache profile";
-    let code = within(command(exe).current_dir(root).arg("nvprofile"), HELPER_LIMIT).ok()?.code();
-    Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for tequila.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
-            .fix("Apply NVIDIA profile", true, false),
-        _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
+    let probe = crate::hardware::native_rebar_status();
+    let resolved = crate::hardware::resolve_active_engine(&config.launch.engine, &probe);
+    if resolved.active == "classic" {
+        let classic_exe = crate::updater::materialize_classic_engine(root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| root.join(crate::updater::CLASSIC_ENGINE_NAME));
+        if classic_exe.is_file() {
+            return Some(match query_classic_nvprofile_status(&classic_exe, root) {
+                Some(Some(2048)) => Check::new(
+                    "nvprofile",
+                    title,
+                    Status::Ok,
+                    "Classic engine shader heap is set to 2048 MB.",
+                ),
+                Some(Some(mb)) => Check::new(
+                    "nvprofile",
+                    title,
+                    Status::Warn,
+                    format!("Classic engine shader heap is {mb} MB instead of 2048 MB: apply the NVIDIA profile to prevent 0x887A0005 device resets."),
+                )
+                .fix("Apply NVIDIA profile", true, false),
+                Some(None) => Check::new(
+                    "nvprofile",
+                    title,
+                    Status::Warn,
+                    "Classic engine shader heap is below 2048 MB (default 512 MB): apply the NVIDIA profile to prevent 0x887A0005 device resets.",
+                )
+                .fix("Apply NVIDIA profile", true, false),
+                None => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
+            });
+        }
+    }
+    if !exe.is_file() {
+        return None;
+    }
+    Some(match query_nvprofile_status(exe, root) {
+        Some(NvProfileStatus {
+            heap_mb: Some(2048),
+            rbar_enabled: true,
+        }) => Check::new(
+            "nvprofile",
+            title,
+            Status::Ok,
+            "The driver's shader heap is set to 2048 MB and ReBAR is enabled (fewer 0x887A0005 device resets).",
+        ),
+        Some(NvProfileStatus {
+            heap_mb: Some(2048),
+            rbar_enabled: false,
+        }) => Check::new(
+            "nvprofile",
+            title,
+            Status::Warn,
+            "The driver's shader heap is 2048 MB, but Resizable BAR is not enabled in the profile.",
+        )
+        .fix("Apply NVIDIA profile", true, false),
+        Some(NvProfileStatus {
+            heap_mb: Some(mb), ..
+        }) => Check::new(
+            "nvprofile",
+            title,
+            Status::Warn,
+            format!("The driver's shader heap is {mb} MB instead of 2048 MB: apply the NVIDIA profile to prevent 0x887A0005 device resets."),
+        )
+        .fix("Apply NVIDIA profile", true, false),
+        Some(NvProfileStatus { heap_mb: None, .. }) => Check::new(
+            "nvprofile",
+            title,
+            Status::Warn,
+            "The driver's shader heap is below 2048 MB (default 512 MB): 8 GB cards can hit 0x887A0005 device resets.",
+        )
+        .fix("Apply NVIDIA profile", true, false),
+        None => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     })
 }
 
@@ -542,77 +1698,23 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
-/// The programs Windows keeps a GPU preference for: `tequila.exe`, and the native version's own.
-fn gpu_programs(config: &Config) -> Vec<PathBuf> {
-    let exe = &config.paths.larp_exe;
-    let native = crate::native::folder(exe)
-        .map(|folder| folder.join(crate::native::PROGRAM))
-        .filter(|program| crate::native::chosen(config) || program.is_file());
-    [Some(exe.clone()), native].into_iter().flatten().collect()
-}
-
-/// Room for what the native version makes, and whether it was made. (`tequila.exe` writes the programs it needs itself.)
-fn check_native(config: &Config) -> Option<Check> {
-    if !crate::native::chosen(config) {
+fn check_gpu_preference(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
+    if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "Native version";
-    let state = crate::native::state(config).ok()?;
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    Some(if let Some((free, needed)) = state.lacks_room() {
-        Check::new("native", title, Status::Warn, format!("Only {:.1} GB free: the native version needs {:.1} GB for the files it makes from your game.", gb(free), gb(needed)))
-    } else if state.made && state.missing.is_empty() {
-        Check::new("native", title, Status::Ok, "Ready.")
+    let title = "High-performance GPU preference";
+    let native_prog = native_program_target(root);
+    let classic_exe = root.join(crate::updater::CLASSIC_ENGINE_NAME);
+    let native_ok = gpu_pref_value(&native_prog).is_some_and(|v| v.contains("GpuPreference=2"));
+    let engine_ok = gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2"));
+    let classic_ok = !classic_exe.is_file()
+        || gpu_pref_value(&classic_exe).is_some_and(|v| v.contains("GpuPreference=2"));
+    let ok = if native_prog.is_file() {
+        native_ok && engine_ok && classic_ok
     } else {
-        Check::new("native", title, Status::Info, "The first start makes its files from your game. That takes several minutes, once.")
-    })
-}
-
-/// The size of the window onto the card's memory in `nvidia-smi -q -d MEMORY`, in MiB.
-fn bar1(text: &str) -> Option<u64> {
-    let (_, after) = text.split_once("BAR1 Memory Usage")?;
-    let line = after.lines().find(|line| line.trim_start().starts_with("Total"))?;
-    line.split_once(':')?.1.split_whitespace().next()?.parse().ok()
-}
-
-/// Without Resizable BAR the window is 256 MiB; with it, larger (usually full VRAM, or a larger partial BAR such as 8 GiB on a 16 GiB-modded card).
-fn is_rebar(bar1_mib: u64) -> bool {
-    bar1_mib > 256
-}
-
-/// Whether the processor sees an expanded BAR1 window on an NVIDIA card, as its driver says. `None`: another maker's, or not known.
-fn nvidia_rebar(vendor: u32) -> Option<bool> {
-    // (Asked for memory alone: the full list has the card's serial number.)
-    let said = (vendor == 0x10de).then(|| run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])).flatten()?;
-    Some(is_rebar(bar1(&said)?))
-}
-
-/// The native version does not start without Resizable BAR.
-fn check_rebar(facts: &Facts, native: bool) -> Option<Check> {
-    native.then(|| nvidia_rebar(facts.vendor)).flatten().map(told_rebar)
-}
-
-fn told_rebar(on: bool) -> Check {
-    let title = "Resizable BAR";
-    if on {
-        return Check::new("rebar", title, Status::Ok, "On (the Native version needs it).");
-    }
-    Check::new(
-        "rebar",
-        title,
-        Status::Bad,
-        "Off: the Native version cannot start, the game runs in Classic. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
-         NVIDIA Control Panel, Help, System Information then says \"Resizable BAR: Yes\". If it is on in the BIOS and does not work, update the BIOS. \
-         RTX 30 cards may need NVIDIA's firmware update as well; RTX 20 cards and older do not have it.",
-    )
-}
-
-fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
-    if facts.adapters < 2 || !exes.first()?.is_file() {
-        return None;
-    }
-    let title = "GPU used by tequila.exe";
-    Some(if exes.iter().all(|exe| gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2"))) {
+        (native_ok || engine_ok) && classic_ok
+    };
+    Some(if ok {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
         Check::new(
@@ -629,154 +1731,59 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
     }
-    let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
-    Some(hags_check(mode, windows_build()))
-}
-
-/// The first build of Windows 11.
-const WINDOWS_11_BUILD: u32 = 22000;
-
-/// `HwSchMode` is 2 for on and 1 for off. Windows writes it only once somebody chose: without it Windows 11 has
-/// the scheduling on, and Windows 10 off.
-fn hags_check(mode: Option<u32>, build: u32) -> Check {
     let title = "Hardware-accelerated GPU scheduling";
-    match mode {
+    let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
+    Some(match mode {
         Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        Some(1) => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-        _ if build >= WINDOWS_11_BUILD => {
-            Check::new("hags", title, Status::Ok, "On by default in Windows 11 (needed for DLSS Frame Generation).")
-        }
         _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-    }
-}
-
-/// The build of this Windows; 0 when unknown.
-#[cfg(windows)]
-fn windows_build() -> u32 {
-    use windows::{Wdk::System::SystemServices::RtlGetVersion, Win32::System::SystemInformation::OSVERSIONINFOW};
-    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
-    // SAFETY: the writable structure has the size recorded in dwOSVersionInfoSize.
-    if unsafe { RtlGetVersion(&mut version) }.is_ok() { version.dwBuildNumber } else { 0 }
-}
-
-#[cfg(not(windows))]
-fn windows_build() -> u32 {
-    0
-}
-
-/// The game's program, and files of the game beside it whose absence it stops on.
-const GAME_FILES: [&str; 3] = [GAME_EXE, "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
-/// So many entries of a folder are looked at for the right one.
-const LOOKED_AT: usize = 2000;
-
-/// What there is of the game in a folder.
-#[derive(Debug)]
-pub(crate) enum GameFolder {
-    Whole,
-    /// It is not there itself.
-    Gone,
-    /// Windows does not let it be read.
-    Closed(io::Error),
-    /// These files are there, and Windows does not let them be read.
-    ClosedFiles(Vec<&'static str>, io::Error),
-    Lacks(Vec<&'static str>),
-}
-
-fn game_file(dir: &Path, name: &str) -> PathBuf {
-    name.split('\\').fold(dir.to_owned(), |path, part| path.join(part))
-}
-
-fn is_gone(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
-}
-
-pub(crate) fn game_folder(dir: &Path) -> GameFolder {
-    // (Drives that are not connected are "not found" too.)
-    match fs::read_dir(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return GameFolder::Gone,
-        Err(error) => return GameFolder::Closed(error),
-        Ok(_) => {}
-    }
-    let (mut lacks, mut closed, mut why) = (Vec::new(), Vec::new(), None);
-    for name in GAME_FILES {
-        let file = game_file(dir, name);
-        match fs::metadata(&file).and_then(|about| if about.is_file() { fs::File::open(&file).map(|_| true) } else { Ok(false) }) {
-            Ok(true) => {}
-            Ok(false) => lacks.push(name),
-            Err(error) if is_gone(&error) => lacks.push(name),
-            // (A game that runs may hold it for itself.)
-            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {}
-            Err(error) => {
-                closed.push(name);
-                why.get_or_insert(error);
-            }
-        }
-    }
-    match why {
-        _ if !lacks.is_empty() => GameFolder::Lacks(lacks),
-        Some(error) => GameFolder::ClosedFiles(closed, error),
-        None => GameFolder::Whole,
-    }
-}
-
-/// A folder that holds all of the game's files: the one above `dir`, one in `dir`, or one beside it.
-pub(crate) fn game_nearby(dir: &Path) -> Option<PathBuf> {
-    let whole = |dir: &PathBuf| GAME_FILES.iter().all(|name| game_file(dir, name).is_file());
-    let folders_of = |dir: &Path| -> Vec<PathBuf> {
-        let mut found: Vec<_> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .take(LOOKED_AT)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        found.sort();
-        found
-    };
-    let above = dir.parent().filter(|above| !above.as_os_str().is_empty());
-    let beside = || above.map(folders_of).unwrap_or_default().into_iter().filter(|other| other != dir);
-    above.map(Path::to_owned).into_iter().chain(folders_of(dir)).find(whole).or_else(|| beside().find(whole))
-}
-
-pub fn check_game_files(game_dir: &Path) -> Check {
-    let title = "Game files";
-    let choose = "Choose game folder";
-    if game_dir.as_os_str().is_empty() {
-        return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.").fix(choose, false, false);
-    }
-    let at = game_dir.display();
-    let detail = match game_folder(game_dir) {
-        GameFolder::Whole => return Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there."),
-        GameFolder::Gone => format!("The chosen game folder is not there: {at}. If it is on another drive, connect that drive. Otherwise choose the folder again."),
-        GameFolder::Closed(error) => format!("The chosen game folder cannot be read: {at}. Windows says: {error}"),
-        GameFolder::ClosedFiles(names, error) => format!("Windows does not let these game files be read: {}. The chosen game folder is {at}. Windows says: {error}", names.join(", ")),
-        GameFolder::Lacks(names) => {
-            format!("Not in the chosen game folder {at}: {}. If your copy of the game is complete, it is in another folder: choose the one with these files.", names.join(", "))
-        }
-    };
-    let mut check = Check::new("gamefiles", title, Status::Bad, detail).fix(choose, false, false);
-    check.folder = game_nearby(game_dir);
-    check
-}
-
-include!("../../../crates/larp-gpu/src/retired_shaders.rs");
-
-fn release_shaders() -> &'static [&'static str] {
-    static RELEASE: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
-    RELEASE.get_or_init(|| {
-        SHIPPED_SHADERS
-            .iter()
-            .copied()
-            .filter(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(stem, _)| !RETIRED.contains(&stem))
-            })
-            .collect()
     })
 }
 
-/// Common filename grammar. Only the updater accepts future sidecar types.
+/// Files of the game dump whose absence the title asserts on.
+const GAME_FILES: &[(&str, &str)] = &[
+    ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
+    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+];
+
+fn check_game_files(game_dir: &Path) -> Check {
+    let title = "Game files";
+    if game_dir.as_os_str().is_empty() {
+        return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
+    }
+    let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
+    if missing.is_empty() {
+        Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
+    } else {
+        Check::new("gamefiles", title, Status::Bad, format!("Missing: {}. Re-copy your game dump.", missing.join(", ")))
+    }
+}
+
+/// Summary of files inside `shader-replace/` compared against DukkanGames Port's layout.
+#[derive(Debug, Default)]
+pub struct ShaderPackAudit {
+    pub shipped_files: usize,
+    pub dxil_files: usize,
+    pub missing: std::collections::BTreeSet<&'static str>,
+    pub foreign_files: Vec<PathBuf>,
+    pub foreign_dxil: usize,
+    pub has_victory_marker: bool,
+    pub is_source_tree: bool,
+}
+
+/// Resolves the active `shader-replace` directory the same way `process.rs` does.
+pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBuf> {
+    if !config.paths.shader_replace.as_os_str().is_empty() {
+        return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
+    }
+    [
+        Some(root.join("shader-replace")),
+        config.paths.larp_exe.parent().map(|dir| dir.join("shader-replace")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_dir())
+}
+
 pub(crate) fn shader_extension(name: &str) -> Option<&str> {
     let mut parts = name.split('.');
     let hash = parts.next()?;
@@ -790,7 +1797,6 @@ pub(crate) fn shader_extension(name: &str) -> Option<&str> {
     parts.next().is_none().then_some(ext)
 }
 
-/// Match the shader filenames packaged by scripts/build-release.ps1.
 pub(crate) fn release_shader_name(name: &str) -> bool {
     matches!(
         shader_extension(name),
@@ -798,644 +1804,91 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
     )
 }
 
-// #2623. Hash sorted (relative name, NUL, binary SHA-256) records from
-// TEQUILA's release pack. The flat release and the build with the guarded
-// NVIDIA variant have distinct manifests. Refresh both pins when shipping
-// changed replacements. A mismatch disables automatic repairs.
-const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-/// Packaged subfolders of shader-replace/: nvidia-od/, and raw/ for the raw
-/// shadow programs (LARP_RAW_SHADOWS).
-pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
-/// Opt-in variant builds of release shaders: none in this release (PR245 and
-/// the facing walk ship in the plain builds).
-const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "db6b3db20bbcb950305f95789307a71dc15f870e0e27614e25ccb0222c6a9850";
-const PACK_OD_SHA256: &str = "5ff8d98f49429632816860e8c7695d1ba640d8b1e6cfbf5a43508e28d8071e46";
-
-macro_rules! bundled_sidecars {
-    ($($name:literal),+ $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../../../shaders/replace/", $name)))),+]
+fn collect_shader_files_for_audit(base: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
-}
-
-const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
-    "002e93a6cc2aa355.compute.interface",
-    "002e93a6cc2aa355.compute.views",
-    "0184869d6e47e5fa.compute.cbvs",
-    "0184869d6e47e5fa.compute.srvs",
-    "0184869d6e47e5fa.compute.tsrvs",
-    "0184869d6e47e5fa.compute.tuavs",
-    "02737aba304c298a.compute.views",
-    "037ba4fa5aecbf89.compute.cbvs",
-    "037ba4fa5aecbf89.compute.srvs",
-    "037ba4fa5aecbf89.compute.tsrvs",
-    "037ba4fa5aecbf89.compute.tuavs",
-    "07c93bfb77fecebb.compute.interface",
-    "07c93bfb77fecebb.compute.views",
-    "0873f80dd84a3c5c.compute.views",
-    "08e50a381bf0a55d.compute.views",
-    "0a4eca09cad151c0.compute.cbvs",
-    "0a4eca09cad151c0.compute.srvs",
-    "0a4eca09cad151c0.compute.tsrvs",
-    "0a4eca09cad151c0.compute.tuavs",
-    "0e64f14fae060d04.compute.interface",
-    "0e64f14fae060d04.compute.views",
-    "0f9382de73901605.compute.views",
-    "0fa0a1fcb90a8d21.compute.views",
-    "117143a278e9a631.compute.cbvs",
-    "117143a278e9a631.compute.srvs",
-    "117143a278e9a631.compute.tsrvs",
-    "117143a278e9a631.compute.tuavs",
-    "11bbed94ee7a3243.compute.cbvs",
-    "11bbed94ee7a3243.compute.tsrvs",
-    "1250dc0656b3c091.compute.views",
-    "17829ac71aab4e8d.compute.views",
-    "19acd330dacc8f32.pixel.cbvs",
-    "19acd330dacc8f32.pixel.tsrvs",
-    "1cd9bc634417a981.pixel.cbvs",
-    "1cd9bc634417a981.pixel.srvs",
-    "1cd9bc634417a981.pixel.tsrvs",
-    "221925bf9ed4e06e.compute.views",
-    "22f3f0f74693bff9.compute.views",
-    "26cf79a814c4a7c8.compute.cbvs",
-    "26cf79a814c4a7c8.compute.srvs",
-    "26cf79a814c4a7c8.compute.tsrvs",
-    "26cf79a814c4a7c8.compute.tuavs",
-    "2862e80ae0bfbd1f.compute.cbvs",
-    "2862e80ae0bfbd1f.compute.srvs",
-    "2862e80ae0bfbd1f.compute.tsrvs",
-    "2862e80ae0bfbd1f.compute.tuavs",
-    "2af15279e972b948.pixel.cbvs",
-    "2af15279e972b948.pixel.srvs",
-    "2af15279e972b948.pixel.tsrvs",
-    "2da4beb386509b77.compute.cbvs",
-    "2da4beb386509b77.compute.srvs",
-    "2da4beb386509b77.compute.tsrvs",
-    "2da4beb386509b77.compute.tuavs",
-    "2dc364df5d3278b8.compute.cbvs",
-    "2dc364df5d3278b8.compute.srvs",
-    "2dc364df5d3278b8.compute.tsrvs",
-    "2dc364df5d3278b8.compute.tuavs",
-    "2f03a2df10503cef.compute.cbvs",
-    "2f03a2df10503cef.compute.srvs",
-    "2f03a2df10503cef.compute.tsrvs",
-    "2f03a2df10503cef.compute.tuavs",
-    "306e8053bb5c7b83.compute.views",
-    "32ed072b9f845048.compute.views",
-    "34992f2b65a789a5.compute.cbvs",
-    "34992f2b65a789a5.compute.srvs",
-    "34992f2b65a789a5.compute.tsrvs",
-    "34992f2b65a789a5.compute.tuavs",
-    "34fb51b8a0312e82.compute.cbvs",
-    "34fb51b8a0312e82.compute.srvs",
-    "34fb51b8a0312e82.compute.tsrvs",
-    "34fb51b8a0312e82.compute.tuavs",
-    "3592426e3e9142d8.compute.views",
-    "36f04a4ed0ad1d9b.compute.views",
-    "381ef16494cc782d.compute.views",
-    "3adb6fc86da11a5b.compute.views",
-    "3d121c93c7f9a057.compute.views",
-    "41d9434155880e8a.compute.views",
-    "43ce3255529b200a.compute.views",
-    "47c46db387f30d7e.compute.views",
-    "481d8caa494c661c.compute.cbvs",
-    "481d8caa494c661c.compute.srvs",
-    "481d8caa494c661c.compute.tsrvs",
-    "481d8caa494c661c.compute.tuavs",
-    "488b12f581b37bfc.compute.cbvs",
-    "488b12f581b37bfc.compute.srvs",
-    "488b12f581b37bfc.compute.tsrvs",
-    "488b12f581b37bfc.compute.tuavs",
-    "48e74d16cbfa45e3.pixel.cbvs",
-    "48e74d16cbfa45e3.pixel.srvs",
-    "48e74d16cbfa45e3.pixel.tsrvs",
-    "4e816e1ef600ddcf.compute.views",
-    "51ada146938b49a2.compute.views",
-    "534b3645dd344ab2.compute.views",
-    "559d9f0184e15fe3.compute.views",
-    "577248728544d74b.compute.cbvs",
-    "577248728544d74b.compute.srvs",
-    "577248728544d74b.compute.tsrvs",
-    "577248728544d74b.compute.tuavs",
-    "5d31643ffcd84085.compute.cbvs",
-    "5d31643ffcd84085.compute.srvs",
-    "5d31643ffcd84085.compute.tsrvs",
-    "5d31643ffcd84085.compute.tuavs",
-    "5e197ce95da2d6ad.compute.cbvs",
-    "5e197ce95da2d6ad.compute.srvs",
-    "5e197ce95da2d6ad.compute.tsrvs",
-    "5e197ce95da2d6ad.compute.tuavs",
-    "5f13c9550dc4ab39.compute.views",
-    "6318f669e4f17d65.pixel.cbvs",
-    "6318f669e4f17d65.pixel.srvs",
-    "6318f669e4f17d65.pixel.tsrvs",
-    "645f920002a6a43f.compute.views",
-    "65de113e23fa4fdd.compute.cbvs",
-    "65de113e23fa4fdd.compute.srvs",
-    "65de113e23fa4fdd.compute.tsrvs",
-    "65de113e23fa4fdd.compute.tuavs",
-    "693d1d787d4a22eb.compute.views",
-    "6d7fe7745ab9c6d8.compute.views",
-    "7168dd781ca7efb9.compute.cbvs",
-    "7168dd781ca7efb9.compute.srvs",
-    "7168dd781ca7efb9.compute.tsrvs",
-    "7168dd781ca7efb9.compute.tuavs",
-    "71883e40620a567a.compute.cbvs",
-    "71883e40620a567a.compute.srvs",
-    "71883e40620a567a.compute.tsrvs",
-    "71883e40620a567a.compute.tuavs",
-    "731a39171b568298.compute.cbvs",
-    "731a39171b568298.compute.srvs",
-    "731a39171b568298.compute.tsrvs",
-    "731a39171b568298.compute.tuavs",
-    "756fa3f4e4b4e935.compute.cbvs",
-    "756fa3f4e4b4e935.compute.srvs",
-    "756fa3f4e4b4e935.compute.tsrvs",
-    "756fa3f4e4b4e935.compute.tuavs",
-    "776d835da5ffa646.compute.cbvs",
-    "776d835da5ffa646.compute.srvs",
-    "776d835da5ffa646.compute.tsrvs",
-    "776d835da5ffa646.compute.tuavs",
-    "7c1419b5888b6d38.compute.cbvs",
-    "7c1419b5888b6d38.compute.srvs",
-    "7c1419b5888b6d38.compute.tsrvs",
-    "7c1419b5888b6d38.compute.tuavs",
-    "7c649c422f6208e4.pixel.cbvs",
-    "7c649c422f6208e4.pixel.srvs",
-    "7c649c422f6208e4.pixel.tsrvs",
-    "7e39ed4b99383eeb.pixel.cbvs",
-    "7e39ed4b99383eeb.pixel.srvs",
-    "7e39ed4b99383eeb.pixel.tsrvs",
-    "7ec122fc9eedf367.compute.views",
-    "804b342cb4b9d1e9.compute.cbvs",
-    "804b342cb4b9d1e9.compute.srvs",
-    "804b342cb4b9d1e9.compute.tsrvs",
-    "804b342cb4b9d1e9.compute.tuavs",
-    "813783478ebb80e6.compute.views",
-    "84eafa50504bc9ef.compute.cbvs",
-    "84eafa50504bc9ef.compute.srvs",
-    "84eafa50504bc9ef.compute.tsrvs",
-    "84eafa50504bc9ef.compute.tuavs",
-    "85f8e9aba7fde2a6.compute.cbvs",
-    "85f8e9aba7fde2a6.compute.srvs",
-    "85f8e9aba7fde2a6.compute.tsrvs",
-    "85f8e9aba7fde2a6.compute.tuavs",
-    "87df99711607dd60.compute.cbvs",
-    "87df99711607dd60.compute.srvs",
-    "87df99711607dd60.compute.tsrvs",
-    "87df99711607dd60.compute.tuavs",
-    "881646f629ed5b13.compute.views",
-    "8a7b68076089f7a8.compute.cbvs",
-    "8a7b68076089f7a8.compute.srvs",
-    "8a7b68076089f7a8.compute.tsrvs",
-    "8a7b68076089f7a8.compute.tuavs",
-    "8bbcbda6008eaa37.compute.cbvs",
-    "8bbcbda6008eaa37.compute.srvs",
-    "8bbcbda6008eaa37.compute.tsrvs",
-    "8bbcbda6008eaa37.compute.tuavs",
-    "8cb27ccf2d50c606.compute.cbvs",
-    "8cb27ccf2d50c606.compute.srvs",
-    "8cb27ccf2d50c606.compute.tsrvs",
-    "8cb27ccf2d50c606.compute.tuavs",
-    "8e5d070d8d4793ea.compute.views",
-    "90f66a7ce8cd6085.compute.cbvs",
-    "90f66a7ce8cd6085.compute.srvs",
-    "90f66a7ce8cd6085.compute.tsrvs",
-    "90f66a7ce8cd6085.compute.tuavs",
-    "915ed81ea580a276.compute.cbvs",
-    "915ed81ea580a276.compute.srvs",
-    "915ed81ea580a276.compute.tsrvs",
-    "915ed81ea580a276.compute.tuavs",
-    "919bafe017d59512.compute.cbvs",
-    "919bafe017d59512.compute.srvs",
-    "919bafe017d59512.compute.tsrvs",
-    "919bafe017d59512.compute.tuavs",
-    "922e1d0ee1e19a85.compute.cbvs",
-    "922e1d0ee1e19a85.compute.srvs",
-    "922e1d0ee1e19a85.compute.tsrvs",
-    "922e1d0ee1e19a85.compute.tuavs",
-    "940c2635dc1312f4.compute.cbvs",
-    "940c2635dc1312f4.compute.srvs",
-    "940c2635dc1312f4.compute.tsrvs",
-    "940c2635dc1312f4.compute.tuavs",
-    "96ccb14ef981fd85.compute.interface",
-    "96ccb14ef981fd85.compute.views",
-    "9701445db7a7e2f9.compute.views",
-    "982f3cccd5c04294.compute.cbvs",
-    "982f3cccd5c04294.compute.srvs",
-    "982f3cccd5c04294.compute.tsrvs",
-    "982f3cccd5c04294.compute.tuavs",
-    "9ac4b1d124bf5473.compute.views",
-    "9ad3577822ed8af2.compute.views",
-    "9c6637ef8c1f1d96.compute.cbvs",
-    "9c6637ef8c1f1d96.compute.srvs",
-    "9c6637ef8c1f1d96.compute.tsrvs",
-    "9c6637ef8c1f1d96.compute.tuavs",
-    "a1b20bc47e3c9597.compute.views",
-    "a41f0b553a07e79d.compute.views",
-    "a74a0746279f960d.compute.views",
-    "a76402b7158613cf.compute.cbvs",
-    "a76402b7158613cf.compute.srvs",
-    "a76402b7158613cf.compute.tsrvs",
-    "a76402b7158613cf.compute.tuavs",
-    "a96bb7e19625fc8d.compute.views",
-    "a9a0b814cd938ec0.pixel.cbvs",
-    "a9a0b814cd938ec0.pixel.srvs",
-    "a9a0b814cd938ec0.pixel.tsrvs",
-    "ab5455fc6abb804f.compute.cbvs",
-    "ab5455fc6abb804f.compute.srvs",
-    "ab5455fc6abb804f.compute.tsrvs",
-    "ab5455fc6abb804f.compute.tuavs",
-    "aeb93e0888250bd3.compute.views",
-    "afeea48bbb9913ad.compute.views",
-    "b0f711280e298008.compute.views",
-    "b1e1f8b58b12a8bb.compute.views",
-    "b2b1ea29bc3987db.compute.cbvs",
-    "b2b1ea29bc3987db.compute.srvs",
-    "b2b1ea29bc3987db.compute.tsrvs",
-    "b2b1ea29bc3987db.compute.tuavs",
-    "b3077d23eaff71b8.compute.cbvs",
-    "b3077d23eaff71b8.compute.srvs",
-    "b3077d23eaff71b8.compute.tsrvs",
-    "b3077d23eaff71b8.compute.tuavs",
-    "b4939788e50c1ed7.compute.cbvs",
-    "b4939788e50c1ed7.compute.srvs",
-    "b4939788e50c1ed7.compute.tsrvs",
-    "b4939788e50c1ed7.compute.tuavs",
-    "b58eb3ca6ee46427.compute.views",
-    "bba90b2f0ff2eada.compute.cbvs",
-    "bba90b2f0ff2eada.compute.srvs",
-    "bba90b2f0ff2eada.compute.tsrvs",
-    "bba90b2f0ff2eada.compute.tuavs",
-    "bc6ca78d5425c179.compute.cbvs",
-    "bc6ca78d5425c179.compute.srvs",
-    "bc6ca78d5425c179.compute.tsrvs",
-    "bc6ca78d5425c179.compute.tuavs",
-    "be1e7049f0bd75d0.compute.views",
-    "be59cd593738e557.compute.views",
-    "be6ce5d849d51127.compute.cbvs",
-    "be6ce5d849d51127.compute.srvs",
-    "be6ce5d849d51127.compute.tsrvs",
-    "be6ce5d849d51127.compute.tuavs",
-    "c2d3fdeffa839418.compute.views",
-    "c33149466b5352ed.compute.cbvs",
-    "c33149466b5352ed.compute.srvs",
-    "c33149466b5352ed.compute.tsrvs",
-    "c33149466b5352ed.compute.tuavs",
-    "c44697c4f620d86e.compute.views",
-    "c7feccae4e01e454.compute.cbvs",
-    "c7feccae4e01e454.compute.srvs",
-    "c7feccae4e01e454.compute.tsrvs",
-    "c7feccae4e01e454.compute.tuavs",
-    "ca91c1392fd098a4.compute.views",
-    "caf96a3229145fa6.compute.views",
-    "ce30cb330ef34306.compute.cbvs",
-    "ce30cb330ef34306.compute.srvs",
-    "ce30cb330ef34306.compute.tsrvs",
-    "ce30cb330ef34306.compute.tuavs",
-    "d50c03da6d935d87.compute.views",
-    "d5f6125b52723fc9.compute.views",
-    "d9978c76c746d809.compute.cbvs",
-    "d9978c76c746d809.compute.srvs",
-    "d9978c76c746d809.compute.tsrvs",
-    "d9978c76c746d809.compute.tuavs",
-    "d9fcb8a4425fc59b.pixel.cbvs",
-    "d9fcb8a4425fc59b.pixel.srvs",
-    "d9fcb8a4425fc59b.pixel.tsrvs",
-    "db18772fff8e2c62.compute.cbvs",
-    "db18772fff8e2c62.compute.srvs",
-    "db18772fff8e2c62.compute.tsrvs",
-    "db18772fff8e2c62.compute.tuavs",
-    "dbdbf36298727135.compute.interface",
-    "dbdbf36298727135.compute.views",
-    "dd1a1a8167ae636e.compute.cbvs",
-    "dd1a1a8167ae636e.compute.srvs",
-    "dd1a1a8167ae636e.compute.tsrvs",
-    "dd1a1a8167ae636e.compute.tuavs",
-    "df11dcd012cd7382.compute.cbvs",
-    "df11dcd012cd7382.compute.srvs",
-    "df11dcd012cd7382.compute.tsrvs",
-    "df11dcd012cd7382.compute.tuavs",
-    "df3aef23e6df0b24.compute.cbvs",
-    "df3aef23e6df0b24.compute.srvs",
-    "df3aef23e6df0b24.compute.tsrvs",
-    "df3aef23e6df0b24.compute.tuavs",
-    "e4a9f58e3acfcf7b.compute.interface",
-    "e5008781a83e9e6d.compute.cbvs",
-    "e5008781a83e9e6d.compute.srvs",
-    "e5008781a83e9e6d.compute.tsrvs",
-    "e5008781a83e9e6d.compute.tuavs",
-    "e8c962358d862e3f.compute.views",
-    "e9c39e7efe3c508d.compute.views",
-    "ede59e0c382bd4d9.compute.cbvs",
-    "ede59e0c382bd4d9.compute.srvs",
-    "ede59e0c382bd4d9.compute.tsrvs",
-    "ede59e0c382bd4d9.compute.tuavs",
-    "f0c91b4d2578f5bf.compute.cbvs",
-    "f0c91b4d2578f5bf.compute.srvs",
-    "f0c91b4d2578f5bf.compute.tsrvs",
-    "f0c91b4d2578f5bf.compute.tuavs",
-    "f22a76fcb967ee59.compute.views",
-    "f607780aa8e502d0.compute.views",
-    "f656e96a62bb116b.compute.views",
-    "f76abe011ea678b3.compute.views",
-    "fb515ca95d694c18.compute.views",
-    "fd46520032208bed.compute.cbvs",
-    "fd46520032208bed.compute.srvs",
-    "fd46520032208bed.compute.tsrvs",
-    "fd46520032208bed.compute.tuavs",
-    "ffd9788ba9fec033.compute.views",
-);
-
-fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return None; // Includes directory junctions.
-        }
-    }
-    (!meta.is_symlink()).then_some(meta)
-}
-
-fn shader_fingerprint_with<'a>(
-    dir: &Path,
-    names: &[&str],
-    supplied: impl Fn(&str) -> Option<&'a [u8]>,
-) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{ErrorKind, Read};
-
-    let mut pack = Sha256::new();
-    for &name in names {
-        let path = dir.join(name);
-        let mut digest = Sha256::new();
-        match fs::File::open(&path) {
-            Ok(mut file) => {
-                let len = file.metadata()?.len();
-                anyhow::ensure!(
-                    (1..=16 * 1024 * 1024).contains(&len),
-                    "Invalid size for {name}"
-                );
-                let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
-                anyhow::ensure!(read == len, "Incomplete read of {name}");
-            }
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && fs::symlink_metadata(&path)
-                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                    && let Some(bytes) = supplied(name) =>
-            {
-                anyhow::ensure!(
-                    (1..=16 * 1024 * 1024).contains(&bytes.len()),
-                    "Invalid size for {name}"
-                );
-                digest.update(bytes);
-            }
-            Err(error) => return Err(error).with_context(|| format!("Missing {name}")),
-        }
-        pack.update(name.as_bytes());
-        pack.update([0]);
-        pack.update(digest.finalize());
-    }
-    Ok(format!("{:x}", pack.finalize()))
-}
-
-/// The declarations an earlier updater could have skipped that are missing
-/// next to their shader, as plain files in a plain folder.
-fn missing_sidecars(dir: &Path) -> Vec<(&'static str, &'static [u8])> {
-    use std::io::ErrorKind;
-
-    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
-        return Vec::new();
-    }
-    SIDECARS
-        .iter()
-        .copied()
-        .filter(|&(name, _)| {
-            let dest = dir.join(name);
-            release_shaders().binary_search(&name).is_ok()
-                && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                && unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
-        })
-        .collect()
-}
-
-/// The digest covers required members only. Refuse extra files (including
-/// retired shaders and foreign pack markers) and linked files or folders
-/// before supplying any missing declarations.
-fn only_bundled_members(dir: &Path) -> bool {
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.all(|entry| {
-        let Ok(entry) = entry else { return false };
+    for entry in entries.flatten() {
         let path = entry.path();
         let Some(meta) = unlinked_metadata(&path) else {
-            return false;
+            continue;
         };
-        if meta.is_dir() && entry.file_name() == "nvidia-od" {
-            let Ok(mut variants) = fs::read_dir(path) else {
-                return false;
-            };
-            return variants.all(|file| {
-                file.is_ok_and(|file| {
-                    file.path() == dir.join(SHADOW_OD)
-                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
+        if meta.is_dir() {
+            let folder = entry.file_name();
+            let folder_str = folder.to_string_lossy();
+            let allowed_subdir = matches!(
+                folder_str.as_ref(),
+                "nvidia-od" | "6_10" | "heap-2097152"
+            );
+            if depth < 2 && (allowed_subdir || path == base) {
+                collect_shader_files_for_audit(base, &path, depth + 1, out);
+            }
+            continue;
         }
-        if meta.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| VARIANT_DIRS.contains(&name))
-        {
-            // Opt-in variants sit outside the digest. Accept only plain DXIL
-            // files whose base shader is part of this release.
-            let Ok(mut variants) = fs::read_dir(path) else {
-                return false;
-            };
-            return variants.all(|file| {
-                file.is_ok_and(|file| {
-                    file.file_name().to_str().is_some_and(|name| {
-                        name.ends_with(".dxil") && release_shaders().binary_search(&name).is_ok()
-                    }) && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
+        if meta.is_file() {
+            out.push(path);
         }
-        if meta.is_dir() && entry.file_name() == "raw" {
-            // Opt-in raw shadow programs, outside the digest: only the DXIL
-            // built from this release's shaders/replace/raw sources.
-            let Ok(mut raw) = fs::read_dir(path) else {
-                return false;
-            };
-            return raw.all(|file| {
-                file.is_ok_and(|file| {
-                    file.file_name()
-                        .to_str()
-                        .is_some_and(|name| RAW_SHADERS.binary_search(&name).is_ok())
-                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
-        }
-        meta.is_file()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| release_shaders().binary_search(&name).is_ok())
-    })
-}
-
-fn repair_bundled_sidecars_checked(
-    dir: &Path,
-    check_runtime: impl FnOnce() -> Result<()>,
-    expected: &str,
-) -> Result<usize> {
-    use std::io::Write;
-
-    let missing = missing_sidecars(dir);
-    if missing.is_empty() {
-        return Ok(0);
     }
-    check_runtime()?;
-    anyhow::ensure!(
-        only_bundled_members(dir),
-        "Linked or unexpected shader pack entry."
-    );
-    let mut names = release_shaders().to_vec();
-    if dir.join(SHADOW_OD).try_exists()? {
-        names.push(SHADOW_OD);
-        names.sort_unstable();
-    }
-    let supplied = |name: &str| {
-        missing
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|&(_, bytes)| bytes)
-    };
-    anyhow::ensure!(
-        shader_fingerprint_with(dir, &names, supplied)? == expected,
-        "Missing declarations were not restored because the pack differs from this release."
-    );
-    for (name, bytes) in &missing {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(bytes)?;
-        file.persist_noclobber(dir.join(name))?;
-    }
-    Ok(missing.len())
 }
 
-pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usize> {
-    let check_runtime = || {
-        let path = &config.paths.larp_exe;
-        let id = crate::updater::installed_build_id(path);
-        let reason = match id.as_deref() {
-            Some(env!("TEQUILA_BUILD_ID")) => return Ok(()),
-            Some(_) => "is from an older or different release",
-            None => "has no readable release ID and may be from an older or different release",
-        };
-        anyhow::bail!(
-            "The configured tequila.exe ({}) {reason}. Missing declarations were not restored. \
-             Re-extract the full tequila-win64.zip for this launcher, including shader-replace/, \
-             into a new folder and select the matching tequila.exe from that folder.",
-            path.display()
-        )
-    };
-    let pin = if dir.join(SHADOW_OD).exists() {
-        PACK_OD_SHA256
-    } else {
-        PACK_SHA256
-    };
-    repair_bundled_sidecars_checked(dir, check_runtime, pin)
-}
-
-/// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
-#[derive(Debug, Default)]
-pub struct ShaderPackAudit {
-    pub tequila_files: usize,
-    missing: std::collections::BTreeSet<&'static str>,
-    pub foreign_files: Vec<PathBuf>,
-    pub foreign_dxil: usize,
-    pub has_victory_marker: bool,
-    pub is_source_tree: bool,
-}
-
-/// Resolves the active `shader-replace` directory the same way `process.rs` does.
-pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBuf> {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
-        return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
-    }
-    // (A release names nobody's checkout.)
-    #[cfg(debug_assertions)]
-    let source_shaders = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"));
-    #[cfg(not(debug_assertions))]
-    let source_shaders = None;
-    [Some(root.join("shader-replace")), source_shaders]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_dir())
-}
-
-/// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into TEQUILA's `shader-replace/`).
+/// Audits `dir` for `.dxil` shader pack files and foreign pack markers (e.g. `.shader-pack-version`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
-    let Ok(entries) = fs::read_dir(dir) else {
+    let mut files = Vec::new();
+    collect_shader_files_for_audit(dir, dir, 0, &mut files);
+    if files.is_empty() && fs::read_dir(dir).is_err() {
         return audit;
-    };
-    let files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
+    }
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
-        audit.tequila_files = files.len();
+        audit.shipped_files = files.len();
         return audit;
     }
-    audit.missing.extend(release_shaders());
+    audit.missing.extend(RELEASE_SHADERS.iter().copied());
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.tequila_files += 1;
-            audit.missing.remove(name);
-        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
-            if lower == ".shader-pack-version" {
-                audit.has_victory_marker = true;
-            }
-            if lower.ends_with(".dxil") {
-                audit.foreign_dxil += 1;
-            }
+        if lower == ".shader-pack-version" {
+            audit.has_victory_marker = true;
             audit.foreign_files.push(path);
+            continue;
+        }
+        if !SHIPPED_SHADERS.is_empty() {
+            if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
+                audit.shipped_files += 1;
+                if lower.ends_with(".dxil") {
+                    audit.dxil_files += 1;
+                }
+                audit.missing.remove(name);
+            } else if release_shader_name(&lower) {
+                if lower.ends_with(".dxil") {
+                    audit.foreign_dxil += 1;
+                }
+                audit.foreign_files.push(path);
+            }
+        } else if release_shader_name(&lower) || lower.ends_with(".dxil") {
+            audit.shipped_files += 1;
+            if lower.ends_with(".dxil") {
+                audit.dxil_files += 1;
+            }
         }
     }
     audit.foreign_files.sort();
     audit
 }
 
-fn check_shader_replace(config: &Config, root: &Path) -> Check {
+pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
         return Check::new(
             "shaders",
             title,
-            Status::Bad,
-            "Missing shader-replace folder next to tequila.exe. Extract the full tequila-win64.zip archive (including shader-replace) into one folder.",
+            Status::Ok,
+            "Native DukkanGames Engine shaders active (no shader-replace folder required).",
         );
-    };
-    // An explicit override can be a deliberately partial custom pack.
-    let bundled =
-        config.paths.shader_replace.as_os_str().is_empty() && dir == root.join("shader-replace");
-    let repair_error = if bundled {
-        repair_bundled_sidecars(config, &dir).err()
-    } else {
-        None
     };
     let audit = audit_shader_replace(&dir);
     if !audit.foreign_files.is_empty() {
@@ -1451,7 +1904,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only TEQUILA's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only valid DukkanGames Port shader files remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -1461,36 +1914,19 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.tequila_files == 0 && !audit.is_source_tree {
+    if audit.dxil_files > 0 || audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
-            Status::Bad,
-            "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.",
+            Status::Ok,
+            format!("Clean ({} DukkanGames Port shader file(s), no foreign shader packs).", audit.shipped_files),
         );
-    }
-    if bundled && !audit.is_source_tree && !audit.missing.is_empty() {
-        let missing = audit.missing.len();
-        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
-        let mut detail = format!("Incomplete TEQUILA shader pack ({missing} missing).");
-        if let Some(error) = repair_error {
-            detail.push_str(&format!(" {error}"));
-        } else {
-            detail.push_str(" Restore shader-replace from the matching release.");
-        }
-        detail.push_str(&format!(" Missing files: {names}."));
-        if let Some((name, _)) = SIDECARS.iter().find(|(name, _)| {
-            dir.join(name).is_file() && !dir.join(name).with_extension("dxil").is_file()
-        }) {
-            detail.push_str(&format!(" Orphaned sidecar {name}."));
-        }
-        return Check::new("shaders", title, Status::Warn, detail);
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.tequila_files),
+        "Native DukkanGames Engine shaders active (no shader-replace overrides active).",
     )
 }
 
@@ -1505,8 +1941,7 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-// (Not MSI Afterburner itself: what it draws in a game is drawn by RivaTuner Statistics Server.)
-const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server")];
+const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
 
 fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
@@ -1522,7 +1957,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for TEQUILA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for DukkanGames Port (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -1530,7 +1965,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (TEQUILA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (DukkanGames Port reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -1549,17 +1984,159 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
-fn free_gb(path: &Path) -> Option<f64> {
-    crate::native::free(path).map(|b| b as f64 / (1u64 << 30) as f64)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSpaceRequirement {
+    pub drive: String,
+    pub required_bytes: u64,
+    pub free_bytes: u64,
+    pub shortage_bytes: u64,
+    pub ok: bool,
 }
 
-fn validate_system_drive(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        Ok(format!("{}:", bytes[0].to_ascii_uppercase() as char))
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacePreflight {
+    pub ok: bool,
+    pub drives: Vec<DriveSpaceRequirement>,
+}
+
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let probe = path
+        .ancestors()
+        .find(|p| p.exists())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    if probe.as_os_str().is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_avail: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_avail)
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn free_gb(path: &Path) -> Option<f64> {
+    free_bytes(path).map(|b| b as f64 / (1u64 << 30) as f64)
+}
+
+pub fn drive_label(path: &Path) -> String {
+    let resolved = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
     } else {
-        bail!("Invalid SystemDrive environment variable.")
+        path.to_path_buf()
+    };
+    let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+    let raw = canonical.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if let Some(rest) = trimmed.strip_prefix(r"UNC\") {
+        let mut parts = rest.split('\\');
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{server}\{share}").to_ascii_lowercase();
+        }
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{}:", trimmed[..1].to_ascii_uppercase());
+    }
+    "/".to_owned()
+}
+
+pub fn dir_size_bytes_capped(dir: &Path, cap: u64) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen_entries = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen_entries += 1;
+            if seen_entries > 80_000 || total >= cap {
+                return total.min(cap);
+            }
+            let path = entry.path();
+            let Some(meta) = unlinked_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".tmp-") {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total.min(cap)
+}
+
+pub fn assess_space_requirements(entries: &[(&Path, u64)]) -> SpacePreflight {
+    use std::collections::BTreeMap;
+
+    let mut grouped: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for (raw_path, bytes) in entries {
+        if raw_path.as_os_str().is_empty() || *bytes == 0 {
+            continue;
+        }
+        let label = drive_label(raw_path);
+        grouped
+            .entry(label)
+            .and_modify(|(_, sum)| *sum = sum.saturating_add(*bytes))
+            .or_insert_with(|| ((*raw_path).to_path_buf(), *bytes));
+    }
+
+    let mut drives = Vec::with_capacity(grouped.len());
+    let mut all_ok = true;
+    for (drive, (probe, required_bytes)) in grouped {
+        let Some(free_bytes) = free_bytes(&probe) else {
+            continue;
+        };
+        let ok = free_bytes >= required_bytes;
+        if !ok {
+            all_ok = false;
+        }
+        drives.push(DriveSpaceRequirement {
+            drive,
+            required_bytes,
+            free_bytes,
+            shortage_bytes: required_bytes.saturating_sub(free_bytes),
+            ok,
+        });
+    }
+
+    SpacePreflight {
+        ok: all_ok,
+        drives,
     }
 }
 
@@ -1586,203 +2163,1004 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
-/// Minimum Native `pipelines.bin` size before checking Windows `D3DSCache` size ratio.
-const MIN_PIPELINE_CACHE_FOR_D3DS_CHECK: u64 = 512 << 20;
-
-fn format_cache_size(bytes: u64) -> String {
-    if bytes >= 1 << 30 {
-        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{} MiB", bytes >> 20)
-    }
-}
-
-/// Largest `*_VEN_*.dxcache` file under `%LOCALAPPDATA%\D3DSCache\*\`.
-fn largest_d3ds_cache_bytes(local_appdata: &Path) -> Option<u64> {
-    let root = local_appdata.join("D3DSCache");
-    let mut best = None;
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(files) = fs::read_dir(dir) else { continue };
-        for file in files.flatten() {
-            let path = file.path();
-            let is_dxcache = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dxcache"));
-            let is_card_cache = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_uppercase().contains("_VEN_"));
-            if is_dxcache
-                && is_card_cache
-                && let Ok(meta) = fs::metadata(&path)
-            {
-                let len = meta.len();
-                if best.is_none_or(|prev| len > prev) {
-                    best = Some(len);
-                }
-            }
-        }
-    }
-    best
-}
-
-fn dir_file_bytes(root: &Path) -> Option<u64> {
-    let mut total = 0u64;
-    let mut found = false;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push(entry.path());
-            } else if ft.is_file()
-                && let Ok(meta) = entry.metadata()
-            {
-                total = total.saturating_add(meta.len());
-                found = true;
-            }
-        }
-    }
-    found.then_some(total)
-}
-
-/// Combined shader cache bytes visible to the GPU driver:
-/// - Largest `*_VEN_*.dxcache` file under `%LOCALAPPDATA%\D3DSCache\*\`
-/// - On NVIDIA (`vendor == 0x10de`), also sums `%LOCALAPPDATA%\NVIDIA\DXCache`,
-///   `..\LocalLow\NVIDIA\PerDriverVersion\DXCache`, and Tequila's redirected
-///   `%LOCALAPPDATA%\larp\dxcache` (`driver_profile.rs`) when present.
-fn shader_cache_bytes(vendor: u32, local_appdata: &Path) -> Option<u64> {
-    let mut total = largest_d3ds_cache_bytes(local_appdata);
-    if vendor == 0x10de {
-        let nv_local = local_appdata.join("NVIDIA").join("DXCache");
-        let nv_locallow = local_appdata
-            .parent()
-            .map(|p| p.join("LocalLow").join("NVIDIA").join("PerDriverVersion").join("DXCache"));
-        let larp_dxcache = local_appdata.join("larp").join("dxcache");
-        for dir in [Some(nv_local), nv_locallow, Some(larp_dxcache)].into_iter().flatten() {
-            if let Some(bytes) = dir_file_bytes(&dir) {
-                total = Some(total.unwrap_or(0).saturating_add(bytes));
-            }
-        }
-    }
-    total
-}
-
-fn check_d3ds_cache(facts: &Facts, cache_dir: &Path, local_appdata: Option<&Path>) -> Option<Check> {
-    if cache_dir.as_os_str().is_empty() {
-        return None;
-    }
-    let code_bytes = fs::metadata(cache_dir.join("pipelines").join("pc").join("pipelines.bin")).ok()?.len();
-    if code_bytes < MIN_PIPELINE_CACHE_FOR_D3DS_CHECK {
-        return None;
-    }
-    let local = local_appdata?;
-    let title = "Direct3D shader cache";
-    let nvidia = facts.vendor == 0x10de;
-    let nvidia_tip = if nvidia {
-        " In NVIDIA Control Panel → Manage 3D settings, set Shader Cache Size to 10 GB (or Unlimited) to prevent mid-game and cutscene shader stutters. If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."
-    } else {
-        " Make sure disk cleanup or driver settings are not capping or clearing Windows' Direct3D shader cache."
-    };
-    let Some(cache_bytes) = shader_cache_bytes(facts.vendor, local) else {
-        let label = if nvidia {
-            "No Windows D3DSCache or NVIDIA DXCache files"
-        } else {
-            "No Windows D3DSCache file"
-        };
-        return Some(Check::new(
-            "d3dscache",
-            title,
-            Status::Warn,
-            format!(
-                "{label} found yet for your {} pipeline cache.{nvidia_tip}",
-                format_cache_size(code_bytes)
-            ),
-        ));
-    };
-    if cache_bytes < code_bytes / 4 {
-        let label = if nvidia {
-            "Shader cache (D3DSCache + NVIDIA DXCache)"
-        } else {
-            "Windows D3DSCache"
-        };
-        Some(Check::new(
-            "d3dscache",
-            title,
-            Status::Warn,
-            format!(
-                "{label} is only {} for a {} pipeline cache — it may be capped or pruned.{nvidia_tip}",
-                format_cache_size(cache_bytes),
-                format_cache_size(code_bytes)
-            ),
-        ))
-    } else {
-        Some(Check::new(
-            "d3dscache",
-            title,
-            Status::Ok,
-            format!(
-                "{} cached for a {} pipeline cache.",
-                format_cache_size(cache_bytes),
-                format_cache_size(code_bytes)
-            ),
-        ))
-    }
-}
-
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(
-    config: &Config,
-    root: &Path,
-    console: &str,
-    texture: &str,
-    upscaler: &str,
-    upscaler_mode: &str,
-) -> Vec<Check> {
-    let mut checks = quiet_checks(config, root, console, texture, upscaler, upscaler_mode);
-    // (After the pagefile.)
-    let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
-    if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
-        checks.insert(at, check);
-    }
-    checks
-}
-
-/// The checks that start no program of ours.
-pub fn quiet_checks(
-    config: &Config,
-    root: &Path,
-    console: &str,
-    texture: &str,
-    upscaler: &str,
-    upscaler_mode: &str,
-) -> Vec<Check> {
+pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
+    let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture, &config.launch.resolution, upscaler, upscaler_mode));
+    checks.extend(check_preset(&facts, console, texture, &config.auto_tune_mode));
     checks.push(check_pagefile(&facts));
-    checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
+    if let Some(reason) = crate::cpu::incompatibility(exe) {
+        checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
+    } else {
+        checks.extend(check_nvprofile(&facts, config, root));
+    }
+    checks.extend(check_gpu_preference(&facts, exe, root));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
-    checks.push(check_memory(&facts, &config.paths.cache_dir));
-    checks.extend(check_native(config));
-    checks.extend(check_rebar(&facts, crate::native::chosen(config)));
-    if crate::native::chosen(config) {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        checks.extend(check_d3ds_cache(&facts, &config.paths.cache_dir, local.as_deref()));
-    }
+    checks.push(check_memory(
+        &facts,
+        &crate::config::resolve_native_cache_dir(&config.paths.cache_dir),
+    ));
     checks
+}
+
+fn validated_system_drive() -> Result<String> {
+    let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let drive = raw_drive.trim();
+    anyhow::ensure!(
+        drive.len() == 2
+            && drive.as_bytes()[0].is_ascii_alphabetic()
+            && drive.as_bytes()[1] == b':',
+        "Unexpected SystemDrive value"
+    );
+    Ok(drive.to_owned())
+}
+
+fn pagefile_ps_snippet(drive: &str) -> String {
+    format!(
+        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('{drive}\\pagefile.sys 0 0')"
+    )
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const C_PAGEFILE_HEADROOM_EXTRA: u64 = 25 * GIB;
+const ALT_PAGEFILE_HEADROOM_EXTRA: u64 = 15 * GIB;
+const C_CRASH_DUMP_MIN_FREE: u64 = 4 * GIB;
+const DRIVE_FIXED: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeCandidate {
+    pub drive: String,
+    pub is_fixed: bool,
+    pub is_ntfs: bool,
+    pub is_removable_or_usb: bool,
+    pub is_ssd: bool,
+    pub free_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PagefilePlan {
+    pub entries: Vec<String>,
+    pub target_drive: String,
+    pub initial_mb: u64,
+    pub max_mb: u64,
+    pub keep_c_crash_dump: bool,
+    pub leave_system_managed: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleUacPlan {
+    pub script: String,
+    pub actions: Vec<String>,
+    pub reboot_reasons: Vec<String>,
+}
+
+fn normalize_drive_letter(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Computes the safest Windows pagefile placement and sizing plan for the host RAM and volumes.
+///
+/// Never places a pagefile on USB/removable/non-NTFS volumes and never produces a plan that
+/// would leave any target drive below 15 GiB of free headroom.
+pub fn plan_smart_pagefile(
+    ram_gb: f64,
+    preferred_game_drive: Option<&str>,
+    volumes: &[VolumeCandidate],
+    current_is_system_managed: bool,
+) -> Option<PagefilePlan> {
+    let (init_mb, max_mb) = if ram_gb <= 16.5 {
+        (20480u64, 32768u64)
+    } else if ram_gb <= 33.0 {
+        (16384u64, 24576u64)
+    } else {
+        (8192u64, 16384u64)
+    };
+
+    let eligible: Vec<(&VolumeCandidate, String)> = volumes
+        .iter()
+        .filter(|v| v.is_fixed && v.is_ntfs && !v.is_removable_or_usb)
+        .filter_map(|v| normalize_drive_letter(&v.drive).map(|d| (v, d)))
+        .collect();
+
+    if eligible.is_empty() {
+        return None;
+    }
+
+    let c_vol = eligible.iter().find(|(_, d)| d == "C:").map(|(v, _)| *v);
+    if ram_gb > 33.0
+        && current_is_system_managed
+        && c_vol.is_some_and(|c| c.free_bytes >= C_PAGEFILE_HEADROOM_EXTRA)
+    {
+        return Some(PagefilePlan {
+            entries: vec![r"?:\pagefile.sys".to_owned()],
+            target_drive: "C:".to_owned(),
+            initial_mb: 0,
+            max_mb: 0,
+            keep_c_crash_dump: false,
+            leave_system_managed: true,
+            reason: "System has over 33 GB RAM and C: has ample free space; keeping Windows System Managed pagefile.".to_owned(),
+        });
+    }
+
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+    let c_headroom = max_bytes.saturating_add(C_PAGEFILE_HEADROOM_EXTRA);
+    let alt_headroom = max_bytes.saturating_add(ALT_PAGEFILE_HEADROOM_EXTRA);
+
+    if let Some(c) = c_vol {
+        if (c.is_ssd || eligible.len() == 1) && c.free_bytes >= c_headroom {
+            return Some(PagefilePlan {
+                entries: vec![format!("C:\\pagefile.sys {init_mb} {max_mb}")],
+                target_drive: "C:".to_owned(),
+                initial_mb: init_mb,
+                max_mb,
+                keep_c_crash_dump: false,
+                leave_system_managed: false,
+                reason: format!("Placed {init_mb}–{max_mb} MB pagefile on C: with >= 25 GiB headroom."),
+            });
+        }
+    }
+
+    let preferred = preferred_game_drive.and_then(normalize_drive_letter);
+    let best_alt = eligible
+        .iter()
+        .filter(|(v, d)| d != "C:" && v.free_bytes >= alt_headroom)
+        .max_by_key(|(v, d)| {
+            let is_preferred = preferred.as_deref() == Some(d.as_str());
+            (v.is_ssd, is_preferred, v.free_bytes)
+        });
+
+    if let Some((alt, alt_drive)) = best_alt {
+        let mut entries = vec![format!("{alt_drive}\\pagefile.sys {init_mb} {max_mb}")];
+        let keep_c_crash_dump = c_vol.is_some_and(|c| c.free_bytes >= C_CRASH_DUMP_MIN_FREE);
+        if keep_c_crash_dump {
+            entries.push("C:\\pagefile.sys 1024 2048".to_owned());
+        }
+        let kind = if alt.is_ssd { "SSD" } else { "HDD" };
+        let reason = if keep_c_crash_dump {
+            format!(
+                "Placed {init_mb}–{max_mb} MB pagefile on internal NTFS {kind} {alt_drive} with >= 15 GiB headroom and kept 1–2 GB crash-dump pagefile on C:."
+            )
+        } else {
+            format!(
+                "Placed {init_mb}–{max_mb} MB pagefile on internal NTFS {kind} {alt_drive} with >= 15 GiB headroom."
+            )
+        };
+        return Some(PagefilePlan {
+            entries,
+            target_drive: alt_drive.clone(),
+            initial_mb: init_mb,
+            max_mb,
+            keep_c_crash_dump,
+            leave_system_managed: false,
+            reason,
+        });
+    }
+
+    // Fallback to C: HDD only if no alternative drive fits and C: keeps >= 25 GiB free.
+    if let Some(c) = c_vol {
+        if c.free_bytes >= c_headroom {
+            return Some(PagefilePlan {
+                entries: vec![format!("C:\\pagefile.sys {init_mb} {max_mb}")],
+                target_drive: "C:".to_owned(),
+                initial_mb: init_mb,
+                max_mb,
+                keep_c_crash_dump: false,
+                leave_system_managed: false,
+                reason: format!("No alternative drive met headroom requirements; placed {init_mb}–{max_mb} MB pagefile on C:."),
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn query_volume_storage_traits(drive_letter: char) -> (bool, bool) {
+    // Returns (is_removable_or_usb, is_ssd).
+    use std::ffi::c_void;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_PROPERTY: u32 = 0;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const BUS_TYPE_USB: u32 = 7;
+    const BUS_TYPE_SD: u32 = 12;
+    const BUS_TYPE_MMC: u32 = 13;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let device_path = format!("\\\\.\\{drive_letter}:");
+    let wide: Vec<u16> = device_path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16; opening with desired_access=0 allows metadata IOCTLs.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return (false, true);
+    }
+
+    let mut is_removable_or_usb = false;
+    let mut is_ssd = true;
+
+    let dev_query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut dev_buf = [0u8; 512];
+    let mut bytes_returned = 0u32;
+    // SAFETY: buffers are valid stack allocations matching the passed sizes.
+    let ok_dev = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&dev_query as *const StoragePropertyQuery).cast::<c_void>(),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            dev_buf.as_mut_ptr().cast::<c_void>(),
+            dev_buf.len() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_dev != 0 && bytes_returned >= 32 {
+        let removable_media = dev_buf[11] != 0;
+        let bus_type = u32::from_le_bytes([dev_buf[28], dev_buf[29], dev_buf[30], dev_buf[31]]);
+        if removable_media
+            || bus_type == BUS_TYPE_USB
+            || bus_type == BUS_TYPE_SD
+            || bus_type == BUS_TYPE_MMC
+        {
+            is_removable_or_usb = true;
+        }
+    }
+
+    let seek_query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut seek_buf = [0u8; 16];
+    bytes_returned = 0;
+    // SAFETY: buffers are valid stack allocations matching the passed sizes.
+    let ok_seek = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&seek_query as *const StoragePropertyQuery).cast::<c_void>(),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            seek_buf.as_mut_ptr().cast::<c_void>(),
+            seek_buf.len() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_seek != 0 && bytes_returned >= 9 {
+        is_ssd = seek_buf[8] == 0;
+    }
+
+    // SAFETY: `handle` is a valid non-sentinel handle obtained from CreateFileW.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    (is_removable_or_usb, is_ssd)
+}
+
+/// Enumerates mounted Windows logical drives and classifies fixed NTFS volumes,
+/// rejecting USB/SD/MMC devices and detecting SSD vs HDD seek penalty.
+#[cfg(windows)]
+pub fn enumerate_fixed_ntfs_volumes() -> Vec<VolumeCandidate> {
+    use windows::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    };
+    use windows::core::PCWSTR;
+
+    let mut buf = vec![0u16; 512];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let mut out = Vec::new();
+    for root in slice.split(|&c| c == 0) {
+        if root.is_empty() {
+            continue;
+        }
+        let root_str = String::from_utf16_lossy(root);
+        let Some(drive_char) = root_str.chars().next().filter(|c| c.is_ascii_alphabetic()) else {
+            continue;
+        };
+        let wide: Vec<u16> = root.iter().copied().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        let is_fixed = drive_type == DRIVE_FIXED;
+
+        let mut fs_name = [0u16; 32];
+        // SAFETY: `wide` is NUL-terminated UTF-16; `fs_name` is a valid output buffer.
+        let vol_ok = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_name),
+            )
+        }
+        .is_ok();
+        let fs_len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+        let is_ntfs = vol_ok
+            && String::from_utf16_lossy(&fs_name[..fs_len]).eq_ignore_ascii_case("NTFS");
+
+        let mut avail = 0u64;
+        // SAFETY: `wide` is NUL-terminated UTF-16; `avail` is valid stack storage.
+        let free_ok = unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), None, None)
+        }
+        .is_ok();
+        let free_bytes = if free_ok { avail } else { 0 };
+
+        let (is_removable_or_usb, is_ssd) = if is_fixed {
+            query_volume_storage_traits(drive_char.to_ascii_uppercase())
+        } else {
+            (true, false)
+        };
+
+        out.push(VolumeCandidate {
+            drive: format!("{}:", drive_char.to_ascii_uppercase()),
+            is_fixed,
+            is_ntfs,
+            is_removable_or_usb,
+            is_ssd,
+            free_bytes,
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_fixed_ntfs_volumes() -> Vec<VolumeCandidate> {
+    Vec::new()
+}
+
+pub fn smart_pagefile_ps_snippet(plan: &PagefilePlan) -> String {
+    if plan.leave_system_managed {
+        return restore_default_pagefile_ps_snippet();
+    }
+    let quoted_entries = plan
+        .entries
+        .iter()
+        .map(|e| ps_single_quote(e))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "try {{ Get-CimInstance -ClassName Win32_ComputerSystem | Set-CimInstance -Property @{{ AutomaticManagedPagefile = $false }} -ErrorAction SilentlyContinue }} catch {{}}; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @({quoted_entries})"
+    )
+}
+
+pub fn restore_default_pagefile_ps_snippet() -> String {
+    "try { Get-CimInstance -ClassName Win32_ComputerSystem | Set-CimInstance -Property @{ AutomaticManagedPagefile = $true } -ErrorAction SilentlyContinue } catch {}; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('?:\\pagefile.sys')".to_owned()
+}
+
+fn dev_mode_ps_snippet() -> &'static str {
+    "& \"$env:SystemRoot\\System32\\reg.exe\" add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\" /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"Failed to enable Developer Mode (exit $LASTEXITCODE)\" }"
+}
+
+fn vcredist_ps_snippet(installer: &Path) -> String {
+    format!(
+        "$vc = Start-Process -FilePath {} -ArgumentList @('/install','/quiet','/norestart') -WindowStyle Hidden -Wait -PassThru; if ($null -eq $vc) {{ throw 'vcredist failed to start' }} elseif ($vc.ExitCode -eq 0) {{ }} elseif ($vc.ExitCode -eq 3010) {{ $script:vcredistReboot = $true }} else {{ throw \"vcredist failed (exit $($vc.ExitCode))\" }}",
+        ps_single_quote(&installer.to_string_lossy())
+    )
+}
+
+/// Collapses all requested administrator setup actions into one elevated PowerShell script
+/// requiring a single UAC prompt. Exit code `0` means success; `3010` means success with a
+/// VC++ reboot required (`"vcredist"`); any other non-zero exit indicates at least one failure.
+pub fn build_single_uac_setup_plan(
+    pagefile: Option<&PagefilePlan>,
+    enable_hags: bool,
+    enable_dev_mode: bool,
+    nvprofile_native_exe: Option<&Path>,
+    nvprofile_classic_exe: Option<&Path>,
+    vcredist_installer: Option<&Path>,
+) -> SingleUacPlan {
+    let mut actions: Vec<String> = Vec::new();
+    let mut reboot_reasons: Vec<String> = Vec::new();
+    let mut steps: Vec<String> = Vec::new();
+
+    if let Some(plan) = pagefile {
+        if !plan.leave_system_managed {
+            actions.push("pagefile".to_owned());
+            reboot_reasons.push("pagefile".to_owned());
+            steps.push(smart_pagefile_ps_snippet(plan));
+        }
+    }
+
+    if enable_hags {
+        actions.push("hags".to_owned());
+        reboot_reasons.push("hags".to_owned());
+        steps.push(hags_ps_snippet().to_owned());
+    }
+
+    if enable_dev_mode {
+        actions.push("devmode".to_owned());
+        steps.push(dev_mode_ps_snippet().to_owned());
+    }
+
+    let mut nv_steps: Vec<String> = Vec::new();
+    if let Some(native_exe) = nvprofile_native_exe {
+        let root = native_exe.parent().unwrap_or_else(|| Path::new("."));
+        let target = native_program_target(root);
+        let target_str = target.to_string_lossy();
+        let target_arg = if target_str.contains(' ') {
+            ps_single_quote(&format!("\"{target_str}\""))
+        } else {
+            ps_single_quote(&target_str)
+        };
+        nv_steps.push(format!(
+            "$nv = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{target_arg}) -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nv-profile failed' }}",
+            ps_single_quote(&native_exe.to_string_lossy()),
+            ps_single_quote(&root.to_string_lossy()),
+        ));
+    }
+    if let Some(classic_exe) = nvprofile_classic_exe {
+        let root = classic_exe.parent().unwrap_or_else(|| Path::new("."));
+        nv_steps.push(format!(
+            "$nvClassic = Start-Process -FilePath {} -ArgumentList @('nvprofile') -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nvClassic -or ($nvClassic.ExitCode -ne 0 -and $nvClassic.ExitCode -ne 3)) {{ throw 'classic nvprofile failed' }}",
+            ps_single_quote(&classic_exe.to_string_lossy()),
+            ps_single_quote(&root.to_string_lossy()),
+        ));
+    }
+    if !nv_steps.is_empty() {
+        actions.push("nvprofile".to_owned());
+        steps.push(nv_steps.join("; "));
+    }
+
+    if let Some(installer) = vcredist_installer {
+        actions.push("vcredist".to_owned());
+        steps.push(vcredist_ps_snippet(installer));
+    }
+
+    let body = steps
+        .iter()
+        .map(|s| format!("try {{ {s} }} catch {{ $script:hadError = 1 }}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let script = if body.is_empty() {
+        "exit 0".to_owned()
+    } else {
+        format!(
+            "$script:hadError = 0; $script:vcredistReboot = $false; {body}; if ($script:hadError -ne 0) {{ exit $script:hadError }}; if ($script:vcredistReboot) {{ exit 3010 }}; exit 0"
+        )
+    };
+
+    SingleUacPlan {
+        script,
+        actions,
+        reboot_reasons,
+    }
+}
+
+fn hags_ps_snippet() -> &'static str {
+    // Use reg.exe add (never New-Item -Force on an existing registry key, which deletes and
+    // recreates the entire GraphicsDrivers subtree and fails on protected/open subkeys).
+    "& \"$env:SystemRoot\\System32\\reg.exe\" add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\" /v HwSchMode /t REG_DWORD /d 2 /f | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"Failed to write HwSchMode (exit $LASTEXITCODE)\" }"
+}
+
+fn verify_hags_applied() -> Result<()> {
+    if reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d)) == Some(2) {
+        Ok(())
+    } else {
+        bail!("Hardware-accelerated GPU scheduling did not update.")
+    }
+}
+
+fn verify_pagefile_applied() -> Result<()> {
+    if reg_value(MEMORY_KEY, "PagingFiles")
+        .as_deref()
+        .map(parse_pagefile)
+        == Some(Pagefile::Managed)
+    {
+        Ok(())
+    } else {
+        bail!("Windows pagefile setting did not update.")
+    }
+}
+
+fn verify_smart_pagefile_applied(plan: &PagefilePlan) -> Result<()> {
+    if plan.leave_system_managed {
+        return verify_pagefile_applied();
+    }
+    match reg_value(MEMORY_KEY, "PagingFiles")
+        .as_deref()
+        .map(parse_pagefile)
+    {
+        Some(Pagefile::Custom(mb)) if mb >= plan.max_mb.min(1024) => Ok(()),
+        Some(Pagefile::Managed) => Ok(()),
+        _ => bail!("Windows pagefile setting did not update."),
+    }
+}
+
+/// Restores Windows pagefile management back to Windows default (`?:\pagefile.sys`).
+pub fn restore_default_pagefile() -> Result<String> {
+    elevated_powershell(&restore_default_pagefile_ps_snippet())?;
+    verify_pagefile_applied()?;
+    Ok("Windows pagefile restored to System Managed default. Restart Windows to apply it.".into())
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleUacOutcome {
+    pub applied: bool,
+    pub declined: bool,
+    pub actions: Vec<String>,
+    pub reboot: crate::system_state::RebootStatus,
+    pub probe: Option<crate::hardware::NativeRebarStatus>,
+    pub detail: String,
+}
+
+fn preferred_game_drive(config: &Config, root: &Path) -> Option<String> {
+    let candidate = if !config.paths.game_dir.as_os_str().is_empty() {
+        config.paths.game_dir.as_path()
+    } else if !config.paths.cache_dir.as_os_str().is_empty() {
+        config.paths.cache_dir.as_path()
+    } else {
+        root
+    };
+    normalize_drive_letter(&candidate.to_string_lossy())
+}
+
+fn vcredist_missing() -> bool {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let dll = PathBuf::from(root).join("System32").join("vcruntime140_1.dll");
+        !dll.is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn find_local_vcredist_installer(root: &Path) -> Option<PathBuf> {
+    for candidate in [
+        root.join("vc_redist.x64.exe"),
+        root.join("runtimes").join("vc_redist.x64.exe"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Runs all needed administrator PC setup fixes (Smart Pagefile, HAGS, Case 5 Dev Mode,
+/// NVIDIA DRS Native + Classic profiles, and VC++ 2015-2022 x64 if present/missing) in ONE
+/// single UAC elevation pass. Never loops if the user cancels UAC.
+pub fn run_single_uac_setup(
+    config: &Config,
+    root: &Path,
+    include_dev_mode: bool,
+) -> Result<SingleUacOutcome> {
+    let facts = facts();
+    let probe = crate::hardware::native_rebar_status();
+
+    let pf_check = check_pagefile(&facts);
+    let current_pf_managed = reg_value(MEMORY_KEY, "PagingFiles")
+        .as_deref()
+        .map(parse_pagefile)
+        == Some(Pagefile::Managed);
+    let smart_pf = if pf_check.status != Status::Ok {
+        let vols = enumerate_fixed_ntfs_volumes();
+        let pref = preferred_game_drive(config, root);
+        plan_smart_pagefile(facts.ram_gb, pref.as_deref(), &vols, current_pf_managed)
+    } else {
+        None
+    };
+
+    let enable_hags = check_hags(&facts).is_some_and(|c| c.status != Status::Ok);
+    let enable_dev_mode =
+        !probe.dev_mode_enabled && (include_dev_mode || probe.routing_case == 5);
+
+    let needs_nvprofile = facts.vendor == 0x10DE
+        && (check_nvprofile(&facts, config, root).is_some_and(|c| c.status != Status::Ok)
+            || probe.needs_auto_drs_setup
+            || probe.routing_case == 5
+            || probe.routing_case == 6);
+    let native_exe = if needs_nvprofile
+        && config.paths.larp_exe.is_file()
+        && crate::cpu::incompatibility(&config.paths.larp_exe).is_none()
+    {
+        Some(config.paths.larp_exe.clone())
+    } else {
+        None
+    };
+    let classic_exe = if needs_nvprofile {
+        crate::updater::materialize_classic_engine(root)
+            .ok()
+            .flatten()
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    let vcredist_path = if vcredist_missing() {
+        find_local_vcredist_installer(root)
+    } else {
+        None
+    };
+
+    let plan = build_single_uac_setup_plan(
+        smart_pf.as_ref(),
+        enable_hags,
+        enable_dev_mode,
+        native_exe.as_deref(),
+        classic_exe.as_deref(),
+        vcredist_path.as_deref(),
+    );
+
+    if plan.actions.is_empty() {
+        return Ok(SingleUacOutcome {
+            applied: false,
+            declined: false,
+            actions: Vec::new(),
+            reboot: crate::system_state::current_reboot_status(),
+            probe: Some(probe),
+            detail: "PC setup is already up to date.".into(),
+        });
+    }
+
+    match elevated_powershell_status(&plan.script)? {
+        None => Ok(SingleUacOutcome {
+            applied: false,
+            declined: true,
+            actions: plan.actions,
+            reboot: crate::system_state::current_reboot_status(),
+            probe: None,
+            detail: "Administrator approval was declined.".into(),
+        }),
+        Some(code) if code == 0 || code == 3010 => {
+            let mut reasons: Vec<&str> = plan.reboot_reasons.iter().map(String::as_str).collect();
+            if code == 3010 {
+                reasons.push("vcredist");
+            }
+            if !reasons.is_empty() {
+                let _ = crate::system_state::record_reboot_reasons(&reasons);
+            }
+            let refreshed_probe = if plan
+                .actions
+                .iter()
+                .any(|a| a == "devmode" || a == "nvprofile")
+            {
+                Some(crate::hardware::native_rebar_status())
+            } else {
+                None
+            };
+            Ok(SingleUacOutcome {
+                applied: true,
+                declined: false,
+                actions: plan.actions,
+                reboot: crate::system_state::current_reboot_status(),
+                probe: refreshed_probe,
+                detail: if reasons.is_empty() {
+                    "PC setup fixes applied.".into()
+                } else {
+                    "PC setup fixes applied. Restart Windows to activate system memory/GPU changes.".into()
+                },
+            })
+        }
+        Some(code) => {
+            // Even on partial failure, record reboot reasons for any step that succeeded in registry.
+            let mut partial_reasons: Vec<&str> = Vec::new();
+            if let Some(ref pf) = smart_pf {
+                if verify_smart_pagefile_applied(pf).is_ok() {
+                    partial_reasons.push("pagefile");
+                }
+            }
+            if enable_hags && verify_hags_applied().is_ok() {
+                partial_reasons.push("hags");
+            }
+            if !partial_reasons.is_empty() {
+                let _ = crate::system_state::record_reboot_reasons(&partial_reasons);
+            }
+            bail!("One or more PC setup fixes did not complete (exit code {code}).")
+        }
+    }
+}
+
+fn caller_dxcache_dir() -> Option<PathBuf> {
+    if std::env::var_os("LARP_CACHE_DIR").is_some() {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(local).join("larp").join("dxcache"))
+}
+
+fn nvprofile_ps_snippet_with(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
+    let target = native_program_target(root);
+    let target_str = target.to_string_lossy();
+    let target_arg = if target_str.contains(' ') {
+        ps_single_quote(&format!("\"{target_str}\""))
+    } else {
+        ps_single_quote(&target_str)
+    };
+    let dxcache_args = dxcache.map_or_else(String::new, |path| {
+        let path_str = path.to_string_lossy();
+        let path_arg = if path_str.contains(' ') {
+            ps_single_quote(&format!("\"{path_str}\""))
+        } else {
+            ps_single_quote(&path_str)
+        };
+        format!(",'--dxcache-dir',{path_arg}")
+    });
+    let mut script = format!(
+        "$nv = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{target_arg}{dxcache_args}) -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nv-profile failed' }}",
+        ps_single_quote(&exe.to_string_lossy()),
+        ps_single_quote(&root.to_string_lossy()),
+    );
+    let classic_exe = crate::updater::materialize_classic_engine(root)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| root.join(crate::updater::CLASSIC_ENGINE_NAME));
+    if classic_exe.is_file() {
+        script.push_str(&format!(
+            "; $nvClassic = Start-Process -FilePath {} -ArgumentList @('nvprofile') -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nvClassic -or ($nvClassic.ExitCode -ne 0 -and $nvClassic.ExitCode -ne 3)) {{ throw 'classic nvprofile failed' }}",
+            ps_single_quote(&classic_exe.to_string_lossy()),
+            ps_single_quote(&root.to_string_lossy()),
+        ));
+    }
+    script
+}
+
+fn nvprofile_ps_snippet(exe: &Path, root: &Path) -> String {
+    nvprofile_ps_snippet_with(exe, root, caller_dxcache_dir().as_deref())
+}
+
+fn verify_nvprofile_applied(config: &Config, root: &Path) -> Result<()> {
+    let exe = &config.paths.larp_exe;
+    let probe = crate::hardware::native_rebar_status();
+    let resolved = crate::hardware::resolve_active_engine(&config.launch.engine, &probe);
+    if resolved.active == "classic" {
+        let classic_exe = crate::updater::materialize_classic_engine(root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| root.join(crate::updater::CLASSIC_ENGINE_NAME));
+        if classic_exe.is_file() {
+            return match query_classic_nvprofile_status(&classic_exe, root) {
+                Some(Some(2048)) => Ok(()),
+                Some(Some(mb)) => bail!("Classic NVIDIA shader cache profile reported {mb} MB instead of 2048 MB. Approve the Administrator (UAC) prompt and retry."),
+                Some(None) => bail!("Classic NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
+                None => bail!("Classic NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),
+            };
+        }
+    }
+    match query_nvprofile_status(exe, root) {
+        Some(NvProfileStatus {
+            heap_mb: Some(2048),
+            rbar_enabled: true,
+        }) => Ok(()),
+        Some(NvProfileStatus {
+            heap_mb: Some(2048),
+            rbar_enabled: false,
+        }) => bail!("NVIDIA shader cache profile did not enable Resizable BAR. Approve the Administrator (UAC) prompt and retry."),
+        Some(NvProfileStatus {
+            heap_mb: Some(mb), ..
+        }) => bail!("NVIDIA shader cache profile reported {mb} MB instead of 2048 MB. Approve the Administrator (UAC) prompt and retry."),
+        Some(NvProfileStatus { heap_mb: None, .. }) => bail!("NVIDIA shader cache profile could not be saved. Approve the Administrator (UAC) prompt and retry."),
+        None => bail!("NVIDIA shader cache profile did not persist. Check that your NVIDIA driver is active and retry."),
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFixFailure {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFixReport {
+    pub applied: Vec<String>,
+    pub messages: std::collections::BTreeMap<String, String>,
+    pub failed: Vec<BatchFixFailure>,
+    pub reboot_needed: bool,
+}
+
+/// Applies multiple PC Setup fixes together, collapsing all requested administrator actions
+/// (`pagefile`, `hags`, `nvprofile`) into a single UAC elevation prompt and verifying each result.
+pub fn apply_batch(ids: &[String], config: &Config, root: &Path) -> BatchFixReport {
+    let mut report = BatchFixReport::default();
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+
+    let mut admin_steps: Vec<(String, String)> = Vec::new();
+    for id in unique {
+        match id.as_str() {
+            "gpupref" | "shaders" => match apply(&id, config, root) {
+                Ok(msg) => {
+                    report.messages.insert(id.clone(), msg);
+                    report.applied.push(id);
+                }
+                Err(err) => report.failed.push(BatchFixFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            },
+            "pagefile" => {
+                let f = facts();
+                let current_managed = reg_value(MEMORY_KEY, "PagingFiles")
+                    .as_deref()
+                    .map(parse_pagefile)
+                    == Some(Pagefile::Managed);
+                let vols = enumerate_fixed_ntfs_volumes();
+                let pref = preferred_game_drive(config, root);
+                if let Some(plan) = plan_smart_pagefile(f.ram_gb, pref.as_deref(), &vols, current_managed) {
+                    admin_steps.push((id, smart_pagefile_ps_snippet(&plan)));
+                } else {
+                    match validated_system_drive() {
+                        Ok(drive) => admin_steps.push((id, pagefile_ps_snippet(&drive))),
+                        Err(err) => report.failed.push(BatchFixFailure {
+                            id,
+                            error: format!("{err:#}"),
+                        }),
+                    }
+                }
+            }
+            "hags" => admin_steps.push((id, hags_ps_snippet().to_owned())),
+            "nvprofile" => {
+                let exe = &config.paths.larp_exe;
+                if let Some(reason) = crate::cpu::incompatibility(exe) {
+                    report.failed.push(BatchFixFailure { id, error: reason });
+                } else {
+                    admin_steps.push((id, nvprofile_ps_snippet(exe, root)));
+                }
+            }
+            _ => report.failed.push(BatchFixFailure {
+                id: id.clone(),
+                error: format!("Nothing to apply for {id}"),
+            }),
+        }
+    }
+
+    if !admin_steps.is_empty() {
+        if admin_steps.len() == 1 {
+            let (id, _) = admin_steps.into_iter().next().unwrap();
+            match apply(&id, config, root) {
+                Ok(msg) => {
+                    if id == "pagefile" || id == "hags" {
+                        report.reboot_needed = true;
+                    }
+                    report.messages.insert(id.clone(), msg);
+                    report.applied.push(id);
+                }
+                Err(err) => report.failed.push(BatchFixFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            }
+        } else {
+            let combined = admin_steps
+                .iter()
+                .map(|(_, snippet)| format!("try {{ {snippet} }} catch {{ $script:hadError = 1 }}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let combined_script = format!("$script:hadError = 0; {combined}; exit $script:hadError");
+            let exec_err = elevated_powershell(&combined_script).err();
+            let exe = &config.paths.larp_exe;
+            let mut admin_outcomes: Vec<(String, Result<(&'static str, bool)>)> = Vec::with_capacity(admin_steps.len());
+            for (id, _) in admin_steps {
+                let outcome = match id.as_str() {
+                    "pagefile" => match reg_value(MEMORY_KEY, "PagingFiles")
+                        .as_deref()
+                        .map(parse_pagefile)
+                    {
+                        Some(Pagefile::Managed) | Some(Pagefile::Custom(_)) => Ok((
+                            "Smart Windows pagefile configured. Restart Windows to apply it.",
+                            true,
+                        )),
+                        _ => Err(anyhow::anyhow!("Windows pagefile setting did not update.")),
+                    },
+                    "hags" => verify_hags_applied()
+                        .map(|()| ("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.", true)),
+                    "nvprofile" => verify_nvprofile_applied(config, root)
+                        .map(|()| ("NVIDIA shader cache profile applied.", false)),
+                    _ => continue,
+                };
+                admin_outcomes.push((id, outcome));
+            }
+            let any_admin_applied = admin_outcomes.iter().any(|(_, res)| res.is_ok());
+            for (id, outcome) in admin_outcomes {
+                match outcome {
+                    Ok((msg, reboot)) => {
+                        if reboot {
+                            report.reboot_needed = true;
+                        }
+                        report.messages.insert(id.clone(), msg.into());
+                        report.applied.push(id);
+                    }
+                    Err(err) => {
+                        let error_msg = if !any_admin_applied {
+                            exec_err
+                                .as_ref()
+                                .map(|e| format!("{e:#}"))
+                                .unwrap_or_else(|| format!("{err:#}"))
+                        } else {
+                            format!("{err:#}")
+                        };
+                        report.failed.push(BatchFixFailure { id, error: error_msg });
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
@@ -1790,41 +3168,74 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            let drive = validate_system_drive(&raw_drive)?;
-            elevated_powershell(&format!(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
-            ))?;
-            Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
+            let f = facts();
+            let current_managed = reg_value(MEMORY_KEY, "PagingFiles")
+                .as_deref()
+                .map(parse_pagefile)
+                == Some(Pagefile::Managed);
+            let vols = enumerate_fixed_ntfs_volumes();
+            let pref = preferred_game_drive(config, root);
+            if let Some(plan) = plan_smart_pagefile(f.ram_gb, pref.as_deref(), &vols, current_managed) {
+                elevated_powershell(&smart_pagefile_ps_snippet(&plan))?;
+                verify_smart_pagefile_applied(&plan)?;
+                if plan.leave_system_managed {
+                    Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
+                } else {
+                    Ok(format!(
+                        "Smart pagefile configured on {} ({}–{} GB). Restart Windows to apply it.",
+                        plan.target_drive,
+                        plan.initial_mb / 1024,
+                        plan.max_mb / 1024
+                    ))
+                }
+            } else {
+                let drive = validated_system_drive()?;
+                elevated_powershell(&pagefile_ps_snippet(&drive))?;
+                verify_pagefile_applied()?;
+                Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
+            }
         }
         "hags" => {
-            elevated_powershell(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
-            )?;
+            elevated_powershell(hags_ps_snippet())?;
+            verify_hags_applied()?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
-            } else {
+            if let Some(reason) = crate::cpu::incompatibility(exe) {
+                bail!(reason);
+            }
+            if !crate::process::run_nvprofile_elevated(exe, root) {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
+            verify_nvprofile_applied(config, root)?;
+            Ok("NVIDIA shader cache profile applied.".into())
         }
         "gpupref" => {
-            for exe in gpu_programs(config) {
-                let status = within(
-                    command("reg.exe").args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"]),
-                    HELPER_LIMIT,
-                )?;
+            let native_prog = native_program_target(root);
+            let classic_exe = root.join(crate::updater::CLASSIC_ENGINE_NAME);
+            let include_classic = classic_exe.is_file()
+                || root.join("presets").join("classic-engine").exists();
+            let mut targets: Vec<&Path> = vec![native_prog.as_path(), exe];
+            if include_classic {
+                targets.push(classic_exe.as_path());
+            }
+            for target in targets {
+                if target.as_os_str().is_empty() {
+                    continue;
+                }
+                let status = command("reg.exe")
+                    .args(["add", GPU_PREFS_KEY, "/v", &target.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
+                    .status()?;
                 if !status.success() {
                     bail!("Windows refused the GPU preference.");
                 }
             }
-            Ok("tequila.exe now runs on the High performance GPU.".into())
+            Ok("Game and engine executables now run on the High performance GPU.".into())
         }
         "shaders" => {
-            let dir = resolve_shader_replace_dir(config, root)
-                .context("Could not find the shader-replace folder to clean.")?;
+            let Some(dir) = resolve_shader_replace_dir(config, root) else {
+                return Ok("No shader-replace folder present (Native DukkanGames Engine shaders active).".into());
+            };
             let audit = audit_shader_replace(&dir);
             let mut removed = 0usize;
             for file in &audit.foreign_files {
@@ -1836,7 +3247,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 Ok("shader-replace is already clean.".into())
             } else {
                 Ok(format!(
-                    "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
+                    "Removed {removed} foreign file(s) from shader-replace."
                 ))
             }
         }
@@ -1862,7 +3273,347 @@ pub struct SaveSource {
     pub newest: u64,
 }
 
+/// Returns true when `<data_dir>/7952987A/saves` contains at least one save file.
+pub fn has_saved_game_data(data_dir: &Path) -> bool {
+    if data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let saves = data_dir.join(TITLE).join("saves");
+    if !saves.is_dir() {
+        return false;
+    }
+    let mut stack = vec![saves];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn unique_backup_dir(title: &Path, stamp: u128) -> PathBuf {
+    let base = title.join(format!("saves-backup-{stamp}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u32..10_000 {
+        let candidate = title.join(format!("saves-backup-{stamp}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    title.join(format!("saves-backup-{stamp}-{}", std::process::id()))
+}
+
+pub fn parse_xbox_save_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        rest = &tail[len..];
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+pub fn parse_version_dir_num(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProgressionScore {
+    pub valid_story_slots: usize,
+    pub max_story_revision: u64,
+    pub sum_story_revisions: u64,
+    pub total_story_bytes: u64,
+    pub max_any_revision: u64,
+    pub total_files: usize,
+    pub newest_valid_unix: u64,
+}
+
+impl SaveProgressionScore {
+    fn rank_key(&self) -> (bool, usize, u64, u64, u64, u64, usize, u64) {
+        (
+            self.valid_story_slots > 0,
+            self.valid_story_slots,
+            self.max_story_revision,
+            self.sum_story_revisions,
+            self.newest_valid_unix,
+            self.max_any_revision,
+            self.total_files,
+            self.total_story_bytes,
+        )
+    }
+}
+
+impl PartialOrd for SaveProgressionScore {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SaveProgressionScore {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank_key().cmp(&other.rank_key())
+    }
+}
+
+struct ValidContainerInfo {
+    rev: u64,
+    blob0_bytes: u64,
+    total_bytes: u64,
+    newest_unix: u64,
+}
+
+fn mtime_unix(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_sarc_name(name: &str) -> bool {
+    name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("SARC"))
+}
+
+fn inspect_container_dir(container_dir: &Path, is_story: bool) -> (Option<ValidContainerInfo>, usize, u64) {
+    let Ok(entries) = fs::read_dir(container_dir) else {
+        return (None, 0, 0);
+    };
+    let mut versions: Vec<(u64, PathBuf)> = Vec::new();
+    let mut flat_files = 0usize;
+    let mut flat_newest = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") || name_str.ends_with(".new") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Some(rev) = parse_version_dir_num(&name_str) {
+                versions.push((rev, path));
+            }
+        } else if meta.is_file() {
+            flat_files += 1;
+            flat_newest = flat_newest.max(mtime_unix(&meta));
+        }
+    }
+
+    versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (rev, vdir) in versions {
+        let manifest_path = vdir.join("manifest");
+        let Some(manifest_meta) = unlinked_metadata(&manifest_path) else {
+            continue;
+        };
+        if !manifest_meta.is_file() {
+            continue;
+        }
+        let Ok(manifest_bytes) = fs::read(&manifest_path) else {
+            continue;
+        };
+        let Some(names) = parse_xbox_save_manifest(&manifest_bytes) else {
+            continue;
+        };
+        let blobs = &names[2..];
+        let blobs_path = vdir.join("blobs");
+        if fs::symlink_metadata(&blobs_path).is_ok() {
+            let Some(blobs_meta) = unlinked_metadata(&blobs_path) else {
+                continue;
+            };
+            if !blobs_meta.is_file() {
+                continue;
+            }
+            let Ok(blobs_bytes) = fs::read(&blobs_path) else {
+                continue;
+            };
+            let Ok(raw_count) = <[u8; 4]>::try_from(blobs_bytes.as_slice()) else {
+                continue;
+            };
+            if u32::from_le_bytes(raw_count) as usize != blobs.len() {
+                continue;
+            }
+        }
+        let mut blob0_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        let mut newest_unix = mtime_unix(&manifest_meta);
+        let mut complete = true;
+        for b in 0..blobs.len() {
+            let blob_path = vdir.join(b.to_string());
+            let Some(blob_meta) = unlinked_metadata(&blob_path) else {
+                complete = false;
+                break;
+            };
+            if !blob_meta.is_file() {
+                complete = false;
+                break;
+            }
+            let len = blob_meta.len();
+            if b == 0 {
+                blob0_bytes = len;
+            }
+            total_bytes = total_bytes.saturating_add(len);
+            newest_unix = newest_unix.max(mtime_unix(&blob_meta));
+        }
+        if !complete {
+            continue;
+        }
+        if is_story && (blobs.is_empty() || blob0_bytes == 0) {
+            continue;
+        }
+        let file_count = blobs.len() + 1;
+        return (
+            Some(ValidContainerInfo {
+                rev,
+                blob0_bytes,
+                total_bytes,
+                newest_unix,
+            }),
+            flat_files + file_count,
+            flat_newest.max(newest_unix),
+        );
+    }
+
+    (None, flat_files, flat_newest)
+}
+
+fn score_saves_dir(saves: &Path) -> SaveProgressionScore {
+    let mut score = SaveProgressionScore::default();
+    if !saves.is_dir() {
+        return score;
+    }
+    let Ok(profiles) = fs::read_dir(saves) else {
+        return score;
+    };
+    for profile in profiles.flatten() {
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_path = profile.path();
+        let Some(p_meta) = unlinked_metadata(&p_path) else {
+            continue;
+        };
+        if !p_meta.is_dir() {
+            if p_meta.is_file() {
+                score.total_files += 1;
+            }
+            continue;
+        }
+        let Ok(titles) = fs::read_dir(&p_path) else {
+            continue;
+        };
+        for title in titles.flatten() {
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_path = title.path();
+            let Some(t_meta) = unlinked_metadata(&t_path) else {
+                continue;
+            };
+            if !t_meta.is_dir() {
+                if t_meta.is_file() {
+                    score.total_files += 1;
+                }
+                continue;
+            }
+            // Flat legacy layout: <xuid>/SARC*/* (no <scid> nesting)
+            if is_sarc_name(&t_str) {
+                let (valid, files, newest) = inspect_container_dir(&t_path, true);
+                score.total_files += files;
+                if let Some(info) = valid {
+                    score.valid_story_slots += 1;
+                    score.max_story_revision = score.max_story_revision.max(info.rev);
+                    score.sum_story_revisions = score.sum_story_revisions.saturating_add(info.rev);
+                    score.max_any_revision = score.max_any_revision.max(info.rev);
+                    score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
+                    score.newest_valid_unix = score.newest_valid_unix.max(info.newest_unix);
+                } else if files > 0 {
+                    score.newest_valid_unix = score.newest_valid_unix.max(newest);
+                }
+                continue;
+            }
+            let Ok(containers) = fs::read_dir(&t_path) else {
+                continue;
+            };
+            for container in containers.flatten() {
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_path = container.path();
+                let Some(c_meta) = unlinked_metadata(&c_path) else {
+                    continue;
+                };
+                if !c_meta.is_dir() {
+                    if c_meta.is_file() {
+                        score.total_files += 1;
+                    }
+                    continue;
+                }
+                let is_story = is_sarc_name(&c_str);
+                let (valid, files, newest) = inspect_container_dir(&c_path, is_story);
+                score.total_files += files;
+                if let Some(info) = valid {
+                    score.max_any_revision = score.max_any_revision.max(info.rev);
+                    score.newest_valid_unix = score.newest_valid_unix.max(info.newest_unix);
+                    if is_story {
+                        score.valid_story_slots += 1;
+                        score.max_story_revision = score.max_story_revision.max(info.rev);
+                        score.sum_story_revisions = score.sum_story_revisions.saturating_add(info.rev);
+                        score.total_story_bytes = score.total_story_bytes.saturating_add(info.total_bytes);
+                    }
+                } else if files > 0 && is_story {
+                    score.newest_valid_unix = score.newest_valid_unix.max(newest);
+                }
+            }
+        }
+    }
+    score
+}
+
+pub fn score_save_data_dir(data_dir: &Path) -> SaveProgressionScore {
+    if data_dir.as_os_str().is_empty() {
+        return SaveProgressionScore::default();
+    }
+    score_saves_dir(&data_dir.join(TITLE).join("saves"))
+}
+
+#[allow(dead_code)]
+pub fn has_story_saves(data_dir: &Path) -> bool {
+    score_save_data_dir(data_dir).valid_story_slots > 0
+}
+
 fn story_slots(saves: &Path) -> (usize, u64) {
+    let score = score_saves_dir(saves);
+    if score.valid_story_slots > 0 {
+        return (score.valid_story_slots, score.newest_valid_unix);
+    }
+    // Fallback for legacy flat SARC* folders without versioned manifest+blobs
     let mut slots = 0;
     let mut newest = 0;
     let Ok(profiles) = fs::read_dir(saves) else { return (0, 0) };
@@ -1871,14 +3622,12 @@ fn story_slots(saves: &Path) -> (usize, u64) {
         for title in titles.flatten() {
             let Ok(items) = fs::read_dir(title.path()) else { continue };
             for item in items.flatten() {
-                if item.file_name().to_string_lossy().starts_with("SARC") {
+                if is_sarc_name(&item.file_name().to_string_lossy()) {
                     slots += 1;
                     let time = item
                         .metadata()
-                        .and_then(|m| m.modified())
                         .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs());
+                        .map_or(0, |m| mtime_unix(&m));
                     newest = newest.max(time);
                 }
             }
@@ -1887,22 +3636,64 @@ fn story_slots(saves: &Path) -> (usize, u64) {
     (slots, newest)
 }
 
-/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
-/// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VK's own `current` is left out.
+/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, `%APPDATA%\com.dukkangames.port\data`,
+/// `%LOCALAPPDATA%\DukkanGames\Port\data`, sibling folders under `<install_root>`, the folders
+/// previous launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and `extra`.
+/// DukkanGames Port's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    find_saves_with_roots(current, extra, app_data.as_deref(), local.as_deref())
+}
+
+fn find_saves_with_roots(
+    current: &Path,
+    extra: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
-        for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
+    if let Some(app_data) = app_data {
+        candidates.push((
+            app_data.join("com.dukkangames.port").join("data"),
+            "DukkanGames Port profile (Roaming)".into(),
+        ));
+    }
+    if let Some(local) = local {
+        candidates.push((
+            local.join("DukkanGames").join("Port").join("data"),
+            "DukkanGames Port profile (Local)".into(),
+        ));
+        candidates.push((
+            local.join("com.dukkangames.port").join("data"),
+            "DukkanGames Port profile".into(),
+        ));
+        candidates.push((local.join("larp").join("data"), "Legacy saves (AppData)".into()));
+        for entry in fs::read_dir(local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
+            if !(name.contains("larp") || name.contains("americas") || name.contains("gta") || name.contains("dukkan")) {
                 continue;
             }
+            candidates.push((entry.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
             for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
                 candidates.push((sub.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
                 for deeper in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
                     candidates.push((deeper.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    if let Some(install_root) = current.parent() {
+        candidates.push((install_root.join("data"), "Port install folder".into()));
+        if let Some(gta_root) = install_root.parent() {
+            candidates.push((gta_root.join("Game Files").join("data"), "Game Files folder".into()));
+            for sibling in fs::read_dir(gta_root).into_iter().flatten().flatten() {
+                let name = sibling.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("port") || name.contains("dukkan") || name.contains("vodka") || name.contains("larp") || name.contains("game") {
+                    candidates.push((
+                        sibling.path().join("data"),
+                        sibling.file_name().to_string_lossy().into_owned(),
+                    ));
                 }
             }
         }
@@ -1928,29 +3719,28 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
             found.push(SaveSource { data_dir: dir, label, slots, newest });
         }
     }
-    found.sort_by(|a, b| b.newest.cmp(&a.newest));
+    found.sort_by(|a, b| {
+        let sa = score_save_data_dir(&a.data_dir);
+        let sb = score_save_data_dir(&b.data_dir);
+        sb.cmp(&sa).then_with(|| b.newest.cmp(&a.newest))
+    });
     found
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
-    fs::create_dir_all(to)?;
-    let mut copied = 0;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copied += copy_tree(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)?;
-            copied += 1;
-        }
-    }
-    Ok(copied)
+    crate::saves::copy_tree_checked(from, to)
 }
 
-/// Copies the saves of `source` (a `data` folder) into VK's `data_dir`,
-/// after moving VK's own saves to `saves-backup-<time>` beside them.
+/// Copies the saves of `source` (a `data` folder) into DukkanGames Port's `data_dir`,
+/// after moving existing saves to `saves-backup-<time>` beside them safely via staging.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
+    crate::native::check_playing_lock(data_dir)?;
+    let canon_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_owned());
+    let canon_dest = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned());
+    anyhow::ensure!(
+        canon_source != canon_dest,
+        "Choose a different folder than DukkanGames Port's own data directory"
+    );
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
         bail!("No saves in {}", source.display());
@@ -1958,15 +3748,1053 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let title = data_dir.join(TITLE);
     fs::create_dir_all(&title)?;
     let to = title.join("saves");
-    let mut note = String::new();
-    if to.exists() {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let backup = title.join(format!("saves-backup-{stamp}"));
-        fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-        note = format!(" Your previous TEQUILA saves were kept in {}.", backup.display());
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-staging-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
     }
-    let copied = copy_tree(&from, &to).context("Copying the saves")?;
+    let copied = match copy_tree(&from, &staged) {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).context("Copying the saves");
+        }
+    };
+    let mut note = String::new();
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = unique_backup_dir(&title, stamp);
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        note = format!(" Your previous DukkanGames Port saves were kept in {}.", backup.display());
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            if let Err(rb_err) = fs::rename(&backup, &to) {
+                return Err(anyhow::anyhow!(
+                    "Installing imported saves failed ({err}); rollback also failed ({rb_err}). Original saves remain at {}",
+                    backup.display()
+                ));
+            }
+        }
+        return Err(err).context("Installing imported saves");
+    }
     Ok(format!("Imported {copied} save files.{note}"))
+}
+
+fn collect_zip_save_entries(
+    prefix: &str,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") || name_str.ends_with(".new") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_zip_save_entries(prefix, root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("{prefix}/{rel}"), path));
+        }
+    }
+    Ok(())
+}
+
+fn has_dir_files(dir: &Path) -> bool {
+    let Some(meta) = unlinked_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(m) = unlinked_metadata(&path) else {
+                continue;
+            };
+            if m.is_file() {
+                return true;
+            }
+            if m.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    false
+}
+
+fn has_backup_worthy_game_data(data_dir: &Path) -> bool {
+    if data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let title = data_dir.join(TITLE);
+    has_dir_files(&title.join("saves"))
+        || has_dir_files(&title.join("save-profiles"))
+        || has_dir_files(&title.join("storage"))
+}
+
+fn write_zip_entries_file(files: &[(String, PathBuf)], dest_zip: &Path) -> Result<usize> {
+    if files.is_empty() {
+        bail!("No saved game files were found to back up.");
+    }
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parent = dest_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = zip::ZipWriter::new(&mut tmp);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (arc_name, src_path) in &sorted {
+            writer.start_file(arc_name, options)?;
+            let mut src = fs::File::open(src_path)?;
+            std::io::copy(&mut src, &mut writer)?;
+        }
+        writer.finish()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest_zip)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Saving backup archive to {}", dest_zip.display()))?;
+    Ok(sorted.len())
+}
+
+fn write_saves_zip_file(saves_dir: &Path, dest_zip: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    collect_zip_save_entries("saves", saves_dir, saves_dir, &mut files)?;
+    write_zip_entries_file(&files, dest_zip)
+}
+
+fn write_pre_update_backup_zip_file(title_dir: &Path, dest_zip: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    for subdir in ["saves", "save-profiles", "storage"] {
+        let dir = title_dir.join(subdir);
+        if unlinked_metadata(&dir).is_some_and(|m| m.is_dir()) {
+            collect_zip_save_entries(subdir, &dir, &dir, &mut files)?;
+        }
+    }
+    write_zip_entries_file(&files, dest_zip)
+}
+
+fn retain_recent_auto_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut autos: Vec<(u128, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("pre-update-") && name.ends_with(".zip")) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some((modified, name, entry.path()))
+        })
+        .collect();
+    if autos.len() <= keep {
+        return;
+    }
+    autos.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in autos.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
+pub(crate) fn default_pre_update_backup_mirror() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("save-backups"))
+}
+
+pub fn persistent_appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("data"))
+}
+
+pub fn default_saves_vault_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("DukkanGames").join("Port").join("SavesVault").join("latest"))
+}
+
+fn saves_vault_disabled() -> bool {
+    std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("LARP_DISABLE_SAVES_VAULT")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn sync_saves_tree_newer(from: &Path, to: &Path) -> Result<usize> {
+    fs::create_dir_all(to)?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            continue;
+        }
+        let src_path = entry.path();
+        let Some(src_meta) = unlinked_metadata(&src_path) else {
+            continue;
+        };
+        let target = to.join(&name);
+        if src_meta.is_dir() {
+            copied += sync_saves_tree_newer(&src_path, &target)?;
+        } else if src_meta.is_file() {
+            let needs_copy = match fs::metadata(&target) {
+                Ok(dst_meta) if dst_meta.is_file() => {
+                    if dst_meta.len() != src_meta.len() {
+                        true
+                    } else {
+                        match (src_meta.modified().ok(), dst_meta.modified().ok()) {
+                            (Some(s), Some(d)) => s > d,
+                            _ => false,
+                        }
+                    }
+                }
+                _ => true,
+            };
+            if needs_copy {
+                let mut staged = tempfile::NamedTempFile::new_in(to)?;
+                let mut src = fs::File::open(&src_path)?;
+                std::io::copy(&mut src, &mut staged)?;
+                staged.as_file().sync_all()?;
+                staged
+                    .persist(&target)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Syncing save file {}", target.display()))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn should_skip_vault_container_overwrite(src_container: &Path, dst_container: &Path, is_story: bool) -> bool {
+    let (Some(dst_info), _, _) = inspect_container_dir(dst_container, is_story) else {
+        return false;
+    };
+    let (Some(src_info), _, _) = inspect_container_dir(src_container, is_story) else {
+        return true;
+    };
+    if dst_info.rev > src_info.rev {
+        return true;
+    }
+    if dst_info.rev == src_info.rev && dst_info.newest_unix > src_info.newest_unix {
+        return true;
+    }
+    if is_story && dst_info.rev == src_info.rev && dst_info.blob0_bytes > src_info.blob0_bytes {
+        return true;
+    }
+    false
+}
+
+fn collect_valid_containers(
+    saves_dir: &Path,
+) -> std::collections::BTreeMap<(String, String, String), ValidContainerInfo> {
+    let mut out = std::collections::BTreeMap::new();
+    if !saves_dir.is_dir() {
+        return out;
+    }
+    let Ok(profiles) = fs::read_dir(saves_dir) else {
+        return out;
+    };
+    for profile in profiles.flatten() {
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_path = profile.path();
+        if !unlinked_metadata(&p_path).is_some_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(titles) = fs::read_dir(&p_path) else {
+            continue;
+        };
+        let p_key = p_str.to_ascii_lowercase();
+        for title in titles.flatten() {
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_path = title.path();
+            if !unlinked_metadata(&t_path).is_some_and(|m| m.is_dir()) {
+                continue;
+            }
+            if is_sarc_name(&t_str) {
+                let (valid, _, _) = inspect_container_dir(&t_path, true);
+                if let Some(info) = valid {
+                    out.insert((p_key.clone(), String::new(), t_str.to_ascii_lowercase()), info);
+                }
+                continue;
+            }
+            let Ok(containers) = fs::read_dir(&t_path) else {
+                continue;
+            };
+            let t_key = t_str.to_ascii_lowercase();
+            for container in containers.flatten() {
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_path = container.path();
+                if !unlinked_metadata(&c_path).is_some_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let is_story = is_sarc_name(&c_str);
+                let (valid, _, _) = inspect_container_dir(&c_path, is_story);
+                if let Some(info) = valid {
+                    out.insert((p_key.clone(), t_key.clone(), c_str.to_ascii_lowercase()), info);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn candidate_regresses_active_container(cand_saves: &Path, active_saves: &Path) -> bool {
+    let active_containers = collect_valid_containers(active_saves);
+    if active_containers.is_empty() {
+        return false;
+    }
+    let cand_containers = collect_valid_containers(cand_saves);
+    for (key, active_info) in &active_containers {
+        match cand_containers.get(key) {
+            None => {
+                if key.2.starts_with("sarc") {
+                    return true;
+                }
+            }
+            Some(cand_info) => {
+                if cand_info.rev < active_info.rev
+                    || (cand_info.rev == active_info.rev && cand_info.newest_unix < active_info.newest_unix)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mirrors `<active_data_dir>/7952987A/saves` safely (additive, progression-guarded & newer-only)
+/// into `vault_root` so customer progress survives game deletions, reinstalls, or folder moves.
+/// Disabled when `save-profiles/` is active (`P0-2`) or while the game holds its `playing` lock.
+pub fn sync_saves_to_vault_with(active_data_dir: &Path, vault_root: Option<&Path>) -> Result<usize> {
+    if active_data_dir.as_os_str().is_empty()
+        || crate::saves::has_active_save_profiles(active_data_dir)
+        || crate::native::check_playing_lock(active_data_dir).is_err()
+        || !has_saved_game_data(active_data_dir)
+    {
+        return Ok(0);
+    }
+    let Some(vault) = vault_root else {
+        return Ok(0);
+    };
+    let canon_src = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
+    let canon_vault = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+    if canon_src == canon_vault {
+        return Ok(0);
+    }
+    let active_score = score_save_data_dir(active_data_dir);
+    let vault_score = score_save_data_dir(vault);
+    if vault_score.valid_story_slots > 0 && active_score.valid_story_slots == 0 {
+        return Ok(0);
+    }
+    let src_saves = active_data_dir.join(TITLE).join("saves");
+    let dst_saves = vault.join(TITLE).join("saves");
+    fs::create_dir_all(&dst_saves)?;
+    let mut copied = 0usize;
+    for profile in fs::read_dir(&src_saves)? {
+        let profile = profile?;
+        let p_name = profile.file_name();
+        let p_str = p_name.to_string_lossy();
+        if p_str.starts_with(".tmp-") || p_str.ends_with(".new") {
+            continue;
+        }
+        let p_src = profile.path();
+        let Some(p_meta) = unlinked_metadata(&p_src) else {
+            continue;
+        };
+        let p_dst = dst_saves.join(&p_name);
+        if !p_meta.is_dir() {
+            if p_meta.is_file() {
+                copied += sync_saves_tree_newer(&src_saves, &dst_saves)?;
+                break;
+            }
+            continue;
+        }
+        for title in fs::read_dir(&p_src)? {
+            let title = title?;
+            let t_name = title.file_name();
+            let t_str = t_name.to_string_lossy();
+            if t_str.starts_with(".tmp-") || t_str.ends_with(".new") {
+                continue;
+            }
+            let t_src = title.path();
+            let Some(t_meta) = unlinked_metadata(&t_src) else {
+                continue;
+            };
+            let t_dst = p_dst.join(&t_name);
+            if !t_meta.is_dir() {
+                continue;
+            }
+            if is_sarc_name(&t_str) {
+                if should_skip_vault_container_overwrite(&t_src, &t_dst, true) {
+                    continue;
+                }
+                copied += sync_saves_tree_newer(&t_src, &t_dst)?;
+                continue;
+            }
+            for container in fs::read_dir(&t_src)? {
+                let container = container?;
+                let c_name = container.file_name();
+                let c_str = c_name.to_string_lossy();
+                if c_str.starts_with(".tmp-") || c_str.ends_with(".new") {
+                    continue;
+                }
+                let c_src = container.path();
+                let Some(c_meta) = unlinked_metadata(&c_src) else {
+                    continue;
+                };
+                if !c_meta.is_dir() {
+                    continue;
+                }
+                let c_dst = t_dst.join(&c_name);
+                let is_story = is_sarc_name(&c_str);
+                if should_skip_vault_container_overwrite(&c_src, &c_dst, is_story) {
+                    continue;
+                }
+                copied += sync_saves_tree_newer(&c_src, &c_dst)?;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+pub fn sync_saves_to_vault(active_data_dir: &Path) -> Result<usize> {
+    if saves_vault_disabled()
+        || crate::saves::has_active_save_profiles(active_data_dir)
+        || crate::native::check_playing_lock(active_data_dir).is_err()
+    {
+        return Ok(0);
+    }
+    sync_saves_to_vault_with(active_data_dir, default_saves_vault_dir().as_deref())
+}
+
+pub fn discover_all_save_candidates_with_roots(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<PathBuf> {
+    let active_canon = fs::canonicalize(active_data_dir).unwrap_or_else(|_| active_data_dir.to_path_buf());
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if let Some(vault) = vault_root {
+        raw.push(vault.to_path_buf());
+    }
+    if let Some(app_data) = app_data {
+        raw.push(app_data.join("com.dukkangames.port").join("data"));
+    }
+    if let Some(local) = local {
+        raw.push(local.join("DukkanGames").join("Port").join("data"));
+        raw.push(local.join("com.dukkangames.port").join("data"));
+        raw.push(local.join("larp").join("data"));
+    }
+    for src in find_saves_with_roots(active_data_dir, None, app_data, local) {
+        raw.push(src.data_dir);
+    }
+    raw.extend(extra_sources.iter().cloned());
+
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for cand in raw {
+        if cand.as_os_str().is_empty() {
+            continue;
+        }
+        let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if canon == active_canon || seen.iter().any(|s| s == &canon) {
+            continue;
+        }
+        seen.push(canon);
+        out.push(cand);
+    }
+    out
+}
+
+/// Automatically recovers saves into `active_data_dir` from `vault_root` or any discovered
+/// higher-progression save source. Never downgrades or loses existing active saves: any displaced
+/// active `<data_dir>/7952987A/saves` directory is renamed to `saves-backup-<stamp>` first.
+pub fn auto_recover_saves_from_vault_with(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+) -> Result<usize> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    auto_recover_saves_from_vault_in(
+        active_data_dir,
+        extra_sources,
+        vault_root,
+        app_data.as_deref(),
+        local.as_deref(),
+    )
+}
+
+fn auto_recover_saves_from_vault_in(
+    active_data_dir: &Path,
+    extra_sources: &[PathBuf],
+    vault_root: Option<&Path>,
+    app_data: Option<&Path>,
+    local: Option<&Path>,
+) -> Result<usize> {
+    if active_data_dir.as_os_str().is_empty()
+        || crate::saves::has_active_save_profiles(active_data_dir)
+        || crate::native::check_playing_lock(active_data_dir).is_err()
+    {
+        return Ok(0);
+    }
+    let active_score = score_save_data_dir(active_data_dir);
+    let active_has_data = has_saved_game_data(active_data_dir);
+    let candidates = discover_all_save_candidates_with_roots(
+        active_data_dir,
+        extra_sources,
+        vault_root,
+        app_data,
+        local,
+    );
+
+    let active_saves = active_data_dir.join(TITLE).join("saves");
+    let mut best: Option<(SaveProgressionScore, PathBuf)> = None;
+    for cand in candidates {
+        if !has_saved_game_data(&cand) {
+            continue;
+        }
+        if active_score.valid_story_slots > 0
+            && candidate_regresses_active_container(&cand.join(TITLE).join("saves"), &active_saves)
+        {
+            continue;
+        }
+        let cand_score = score_save_data_dir(&cand);
+        if best.as_ref().is_none_or(|(best_score, _)| cand_score > *best_score) {
+            best = Some((cand_score, cand));
+        }
+    }
+
+    let Some((best_score, source_root)) = best else {
+        return Ok(0);
+    };
+    let should_recover = best_score > active_score
+        && (best_score.valid_story_slots > 0 || !active_has_data);
+    if !should_recover {
+        return Ok(0);
+    }
+
+    let from = source_root.join(TITLE).join("saves");
+    let title = active_data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let to = title.join("saves");
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-recover-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    let copied = match copy_tree(&from, &staged) {
+        Ok(n) => n as usize,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).context("Recovering saves from Windows Save Vault");
+        }
+    };
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = unique_backup_dir(&title, stamp);
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            if let Err(rb_err) = fs::rename(&backup, &to) {
+                return Err(anyhow::anyhow!(
+                    "Activating recovered saves failed ({err}); rollback also failed ({rb_err}). Original saves remain at {}",
+                    backup.display()
+                ));
+            }
+        }
+        return Err(err).context("Activating recovered saves");
+    }
+    Ok(copied)
+}
+
+pub fn auto_recover_saves_from_vault(active_data_dir: &Path, extra_sources: &[PathBuf]) -> Result<usize> {
+    if saves_vault_disabled()
+        || crate::saves::has_active_save_profiles(active_data_dir)
+        || crate::native::check_playing_lock(active_data_dir).is_err()
+    {
+        return Ok(0);
+    }
+    let mut all_sources = Vec::with_capacity(extra_sources.len() + 1);
+    if let Some(appdata) = persistent_appdata_data_dir() {
+        all_sources.push(appdata);
+    }
+    all_sources.extend(extra_sources.iter().cloned());
+    auto_recover_saves_from_vault_with(active_data_dir, &all_sources, default_saves_vault_dir().as_deref())
+}
+
+fn unique_auto_backup_zip_path(dir: &Path, version_tag: &str, stamp: u128) -> PathBuf {
+    let clean_ver: String = version_tag
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    let ver = if clean_ver.is_empty() { "update" } else { clean_ver.as_str() };
+    let first = dir.join(format!("pre-update-v{ver}-{stamp}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1u32..10_000 {
+        let candidate = dir.join(format!("pre-update-v{ver}-{stamp}-{n}.zip"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("pre-update-v{ver}-{stamp}-{}.zip", std::process::id()))
+}
+
+pub fn backup_saves_before_update_with_mirror(
+    version: &str,
+    candidate_dirs: &[PathBuf],
+    mirror_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+
+    for raw in candidate_dirs {
+        if raw.as_os_str().is_empty() || !has_backup_worthy_game_data(raw) {
+            continue;
+        }
+        let canon = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+        if seen.iter().any(|existing| existing == &canon) {
+            continue;
+        }
+        seen.push(canon);
+
+        let title_dir = raw.join(TITLE);
+        let local_backup_dir = title_dir.join("save-backups");
+        let local_zip = unique_auto_backup_zip_path(&local_backup_dir, version, stamp);
+        let count = write_pre_update_backup_zip_file(&title_dir, &local_zip)?;
+        if count == 0 {
+            continue;
+        }
+        retain_recent_auto_backups(&local_backup_dir, 5);
+        created.push(local_zip.clone());
+
+        if let Some(mirror_dir) = mirror_root {
+            let mirror_canon = fs::canonicalize(mirror_dir).ok();
+            let local_canon = fs::canonicalize(&local_backup_dir).ok();
+            if mirror_canon.is_none() || mirror_canon != local_canon {
+                let mirror_zip = unique_auto_backup_zip_path(mirror_dir, version, stamp);
+                fs::create_dir_all(mirror_dir)?;
+                let tmp = tempfile::NamedTempFile::new_in(mirror_dir)?;
+                let mut src = fs::File::open(&local_zip)?;
+                let mut dst = tmp;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.as_file().sync_all()?;
+                dst.persist(&mirror_zip)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Writing mirror save backup {}", mirror_zip.display()))?;
+                retain_recent_auto_backups(mirror_dir, 5);
+                created.push(mirror_zip);
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Snapshot any active saves in `candidate_dirs` before updating DukkanGames Port, writing a
+/// verified archive beside the saves and a mirror copy in `%LOCALAPPDATA%\DukkanGames\Port\save-backups`.
+pub fn backup_saves_before_update(version: &str, candidate_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mirror = default_pre_update_backup_mirror();
+    backup_saves_before_update_with_mirror(version, candidate_dirs, mirror.as_deref())
+}
+
+/// Packages `<data_dir>/<TITLE>/saves` into a compressed `.zip` backup written atomically.
+pub fn backup_saves_zip(data_dir: &Path, dest_zip: &Path) -> Result<String> {
+    let saves_dir = data_dir.join(TITLE).join("saves");
+    if !saves_dir.is_dir() {
+        bail!("No saved game files were found to back up.");
+    }
+    let count = write_saves_zip_file(&saves_dir, dest_zip)?;
+    Ok(format!(
+        "Backed up {} save files to {}.",
+        count,
+        dest_zip.display()
+    ))
+}
+
+/// Validates and restores a DukkanGames Port saves `.zip` archive into `<data_dir>/<TITLE>/saves`,
+/// preserving existing saves as `saves-backup-<timestamp>`.
+pub fn restore_saves_zip(src_zip: &Path, data_dir: &Path) -> Result<String> {
+    use std::io::Read;
+
+    crate::native::check_playing_lock(data_dir)?;
+
+    const MAX_RESTORE_FILES: usize = 5000;
+    const MAX_RESTORE_BYTES: u64 = 256 * 1024 * 1024;
+
+    let file = fs::File::open(src_zip)
+        .with_context(|| format!("Opening backup archive {}", src_zip.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Reading ZIP archive {}", src_zip.display()))?;
+
+    let title = data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let staged = title.join(format!("saves-staging-{stamp}"));
+    if staged.exists() {
+        let _ = fs::remove_dir_all(&staged);
+    }
+    fs::create_dir_all(&staged)?;
+
+    let mut restored_files = 0usize;
+    let mut total_bytes = 0u64;
+    let extract_res = (|| -> Result<()> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                bail!("Save backup contains an invalid path");
+            };
+            let rel = match enclosed.strip_prefix("saves") {
+                Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
+                _ => enclosed,
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            restored_files += 1;
+            anyhow::ensure!(
+                restored_files <= MAX_RESTORE_FILES,
+                "Save backup contains too many files"
+            );
+            total_bytes = total_bytes.saturating_add(entry.size());
+            anyhow::ensure!(
+                total_bytes <= MAX_RESTORE_BYTES,
+                "Save backup exceeds 256 MB uncompressed safety limit"
+            );
+
+            let out_path = staged.join(&rel);
+            if let Some(p) = out_path.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            let mut limited = (&mut entry).take(MAX_RESTORE_BYTES + 1);
+            let written = std::io::copy(&mut limited, &mut out)?;
+            anyhow::ensure!(
+                written <= MAX_RESTORE_BYTES,
+                "Save backup entry exceeded size guard"
+            );
+        }
+        anyhow::ensure!(restored_files > 0, "No save files were found inside that ZIP.");
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+
+    let to = title.join("saves");
+    let mut note = String::new();
+    let mut backup_path: Option<PathBuf> = None;
+    if to.exists() {
+        let backup = unique_backup_dir(&title, stamp);
+        if let Err(err) = fs::rename(&to, &backup) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(err).with_context(|| format!("Backing up {}", to.display()));
+        }
+        note = format!(" Previous saves were kept in {}.", backup.display());
+        backup_path = Some(backup);
+    }
+    if let Err(err) = fs::rename(&staged, &to) {
+        let _ = fs::remove_dir_all(&staged);
+        if let Some(backup) = backup_path {
+            if let Err(rb_err) = fs::rename(&backup, &to) {
+                return Err(anyhow::anyhow!(
+                    "Installing restored saves failed ({err}); rollback also failed ({rb_err}). Original saves remain at {}",
+                    backup.display()
+                ));
+            }
+        }
+        return Err(err).context("Installing restored saves");
+    }
+    Ok(format!("Restored {restored_files} save files.{note}"))
+}
+
+const GAME_ROOT_NAMES: &[&str] = &[
+    "GTA 6",
+    "GTA VI",
+    "Grand Theft Auto VI",
+    "Games",
+    "DukkanGames",
+    "Dukkan",
+    "Game Files",
+];
+
+const GAME_SUBFOLDER_NAMES: &[&str] = &[
+    "Game Files",
+    "GTA 6",
+    "GTA VI",
+    "Grand Theft Auto VI",
+];
+
+fn is_valid_game_dir(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && dir.join(crate::config::GAME_EXE).is_file()
+}
+
+fn consider_game_candidate(candidate: &Path, best_stub: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if !is_valid_game_dir(candidate) {
+        return None;
+    }
+    if candidate.join("appdata0.rpf").is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    if best_stub.is_none() {
+        *best_stub = Some(candidate.to_path_buf());
+    }
+    None
+}
+
+fn scan_named_tree(root: &Path, best_stub: &mut Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(full) = consider_game_candidate(root, best_stub) {
+        return Some(full);
+    }
+    for name in GAME_ROOT_NAMES {
+        let level1 = root.join(name);
+        if let Some(full) = consider_game_candidate(&level1, best_stub) {
+            return Some(full);
+        }
+        if let Ok(entries) = fs::read_dir(&level1) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    if let Some(full) = consider_game_candidate(&child, best_stub) {
+                        return Some(full);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    let mut roots = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let wide = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 root path.
+        if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == 3 {
+            roots.push(PathBuf::from(format!("{}:\\", letter as char)));
+        }
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Deterministic game-directory locator used by both runtime startup and unit tests.
+/// Prefers a folder containing both `game_scarlett_master.exe` and `appdata0.rpf`.
+pub fn auto_find_game_dir_with_roots(
+    base: Option<&Path>,
+    exe_dir: Option<&Path>,
+    remembered: Option<&Path>,
+    user_roots: &[PathBuf],
+    drive_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut best_stub: Option<PathBuf> = None;
+
+    // a) Remembered AppData gamePath
+    if let Some(dir) = remembered {
+        if let Some(full) = consider_game_candidate(dir, &mut best_stub) {
+            return Some(full);
+        }
+    }
+
+    // b) Relative to base and exe_dir
+    for anchor in [base, exe_dir].into_iter().flatten() {
+        let game_files = anchor.join("Game Files");
+        if let Some(full) = consider_game_candidate(anchor, &mut best_stub) {
+            return Some(full);
+        }
+        if let Some(full) = consider_game_candidate(&game_files, &mut best_stub) {
+            return Some(full);
+        }
+        if let Some(parent) = anchor.parent() {
+            let parent_game = parent.join("Game Files");
+            if let Some(full) = consider_game_candidate(parent, &mut best_stub) {
+                return Some(full);
+            }
+            if let Some(full) = consider_game_candidate(&parent_game, &mut best_stub) {
+                return Some(full);
+            }
+        }
+    }
+
+    // c) User profile roots (depth 0..=2 over named subfolders and their direct children)
+    for user_root in user_roots {
+        if let Some(full) = scan_named_tree(user_root, &mut best_stub) {
+            return Some(full);
+        }
+        for sub in ["Desktop", "Downloads", "Documents", "Saved Games", "Games"] {
+            let sub_path = user_root.join(sub);
+            if sub_path.is_dir() {
+                if let Some(full) = scan_named_tree(&sub_path, &mut best_stub) {
+                    return Some(full);
+                }
+            }
+        }
+    }
+
+    // d) Fixed local drive roots (bounded depth <= 2, no full disk walk)
+    for drive in drive_roots {
+        if let Some(full) = consider_game_candidate(drive, &mut best_stub) {
+            return Some(full);
+        }
+        for name in GAME_ROOT_NAMES {
+            let root = drive.join(name);
+            if let Some(full) = consider_game_candidate(&root, &mut best_stub) {
+                return Some(full);
+            }
+            if *name != "Game Files" {
+                for sub in GAME_SUBFOLDER_NAMES {
+                    let nested = root.join(sub);
+                    if let Some(full) = consider_game_candidate(&nested, &mut best_stub) {
+                        return Some(full);
+                    }
+                }
+            }
+        }
+        let users = drive.join("Users");
+        if let Ok(entries) = fs::read_dir(&users) {
+            for entry in entries.flatten() {
+                let user_dir = entry.path();
+                if !user_dir.is_dir() {
+                    continue;
+                }
+                for folder in ["Desktop", "Downloads", "Documents"] {
+                    let base_folder = user_dir.join(folder);
+                    if let Some(full) = consider_game_candidate(&base_folder, &mut best_stub) {
+                        return Some(full);
+                    }
+                    for name in GAME_ROOT_NAMES {
+                        let nested = base_folder.join(name);
+                        if let Some(full) = consider_game_candidate(&nested, &mut best_stub) {
+                            return Some(full);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_stub
+}
+
+/// Automatically locates the customer's Game Files folder across remembered AppData config,
+/// launcher-relative paths, user profile folders, and fixed local drives.
+pub fn auto_find_game_dir(base: Option<&Path>) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let remembered = {
+        let cfg = crate::dukkan_config::load_default();
+        let p = PathBuf::from(cfg.game_path.trim());
+        (!p.as_os_str().is_empty()).then_some(p)
+    };
+    let user_roots = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|v| vec![PathBuf::from(v)])
+        .unwrap_or_default();
+    let drive_roots = fixed_drive_roots();
+    auto_find_game_dir_with_roots(
+        base,
+        exe_dir.as_deref(),
+        remembered.as_deref(),
+        &user_roots,
+        &drive_roots,
+    )
 }
 
 #[cfg(test)]
@@ -1975,224 +4803,516 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
-        // Backward-compatible wrapper matches recommended_preset_for(_, None, "off").
-        for vram in [0.0, -4.0, 5.9, 6.99, 7.0, 8.0, 10.0, 10.99, 11.0, 12.0, 16.0] {
-            assert_eq!(recommended_preset(vram), recommended_preset_for(vram, None, "off"), "vram={vram}");
-        }
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
-        assert_eq!(recommended_preset(12.0), None);
+        assert_eq!(recommended_preset(11.4), Some(("series-s", "default")));
+        assert_eq!(recommended_preset(11.5), Some(("series-x", "default")));
+        assert_eq!(recommended_preset(12.0), Some(("series-x", "default")));
         assert_eq!(recommended_preset(0.0), None);
-
-        // Non-positive, NaN, and sentinel values return None.
-        for vram in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY] {
-            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), None, "vram={vram}");
-            assert_eq!(recommended_preset_for(vram, None, "dlss"), None, "vram={vram}");
-        }
-
-        // < 7 GB always recommends Series S + 2 levels down regardless of resolution/upscaler.
-        for vram in [0.1, 4.0, 6.0, 6.99] {
-            assert_eq!(recommended_preset_for(vram, Some(720), "dlss"), Some(("series-s", "2 levels down")));
-            assert_eq!(recommended_preset_for(vram, Some(1080), "dlss"), Some(("series-s", "2 levels down")));
-            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "2 levels down")));
-            assert_eq!(recommended_preset_for(vram, None, "auto"), Some(("series-s", "2 levels down")));
-        }
-
-        // 7..11 GB: no warning at <= 1080p or when an upscaler is active.
-        for vram in [7.0, 8.0, 10.0, 10.99] {
-            assert_eq!(recommended_preset_for(vram, Some(720), "off"), None);
-            assert_eq!(recommended_preset_for(vram, Some(1080), "off"), None);
-            assert_eq!(recommended_preset_for(vram, Some(1440), "dlss"), None);
-            assert_eq!(recommended_preset_for(vram, Some(1440), " FSR "), None);
-            assert_eq!(recommended_preset_for(vram, Some(2160), "XeSS"), None);
-            assert_eq!(recommended_preset_for(vram, Some(1440), "auto"), None);
-            assert_eq!(recommended_preset_for(vram, Some(1440), "default"), None);
-            assert_eq!(recommended_preset_for(vram, None, "dlss"), None);
-        }
-
-        // 7..11 GB: recommend Series S at 1440p+ or unknown resolution without upscaling.
-        for vram in [7.0, 8.0, 10.0, 10.99] {
-            assert_eq!(recommended_preset_for(vram, Some(1081), "off"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for(vram, None, "off"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for(vram, None, ""), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for(vram, Some(1440), "unknown"), Some(("series-s", "default")));
-        }
-
-        // 7..11 GB: ultrawide > 1920x1080 pixels counts as heavy; native AA counts as unscaled.
-        for vram in [7.0, 8.0, 10.0, 10.99] {
-            assert_eq!(recommended_preset_for_ex(vram, Some((1920, 1080)), "off", ""), None);
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "off", ""), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for_ex(vram, Some((3440, 1080)), "off", ""), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "dlss", "quality"), None);
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "native"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "fsr", " Native "), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "xess", "NATIVE"), Some(("series-s", "default")));
-            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "quality"), None);
-        }
-
-        // >= 11 GB: no restriction.
-        for vram in [11.0, 12.0, 16.0, 24.0, f64::INFINITY] {
-            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), None);
-            assert_eq!(recommended_preset_for(vram, None, "off"), None);
-        }
     }
 
     #[test]
-    fn parse_resolution_handles_valid_and_edge_cases() {
-        assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
-        assert_eq!(parse_resolution("1920x1080"), Some((1920, 1080)));
-        assert_eq!(parse_resolution("2560×1080"), Some((2560, 1080)));
-        assert_eq!(parse_resolution("2560×1440"), Some((2560, 1440)));
-        assert_eq!(parse_resolution("3840X2160"), Some((3840, 2160)));
-        assert_eq!(parse_resolution(" 1920 x 1080 "), Some((1920, 1080)));
-        for bad in [
-            "default",
-            "auto",
-            "Auto",
-            "",
-            "   ",
-            "0x1080",
-            "1920x0",
-            "0x0",
-            "-1920x1080",
-            "1920x-1080",
-            "1920",
-            "1920x1080x60",
-            "99999999999x1080",
-            "bad",
+    fn classify_cpu_tiers_handle_low_mid_high_and_x3d() {
+        assert_eq!(classify_cpu_tier(4, "Intel Core i3-10100F"), CpuTier::Low);
+        assert_eq!(classify_cpu_tier(8, "AMD Ryzen 7 3700X 4-Core"), CpuTier::Low);
+        assert_eq!(classify_cpu_tier(12, "AMD Ryzen 5 5600"), CpuTier::Mid);
+        assert_eq!(classify_cpu_tier(16, "13th Gen Intel(R) Core(TM) i5-13400F"), CpuTier::Mid);
+        assert_eq!(classify_cpu_tier(20, "Intel Core i7-14700K"), CpuTier::High);
+        assert_eq!(classify_cpu_tier(16, "AMD Ryzen 7 7800X3D 8-Core Processor"), CpuTier::High);
+        assert_eq!(classify_cpu_tier(0, ""), CpuTier::Mid);
+    }
+
+    #[test]
+    fn normalize_tune_mode_maps_all_canonical_and_legacy_ids() {
+        for (input, expected) in [
+            ("6gb-vram", "6gb-vram"),
+            ("6gb", "6gb-vram"),
+            ("low-pc", "6gb-vram"),
+            ("dukkan-enhanced-visuals", "6gb-vram"),
+            ("dukkan_enhanced_visuals", "6gb-vram"),
+            ("dukkan-enhanced-3", "6gb-vram"),
+            ("8gb-vram", "8gb-vram"),
+            ("dukkan-enhanced-2", "8gb-vram"),
+            ("dukkan_enhanced_2", "8gb-vram"),
+            ("dukkan-enhanced-performance", "8gb-vram"),
+            ("series-s", "8gb-vram"),
+            ("balanced", "8gb-vram"),
+            ("auto", "8gb-vram"),
+            ("10gb-vram", "10gb-vram"),
+            ("12gb-vram", "12gb-vram"),
+            ("cinematic", "12gb-vram"),
+            ("quality", "12gb-vram"),
+            ("high-end", "12gb-vram"),
+            ("series-x", "12gb-vram"),
+            ("xsx", "12gb-vram"),
+            ("16gb-vram", "16gb-vram"),
+            ("16gb", "16gb-vram"),
+            ("ps5-pro", "16gb-vram"),
+            ("ps5pro", "16gb-vram"),
+            ("24gb-vram", "24gb-vram"),
+            ("24gb", "24gb-vram"),
+            ("custom", "custom"),
         ] {
-            assert_eq!(parse_resolution(bad), None, "input={bad:?}");
+            assert_eq!(normalize_tune_mode(input), expected, "input={input}");
         }
+
+        // Exact 6-card VRAM bucketing (<7.6 / <9.6 / <11.6 / <15.0 / <22.0 / >=22.0)
+        assert_eq!(vram_card_for_gb(0.0), "6gb-vram");
+        assert_eq!(vram_card_for_gb(4.0), "6gb-vram");
+        assert_eq!(vram_card_for_gb(5.84), "6gb-vram");
+        assert_eq!(vram_card_for_gb(7.59), "6gb-vram");
+        assert_eq!(vram_card_for_gb(7.6), "8gb-vram");
+        assert_eq!(vram_card_for_gb(7.83), "8gb-vram");
+        assert_eq!(vram_card_for_gb(9.59), "8gb-vram");
+        assert_eq!(vram_card_for_gb(9.6), "10gb-vram");
+        assert_eq!(vram_card_for_gb(9.77), "10gb-vram");
+        assert_eq!(vram_card_for_gb(11.59), "10gb-vram");
+        assert_eq!(vram_card_for_gb(11.6), "12gb-vram");
+        assert_eq!(vram_card_for_gb(14.99), "12gb-vram");
+        assert_eq!(vram_card_for_gb(15.0), "16gb-vram");
+        assert_eq!(vram_card_for_gb(16.0), "16gb-vram");
+        assert_eq!(vram_card_for_gb(21.99), "16gb-vram");
+        assert_eq!(vram_card_for_gb(22.0), "24gb-vram");
+        assert_eq!(vram_card_for_gb(24.0), "24gb-vram");
+
+        // Legacy dukkan-enhanced maps to the VRAM-matched card
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 6.0), "6gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 8.0), "8gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 10.0), "10gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 12.0), "12gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 16.0), "16gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 24.0), "24gb-vram");
+        assert_eq!(normalize_tune_mode_for_vram("dukkan-enhanced", 0.0), "6gb-vram");
     }
 
     #[test]
-    fn is_upscaler_active_normalizes_case_and_whitespace() {
-        for active in [
-            "dlss", "DLSS", " dlss ", "fsr", " FSR ", "xess", "XeSS", "dittosr", "DittoSR", "auto", "AUTO", "default", "Default",
+    fn cpu_world_caps_every_card_and_tier_produce_valid_choices_and_default_canonicalization() {
+        let cards: [(&str, u8, u8, u8); 6] = [
+            ("6gb-vram", 40, 25, 25),
+            ("8gb-vram", 50, 40, 40),
+            ("10gb-vram", 50, 40, 40),
+            ("12gb-vram", 50, 40, 40),
+            ("16gb-vram", 50, 40, 40),
+            ("24gb-vram", 50, 40, 40),
+        ];
+        for (card, d_ceil, c_ceil, t_ceil) in cards {
+            for (tier, cores, brand) in [
+                (CpuTier::Low, 6, "Intel Core i5-9400F"),
+                (CpuTier::Mid, 12, "AMD Ryzen 5 5600"),
+                (CpuTier::High, 16, "AMD Ryzen 7 7800X3D"),
+            ] {
+                assert_eq!(classify_cpu_tier(cores, brand), tier);
+                let (draw, crowd, traffic, tuned) = apply_cpu_world_caps(tier, d_ceil, c_ceil, t_ceil);
+                assert!(!tuned, "{card} {tier:?} should already sit at or below Low CPU cap");
+                assert!(crate::settings::valid_choice("draw_scale", draw), "{card} {tier:?} draw={draw}");
+                assert!(crate::settings::valid_choice("crowd_density", crowd), "{card} {tier:?} crowd={crowd}");
+                assert!(crate::settings::valid_choice("traffic_density", traffic), "{card} {tier:?} traffic={traffic}");
+
+                let prof = recommend_hardware_profile("NVIDIA GeForce RTX 4070", 12.0, cores, brand, card, None);
+                assert_eq!(prof.cpu_tier, tier);
+                assert_eq!(prof.cpu_tuned, tuned);
+                assert_eq!(prof.draw_scale, draw);
+                assert_eq!(prof.crowd_density, crowd);
+                assert_eq!(prof.traffic_density, traffic);
+                assert_eq!(prof.game_settings.get("draw_scale"), Some(&draw));
+                assert_eq!(prof.game_settings.get("crowd_density"), Some(&crowd));
+                assert_eq!(prof.game_settings.get("traffic_density"), Some(&traffic));
+            }
+        }
+        // High tier canonicalizes 100% -> "default"
+        assert_eq!(apply_cpu_world_caps(CpuTier::High, 100, 100, 100), ("default", "default", "default", false));
+        // Low tier matches 8..24gb-vram ceiling exactly (cpu_tuned = false), caps higher ceilings with cpu_tuned = true
+        assert_eq!(apply_cpu_world_caps(CpuTier::Low, 50, 40, 40), ("50%", "40%", "40%", false));
+        assert_eq!(apply_cpu_world_caps(CpuTier::Low, 60, 50, 50), ("50%", "40%", "40%", true));
+        // Mid tier matches 80/65/65 ceiling exactly (cpu_tuned = false), caps 100/100/100 (cpu_tuned = true)
+        assert_eq!(apply_cpu_world_caps(CpuTier::Mid, 80, 65, 65), ("80%", "65%", "65%", false));
+        assert_eq!(apply_cpu_world_caps(CpuTier::Mid, 100, 100, 100), ("80%", "65%", "65%", true));
+    }
+
+    #[test]
+    fn recommend_hardware_profile_covers_all_six_cards_fg_policy_and_resolution_invariance() {
+        // Resolution pill invariance: changing variant changes ONLY HardwareProfile.resolution.
+        for engine in ["classic", "native"] {
+            for (card, pills) in [
+                ("6gb-vram", &["720p", "1080p"][..]),
+                ("8gb-vram", &["1080p", "2k"][..]),
+                ("10gb-vram", &["1080p", "2k"][..]),
+                ("12gb-vram", &["1080p", "2k", "4k"][..]),
+                ("16gb-vram", &["1080p", "2k", "4k"][..]),
+                ("24gb-vram", &["1080p", "2k", "4k"][..]),
+            ] {
+                let first = recommend_hardware_profile_for_monitor_and_engine(
+                    "NVIDIA GeForce RTX 3070",
+                    8.0,
+                    16,
+                    "Intel Core i5-14400F",
+                    card,
+                    Some(pills[0].to_owned()),
+                    Some((1920, 1080)),
+                    engine,
+                );
+                assert_eq!(first.resolution, crate::config::resolution_slug_to_dims(pills[0]));
+                for &pill in &pills[1..] {
+                    let other = recommend_hardware_profile_for_monitor_and_engine(
+                        "NVIDIA GeForce RTX 3070",
+                        8.0,
+                        16,
+                        "Intel Core i5-14400F",
+                        card,
+                        Some(pill.to_owned()),
+                        Some((1920, 1080)),
+                        engine,
+                    );
+                    assert_eq!(other.resolution, crate::config::resolution_slug_to_dims(pill));
+                    let mut normalized_other = other.clone();
+                    normalized_other.resolution = first.resolution;
+                    assert_eq!(
+                        normalized_other, first,
+                        "{engine}/{card}: changing pill {pill} must change ONLY resolution"
+                    );
+                }
+            }
+        }
+
+        // Monitor-clamped default resolution when variant is None
+        let m4k_8 = recommend_hardware_profile_for_monitor_and_engine(
+            "NVIDIA GeForce RTX 3070", 8.0, 16, "i5", "8gb-vram", None, Some((3840, 2160)), "classic",
+        );
+        assert_eq!(m4k_8.resolution, "2560x1440");
+        let m1080_12 = recommend_hardware_profile_for_monitor_and_engine(
+            "NVIDIA GeForce RTX 4070", 12.0, 16, "i5", "12gb-vram", None, Some((1920, 1080)), "native",
+        );
+        assert_eq!(m1080_12.resolution, "1920x1080");
+        let m4k_24 = recommend_hardware_profile_for_monitor_and_engine(
+            "NVIDIA GeForce RTX 5090", 24.0, 24, "i9", "24gb-vram", None, Some((3840, 2160)), "native",
+        );
+        assert_eq!(m4k_24.resolution, "3840x2160");
+        let m4k_6 = recommend_hardware_profile_for_monitor_and_engine(
+            "NVIDIA GeForce RTX 2060", 6.0, 12, "i5", "6gb-vram", None, Some((3840, 2160)), "classic",
+        );
+        assert_eq!(m4k_6.resolution, "1920x1080");
+        let m_unknown = recommend_hardware_profile_for_monitor_and_engine(
+            "NVIDIA GeForce RTX 4070", 12.0, 16, "i5", "12gb-vram", None, None, "native",
+        );
+        assert_eq!(m_unknown.resolution, "1920x1080");
+
+        // Exact Classic 6 GB & 8 GB CleanSharp v4 winner + generalized VRAM-only scaling on 10..24 GB
+        let c6 = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 2060", 6.0, 16, "Intel Core i5-14400F", "6gb-vram", Some("1080p".to_owned()), "classic",
+        );
+        assert_eq!(c6.kept_mips_mb, Some(128));
+        assert_eq!(c6.stream_budget, Some(1500));
+        assert_eq!(c6.upscaler_mode, "performance");
+        assert_eq!(c6.texture, "2 levels down");
+        assert_eq!(c6.draw_scale, "40%");
+        assert_eq!(c6.crowd_density, "25%");
+        assert_eq!(c6.traffic_density, "25%");
+        assert_eq!(c6.game_settings.get("weapon_max_texture_quality"), Some(&"low"));
+        assert_eq!(c6.game_settings.get("max_tex_upgrades_per_frame"), Some(&"1"));
+        assert_eq!(c6.small_cull_threshold, "4");
+        assert_eq!(c6.game_settings.get("small_cull_threshold"), Some(&"4"));
+
+        let c8 = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 3070", 8.0, 16, "Intel Core i5-14400F", "8gb-vram", Some("1080p".to_owned()), "classic",
+        );
+        assert_eq!(c8.console, "series-s");
+        assert_eq!(c8.frame_rate, "30");
+        assert_eq!(c8.frame_generation, "2x");
+        assert_eq!(c8.frame_generator, "xess");
+        assert!(!c8.use_mfg_unlocker);
+        assert_eq!(c8.dlss_int8, "off");
+        assert_eq!(c8.dlss_preset, "default");
+        assert_eq!(c8.upscaler_mode, "quality");
+        assert_eq!(c8.texture, "default");
+        assert_eq!(c8.draw_scale, "50%");
+        assert_eq!(c8.crowd_density, "40%");
+        assert_eq!(c8.traffic_density, "40%");
+        assert_eq!(c8.small_cull_threshold, "2");
+        assert_eq!(c8.upscaler_sharpening, "0.2");
+        assert_eq!(c8.kept_mips_mb, Some(512));
+        assert_eq!(c8.stream_budget, Some(3000));
+        assert_eq!(c8.game_settings.get("vrs_enabled"), Some(&"off"));
+        assert_eq!(c8.game_settings.get("upscaler_sharpening"), Some(&"0.2"));
+        assert_eq!(c8.game_settings.get("perf_alerts"), Some(&"off"));
+        assert_eq!(c8.game_settings.get("texture_streaming_quality"), Some(&"default"));
+        assert_eq!(c8.game_settings.get("max_tex_upgrades_per_frame"), Some(&"2"));
+        assert_eq!(c8.game_settings.get("shadow_grass_shadows"), Some(&"low"));
+        assert_eq!(c8.game_settings.get("particle_quality"), Some(&"low"));
+        assert_eq!(c8.game_settings.get("decal_quality"), Some(&"low"));
+        assert_eq!(c8.game_settings.get("bvh_quality"), Some(&"low"));
+        assert_eq!(c8.game_settings.get("volumetrics_lighting_quality"), Some(&"low"));
+        assert_eq!(c8.game_settings.get("ssro_sample_count"), Some(&"1"));
+        assert_eq!(c8.game_settings.get("vehicle_max_texture_quality"), Some(&"medium"));
+
+        // Across 8..24 GB on BOTH Classic and Native (even with an i5-14400F paired with a 24 GB GPU),
+        // every CPU/world/shadow/FX knob stays locked to CleanSharp v4 while only VRAM knobs scale.
+        for (card, exp_km, exp_sb, exp_stream, exp_ped, exp_prop, exp_veh, exp_hair, exp_dec) in [
+            ("8gb-vram", 512, 3000, "default", "low", "low", "medium", "low", "2"),
+            ("10gb-vram", 640, 3500, "medium", "medium", "medium", "high", "medium", "1"),
+            ("12gb-vram", 768, 4000, "medium", "high", "medium", "high", "medium", "1"),
+            ("16gb-vram", 1024, 5000, "high", "high", "high", "ultra", "high", "0"),
+            ("24gb-vram", 1536, 6000, "high", "ultra", "ultra", "ultra", "high", "0"),
         ] {
-            assert!(is_upscaler_active(active, ""), "expected active for {active:?}");
-            assert!(is_upscaler_active(active, "quality"), "expected active for {active:?} quality");
-            assert!(!is_upscaler_active(active, "native"), "expected inactive for {active:?} native");
-            assert!(!is_upscaler_active(active, " Native "), "expected inactive for {active:?} Native");
+            for engine in ["classic", "native"] {
+                let p = recommend_hardware_profile_for_engine(
+                    "NVIDIA GeForce RTX 4090", 24.0, 16, "Intel(R) Core(TM) i5-14400F", card, None, engine,
+                );
+                assert_eq!(p.upscaler_mode, "quality", "{engine}/{card}");
+                assert_eq!(p.texture, "default", "{engine}/{card}");
+                assert_eq!(p.draw_scale, "50%", "{engine}/{card}");
+                assert_eq!(p.crowd_density, "40%", "{engine}/{card}");
+                assert_eq!(p.traffic_density, "40%", "{engine}/{card}");
+                assert_eq!(p.small_cull_threshold, "2", "{engine}/{card}");
+                assert_eq!(p.game_settings.get("max_tex_upgrades_per_frame"), Some(&"2"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("bvh_quality"), Some(&"low"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("shadow_grass_shadows"), Some(&"low"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("shadow_particle_shadows"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("shadow_long_shadows"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("volumetrics_lighting_quality"), Some(&"low"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ssro_sample_count"), Some(&"1"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("decal_quality"), Some(&"low"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("particle_quality"), Some(&"low"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("directional_shadow_quality"), Some(&"default"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ray_reconstruction"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("beer_rr"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("texture_streaming_quality"), Some(&exp_stream), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ped_max_texture_quality"), Some(&exp_ped), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ped_prop_max_texture_quality"), Some(&exp_prop), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("vehicle_max_texture_quality"), Some(&exp_veh), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("hair_gpu_memory_budget"), Some(&exp_hair), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("decoration_resolution_shift"), Some(&exp_dec), "{engine}/{card}");
+                if engine == "classic" {
+                    assert_eq!(p.kept_mips_mb, Some(exp_km), "classic {card}");
+                    assert_eq!(p.stream_budget, Some(exp_sb), "classic {card}");
+                } else {
+                    assert_eq!(p.kept_mips_mb, None, "native {card}");
+                    assert_eq!(p.stream_budget, None, "native {card}");
+                }
+            }
         }
-        for inactive in ["off", "OFF", " off ", "", "   ", "none", "taa", "unknown"] {
-            assert!(!is_upscaler_active(inactive, ""), "expected inactive for {inactive:?}");
-            assert!(!is_upscaler_active(inactive, "quality"), "expected inactive for {inactive:?} quality");
+
+        // Exact FPS & FG policy + engine invariants across Classic and Direct Native
+        for (engine, card, gpu, exp_fps, exp_fg, exp_gen, exp_mfg, exp_int8, exp_dlss) in [
+            // Classic: 30 FPS on all 6 cards, full vendor FG policy, vrs=on, sharpen=0.2, perf_alerts=off, dlss_preset=default
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", false, "off", "default"),
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "3x", "dlss", true, "off", "default"),
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "4x", "dlss", false, "off", "default"),
+            ("classic", "8gb-vram", "AMD Radeon RX 7600", "30", "2x", "fsr", false, "off", "default"),
+            ("classic", "10gb-vram", "Intel(R) Arc(TM) B580", "30", "2x", "xess", false, "off", "default"),
+            ("classic", "24gb-vram", "NVIDIA GeForce RTX 5090", "30", "4x", "dlss", false, "off", "default"),
+            ("classic", "12gb-vram", "Generic Display Adapter", "30", "off", "default", false, "off", "default"),
+            // Native: 6 GB -> 30 FPS safe FG-OFF/2x (no MFG tier); 8..24 GB -> 40 FPS with vendor FG policy
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "2x", "xess", false, "off", "L"),
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "2x", "xess", false, "off", "L"),
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", false, "l-int8", "K"),
+            ("native", "6gb-vram", "AMD Radeon RX 6600", "30", "2x", "fsr", false, "off", "default"),
+            ("native", "6gb-vram", "Intel(R) Arc(TM) A750", "30", "2x", "xess", false, "off", "default"),
+            ("native", "6gb-vram", "Generic Display Adapter", "30", "off", "default", false, "off", "default"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 3070", "40", "2x", "xess", false, "l-int8", "K"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 4070", "40", "3x", "dlss", true, "off", "L"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 5070", "40", "4x", "dlss", false, "off", "L"),
+            ("native", "12gb-vram", "AMD Radeon RX 7800 XT", "40", "2x", "fsr", false, "off", "default"),
+            ("native", "16gb-vram", "Intel(R) Arc(TM) B580", "40", "2x", "xess", false, "off", "default"),
+            ("native", "24gb-vram", "NVIDIA GeForce RTX 5090", "40", "4x", "dlss", false, "off", "L"),
+        ] {
+            let p = recommend_hardware_profile_for_engine(
+                gpu, 12.0, 16, "AMD Ryzen 7 7800X3D", card, None, engine,
+            );
+            assert_eq!(
+                (p.frame_rate, p.frame_generation, p.frame_generator, p.use_mfg_unlocker, p.dlss_int8, p.dlss_preset),
+                (exp_fps, exp_fg, exp_gen, exp_mfg, exp_int8, exp_dlss),
+                "mismatch for {engine}/{card}/{gpu}"
+            );
+            assert!(!p.async_compute, "{engine}/{card} async_compute must stay off");
+            assert_eq!(p.game_settings.get("async_compute_enabled"), Some(&"off"), "{engine}/{card}");
+            if engine == "classic" {
+                assert_eq!(p.console, "series-s", "{engine}/{card}");
+                assert_eq!(p.upscaler_sharpening, "0.2", "{engine}/{card}");
+                assert_eq!(p.game_settings.get("vrs_enabled"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("upscaler_sharpening"), Some(&"0.2"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("perf_alerts"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ray_reconstruction"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("beer_rr"), Some(&"off"), "{engine}/{card}");
+            } else {
+                assert_eq!(p.kept_mips_mb, None, "{engine}/{card}");
+                assert_eq!(p.stream_budget, None, "{engine}/{card}");
+                assert_eq!(p.upscaler_sharpening, "0.3", "{engine}/{card}");
+                assert_eq!(p.game_settings.get("vrs_enabled"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("upscaler_sharpening"), Some(&"0.3"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("perf_alerts"), Some(&"default"), "{engine}/{card}");
+            }
+        }
+
+        // Direct Native 16 GB & 24 GB step up to series-x; Ray Reconstruction stays off across all cards
+        // to avoid mid-game DLSS feature rebuild freezes.
+        let n16 = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 4080", 16.0, 16, "AMD Ryzen 7 7800X3D", "16gb-vram", None, "native",
+        );
+        assert_eq!(n16.console, "series-x");
+        assert_eq!(n16.game_settings.get("ray_reconstruction"), Some(&"off"));
+        assert_eq!(n16.game_settings.get("beer_rr"), Some(&"off"));
+
+        let n24_rtx = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 5090", 24.0, 24, "AMD Ryzen 9 9950X", "24gb-vram", None, "native",
+        );
+        assert_eq!(n24_rtx.console, "series-x");
+        assert_eq!(n24_rtx.game_settings.get("ray_reconstruction"), Some(&"off"));
+        assert_eq!(n24_rtx.game_settings.get("beer_rr"), Some(&"off"));
+
+        let n24_amd = recommend_hardware_profile_for_engine(
+            "AMD Radeon RX 7900 XTX", 24.0, 24, "AMD Ryzen 9 9950X", "24gb-vram", None, "native",
+        );
+        assert_eq!(n24_amd.game_settings.get("ray_reconstruction"), Some(&"off"));
+        assert_eq!(n24_amd.game_settings.get("beer_rr"), Some(&"off"));
+
+        // Legacy series-x / ps5-pro migrate cleanly to 12gb-vram / 16gb-vram
+        let sx_migrated = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 4070", 12.0, 16, "AMD Ryzen 7 7800X3D", "series-x", None, "native",
+        );
+        let c12_direct = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 4070", 12.0, 16, "AMD Ryzen 7 7800X3D", "12gb-vram", None, "native",
+        );
+        assert_eq!(sx_migrated, c12_direct);
+
+        let ps5_migrated = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 4080", 16.0, 16, "AMD Ryzen 7 7800X3D", "ps5-pro", None, "native",
+        );
+        let c16_direct = recommend_hardware_profile_for_engine(
+            "NVIDIA GeForce RTX 4080", 16.0, 16, "AMD Ryzen 7 7800X3D", "16gb-vram", None, "native",
+        );
+        assert_eq!(ps5_migrated, c16_direct);
+    }
+
+    #[test]
+    fn every_vram_preset_game_setting_key_is_covered_by_preset_reset_keys() {
+        let reset_set: std::collections::HashSet<&str> = PRESET_RESET_KEYS.iter().copied().collect();
+        let global_always_set: std::collections::HashSet<&str> =
+            ["display_mode", "hdr", "dlss_preset"].into_iter().collect();
+        for engine in ["native", "classic"] {
+            for card in ["6gb-vram", "8gb-vram", "10gb-vram", "12gb-vram", "16gb-vram", "24gb-vram"] {
+                let prof = recommend_hardware_profile_for_engine(
+                    "NVIDIA GeForce RTX 4080",
+                    16.0,
+                    16,
+                    "AMD Ryzen 7 7800X3D",
+                    card,
+                    None,
+                    engine,
+                );
+                for &key in prof.game_settings.keys() {
+                    assert!(
+                        reset_set.contains(key) || global_always_set.contains(key),
+                        "preset key `{key}` emitted by {engine}/{card} is missing from PRESET_RESET_KEYS"
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn check_preset_reports_status_fix_and_reason() {
-        // 6 GB: warn when console or texture detail does not match.
-        let f6 = Facts { vram_gb: 6.0, ..Facts::default() };
-        let warn6 = check_preset(&f6, "series-x", "default", "1920x1080", "dlss", "quality").unwrap();
-        assert_eq!(warn6.status, Status::Warn);
-        assert_eq!(warn6.fix, Some("Apply recommended"));
-        assert!(warn6.detail.contains("6 GB"), "got: {}", warn6.detail);
-
-        let warn6_tex = check_preset(&f6, "series-s", "default", "1920x1080", "dlss", "quality").unwrap();
-        assert_eq!(warn6_tex.status, Status::Warn);
-        assert_eq!(warn6_tex.fix, Some("Apply recommended"));
-
-        let ok6 = check_preset(&f6, "series-s", "2 levels down", "1920x1080", "dlss", "quality").unwrap();
-        assert_eq!(ok6.status, Status::Ok);
-        assert_eq!(ok6.fix, None);
-
-        // 8 GB at 1440p without upscaling: warn with explicit reason.
-        let f8 = Facts { vram_gb: 8.0, ..Facts::default() };
-        let warn8 = check_preset(&f8, "series-x", "default", "2560x1440", "off", "").unwrap();
-        assert_eq!(warn8.status, Status::Warn);
-        assert_eq!(warn8.fix, Some("Apply recommended"));
-        assert!(warn8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", warn8.detail);
-
-        let ok8 = check_preset(&f8, "series-s", "default", "2560x1440", "off", "").unwrap();
-        assert_eq!(ok8.status, Status::Ok);
-        assert_eq!(ok8.fix, None);
-        assert!(ok8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", ok8.detail);
-
-        // 8 GB at ultrawide 2560x1080 without upscaling: warns with W×H format.
-        let warn8_uw = check_preset(&f8, "series-x", "default", "2560x1080", "off", "").unwrap();
-        assert_eq!(warn8_uw.status, Status::Warn);
-        assert!(warn8_uw.detail.contains("8 GB at 2560×1080 without upscaling"), "got: {}", warn8_uw.detail);
-
-        // 8 GB at 1440p with DLSS Native (DLAA): warns with explicit native AA reason.
-        let warn8_native = check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "native").unwrap();
-        assert_eq!(warn8_native.status, Status::Warn);
-        assert!(warn8_native.detail.contains("8 GB at 1440p with native AA"), "got: {}", warn8_native.detail);
-
-        // 8 GB with unknown resolution and no upscaler: omits resolution in reason.
-        let warn8_auto = check_preset(&f8, "series-x", "default", "default", "off", "").unwrap();
-        assert_eq!(warn8_auto.status, Status::Warn);
-        assert!(warn8_auto.detail.contains("8 GB without upscaling"), "got: {}", warn8_auto.detail);
-
-        // 8 GB at 1080p or with downscaling upscaler active: no check emitted.
-        assert!(check_preset(&f8, "series-x", "default", "1920x1080", "off", "").is_none());
-        assert!(check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "quality").is_none());
-
-        // 0 GB and >= 11 GB: no check emitted.
-        assert!(check_preset(&Facts { vram_gb: 0.0, ..Facts::default() }, "series-x", "default", "2560x1440", "off", "").is_none());
-        assert!(check_preset(&Facts { vram_gb: 11.0, ..Facts::default() }, "series-x", "default", "3840x2160", "off", "").is_none());
+    fn native_and_classic_tables_only_emit_valid_settings_values() {
+        let res_def = crate::settings::SETTINGS
+            .iter()
+            .find(|def| def.key == "resolution")
+            .expect("resolution definition");
+        for engine in ["native", "classic"] {
+            for (card, pills) in [
+                ("6gb-vram", &["720p", "1080p"][..]),
+                ("8gb-vram", &["1080p", "2k"][..]),
+                ("10gb-vram", &["1080p", "2k"][..]),
+                ("12gb-vram", &["1080p", "2k", "4k"][..]),
+                ("16gb-vram", &["1080p", "2k", "4k"][..]),
+                ("24gb-vram", &["1080p", "2k", "4k"][..]),
+            ] {
+                for &pill in pills {
+                    for (gpu, vram) in [
+                        ("NVIDIA GeForce RTX 5080", 16.0),
+                        ("NVIDIA GeForce RTX 4070", 12.0),
+                        ("NVIDIA GeForce RTX 3070", 8.0),
+                        ("NVIDIA GeForce RTX 2060", 6.0),
+                        ("AMD Radeon RX 7800 XT", 16.0),
+                        ("Intel(R) Arc(TM) B580 Graphics", 12.0),
+                        ("Generic Display Adapter", 10.0),
+                    ] {
+                        for (cores, brand) in [
+                            (6, "Intel Core i5-9400F"),
+                            (12, "AMD Ryzen 5 5600"),
+                            (16, "AMD Ryzen 7 7800X3D"),
+                        ] {
+                            let prof = recommend_hardware_profile_for_monitor_and_engine(
+                                gpu,
+                                vram,
+                                cores,
+                                brand,
+                                card,
+                                Some(pill.to_owned()),
+                                Some((2560, 1440)),
+                                engine,
+                            );
+                            for (&key, &val) in &prof.game_settings {
+                                assert!(
+                                    crate::settings::valid_choice(key, val),
+                                    "Invalid setting: engine={engine} card={card} pill={pill} gpu={gpu} key={key} val={val:?}"
+                                );
+                            }
+                            assert!(
+                                res_def.choices.iter().any(|c| c.text == prof.resolution),
+                                "Invalid resolution {} for {engine}/{card}/{pill}",
+                                prof.resolution
+                            );
+                            assert!(crate::settings::valid_choice("draw_scale", prof.draw_scale));
+                            assert!(crate::settings::valid_choice("crowd_density", prof.crowd_density));
+                            assert!(crate::settings::valid_choice("traffic_density", prof.traffic_density));
+                            assert!(crate::settings::valid_choice("frame_rate", prof.frame_rate));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn ipc_pc_checks_deserializes_without_upscaler() {
-        #[derive(serde::Deserialize)]
-        struct PcChecksArgs {
-            console: String,
-            texture: String,
-            upscaler: Option<String>,
-            upscaler_mode: Option<String>,
-        }
+    fn check_preset_guards_under_11gb_and_matches_v10_cards() {
+        let gpu_8gb = Facts {
+            vram_gb: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(check_preset(&gpu_8gb, "series-s", "default", "8gb-vram").unwrap().status, Status::Ok);
+        assert_eq!(check_preset(&gpu_8gb, "series-x", "default", "series-x").unwrap().status, Status::Warn);
+        assert_eq!(check_preset(&gpu_8gb, "series-x", "default", "ps5-pro").unwrap().status, Status::Warn);
+        assert_eq!(check_preset(&gpu_8gb, "series-x", "default", "12gb-vram").unwrap().status, Status::Warn);
 
-        let legacy: PcChecksArgs =
-            serde_json::from_str(r#"{"console":"series-x","texture":"default"}"#).unwrap();
-        assert_eq!(legacy.console, "series-x");
-        assert_eq!(legacy.texture, "default");
-        assert_eq!(legacy.upscaler, None);
-        assert_eq!(legacy.upscaler_mode, None);
-        assert_eq!(
-            recommended_preset_for_ex(
-                8.0,
-                Some((2560, 1440)),
-                legacy.upscaler.as_deref().unwrap_or(""),
-                legacy.upscaler_mode.as_deref().unwrap_or(""),
-            ),
-            Some(("series-s", "default"))
-        );
+        let gpu_6gb = Facts {
+            vram_gb: 6.0,
+            ..Default::default()
+        };
+        assert_eq!(check_preset(&gpu_6gb, "series-s", "2 levels down", "6gb-vram").unwrap().status, Status::Ok);
+        assert_eq!(check_preset(&gpu_6gb, "series-s", "default", "6gb-vram").unwrap().status, Status::Warn);
+        assert_eq!(check_preset(&gpu_6gb, "series-s", "default", "dukkan-enhanced-visuals").unwrap().status, Status::Warn);
+        assert_eq!(check_preset(&gpu_6gb, "series-s", "2 levels down", "dukkan-enhanced-visuals").unwrap().status, Status::Ok);
 
-        let null_up: PcChecksArgs =
-            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":null,"upscaler_mode":null}"#).unwrap();
-        assert_eq!(null_up.upscaler, None);
-        assert_eq!(null_up.upscaler_mode, None);
+        let gpu_12gb = Facts {
+            vram_gb: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(check_preset(&gpu_12gb, "series-x", "default", "12gb-vram").unwrap().status, Status::Ok);
+        assert_eq!(check_preset(&gpu_12gb, "series-x", "default", "series-x").unwrap().status, Status::Ok);
+        // ps5-pro migrates to 16gb-vram, which warns on 12.0 GiB (< 15.0 GiB floor).
+        assert_eq!(check_preset(&gpu_12gb, "series-x", "default", "ps5-pro").unwrap().status, Status::Warn);
 
-        let with_up: PcChecksArgs =
-            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"quality"}"#).unwrap();
-        assert_eq!(with_up.upscaler.as_deref(), Some("dlss"));
-        assert_eq!(with_up.upscaler_mode.as_deref(), Some("quality"));
-        assert_eq!(
-            recommended_preset_for_ex(
-                8.0,
-                Some((2560, 1440)),
-                with_up.upscaler.as_deref().unwrap_or(""),
-                with_up.upscaler_mode.as_deref().unwrap_or(""),
-            ),
-            None
-        );
+        let gpu_16gb = Facts {
+            vram_gb: 16.0,
+            ..Default::default()
+        };
+        assert_eq!(check_preset(&gpu_16gb, "series-x", "default", "16gb-vram").unwrap().status, Status::Ok);
+        assert_eq!(check_preset(&gpu_16gb, "series-x", "default", "ps5-pro").unwrap().status, Status::Ok);
+        assert_eq!(check_preset(&gpu_16gb, "series-x", "default", "24gb-vram").unwrap().status, Status::Warn);
 
-        let native_up: PcChecksArgs =
-            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"native"}"#).unwrap();
-        assert_eq!(
-            recommended_preset_for_ex(
-                8.0,
-                Some((2560, 1440)),
-                native_up.upscaler.as_deref().unwrap_or(""),
-                native_up.upscaler_mode.as_deref().unwrap_or(""),
-            ),
-            Some(("series-s", "default"))
-        );
+        let gpu_24gb = Facts {
+            vram_gb: 24.0,
+            ..Default::default()
+        };
+        assert_eq!(check_preset(&gpu_24gb, "series-x", "default", "24gb-vram").unwrap().status, Status::Ok);
     }
 
     #[test]
@@ -2215,88 +5335,38 @@ mod tests {
         assert_eq!(managed_pagefile_drives(r"?:\pagefile.sys", None, "C:"), vec!["C:"]);
     }
 
-    fn game_in(dir: &Path) {
-        for name in GAME_FILES {
-            let file = game_file(dir, name);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, b"x").unwrap();
-        }
-    }
-
-    #[test]
-    fn the_game_check_says_which_folder_it_looked_in_and_what_is_wrong_with_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("games").join("exe alone");
-        let check = check_game_files(&dir);
-        assert_eq!((check.status, check.fix, check.folder), (Status::Bad, Some("Choose game folder"), None));
-        assert!(check.detail.starts_with(&format!("The chosen game folder is not there: {}. ", dir.display())), "{}", check.detail);
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(GAME_EXE), b"x").unwrap();
-        let check = check_game_files(&dir);
-        assert_eq!(check.status, Status::Bad);
-        assert_eq!(
-            check.detail,
-            format!(
-                "Not in the chosen game folder {}: appdata0.rpf, data\\ttdb\\graphics\\ttdb_graphics.ttpf. If your copy of the game is complete, it is in another folder: choose the one with these files.",
-                dir.display()
-            )
-        );
-
-        // A file in the place of the folder: Windows' own words.
-        let file = temp.path().join("file");
-        fs::write(&file, b"x").unwrap();
-        let check = check_game_files(&file);
-        assert!(check.detail.starts_with("The chosen game folder cannot be read: ") && check.detail.contains(" Windows says: "), "{}", check.detail);
-
-        game_in(&dir);
-        let check = check_game_files(&dir);
-        assert_eq!((check.status, check.fix, check.folder), (Status::Ok, None, None));
-        assert_eq!(check_game_files(Path::new("")).fix, Some("Choose game folder"));
-    }
-
-    #[test]
-    fn the_right_folder_is_found_above_below_and_beside() {
-        let temp = tempfile::tempdir().unwrap();
-        let games = temp.path().join("games");
-        let whole = games.join("vi");
-        game_in(&whole);
-        for wrong in [whole.join("bin"), games.clone(), games.join("TEQUILA"), games.join("not there")] {
-            let _ = (wrong != games.join("not there")).then(|| fs::create_dir_all(&wrong));
-            assert_eq!(check_game_files(&wrong).folder.as_deref(), Some(&*whole), "{}", wrong.display());
-        }
-        // Not one that lacks a file itself, nor any further away.
-        fs::remove_file(whole.join("appdata0.rpf")).unwrap();
-        assert_eq!(game_nearby(&games.join("TEQUILA")), None);
-        game_in(&whole);
-        assert_eq!(game_nearby(temp.path()), None);
-    }
-
-    #[test]
-    fn unset_gpu_scheduling_is_on_in_windows_11_only() {
-        for build in [22000, 22631, 26100] {
-            let check = hags_check(None, build);
-            assert_eq!((check.status, check.fix), (Status::Ok, None), "build {build}");
-        }
-        for build in [0, 19045, 21999] {
-            let check = hags_check(None, build);
-            assert_eq!((check.status, check.fix), (Status::Warn, Some("Turn on")), "build {build}");
-        }
-        // An explicit choice counts on both.
-        for build in [19045, 22000, 26100] {
-            assert_eq!(hags_check(Some(2), build).status, Status::Ok);
-            let off = hags_check(Some(1), build);
-            assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
-        }
-    }
-
     #[test]
     fn reg_query_output_is_parsed() {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
+        assert_eq!(parse_reg_value(text, "hwschmode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\tequila.exe    REG_SZ    GpuPreference=2;\r\n";
-        assert_eq!(parse_reg_value(text, "F:\\Games\\tequila.exe").as_deref(), Some("GpuPreference=2;"));
+        let text = "    f:\\Games\\DukkanGamesEngine.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\DukkanGamesEngine.exe").as_deref(), Some("GpuPreference=2;"));
+        assert_eq!(parse_reg_value(text, "F:\\Games\\Dukkan").as_deref(), None);
+    }
+
+    #[test]
+    fn elevation_scripts_never_return_zero_when_uac_is_canceled() {
+        let wrapper = elevated_wrapper_ps_script("QQBCAA==");
+        assert!(wrapper.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(wrapper.contains("if ($null -eq $p) { exit 1 }"));
+        assert!(wrapper.contains("catch { exit 1 }"));
+
+        let hags = hags_ps_snippet();
+        assert!(!hags.contains("New-Item"), "hags_ps_snippet must never use New-Item -Force on GraphicsDrivers");
+        assert!(hags.contains("reg.exe"));
+        assert!(hags.contains("HwSchMode"));
+        assert!(hags.contains("/t REG_DWORD /d 2 /f"));
+        assert!(hags.contains("$LASTEXITCODE -ne 0"));
+
+        let nv = crate::process::nvprofile_elevated_ps_script(
+            Path::new(r"G:\GTA 6\Port\DukkanGamesEngine.exe"),
+            Path::new(r"G:\GTA 6\Port"),
+        );
+        assert!(nv.contains("-WindowStyle Hidden"));
+        assert!(nv.contains("if ($null -eq $p) { exit 1 }"));
+        assert!(nv.contains("catch { exit 1 }"));
     }
 
     #[test]
@@ -2315,295 +5385,811 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let tequila = temp.path().join("tequila");
-        let own = tequila.join(TITLE).join("saves").join("old");
+        let port_dir = temp.path().join("gta").join("port");
+        let own = port_dir.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&tequila, Some(&larp));
-        // Other installations under LocalAppData may also have saves.
-        let mut chosen = found.iter().filter(|source| source.data_dir == larp);
-        assert_eq!(chosen.next().map(|source| source.slots), Some(1));
-        assert!(chosen.next().is_none());
+        let found = find_saves_with_roots(&port_dir, Some(&larp), None, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slots, 1);
 
-        let message = import_saves(&larp, &tequila).unwrap();
+        let message = import_saves(&larp, &port_dir).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
-        assert!(tequila.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(tequila.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        assert!(port_dir.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        let backups = fs::read_dir(port_dir.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
     }
 
     #[test]
-    fn mismatched_runtime_explains_how_to_restore_the_matching_release() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir(&dir).unwrap();
-        let missing = dir.join(SIDECARS[0].0);
-        fs::write(missing.with_extension("dxil"), b"fixture").unwrap();
-        let mut cfg = Config::default();
-        cfg.paths.larp_exe = root.path().join("tequila.exe");
-        fs::write(
-            &cfg.paths.larp_exe,
-            b"MZ...TEQUILA-BUILD-ID:000000abcdef-20260101000000;",
-        )
-        .unwrap();
-
-        let check = check_shader_replace(&cfg, root.path());
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains(&cfg.paths.larp_exe.display().to_string()));
-        assert!(check.detail.contains("is from an older or different release"));
-        assert!(check.detail.contains("tequila-win64.zip"));
-        assert!(check.detail.contains("including shader-replace/"));
-        assert!(check.detail.contains("select the matching tequila.exe"));
-        assert!(!missing.exists());
-    }
-
-    #[test]
-    fn raw_folder_holds_only_release_raw_programs() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir_all(dir.join("raw")).unwrap();
-        for name in release_shaders() {
-            fs::write(dir.join(name), b"fixture").unwrap();
-        }
-        for name in RAW_SHADERS {
-            fs::write(dir.join("raw").join(name), b"raw").unwrap();
-        }
-        assert!(only_bundled_members(&dir));
-        fs::write(dir.join("raw").join("0123456789abcdef.compute.dxil"), b"x").unwrap();
-        assert!(!only_bundled_members(&dir));
-    }
-
-    #[test]
-    fn bundled_sidecars_require_a_matching_pack_and_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
-        let mut names = release_shaders().to_vec();
-        assert!(!names.contains(&"6697dff15287e544.compute.dxil"));
-        assert!(!names.contains(&"5630e9f88a7bf24d.pixel.dxil"));
-        assert_eq!(
-            names
-                .iter()
-                .copied()
-                .filter(|n| !n.ends_with(".dxil"))
-                .collect::<Vec<_>>(),
-            SIDECARS.iter().map(|(n, _)| *n).collect::<Vec<_>>()
-        );
-        names.push(SHADOW_OD);
-        names.sort_unstable();
-        for name in &names {
-            let bytes = SIDECARS
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(&b"fixture"[..], |(_, b)| *b);
-            fs::write(dir.join(name), bytes).unwrap();
-        }
-        let expected = shader_fingerprint_with(&dir, &names, |_| None).unwrap();
-        let cfg = Config::default();
-        for ext in ["cbvs", "srvs", "tsrvs", "tuavs", "views", "interface"] {
-            let &(name, bytes) = SIDECARS
-                .iter()
-                .find(|(n, _)| n.ends_with(&format!(".{ext}")))
-                .unwrap();
-            let path = dir.join(name);
-            fs::remove_file(&path).unwrap();
-            let check = check_shader_replace(&cfg, root.path());
-            assert_eq!(check.status, Status::Warn);
-            assert!(
-                check.fix.is_none()
-                    && check.detail.contains(name)
-                    && check.detail.contains("1 missing")
-            );
-            assert!(!path.exists());
-            assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), "wrong").is_err());
-            assert!(!path.exists());
-            assert_eq!(
-                repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).unwrap(),
-                1
-            );
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-        assert_eq!(check_shader_replace(&cfg, root.path()).status, Status::Ok);
-        fs::remove_file(dir.join(SIDECARS[0].0)).unwrap();
-        fs::write(dir.join("notes.txt"), b"user file").unwrap();
-        assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).is_err());
-        assert!(audit_shader_replace(&dir).foreign_files.is_empty());
-        let mut custom = cfg;
-        custom.paths.shader_replace = dir;
-        assert_eq!(
-            check_shader_replace(&custom, &root.path().join("elsewhere")).status,
-            Status::Ok
-        );
-    }
-
-    #[test]
-    fn resizable_bar_is_read_from_the_size_of_the_window() {
-        let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
-        assert_eq!(bar1(text), Some(8192));
-        assert_eq!(bar1("nothing"), None);
-        assert!(is_rebar(8192) && is_rebar(16384));
-        assert!(!is_rebar(256) && !is_rebar(0));
-    }
-
-    #[test]
-    fn missing_resizable_bar_is_told_before_the_native_version_is_tried() {
-        let (on, off) = (told_rebar(true), told_rebar(false));
-        assert_eq!((on.status, off.status, off.id), (Status::Ok, Status::Bad, "rebar"));
-        assert!(["BIOS", "Above 4G Decoding", "Classic"].iter().all(|part| off.detail.contains(part)) && off.fix.is_none());
-        // Whoever plays the classic version does not need it, and of another maker's card nothing is known here.
-        assert!(check_rebar(&Facts { vendor: 0x10de, ..Facts::default() }, false).is_none());
-        assert!(check_rebar(&Facts { vendor: 0x1002, ..Facts::default() }, true).is_none());
-    }
-
-    #[test]
-    fn shader_replace_audit_flags_and_removes_foreign_packs() {
-        assert!(!SHIPPED_SHADERS.is_empty(), "build.rs should populate SHIPPED_SHADERS");
+    fn shader_replace_checks_are_native_safe_and_clean_foreign_files() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
-        fs::create_dir_all(&dir).unwrap();
-        let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"tequila").unwrap();
-
         let mut cfg = Config::default();
-        cfg.paths.shader_replace = dir.clone();
-        let clean = check_shader_replace(&cfg, temp.path());
-        assert_eq!(clean.status, Status::Ok);
-        assert!(clean.fix.is_none());
 
+        // Missing shader-replace folder is always Ok in Native-only mode (even if mode == "pack" or "auto").
+        for mode in ["native", "auto", "pack"] {
+            cfg.launch.shader_replace_mode = mode.into();
+            let ok = check_shader_replace(&cfg, temp.path());
+            assert_eq!(ok.status, Status::Ok, "mode={mode}");
+            assert!(apply("shaders", &cfg, temp.path()).unwrap().contains("Native"), "mode={mode}");
+        }
+
+        // Empty shader-replace folder is Ok.
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("6_10")).unwrap();
+        cfg.launch.shader_replace_mode = "auto".into();
+        cfg.paths.shader_replace = dir.clone();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
+
+        let sample_dxil = SHIPPED_SHADERS
+            .iter()
+            .find(|s| s.ends_with(".dxil"))
+            .copied()
+            .unwrap_or("a53a7977fe762268.compute.dxil");
+        fs::write(dir.join("6_10").join(sample_dxil), b"dxil").unwrap();
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
+
+        // Foreign Victory marker flags Bad and is removed by apply("shaders").
         fs::write(dir.join(".shader-pack-version"), b"1").unwrap();
-        fs::write(dir.join("a53a7977fe762268.compute.dxil"), b"foreign").unwrap();
         let dirty = check_shader_replace(&cfg, temp.path());
         assert_eq!(dirty.status, Status::Bad);
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
         assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
-        assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "TEQUILA's shipped file must remain");
+        assert!(msg.contains("Removed 1"), "{msg}");
+        assert!(dir.join("6_10").join(sample_dxil).is_file());
         assert!(!dir.join(".shader-pack-version").exists());
-        assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
-
-        let after = check_shader_replace(&cfg, temp.path());
-        assert_eq!(after.status, Status::Ok);
+        assert_eq!(check_shader_replace(&cfg, temp.path()).status, Status::Ok);
     }
 
     #[test]
-    fn d3ds_cache_check_warns_when_missing_or_small_and_passes_when_healthy() {
+    fn nvprofile_stdout_parser_reads_native_tequila_configured_and_unset_states() {
+        assert_eq!(
+            parse_nvprofile_heap_mb("native\\tequila.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)\n"),
+            Some(Some(2048))
+        );
+        assert_eq!(
+            parse_nvprofile_heap_mb("native\\tequila.exe: shader heap not set (the driver's 512 MiB)\n"),
+            Some(None)
+        );
+        assert_eq!(parse_nvprofile_heap_mb(""), None);
+        let snippet = nvprofile_ps_snippet_with(
+            Path::new(r"C:\Port\DukkanGamesEngine.exe"),
+            Path::new(r"C:\Port"),
+            Some(Path::new(r"C:\Users\Test\AppData\Local\larp\dxcache")),
+        );
+        assert!(snippet.contains(r"'--exe','C:\Port\native\tequila.exe'"), "{snippet}");
+        assert!(
+            snippet.contains(r"'--dxcache-dir','C:\Users\Test\AppData\Local\larp\dxcache'"),
+            "{snippet}"
+        );
+    }
+
+    #[test]
+    fn nvprofile_status_parser_reads_heap_and_rbar_lines() {
+        assert_eq!(
+            parse_nvprofile_status(
+                "native\\tequila.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)\nnative\\tequila.exe: rbar enabled\n"
+            ),
+            Some(NvProfileStatus { heap_mb: Some(2048), rbar_enabled: true })
+        );
+        assert_eq!(
+            parse_nvprofile_status(
+                "native\\tequila.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)\nnative\\tequila.exe: rbar unset\n"
+            ),
+            Some(NvProfileStatus { heap_mb: Some(2048), rbar_enabled: false })
+        );
+        assert_eq!(
+            parse_nvprofile_status(
+                "native\\tequila.exe: shader heap not set (the driver's 512 MiB)\nnative\\tequila.exe: rbar unset\n"
+            ),
+            Some(NvProfileStatus { heap_mb: None, rbar_enabled: false })
+        );
+        assert_eq!(
+            parse_nvprofile_status(
+                "native\\tequila.exe: profile \"DukkanGames\", shader heap 2048 MiB (0x80000000)\n"
+            ),
+            Some(NvProfileStatus { heap_mb: Some(2048), rbar_enabled: true })
+        );
+    }
+
+    #[test]
+    fn check_gpu_and_driver_report_amd_info_and_r580_rtx2030_hint() {
+        let amd = Facts {
+            gpu: "AMD Radeon RX 7900 XT".into(),
+            vendor: 0x1002,
+            vram_gb: 20.0,
+            ..Facts::default()
+        };
+        let amd_check = check_gpu(&amd);
+        assert_eq!(amd_check.status, Status::Info);
+        assert!(amd_check.detail.contains("Experimental"));
+
+        let old_rtx30 = Facts {
+            gpu: "NVIDIA GeForce RTX 3070".into(),
+            vendor: 0x10de,
+            vram_gb: 8.0,
+            nvidia_driver: Some((576, 80)),
+            ..Facts::default()
+        };
+        let drv = check_driver(&old_rtx30).unwrap();
+        assert_eq!(drv.status, Status::Info);
+        assert!(drv.detail.contains("R580+"));
+    }
+
+    #[test]
+    fn import_saves_rejects_same_directory_and_encodes_utf16le_ps() {
         let temp = tempfile::tempdir().unwrap();
-        let cache_dir = temp.path().join("cache");
-        let local = temp.path().join("local");
-        let pc_dir = cache_dir.join("pipelines").join("pc");
-        let d3ds_dir = local.join("D3DSCache").join("abc123");
-        fs::create_dir_all(&pc_dir).unwrap();
-        fs::create_dir_all(&d3ds_dir).unwrap();
-
-        let nvidia = Facts { vendor: 0x10de, ..Facts::default() };
-        let amd = Facts { vendor: 0x1002, ..Facts::default() };
-
-        // Below threshold: no check shown.
-        let small = pc_dir.join("pipelines.bin");
-        fs::File::create(&small).unwrap().set_len(256 << 20).unwrap();
-        assert!(check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).is_none());
-
-        // Above threshold, no D3DSCache file yet: warns with NVIDIA guidance.
-        fs::File::create(&small).unwrap().set_len(1024 << 20).unwrap();
-        let missing = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(missing.id, "d3dscache");
-        assert_eq!(missing.status, Status::Warn);
-        assert!(missing.fix.is_none());
-        assert!(missing.detail.contains("NVIDIA Control Panel"));
-        assert!(missing.detail.contains("Shader Cache Size"));
-        assert!(missing.detail.contains("If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."));
-
-        // Capped/small D3DSCache file (< 1/4 of pipelines.bin): warns.
-        let dxcache = d3ds_dir.join("card_VEN_10DE.dxcache");
-        fs::File::create(&dxcache).unwrap().set_len(100 << 20).unwrap();
-        let capped = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(capped.status, Status::Warn);
-        assert!(capped.detail.contains("100 MiB"));
-        assert!(capped.detail.contains("1.0 GB"));
-        assert!(capped.detail.contains("NVIDIA DXCache"));
-        assert!(capped.detail.contains("If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."));
-        let amd_capped = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(amd_capped.status, Status::Warn);
-        assert!(!amd_capped.detail.contains("NVIDIA Control Panel"));
-
-        // Healthy D3DSCache file (>= 1/4 of pipelines.bin): Ok.
-        fs::File::create(&dxcache).unwrap().set_len(512 << 20).unwrap();
-        let healthy = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(healthy.status, Status::Ok);
-        assert!(healthy.detail.contains("512 MiB"));
+        assert!(import_saves(temp.path(), temp.path()).is_err());
+        let encoded = crate::process::encode_ps_utf16le_base64("abc");
+        assert_eq!(encoded, "YQBiAGMA");
     }
 
     #[test]
-    fn d3ds_cache_check_counts_nvidia_dxcache_and_locallow() {
+    fn backup_and_restore_saves_zip_roundtrips_and_backs_up_existing() {
         let temp = tempfile::tempdir().unwrap();
-        let cache_dir = temp.path().join("cache");
-        let appdata = temp.path().join("AppData");
-        let local = appdata.join("Local");
-        let pc_dir = cache_dir.join("pipelines").join("pc");
-        let d3ds_dir = local.join("D3DSCache").join("abc123");
-        let nv_local_dir = local.join("NVIDIA").join("DXCache");
-        let nv_locallow_dir = appdata.join("LocalLow").join("NVIDIA").join("PerDriverVersion").join("DXCache").join("v572");
-        fs::create_dir_all(&pc_dir).unwrap();
-        fs::create_dir_all(&d3ds_dir).unwrap();
-        fs::create_dir_all(&nv_local_dir).unwrap();
-        fs::create_dir_all(&nv_locallow_dir).unwrap();
+        let data_dir = temp.path().join("data");
+        let slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("slot1");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("save.dat"), b"story-progress-v1").unwrap();
 
-        fs::File::create(pc_dir.join("pipelines.bin")).unwrap().set_len(1024 << 20).unwrap();
-        fs::File::create(d3ds_dir.join("card_VEN_10DE.dxcache")).unwrap().set_len(64 << 20).unwrap();
-        fs::File::create(nv_local_dir.join("shader.nvph")).unwrap().set_len(128 << 20).unwrap();
-        fs::File::create(nv_locallow_dir.join("driver.nvph")).unwrap().set_len(128 << 20).unwrap();
+        let zip_path = temp.path().join("backups").join("my-saves.zip");
+        let msg = backup_saves_zip(&data_dir, &zip_path).unwrap();
+        assert!(msg.contains("Backed up 1 save files"), "{msg}");
+        assert!(zip_path.is_file());
 
-        let nvidia = Facts { vendor: 0x10de, ..Facts::default() };
-        let amd = Facts { vendor: 0x1002, ..Facts::default() };
+        // Modify live saves and add old marker, then restore from zip
+        let saves_root = data_dir.join(TITLE).join("saves");
+        fs::write(slot.join("save.dat"), b"overwritten").unwrap();
+        fs::write(saves_root.join("extra.tmp"), b"old").unwrap();
 
-        // NVIDIA combines D3DSCache (64) + NVIDIA\DXCache (128) + LocalLow (128) = 320 MiB >= 256 MiB.
-        let nv = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(nv.status, Status::Ok);
-        assert!(nv.detail.contains("320 MiB"), "{}", nv.detail);
-
-        // AMD ignores NVIDIA cache directories (64 MiB < 256 MiB).
-        let amd_res = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
-        assert_eq!(amd_res.status, Status::Warn);
-        assert!(amd_res.detail.contains("64 MiB"), "{}", amd_res.detail);
+        let restore_msg = restore_saves_zip(&zip_path, &data_dir).unwrap();
+        assert!(restore_msg.contains("Restored 1 save files"), "{restore_msg}");
+        assert_eq!(
+            fs::read(slot.join("save.dat")).unwrap(),
+            b"story-progress-v1"
+        );
+        assert!(!saves_root.join("extra.tmp").exists());
+        let backups = fs::read_dir(data_dir.join(TITLE))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"))
+            .count();
+        assert_eq!(backups, 1);
     }
 
     #[test]
-    fn afterburner_without_rivatuner_is_no_overlay() {
-        let running = |names: &[&str]| check_overlays(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
-        assert!(running(&["explorer.exe", "msiafterburner.exe"]).is_none());
-        for procs in [&["rtss.exe"][..], &["msiafterburner.exe", "rtss.exe"]] {
-            let check = running(procs).unwrap();
-            assert_eq!(check.status, Status::Warn);
-            assert!(check.detail.starts_with("RivaTuner Statistics Server running"), "{}", check.detail);
+    fn pre_update_save_backup_snapshots_saves_profiles_and_storage_and_rotates() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("Port").join("data");
+        let empty_dir = temp.path().join("EmptyData");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let slot = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("SARC0001~slot");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("story.sav"), b"mission-42").unwrap();
+        let prof_slot = data_dir
+            .join(TITLE)
+            .join("save-profiles")
+            .join("alt-run")
+            .join("saves");
+        fs::create_dir_all(&prof_slot).unwrap();
+        fs::write(prof_slot.join("alt.sav"), b"alt-mission").unwrap();
+        let storage_dir = data_dir.join(TITLE).join("storage");
+        fs::create_dir_all(&storage_dir).unwrap();
+        fs::write(storage_dir.join("cache.dat"), b"storage-bytes").unwrap();
+
+        let mirror = temp.path().join("LocalAppData").join("DukkanGames").join("Port").join("save-backups");
+        let manual_keep = data_dir.join(TITLE).join("save-backups").join("manual-backup.zip");
+        fs::create_dir_all(manual_keep.parent().unwrap()).unwrap();
+        fs::write(&manual_keep, b"user-manual-zip").unwrap();
+
+        assert!(has_backup_worthy_game_data(&data_dir));
+        assert!(!has_backup_worthy_game_data(&empty_dir));
+
+        for rev in 1..=7 {
+            let paths = backup_saves_before_update_with_mirror(
+                &format!("0.7.5-dukkangames.{rev}"),
+                &[empty_dir.clone(), data_dir.clone(), data_dir.clone()],
+                Some(&mirror),
+            )
+            .unwrap();
+            assert_eq!(paths.len(), 2, "Should write local + mirror backup once per unique data dir");
+        }
+
+        // Verify latest backup zip contains saves/, save-profiles/, and storage/
+        let latest_local = fs::read_dir(data_dir.join(TITLE).join("save-backups"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("pre-update-"))
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&latest_local).unwrap()).unwrap();
+        let arc_names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_owned())
+            .collect();
+        assert!(arc_names.iter().any(|n| n.starts_with("saves/")), "{arc_names:?}");
+        assert!(arc_names.iter().any(|n| n == "save-profiles/alt-run/saves/alt.sav"), "{arc_names:?}");
+        assert!(arc_names.iter().any(|n| n == "storage/cache.dat"), "{arc_names:?}");
+
+        // Active saves & user manual backups remain untouched; auto-backups rotate at 5
+        assert_eq!(fs::read(slot.join("story.sav")).unwrap(), b"mission-42");
+        assert!(manual_keep.is_file());
+        let local_autos = fs::read_dir(data_dir.join(TITLE).join("save-backups"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-update-"))
+            .count();
+        let mirror_autos = fs::read_dir(&mirror)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre-update-"))
+            .count();
+        assert_eq!(local_autos, 5);
+        assert_eq!(mirror_autos, 5);
+    }
+
+    #[test]
+    fn saves_vault_disabled_when_save_profiles_active_and_blobs_validated() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("Active");
+        let vault = temp.path().join("Vault");
+        let slot = active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("story.sav"), b"chapter-5").unwrap();
+        let profiles = active.join(TITLE).join("save-profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(profiles.join("profiles.json"), r#"{"activeId":"default","profiles":[]}"#).unwrap();
+
+        assert_eq!(sync_saves_to_vault_with(&active, Some(&vault)).unwrap(), 0);
+        assert!(!vault.exists());
+        assert_eq!(
+            auto_recover_saves_from_vault_in(&active, &[], Some(&vault), None, None).unwrap(),
+            0
+        );
+
+        // inspect_container_dir rejects mismatched blobs file
+        let vdir = write_xbox_save_container(
+            temp.path(),
+            "0009000000000001",
+            "scid",
+            "SARC0002~b",
+            5,
+            &[("0", b"ok")],
+        );
+        fs::write(vdir.join("blobs"), 1u32.to_le_bytes()).unwrap();
+        assert!(inspect_container_dir(vdir.parent().unwrap(), true).0.is_some());
+        fs::write(vdir.join("blobs"), 3u32.to_le_bytes()).unwrap();
+        assert!(inspect_container_dir(vdir.parent().unwrap(), true).0.is_none());
+    }
+
+    #[test]
+    fn find_saves_discovers_sibling_port_and_game_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("GTA 6");
+        let old_port_saves = root.join("DukkanGames Port").join("data").join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x");
+        fs::create_dir_all(&old_port_saves).unwrap();
+        fs::write(old_port_saves.join("v1"), b"save-bytes").unwrap();
+
+        let new_data = root.join("DukkanGames Port v2").join("data");
+        fs::create_dir_all(&new_data).unwrap();
+        let found = find_saves(&new_data, None);
+        assert!(
+            found.iter().any(|s| s.data_dir == root.join("DukkanGames Port").join("data") && s.slots == 1),
+            "Expected sibling old Port data folder in find_saves: {found:?}"
+        );
+    }
+
+    #[test]
+    fn saves_vault_mirrors_and_auto_recovers_only_when_active_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("isolated").join("port");
+        let active = root.join("GamePort").join("data");
+        let vault = root.join("LocalAppData").join("DukkanGames").join("Port").join("SavesVault").join("latest");
+        let active_slot = active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot");
+        fs::create_dir_all(&active_slot).unwrap();
+        fs::write(active_slot.join("story.sav"), b"chapter-3").unwrap();
+
+        let synced = sync_saves_to_vault_with(&active, Some(&vault)).unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(
+            fs::read(vault.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-3"
+        );
+
+        // Simulate accidental deletion of active saves folder; vault must never be emptied
+        fs::remove_dir_all(&active).unwrap();
+        assert_eq!(sync_saves_to_vault_with(&active, Some(&vault)).unwrap(), 0);
+        assert!(has_saved_game_data(&vault));
+
+        // Fresh/reinstalled active dir automatically recovers saves from vault
+        let fresh_active = root.join("NewInstall").join("data");
+        let recovered = auto_recover_saves_from_vault_in(&fresh_active, &[], Some(&vault), None, None).unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-3"
+        );
+
+        // Once active saves exist, auto_recover refuses to touch or overwrite them
+        fs::write(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav"), b"chapter-9-newer").unwrap();
+        assert_eq!(auto_recover_saves_from_vault_in(&fresh_active, &[], Some(&vault), None, None).unwrap(), 0);
+        assert_eq!(
+            fs::read(fresh_active.join(TITLE).join("saves").join("0009000000000001").join("SARC0001~slot").join("story.sav")).unwrap(),
+            b"chapter-9-newer"
+        );
+    }
+
+    fn write_xbox_save_container(
+        data_dir: &Path,
+        xuid: &str,
+        scid: &str,
+        container: &str,
+        rev: u64,
+        blobs: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let vdir = data_dir
+            .join(TITLE)
+            .join("saves")
+            .join(xuid)
+            .join(scid)
+            .join(container)
+            .join(format!("v{rev}"));
+        fs::create_dir_all(&vdir).unwrap();
+        let mut manifest = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut manifest, container);
+        push_str(&mut manifest, container);
+        for (name, _) in blobs {
+            push_str(&mut manifest, name);
+        }
+        fs::write(vdir.join("manifest"), &manifest).unwrap();
+        for (i, (_, data)) in blobs.iter().enumerate() {
+            fs::write(vdir.join(i.to_string()), data).unwrap();
+        }
+        vdir
+    }
+
+    #[test]
+    fn save_progression_scorer_prefers_campaign_over_empty_settings_and_tutorial() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_only = temp.path().join("SettingsOnly");
+        write_xbox_save_container(
+            &settings_only,
+            "0009000000000001",
+            "scid",
+            "SettingsProfileSettings",
+            50,
+            &[("0", b"settings-data")],
+        );
+
+        let campaign = temp.path().join("Campaign");
+        write_xbox_save_container(
+            &campaign,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            104,
+            &[("0", &vec![b'A'; 4096])],
+        );
+        write_xbox_save_container(
+            &campaign,
+            "0009000000000001",
+            "scid",
+            "SARC0002~slot2",
+            104,
+            &[("0", &vec![b'B'; 4096])],
+        );
+        // Corrupt newer v105 (manifest without blob 0) must fall back to valid v104
+        let corrupt_v105 = campaign
+            .join(TITLE)
+            .join("saves")
+            .join("0009000000000001")
+            .join("scid")
+            .join("SARC0001~slot1")
+            .join("v105");
+        fs::create_dir_all(&corrupt_v105).unwrap();
+        fs::write(corrupt_v105.join("manifest"), b"bad").unwrap();
+
+        let tutorial = temp.path().join("Tutorial");
+        write_xbox_save_container(
+            &tutorial,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            1,
+            &[("0", b"tiny")],
+        );
+
+        let s_settings = score_save_data_dir(&settings_only);
+        let s_tutorial = score_save_data_dir(&tutorial);
+        let s_campaign = score_save_data_dir(&campaign);
+        assert_eq!(s_settings.valid_story_slots, 0);
+        assert_eq!(s_tutorial.valid_story_slots, 1);
+        assert_eq!(s_campaign.valid_story_slots, 2);
+        assert_eq!(s_campaign.max_story_revision, 104);
+        assert!(s_campaign > s_tutorial);
+        assert!(s_tutorial > s_settings);
+
+        // Recovering into tutorial active dir must install campaign and preserve tutorial in saves-backup-*
+        let recovered = auto_recover_saves_from_vault_with(&tutorial, &[campaign.clone()], Some(&settings_only)).unwrap();
+        assert!(recovered > 0);
+        assert_eq!(score_save_data_dir(&tutorial).valid_story_slots, 2);
+        let has_backup = fs::read_dir(tutorial.join(TITLE))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"));
+        assert!(has_backup, "Expected displaced active saves to be backed up in saves-backup-*");
+    }
+
+    #[test]
+    fn saves_vault_sync_never_downgrades_higher_progression_campaign() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("Vault");
+        let active_settings = temp.path().join("ActiveSettingsOnly");
+        let active_tutorial = temp.path().join("ActiveTutorial");
+
+        write_xbox_save_container(
+            &vault,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            104,
+            &[("0", &vec![b'X'; 2048])],
+        );
+        write_xbox_save_container(
+            &active_settings,
+            "0009000000000001",
+            "scid",
+            "SettingsProfileSettings",
+            200,
+            &[("0", b"settings")],
+        );
+        write_xbox_save_container(
+            &active_tutorial,
+            "0009000000000001",
+            "scid",
+            "SARC0001~slot1",
+            1,
+            &[("0", b"tiny")],
+        );
+
+        assert_eq!(sync_saves_to_vault_with(&active_settings, Some(&vault)).unwrap(), 0);
+        assert_eq!(sync_saves_to_vault_with(&active_tutorial, Some(&vault)).unwrap(), 0);
+        assert_eq!(score_save_data_dir(&vault).max_story_revision, 104);
+    }
+
+    #[test]
+    fn auto_recover_saves_never_overwrites_newer_revision_with_larger_older_byte_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("Active");
+        let older_sibling = temp.path().join("OlderSibling");
+
+        // Active save: SARC0004\v200 (10,000 B) + SARC0015\v142 (543,552 B)
+        write_xbox_save_container(
+            &active,
+            "0009000000000001",
+            "scid",
+            "SARC0004",
+            200,
+            &[("0", &vec![b'A'; 10_000])],
+        );
+        write_xbox_save_container(
+            &active,
+            "0009000000000001",
+            "scid",
+            "SARC0015",
+            142,
+            &[("0", &vec![b'B'; 543_552])],
+        );
+
+        // Older sibling save: SARC0004\v200 (10,000 B) + SARC0015\v36 (546,000 B - larger raw size!)
+        write_xbox_save_container(
+            &older_sibling,
+            "0009000000000001",
+            "scid",
+            "SARC0004",
+            200,
+            &[("0", &vec![b'A'; 10_000])],
+        );
+        write_xbox_save_container(
+            &older_sibling,
+            "0009000000000001",
+            "scid",
+            "SARC0015",
+            36,
+            &[("0", &vec![b'C'; 546_000])],
+        );
+
+        let active_score = score_save_data_dir(&active);
+        let sibling_score = score_save_data_dir(&older_sibling);
+        assert_eq!(active_score.max_story_revision, 200);
+        assert_eq!(sibling_score.max_story_revision, 200);
+        assert_eq!(active_score.sum_story_revisions, 342);
+        assert_eq!(sibling_score.sum_story_revisions, 236);
+        assert!(active_score > sibling_score, "v142 must outrank larger v36");
+
+        let recovered = auto_recover_saves_from_vault_in(
+            &active,
+            &[older_sibling],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(recovered, 0, "older v36 sibling must not overwrite active v142");
+        assert!(
+            active
+                .join(TITLE)
+                .join("saves")
+                .join("0009000000000001")
+                .join("scid")
+                .join("SARC0015")
+                .join("v142")
+                .is_dir(),
+            "SARC0015\\v142 must stay intact"
+        );
+        let has_backup = fs::read_dir(active.join(TITLE))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves-backup-"));
+        assert!(!has_backup, "no spurious saves-backup-* should be created");
+    }
+
+    #[test]
+    fn all_preset_game_settings_persist_cleanly_to_settings_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        for engine in ["classic", "native"] {
+            for mode in ["6gb-vram", "8gb-vram", "10gb-vram", "12gb-vram", "16gb-vram", "24gb-vram"] {
+                let profile = recommend_hardware_profile_for_engine(
+                    "NVIDIA GeForce RTX 4070", 12.0, 12, "AMD Ryzen 5 5600", mode, None, engine,
+                );
+                let changes: crate::settings::Values = profile
+                    .game_settings
+                    .iter()
+                    .map(|(&k, &v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                let sub = dir.path().join(format!("{engine}-{mode}"));
+                fs::create_dir_all(&sub).unwrap();
+                crate::settings::save(&sub, &changes)
+                    .unwrap_or_else(|e| panic!("Preset {engine}/{mode} failed writing settings.ini: {e:#}"));
+                let reloaded = crate::settings::load(&sub).unwrap();
+                for (k, v) in &changes {
+                    if v == crate::settings::DEFAULT {
+                        assert!(
+                            reloaded.get(k).is_none_or(|rv| rv == crate::settings::DEFAULT),
+                            "Preset {engine}/{mode} key {k} should remain default after reload, got {:?}",
+                            reloaded.get(k)
+                        );
+                    } else {
+                        assert_eq!(
+                            reloaded.get(k).map(String::as_str),
+                            Some(v.as_str()),
+                            "Preset {engine}/{mode} key {k} did not round-trip through settings.ini"
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn system_drive_validation_rejects_invalid_values() {
-        assert_eq!(validate_system_drive("C:").unwrap(), "C:");
-        assert_eq!(validate_system_drive(" d: ").unwrap(), "D:");
-        for bad in ["", "C:\\", "C:'; calc; #", "\\\\host\\share", "1:"] {
-            assert!(validate_system_drive(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn elevated_powershell_command_quotes_ascii_and_typographic_quotes() {
-        let cmd = elevated_powershell_command("Write-Output 'a\u{2019}b'");
-        assert!(cmd.contains("'-Command','Write-Output ''a\u{2019}\u{2019}b'''"), "{cmd}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn free_gb_reads_valid_paths_and_rejects_crafted_unc_paths() {
+    fn auto_find_game_dir_prefers_full_game_over_stub_and_ignores_junk() {
         let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("marker.txt");
-        fs::write(&file, b"ok").unwrap();
-        assert!(free_gb(temp.path()).is_some_and(|gb| gb >= 0.0));
-        assert!(free_gb(&temp.path().join("nonexistent-sub")).is_some_and(|gb| gb >= 0.0));
-        assert!(free_gb(&file).is_some_and(|gb| gb >= 0.0));
-        assert!(free_gb(Path::new(r"\\invalid'; calc; '\share\cache")).is_none());
+        let base = temp.path().join("Launcher");
+        let exe_dir = temp.path().join("ExeDir");
+        let user_root = temp.path().join("UserProfile");
+        let drive_root = temp.path().join("FixedDrive");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&user_root).unwrap();
+        fs::create_dir_all(&drive_root).unwrap();
+
+        // Junk folder with no game exe must be ignored.
+        let junk = drive_root.join("RandomJunk").join("GTA 6");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("readme.txt"), b"not the game").unwrap();
+
+        // Earlier remembered stub has game exe without appdata0.rpf.
+        let stub = temp.path().join("StubGame");
+        fs::create_dir_all(&stub).unwrap();
+        fs::write(stub.join(crate::config::GAME_EXE), b"stub").unwrap();
+
+        // Mock fixed drive full game folder with both exe and appdata0.rpf.
+        let full = drive_root.join("GTA 6").join("Game Files");
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join(crate::config::GAME_EXE), b"full").unwrap();
+        fs::write(full.join("appdata0.rpf"), b"rpf").unwrap();
+
+        let found = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            Some(&stub),
+            &[user_root.clone()],
+            &[drive_root.clone()],
+        );
+        assert_eq!(found.as_deref(), Some(full.as_path()));
+
+        // Without any full game folder, falls back to the stub folder.
+        let found_stub_only = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            Some(&stub),
+            &[user_root],
+            &[],
+        );
+        assert_eq!(found_stub_only.as_deref(), Some(stub.as_path()));
+
+        // With only junk present, returns None.
+        let found_none = auto_find_game_dir_with_roots(
+            Some(&base),
+            Some(&exe_dir),
+            None,
+            &[],
+            &[temp.path().join("EmptyDrive")],
+        );
+        assert_eq!(found_none, None);
+    }
+
+    #[test]
+    fn smart_pagefile_picks_c_when_spacious_and_respects_ram_tiers() {
+        let vols = vec![VolumeCandidate {
+            drive: "C:".into(),
+            is_fixed: true,
+            is_ntfs: true,
+            is_removable_or_usb: false,
+            is_ssd: true,
+            free_bytes: 100 * GIB,
+        }];
+
+        // <= 16.5 GB RAM -> 20480-32768 MB (needs 32 GiB + 25 GiB = 57 GiB).
+        let p16 = plan_smart_pagefile(16.0, None, &vols, false).unwrap();
+        assert_eq!(p16.target_drive, "C:");
+        assert_eq!((p16.initial_mb, p16.max_mb), (20480, 32768));
+        assert_eq!(p16.entries, vec!["C:\\pagefile.sys 20480 32768"]);
+        assert!(!p16.keep_c_crash_dump);
+        assert!(!p16.leave_system_managed);
+
+        // <= 33 GB RAM -> 16384-24576 MB.
+        let p32 = plan_smart_pagefile(32.0, None, &vols, false).unwrap();
+        assert_eq!((p32.initial_mb, p32.max_mb), (16384, 24576));
+        assert_eq!(p32.entries, vec!["C:\\pagefile.sys 16384 24576"]);
+
+        // > 33 GB RAM with system managed on spacious C: -> leave system managed.
+        let p64_managed = plan_smart_pagefile(64.0, None, &vols, true).unwrap();
+        assert!(p64_managed.leave_system_managed);
+        assert_eq!(p64_managed.entries, vec![r"?:\pagefile.sys"]);
+
+        // > 33 GB RAM when not system managed -> 8192-16384 MB.
+        let p64_custom = plan_smart_pagefile(64.0, None, &vols, false).unwrap();
+        assert!(!p64_custom.leave_system_managed);
+        assert_eq!((p64_custom.initial_mb, p64_custom.max_mb), (8192, 16384));
+    }
+
+    #[test]
+    fn smart_pagefile_falls_back_to_internal_ssd_and_keeps_crash_dump() {
+        let vols = vec![
+            VolumeCandidate {
+                drive: "C:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: true,
+                free_bytes: 12 * GIB, // too tight for 32+25 GiB, enough for 4 GiB crash dump
+            },
+            VolumeCandidate {
+                drive: "U:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: true, // USB must be rejected
+                is_ssd: true,
+                free_bytes: 500 * GIB,
+            },
+            VolumeCandidate {
+                drive: "H:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: false, // HDD must lose to SSD
+                free_bytes: 500 * GIB,
+            },
+            VolumeCandidate {
+                drive: "D:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: true,
+                free_bytes: 80 * GIB, // preferred game drive wins among SSDs
+            },
+            VolumeCandidate {
+                drive: "E:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: true,
+                free_bytes: 200 * GIB,
+            },
+        ];
+
+        let plan = plan_smart_pagefile(16.0, Some("D:\\Games\\GTA6"), &vols, false).unwrap();
+        assert_eq!(plan.target_drive, "D:");
+        assert!(plan.keep_c_crash_dump);
+        assert_eq!(
+            plan.entries,
+            vec!["D:\\pagefile.sys 20480 32768", "C:\\pagefile.sys 1024 2048"]
+        );
+
+        let ps = smart_pagefile_ps_snippet(&plan);
+        assert!(ps.contains("D:\\pagefile.sys 20480 32768"));
+        assert!(ps.contains("C:\\pagefile.sys 1024 2048"));
+        assert!(restore_default_pagefile_ps_snippet().contains("?:\\pagefile.sys"));
+    }
+
+    #[test]
+    fn smart_pagefile_refuses_to_drop_below_15_gib_free() {
+        let vols = vec![
+            VolumeCandidate {
+                drive: "C:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: true,
+                free_bytes: 40 * GIB, // < 32 + 25 GiB
+            },
+            VolumeCandidate {
+                drive: "D:".into(),
+                is_fixed: true,
+                is_ntfs: true,
+                is_removable_or_usb: false,
+                is_ssd: true,
+                free_bytes: 46 * GIB, // < 32 + 15 GiB = 47 GiB
+            },
+        ];
+        assert!(plan_smart_pagefile(16.0, Some("D:"), &vols, false).is_none());
+    }
+
+    #[test]
+    fn single_uac_setup_plan_combines_all_steps_and_handles_3010() {
+        let pf = PagefilePlan {
+            entries: vec!["C:\\pagefile.sys 16384 24576".into()],
+            target_drive: "C:".into(),
+            initial_mb: 16384,
+            max_mb: 24576,
+            keep_c_crash_dump: false,
+            leave_system_managed: false,
+            reason: "test".into(),
+        };
+        let plan = build_single_uac_setup_plan(
+            Some(&pf),
+            true,
+            true,
+            Some(Path::new(r"C:\Port\DukkanGamesEngine.exe")),
+            Some(Path::new(r"C:\Port\classic.exe")),
+            Some(Path::new(r"C:\Port\vc_redist.x64.exe")),
+        );
+
+        assert_eq!(
+            plan.actions,
+            vec!["pagefile", "hags", "devmode", "nvprofile", "vcredist"]
+        );
+        assert_eq!(plan.reboot_reasons, vec!["pagefile", "hags"]);
+        assert!(plan.script.contains("PagingFiles"));
+        assert!(plan.script.contains("HwSchMode"));
+        assert!(plan.script.contains("AllowDevelopmentWithoutDevLicense"));
+        assert!(plan.script.contains("nv-profile"));
+        assert!(plan.script.contains("nvprofile"));
+        assert!(plan.script.contains("vc_redist.x64.exe"));
+        assert!(plan.script.contains("3010"));
+        assert!(plan.script.contains("$script:vcredistReboot = $true"));
     }
 }

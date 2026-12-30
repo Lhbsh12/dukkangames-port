@@ -3,9 +3,9 @@
 //! Talks directly to Discord's local IPC named pipe (`\\.\pipe\discord-ipc-0..9`)
 //! with no extra crate dependencies. Resolves the Discord Application ID in order:
 //! 1. Local override in `launcher-config.json` (`discord.clientId`)
-//! 2. Build-time default via `TEQUILA_DISCORD_APP_ID`
+//! 2. Build-time default via `DUKKAN_PORT_DISCORD_APP_ID`
 //! 3. Server-side HTTPS JSON config (`discord.configUrl`, build-time
-//!    `TEQUILA_DISCORD_CONFIG_URL`, or the repository's `discord-rpc.json`),
+//!    `DUKKAN_PORT_DISCORD_CONFIG_URL`, or the repository's `discord-rpc.json`),
 //!    cached locally in `<base>/discord-rpc-cache.json` for offline launches.
 //! 4. Hardcoded built-in fallback (`DEFAULT_APP_ID`).
 
@@ -26,11 +26,10 @@ use crate::{
     config::DiscordRpc as DiscordConfig,
     foreground,
     game_state::{self, GameSnapshot, RegionTable, ScreenState},
-    playtime, process, updater,
+    process, updater,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// The same while a game runs: what Discord shows of it changes slowly, and the processor is the game's.
 const PLAY_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(8);
 const REMOTE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -38,10 +37,10 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REMOTE_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_APP_ID: &str = "1584837218353283114";
 const DEFAULT_LARGE_IMAGE: &str = "gta6";
-const DEFAULT_LARGE_TEXT: &str = "Tequila";
+const DEFAULT_LARGE_TEXT: &str = "Grand Theft Auto 6";
 
-const BUILD_APP_ID: Option<&str> = option_env!("TEQUILA_DISCORD_APP_ID");
-const BUILD_CONFIG_URL: Option<&str> = option_env!("TEQUILA_DISCORD_CONFIG_URL");
+const BUILD_APP_ID: Option<&str> = option_env!("DUKKAN_PORT_DISCORD_APP_ID");
+const BUILD_CONFIG_URL: Option<&str> = option_env!("DUKKAN_PORT_DISCORD_CONFIG_URL");
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
@@ -273,38 +272,9 @@ impl PresencePayload {
             },
             "assets": {
                 "large_image": large_image,
-                "large_text": truncate_discord(large_text),
+                "large_text": large_text,
             }
         })
-    }
-}
-
-fn format_playtime_for_discord(total_seconds: u64) -> Option<String> {
-    if total_seconds < 60 {
-        return None;
-    }
-    let total_minutes = total_seconds / 60;
-    let hours = total_minutes / 60;
-    let minutes = total_minutes % 60;
-    Some(match (hours, minutes) {
-        (0, m) => format!("{m}m played"),
-        (h, 0) => format!("{h}h played"),
-        (h, m) => format!("{h}h {m}m played"),
-    })
-}
-
-fn compose_large_text(base: &str, show_playtime: bool, total_seconds: u64) -> String {
-    if !show_playtime {
-        return truncate_discord(base);
-    }
-    let Some(played) = format_playtime_for_discord(total_seconds) else {
-        return truncate_discord(base);
-    };
-    let trimmed = base.trim();
-    if trimmed.is_empty() {
-        truncate_discord(&played)
-    } else {
-        truncate_discord(&format!("{trimmed} · {played}"))
     }
 }
 
@@ -340,7 +310,7 @@ fn build_game_presence(snap: &GameSnapshot, show_activity: bool) -> PresencePayl
     let started_at = snap.started_at;
     if !show_activity || !snap.telemetry_available {
         return PresencePayload {
-            details: "Playing".into(),
+            details: "Playing GTA 6".into(),
             state: "In game".into(),
             started_at,
             pid,
@@ -350,8 +320,8 @@ fn build_game_presence(snap: &GameSnapshot, show_activity: bool) -> PresencePayl
     let loc = location_label(snap);
     let travel = snap.travel.label();
     let (details, state) = match snap.screen {
-        ScreenState::Frontend => ("Title screen".into(), "Tequila".into()),
-        ScreenState::Loading => ("Loading…".into(), "Tequila".into()),
+        ScreenState::Frontend => ("Title screen".into(), "Grand Theft Auto 6".into()),
+        ScreenState::Loading => ("Loading…".into(), "Grand Theft Auto 6".into()),
         ScreenState::Shop => (
             "Browsing a shop".into(),
             loc.unwrap_or_else(|| "Leonida".into()),
@@ -362,7 +332,7 @@ fn build_game_presence(snap: &GameSnapshot, show_activity: bool) -> PresencePayl
             } else {
                 "Paused".into()
             };
-            (details, loc.unwrap_or_else(|| "Tequila".into()))
+            (details, loc.unwrap_or_else(|| "Grand Theft Auto 6".into()))
         }
         ScreenState::MapOrMenu => {
             let details = if snap.on_mission {
@@ -378,7 +348,7 @@ fn build_game_presence(snap: &GameSnapshot, show_activity: bool) -> PresencePayl
             } else {
                 "Watching a cutscene".into()
             };
-            (details, loc.unwrap_or_else(|| "Tequila".into()))
+            (details, loc.unwrap_or_else(|| "Grand Theft Auto 6".into()))
         }
         ScreenState::InWorld => {
             if snap.on_mission {
@@ -429,13 +399,13 @@ fn build_launcher_presence(
     match active_job {
         Some((process::Kind::Shaders, started_at)) => PresencePayload {
             details: "Preparing shaders".into(),
-            state: "Tequila Launcher".into(),
+            state: "DukkanGames Port".into(),
             started_at,
             pid,
         },
         Some((process::Kind::Profile, started_at)) => PresencePayload {
             details: "Configuring GPU profile".into(),
-            state: "Tequila Launcher".into(),
+            state: "DukkanGames Port".into(),
             started_at,
             pid,
         },
@@ -454,9 +424,7 @@ struct Shared {
     child_pid: Option<u32>,
     shutdown: bool,
     status: RpcStatus,
-    /// What the page was last told.
     told: RpcStatus,
-    /// Counts what the loop is woken for, so that it misses nothing that comes while it is at work.
     changes: u64,
 }
 
@@ -473,34 +441,33 @@ pub struct DiscordRpcService {
 }
 
 impl DiscordRpcService {
-    pub fn start(
-        app: AppHandle,
-        base: PathBuf,
-        initial: DiscordConfig,
-        playtime: playtime::Tracker,
-    ) -> Self {
+    pub fn start(app: AppHandle, base: PathBuf, initial: DiscordConfig) -> Self {
         let regions_file = base.join("discord-regions.json").display().to_string();
         let launcher_started_at = game_state::now_unix_secs();
-        let initial_status = RpcStatus {
-            state: "starting",
-            message: "Starting Discord RPC…".into(),
-            app_id_source: None,
-            details: None,
-            activity_state: None,
-            started_at: Some(launcher_started_at),
-            game_running: false,
-            telemetry_available: false,
-            on_mission: false,
-            coords: None,
-            region: None,
-            travel: None,
-            regions_file: regions_file.clone(),
+        let initial_status = if initial.enabled {
+            RpcStatus {
+                state: "starting",
+                message: "Starting Discord RPC…".into(),
+                app_id_source: None,
+                details: None,
+                activity_state: None,
+                started_at: Some(launcher_started_at),
+                game_running: false,
+                telemetry_available: false,
+                on_mission: false,
+                coords: None,
+                region: None,
+                travel: None,
+                regions_file: regions_file.clone(),
+            }
+        } else {
+            RpcStatus::disabled(regions_file.clone())
         };
         let inner = Arc::new((Mutex::new(Shared::new(initial, initial_status)), Condvar::new()));
         let worker_inner = Arc::clone(&inner);
         thread::Builder::new()
-            .name("tequila-discord-rpc".into())
-            .spawn(move || run_loop(app, base, regions_file, launcher_started_at, playtime, worker_inner))
+            .name("dukkan-discord-rpc".into())
+            .spawn(move || run_loop(app, base, regions_file, launcher_started_at, worker_inner))
             .ok();
         Self { inner }
     }
@@ -540,8 +507,6 @@ impl DiscordRpcService {
     }
 }
 
-/// Whether the page is told of `now` after `told`. During play something of it changes at every look: where nobody sees
-/// the page, only the start and the end of a game and Discord's coming and going count.
 fn worth_telling(told: &RpcStatus, now: &RpcStatus, seen: bool) -> bool {
     if seen || !now.game_running {
         return told != now;
@@ -564,7 +529,6 @@ fn run_loop(
     base: PathBuf,
     regions_file: String,
     launcher_started_at: u64,
-    playtime: playtime::Tracker,
     inner: Arc<(Mutex<Shared>, Condvar)>,
 ) {
     let mut regions = RegionTable::new(&base);
@@ -599,7 +563,6 @@ fn run_loop(
             break;
         }
 
-        // Switched off, nothing is looked at: not Discord, and not the game.
         if !config.enabled {
             if let Some(mut c) = client.take() {
                 let _ = c.clear_activity(std::process::id(), &mut nonce);
@@ -631,7 +594,6 @@ fn run_loop(
 
         let needs_remote = config.client_id.trim().is_empty()
             && BUILD_APP_ID.is_none_or(|id| !is_valid_app_id(id));
-        // (What was fetched before has to do while a game runs.)
         if needs_remote && snap.is_none() {
             let url = effective_remote_url(&config);
             remote_cache.refresh_if_due(&url);
@@ -695,26 +657,16 @@ fn run_loop(
             if let Some(c) = client.as_mut() {
                 match c.poll_incoming() {
                     Ok(()) => {
-                        let total_seconds = if config.show_playtime {
-                            playtime.snapshot().total_seconds
-                        } else {
-                            0
-                        };
-                        let large_text = compose_large_text(
-                            &resolved_app.large_text,
-                            config.show_playtime,
-                            total_seconds,
-                        );
                         let key = (
                             payload.clone(),
                             resolved_app.large_image.clone(),
-                            large_text.clone(),
+                            resolved_app.large_text.clone(),
                         );
                         if last_payload.as_ref() != Some(&key) {
                             match c.set_activity(
                                 &payload,
                                 &resolved_app.large_image,
-                                &large_text,
+                                &resolved_app.large_text,
                                 &mut nonce,
                             ) {
                                 Ok(()) => {
@@ -781,7 +733,6 @@ fn run_loop(
     }
 }
 
-/// Waits until something has changed since `seen`, for `timeout` at the most.
 fn wait_or_wake(inner: &(Mutex<Shared>, Condvar), seen: u64, timeout: Option<Duration>) {
     let (lock, cv) = inner;
     let guard = lock.lock().unwrap();
@@ -1151,7 +1102,7 @@ mod tests {
         assert_eq!(in_mission.state, "Driving · Vice City");
 
         let hidden = build_game_presence(&mission, false);
-        assert_eq!(hidden.details, "Playing");
+        assert_eq!(hidden.details, "Playing GTA 6");
         assert_eq!(hidden.state, "In game");
     }
 
@@ -1162,12 +1113,10 @@ mod tests {
         let walked = RpcStatus { coords: Some([4, 5, 6]), region: Some("Vice Beach".into()), ..playing.clone() };
         for seen in [true, false] {
             assert!(!worth_telling(&playing, &playing, seen));
-            // The game begins, ends, or Discord goes.
             assert!(worth_telling(&off, &playing, seen) && worth_telling(&walked, &off, seen));
             assert!(worth_telling(&playing, &RpcStatus { state: "waiting", ..walked.clone() }, seen));
             assert_eq!(worth_telling(&playing, &walked, seen), seen);
         }
-        // Without a game nothing is held back.
         assert!(worth_telling(&off, &RpcStatus { message: "Waiting".into(), ..off.clone() }, false));
     }
 
@@ -1178,7 +1127,6 @@ mod tests {
         let began = Instant::now();
         wait_or_wake(&service.inner, seen, Some(Duration::from_millis(30)));
         assert!(began.elapsed() >= Duration::from_millis(30));
-        // (Without the count this one would wait for ever.)
         service.set_process_state(None, None);
         wait_or_wake(&service.inner, seen, None);
         let other = service.clone();
@@ -1201,14 +1149,14 @@ mod tests {
         assert_eq!(fallback.source, "built-in");
 
         let remote = parse_remote_config(
-            br#"{"clientId":"123456789012345678","largeImage":"custom_art","largeText":"Custom"}"#,
+            br#"{"clientId":"123456789012345678","largeImage":"custom_art","largeText":"GTA 6"}"#,
         )
         .unwrap();
         let from_server = resolve_app(&local, Some(&remote)).unwrap();
         assert_eq!(from_server.client_id, "123456789012345678");
         assert_eq!(from_server.source, "server");
         assert_eq!(from_server.large_image, "custom_art");
-        assert_eq!(from_server.large_text, "Custom");
+        assert_eq!(from_server.large_text, "GTA 6");
 
         local.client_id = "987654321098765432".into();
         let from_local = resolve_app(&local, Some(&remote)).unwrap();
@@ -1216,53 +1164,5 @@ mod tests {
         assert_eq!(from_local.source, "custom");
 
         assert!(parse_remote_config(br#"{"clientId":"bad"}"#).is_none());
-    }
-
-    #[test]
-    fn formats_discord_playtime_in_large_text() {
-        assert_eq!(compose_large_text("Tequila", false, 0), "Tequila");
-        assert_eq!(compose_large_text("Tequila", false, 12 * 3600 + 30 * 60), "Tequila");
-
-        assert_eq!(compose_large_text("Tequila", true, 0), "Tequila");
-        assert_eq!(compose_large_text("Tequila", true, 59), "Tequila");
-        assert_eq!(compose_large_text("Tequila", true, 60), "Tequila · 1m played");
-        assert_eq!(compose_large_text("Tequila", true, 45 * 60 + 40), "Tequila · 45m played");
-        assert_eq!(compose_large_text("Tequila", true, 3600), "Tequila · 1h played");
-        assert_eq!(
-            compose_large_text("Tequila", true, 12 * 3600 + 30 * 60),
-            "Tequila · 12h 30m played"
-        );
-
-        let long_base = "A".repeat(130);
-        let formatted = compose_large_text(&long_base, true, 12 * 3600 + 30 * 60);
-        assert!(formatted.len() <= 128);
-        assert!(formatted.ends_with('…'));
-    }
-
-    #[test]
-    fn activity_json_suppresses_cumulative_playtime_when_disabled() {
-        let payload = PresencePayload {
-            details: "Exploring Vice Beach".into(),
-            state: "Driving".into(),
-            started_at: 1_700_000_000,
-            pid: 42,
-        };
-        let shown_text = compose_large_text("Tequila", true, 5 * 3600 + 15 * 60);
-        let shown_json = payload.to_activity_json("gta6", &shown_text);
-        assert_eq!(shown_json["assets"]["large_text"], "Tequila · 5h 15m played");
-
-        let hidden_text = compose_large_text("Tequila", false, 5 * 3600 + 15 * 60);
-        let hidden_json = payload.to_activity_json("gta6", &hidden_text);
-        assert_eq!(hidden_json["assets"]["large_text"], "Tequila");
-        assert!(!hidden_json["assets"]["large_text"].as_str().unwrap().contains("played"));
-        assert_ne!(shown_text, hidden_text);
-
-        assert_eq!(compose_large_text("   ", true, 120), "2m played");
-        assert_eq!(compose_large_text("   ", false, 120), "");
-
-        let utf8_base = "日本語".repeat(50);
-        let truncated = compose_large_text(&utf8_base, true, 3600);
-        assert!(truncated.len() <= 128);
-        assert!(truncated.ends_with('…'));
     }
 }

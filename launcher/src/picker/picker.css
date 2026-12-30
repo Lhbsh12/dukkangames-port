@@ -1,20 +1,20 @@
-/* The list under a field (picker.ts), in the launcher's own colours */
+/* The list under a field (picker.ts), in DukkanGames Studio dark theme tokens */
 
 .picker {
   position: fixed;
-  z-index: 80;
+  z-index: 120;
   box-sizing: border-box;
   max-width: min(420px, 92vw);
   padding: 6px;
   overflow: hidden auto;
   overscroll-behavior: contain;
   border-radius: 13px;
-  background: var(--fill-solid), var(--bg-elevated);
-  box-shadow: 0 0 0 1px var(--line-strong), 0 18px 48px -8px rgb(0 0 0 / 0.55);
+  background: linear-gradient(180deg, var(--surface), var(--bg-elevated));
+  box-shadow: 0 0 0 1px var(--border-strong), 0 18px 48px -8px rgb(2 6 20 / 0.74);
   color: var(--fg);
   font: 600 13.5px/1.25 var(--font-sans);
   user-select: none;
-  animation: pickerIn 0.16s var(--ease-out);
+  animation: pickerIn 0.16s var(--ease);
 }
 
 .picker[data-side="above"] {
@@ -37,6 +37,7 @@
   border: 1px solid transparent;
   border-radius: 8px;
   cursor: pointer;
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease), box-shadow 180ms var(--ease);
 }
 
 .picker-option + .picker-option {
@@ -44,18 +45,20 @@
 }
 
 .picker-option.is-at {
-  background: color-mix(in srgb, var(--fg) 9%, transparent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-hover));
+  border-color: rgba(244, 63, 142, 0.28);
 }
 
 .picker-option[aria-selected="true"] {
-  background: var(--thumb);
-  box-shadow: var(--thumb-shadow);
-  color: var(--thumb-fg);
+  background: linear-gradient(135deg var(--in-oklab), #1e40af 0%, var(--accent) 70%, color-mix(in srgb, var(--accent) 72%, var(--vice-pink)) 100%);
+  border-color: rgba(244, 63, 142, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 0 0 1px rgba(244, 63, 142, 0.22);
+  color: var(--accent-fg);
   font-weight: 700;
 }
 
 .picker-option[aria-selected="true"].is-at {
-  filter: brightness(1.12);
+  filter: brightness(1.1);
 }
 
 .picker-option[aria-disabled="true"] {
@@ -93,11 +96,12 @@
 
 /* While its list is open the arrow turns, and the field stays lit */
 [data-picking] {
-  background-color: var(--track-hi);
+  background-color: var(--surface-hover);
+  box-shadow: 0 0 0 1px rgba(244, 63, 142, 0.34);
 }
 
 .select-chevron {
-  transition: transform 0.18s var(--ease-out);
+  transition: transform 0.18s var(--ease);
 }
 
 [data-picking] + .select-chevron {
@@ -107,5 +111,10 @@
 @media (prefers-reduced-motion: reduce) {
   .picker {
     animation: none;
+  }
+
+  .picker-option,
+  .select-chevron {
+    transition: none;
   }
 }

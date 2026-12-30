@@ -14,10 +14,6 @@ use serde::Serialize;
 pub const PROFILES: &[Profile] = &[
     Profile { id: "x3d", label: "AMD X3D", workers: 8, async_compute: false },
     // On fewer than [`HYBRID_EIGHT_THREADS`] threads: the Safe pair ([`Profile::on`]).
-    // Measured in a busy city street, same build and save, on an i5-14600KF
-    // (20 threads): 31.5 and 31.8 base FPS with 5 workers and Async Compute On,
-    // 36.4 twice with 8 and Off; the graphics card waited for work 26 % of a
-    // frame, then 12 %. A Core Ultra 9 275HX (24 threads) gained 3-4 FPS too.
     Profile { id: "hybrid", label: "Intel P+E cores", workers: 8, async_compute: false },
     SAFE,
 ];
@@ -216,8 +212,6 @@ fn is_guest(vendor: &[u8], rights: u32) -> bool {
 #[cfg(target_arch = "x86_64")]
 fn cpu_name() -> Option<String> {
     use std::arch::x86_64::__cpuid;
-    // CPUID is always available on x86_64; the extended leaf range is checked
-    // before reading the brand string leaves.
     let max = __cpuid(0x8000_0000).eax;
     if max < 0x8000_0004 {
         return None;
@@ -270,12 +264,10 @@ fn read_cores() -> Option<Vec<Core>> {
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
     let mut length = 0u32;
-    // First call only reports the needed size.
     let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut length) };
     if length == 0 {
         return None;
     }
-    // u64 storage keeps the records aligned.
     let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
     let base = buffer.as_mut_ptr().cast::<u8>();
     // SAFETY: the buffer holds `length` writable bytes.
@@ -375,12 +367,10 @@ mod tests {
             let info = cpu("Intel P+E", Some(true), threads);
             let choice = auto_choice(&info);
             assert_eq!((choice.profile, choice.values), (Some("hybrid"), want), "{threads}");
-            // Chosen by hand it is the same, and the launcher shows what applies here.
             assert_eq!(resolve("hybrid", &info), Some(want), "{threads}");
             let shown = profiles(&info).into_iter().find(|p| p.id == "hybrid").unwrap();
             assert_eq!(shown.values(), want, "{threads}");
         }
-        // The threads alone do not make a hybrid of a CPU, nor change another profile.
         for layout in [None, Some(false)] {
             assert_eq!(auto_choice(&cpu("Other", layout, 32)).profile, None);
         }
@@ -435,7 +425,6 @@ mod tests {
         for id in ["auto", "x3d", "hybrid", "safe", "custom"] {
             assert!(is_known(id), "{id}");
         }
-        // A saved one is moved to `hybrid` before it is checked (`Config::load`).
         assert!(!is_known(RETIRED_HYBRID_LARGE));
         assert!(!is_known("turbo"));
     }

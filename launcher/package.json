@@ -1,15 +1,11 @@
 {
-  "name": "tequila-launcher",
-  "version": "1.1.0",
+  "name": "dukkangames-port",
+  "version": "1.0.0-dukkangames.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/*.test.mjs",
-    "locales:template": "node scripts/sync-locales.mjs template",
-    "locales:missing": "node scripts/sync-locales.mjs missing",
-    "locales:import": "node scripts/sync-locales.mjs import",
     "tauri": "tauri"
   },
   "dependencies": {

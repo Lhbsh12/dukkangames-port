@@ -217,15 +217,6 @@ fn too_much_content_is_refused() {
     assert!(!bench.mods().exists());
 }
 
-/// Large texture and map releases unpack to several GiB.
-#[test]
-fn a_release_of_several_gib_is_within_the_limits() {
-    let mut budget = super::LIMITS;
-    super::spend(&mut budget, 5 << 30, "big.zip").unwrap();
-    assert_eq!(super::LIMITS.bytes, 16 << 30);
-    assert!(super::spend(&mut budget, 12 << 30, "big.zip").is_err());
-}
-
 /// The size an archive claims is not trusted: the bytes are counted.
 #[test]
 fn an_archive_that_lies_about_its_size_is_refused() {
@@ -275,6 +266,11 @@ fn files_that_are_no_mod_are_refused_with_the_reason() {
             "is a program",
         ),
         (bench.file("D3D12Core.dll", &dll()), "part of a game engine"),
+        (bench.file("ViceHook.dll", &dll()), "part of a game engine"),
+        (
+            bench.file("tequila_native.dll", &dll()),
+            "part of a game engine",
+        ),
         (bench.file("setup.exe", &dll()), "is not a mod"),
         (bench.file("One.7z", b"7z"), "only .zip"),
         (
@@ -367,9 +363,9 @@ fn settings_alone_replace_those_of_an_installed_mod() {
     assert_eq!(bench.read("removed/One.ini"), b"first");
 }
 
-/// The names Tequila uses in the mods folder cannot be written by a mod.
+/// The names DukkanGames Port uses in the mods folder cannot be written by a mod.
 #[test]
-fn tequilas_own_names_are_skipped() {
+fn reserved_names_are_skipped_and_builtin_mods_cannot_be_overwritten_or_removed() {
     let bench = Bench::new();
     let zip = bench.zip(
         "own.zip",
@@ -379,15 +375,62 @@ fn tequilas_own_names_are_skipped() {
             ("load-order.txt", b"x"),
             ("disabled/Two.dll", &dll()),
             ("removed/x.bin", b"x"),
+            (".companions/vise-host/x.dll", &dll()),
+            ("arabic_data/v1/ar_strings_packed.bin", b"x"),
         ],
     );
     let outcome = bench.install(&[zip]).unwrap();
     assert_eq!(outcome.installed, ["One.dll"]);
-    for own in ["all-off.txt", "disabled/Two.dll", "removed/x.bin"] {
+    for own in [
+        "all-off.txt",
+        "disabled/Two.dll",
+        "removed/x.bin",
+        ".companions/vise-host/x.dll",
+        "arabic_data/v1/ar_strings_packed.bin",
+    ] {
         assert!(!bench.has(own), "{own}");
         assert!(outcome.notes.iter().any(|note| note.contains(own)), "{own}");
     }
     assert!(!larp_modman::is_all_off(&bench.mods()));
+
+    // Built-in Standard Mods, runtime companions, and Arabic DLLs refuse install/overwrite/remove.
+    for protected_mod in [
+        "xinput1_4.dll",
+        "vise-menu.asi",
+        "MangoMenu.asi",
+        "ViceHook.dll",
+        "vise_core.dll",
+        "tequila_native.dll",
+        "gta6_arabic_fr.dll",
+        "gta6_arabic_subs.dll",
+    ] {
+        let src = bench.file(&format!("prot/{protected_mod}"), &dll());
+        assert!(
+            install(&bench.mods(), &[src], true).is_err(),
+            "{protected_mod} must be refused"
+        );
+        assert!(
+            remove(&bench.mods(), protected_mod).is_err(),
+            "removing {protected_mod} must be refused"
+        );
+    }
+
+    // Companion files/directories (vise-bundle.json, profiles/, locales/ar.json, MangoMenu/) refuse overwrite.
+    for protected_rel in [
+        "vise-bundle.json",
+        "profiles/1.0.2.1.json",
+        "locales/ar.json",
+        "MangoMenu/settings.ini",
+    ] {
+        let zip = bench.zip(
+            &format!("prot_{}.zip", protected_rel.replace('/', "_")),
+            &[("Two.dll", &dll()), (protected_rel, b"hijack")],
+        );
+        assert!(
+            install(&bench.mods(), &[zip], true).is_err(),
+            "{protected_rel} must be refused"
+        );
+    }
 }
 
 #[test]

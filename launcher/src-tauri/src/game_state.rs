@@ -1,4 +1,4 @@
-//! Read-only inspection of a running `tequila.exe` process for Discord Rich Presence.
+//! Read-only inspection of a running `DukkanGamesEngine.exe` / `tequila.exe` process for Discord Rich Presence.
 //!
 //! All offsets below are for retail build `1.0.2.1` (`b99f876b`) and are only read
 //! after confirming the target process maps `larp-image-b99f876b*.dll`, or is the native
@@ -179,11 +179,7 @@ pub fn now_unix_secs() -> u64 {
 
 #[cfg(windows)]
 mod win {
-    use std::{
-        ffi::c_void,
-        sync::Mutex,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::c_void, sync::Mutex};
 
     use super::{GameSnapshot, RegionTable, ScreenState, TravelMode};
 
@@ -286,6 +282,7 @@ mod win {
         fn Process32FirstW(snap: isize, entry: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(snap: isize, entry: *mut ProcessEntry32W) -> i32;
         fn Module32FirstW(snap: isize, entry: *mut ModuleEntry32W) -> i32;
+        #[allow(dead_code)]
         fn Module32NextW(snap: isize, entry: *mut ModuleEntry32W) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn ReadProcessMemory(
@@ -353,10 +350,11 @@ mod win {
         let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
         while ok != 0 {
             let name = utf16_z_to_string(&entry.sz_exe_file).to_ascii_lowercase();
-            // (Not a `tequila.exe` that only prepares the native version, nor its program at that work.)
             let pid = entry.th32_process_id;
-            if matches!(name.as_str(), "tequila.exe" | "vodka.exe" | "larp.exe")
-                && !crate::native::is_native_process(pid)
+            if matches!(
+                name.as_str(),
+                "dukkangamesengine.exe" | "tequila.exe" | "vodka.exe" | "larp.exe"
+            ) && !crate::native::is_native_process(pid)
                 && !crate::native::is_helper_process(pid)
             {
                 return Some(pid);
@@ -396,18 +394,9 @@ mod win {
             sz_module: [0; 256],
             sz_exe_path: [0; 260],
         };
-        let mut ok = unsafe { Module32FirstW(snap.0, &mut entry) };
-        // The native program keeps the game's whole at its start: made from that build, the offsets
-        // hold in the program itself, the first module.
+        let ok = unsafe { Module32FirstW(snap.0, &mut entry) };
         if ok != 0 && crate::native::is_native_process(pid) {
             return crate::native::is_of_known_build(pid).then_some(entry.mod_base_addr as usize as u64);
-        }
-        while ok != 0 {
-            let name = utf16_z_to_string(&entry.sz_module).to_ascii_lowercase();
-            if name.starts_with("larp-image-b99f876b") {
-                return Some(entry.mod_base_addr as usize as u64);
-            }
-            ok = unsafe { Module32NextW(snap.0, &mut entry) };
         }
         None
     }
@@ -675,12 +664,6 @@ mod win {
         }
     }
 
-    /// Whether a process that has run for `age` seconds is searched once more, `since` the last time in vain. The title's
-    /// image is loaded early or never.
-    pub(super) fn searched_again(age: u64, since: Duration) -> bool {
-        age < 10 * 60 || since >= Duration::from_secs(60)
-    }
-
     /// Where the title's image is in the game's process: it stays there as
     /// long as the process runs, and finding it lists all its modules.
     fn image_base(pid: u32, started_at: u64) -> Option<u64> {
@@ -691,25 +674,14 @@ mod win {
         {
             return Some(base);
         }
-        static MISSED: Mutex<Option<(u32, u64, Instant)>> = Mutex::new(None);
-        let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((of, since, at)) = *missed
-            && (of, since) == (pid, started_at)
-            && !searched_again(super::now_unix_secs().saturating_sub(started_at), at.elapsed())
-        {
-            return None;
-        }
-        let Some(base) = find_image_base(pid) else {
-            *missed = Some((pid, started_at, Instant::now()));
-            return None;
-        };
+        let base = find_image_base(pid)?;
         *found = Some((pid, started_at, base));
         Some(base)
     }
 
-    /// Whether the console's game is loaded in the process.
-    pub fn runs_classic(pid: u32) -> bool {
-        !crate::native::is_native_process(pid) && find_image_base(pid).is_some()
+    /// Door 14: Classic engine execution is disabled in v1.0 Native-only builds.
+    pub fn runs_classic(_pid: u32) -> bool {
+        false
     }
 
     pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Option<GameSnapshot> {
@@ -730,7 +702,6 @@ mod win {
             region: None,
             parent_region: None,
         };
-        // Only that a game runs is asked for: its memory is left alone.
         let Some(regions) = regions else {
             return Some(base_snapshot);
         };
@@ -821,15 +792,6 @@ pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn a_game_without_a_known_image_is_searched_seldom() {
-        use std::time::Duration;
-        assert!(win::searched_again(30, Duration::from_secs(5)));
-        assert!(!win::searched_again(3600, Duration::from_secs(5)));
-        assert!(win::searched_again(3600, Duration::from_secs(60)));
-    }
 
     #[test]
     fn region_matching_prefers_smallest_enclosing_zone() {

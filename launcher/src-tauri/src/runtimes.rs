@@ -30,8 +30,6 @@ struct Member {
     name: &'static str,
     in_archive: &'static str,
     sha256: &'static str,
-    /// Only an option of the package needs it: an install without it (from before Tequila took it) is whole.
-    optional: bool,
 }
 
 impl Member {
@@ -48,12 +46,7 @@ impl Member {
             name,
             in_archive,
             sha256,
-            optional: false,
         }
-    }
-
-    const fn optional(self) -> Self {
-        Self { optional: true, ..self }
     }
 }
 
@@ -72,6 +65,7 @@ struct Package {
     title: &'static str,
     detail: &'static str,
     folder: &'static str,
+    optional: bool,
     source: Source,
     members: &'static [Member],
 }
@@ -79,10 +73,6 @@ struct Package {
 impl Package {
     fn is_nr(&self) -> bool {
         matches!(self.id, "dlss-nr" | "dlss-nr-compat")
-    }
-
-    fn is_optional(&self) -> bool {
-        self.is_nr() || matches!(self.id, "virage" | "optiscaler" | "dlssg-to-xefg")
     }
 
     fn download_limit(&self) -> u64 {
@@ -100,6 +90,7 @@ const PACKAGES: &[Package] = &[
         title: "Direct3D 12 Agility SDK 1.620.2",
         detail: "Microsoft’s Direct3D 12 runtime.",
         folder: "D3D12",
+        optional: false,
         source: Source::Archive {
             url: "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg",
             pin: None,
@@ -122,6 +113,7 @@ const PACKAGES: &[Package] = &[
         title: "SDL3 3.4.20",
         detail: "Window and controller support.",
         folder: "",
+        optional: false,
         source: Source::Archive {
             url: "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
             pin: None,
@@ -133,7 +125,7 @@ const PACKAGES: &[Package] = &[
                 "66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40",
             ),
             Member::new(
-                "LICENSE.txt",
+                "sdl3-license.txt",
                 "LICENSE.txt",
                 "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
             ),
@@ -144,6 +136,7 @@ const PACKAGES: &[Package] = &[
         title: "NVIDIA DLSS 310.9.16",
         detail: "DLSS upscaling for GeForce RTX.",
         folder: "dlss",
+        optional: false,
         source: Source::Files {
             base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
         },
@@ -156,8 +149,9 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-rr",
         title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
-        detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
+        detail: "Reduces noise in reflections and lighting on RTX cards.",
         folder: "dlss",
+        optional: false,
         source: Source::Files {
             base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
         },
@@ -172,6 +166,7 @@ const PACKAGES: &[Package] = &[
         title: "NVIDIA Reflex 2 Frame Warp 310.7",
         detail: "Reduces camera input latency on RTX cards (optional).",
         folder: "dlss",
+        optional: true,
         source: Source::Files {
             base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
         },
@@ -189,6 +184,7 @@ const PACKAGES: &[Package] = &[
         title: "DLSS 5 Neural Rendering 310.9.16 (RTX 50, NVIDIA-signed)",
         detail: "Experimental",
         folder: "dlss",
+        optional: true,
         source: NR_ARCHIVE,
         members: &[Member::new(
             NR_DLL,
@@ -202,6 +198,7 @@ const PACKAGES: &[Package] = &[
         title: "DLSS 5 Neural Rendering 310.9.16 (RTX 20/30/40, unsigned openNR)",
         detail: "Experimental",
         folder: "dlss-nr-compat",
+        optional: true,
         source: NR_ARCHIVE,
         members: &[Member::new(
             NR_DLL,
@@ -212,14 +209,15 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-int8",
         title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
-        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
+        detail: "Speeds up DLSS on RTX 20 and 30 series cards.",
         folder: "dlss-int8",
+        optional: false,
         source: Source::Archive {
             url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
             pin: Some("032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860"),
         },
         members: &[
-            // Use a private name so Windows only loads the DLL when VK requests it.
+            // Use a private name so Windows only loads the DLL when DukkanGames Port requests it.
             Member::new(
                 "dlssg_sm86.dll",
                 "version.dll",
@@ -235,13 +233,6 @@ const PACKAGES: &[Package] = &[
                 "dlssg_sm86/kernels/fg_kernels.dll",
                 "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
             ),
-            // `[FrameGeneration] Engine=XeSS` only.
-            Member::new(
-                "dlssg_sm86/xefg/xefg_kernels.dll",
-                "dlssg_sm86/xefg/xefg_kernels.dll",
-                "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f",
-            )
-            .optional(),
             Member::new(
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
@@ -277,8 +268,9 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
+        detail: "FSR upscaling and 2× frame generation.",
         folder: "fsr",
+        optional: false,
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
         },
@@ -303,8 +295,9 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
-        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
+        detail: "XeSS upscaling and frame generation.",
         folder: "xess",
+        optional: false,
         source: Source::Archive {
             url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
             pin: Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"),
@@ -335,13 +328,13 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex; also required by the experimental OptiScaler XeFG route on AMD/Intel.",
+        detail: "DLSS frame generation and NVIDIA Reflex.",
         folder: "streamline",
+        optional: false,
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
             pin: Some("32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b"),
         },
-        // Member pins come from the archive verified against the release pin above.
         members: &[
             Member::new(
                 "sl.interposer.dll",
@@ -377,118 +370,19 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "mfg",
-        title: "Universal MFG-Unlocker 1.8.2",
-        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
+        title: "Universal MFG-Unlocker 1.7.3",
+        detail: "Enables DLSS frame generation on RTX 20, 30 and 40 series cards.",
         folder: "mfg",
+        optional: false,
         source: Source::Archive {
-            url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/MFGUnlocker-v1.8.2.zip",
-            pin: Some("b8cd74e4aed75478e0a93e81e66c26fcb3e4ee22ea4533e3d95df4b2f16c1a35"),
+            url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
+            pin: Some("004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222"),
         },
         members: &[Member::new(
             "MFGUnlocker.dll",
             "MFGUnlocker.dll",
-            "b61d7f8441a369b2b2c795b73ed4a17d2ca379ed26ab48f45bd31c50a442089a",
+            "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
         )],
-    },
-    Package {
-        id: "optiscaler",
-        title: "OptiScaler v10.0.1-pre1 (nightly-20261229)",
-        detail: "Required bridge for OptiScaler XeSS Multi-Frame Generation (2×–6×) on NVIDIA, AMD, and Intel GPUs. Reuses the Intel XeSS runtime for libxess_fg.dll and libxell.dll.",
-        // Distinct from `<root>\OptiScaler` because Windows paths are case-insensitive.
-        folder: "optiscaler-runtime",
-        source: Source::Archive {
-            url: "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261229/OptiScaler_v10.0.1-pre1_20261229_17fca3b9.7z",
-            pin: Some("b07906223ca32e9f596ad7f9c6fb774484904080483234e12a0069ca12ce36b2"),
-        },
-        members: &[Member::new(
-            "OptiScaler.dll",
-            "OptiScaler.dll",
-            "7cb8b416d6dc4fab92845f2ff236f496e4eaa6852d37d9e305c5958f9f107c69",
-        )],
-    },
-    Package {
-        id: "dlssg-to-xefg",
-        title: "dlssg-to-xefg build-37",
-        detail: "Custom OptiScaler plugin translating DLSS Frame Generation to Intel XeSS Multi-Frame Generation (2×–6×) across NVIDIA, AMD, and Intel GPUs (FakeMichau/dlssg-to-xefg).",
-        folder: "dlssg-to-xefg",
-        source: Source::Archive {
-            url: "https://github.com/FakeMichau/dlssg-to-xefg/releases/download/build-37/dlssg-to-xefg-37.zip",
-            pin: Some("58e57ba6f5ed555abafce7f237eb562f3a48371ad4c786391931e78240bdbc04"),
-        },
-        members: &[
-            Member::new(
-                "dlssg_to_xefg_intel_is_better.dll",
-                "custom/dlssg-to-xefg/dlssg/dlssg_to_xefg_intel_is_better.dll",
-                "b33753405d17fe92963ad09e829c07e47d9420da353def267921c20160f20064",
-            ),
-            Member::new(
-                "LICENSE",
-                "custom/dlssg-to-xefg/LICENSE",
-                "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
-            ),
-        ],
-    },
-    Package {
-        id: "virage",
-        title: "VIrage Benchmark 1.0.0 (headless)",
-        detail: "Optional headless benchmark harness for automated frame-time and flight-route runs (VIrage-bench, GPL-3.0-or-later).",
-        folder: "benchmark",
-        source: Source::Archive {
-            url: "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip",
-            pin: Some("6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0"),
-        },
-        members: &[
-            Member::new(
-                "VIrage.asi",
-                "virage-v1.0.0-headless-win-x64/mods/VIrage.asi",
-                "ea953503209a1b5439a56950408894ff0be76fbc5c580fc081c5ad9d2f63a5de",
-            ),
-            Member::new(
-                "VIrage.ini",
-                "virage-v1.0.0-headless-win-x64/mods/VIrage.ini",
-                "70b32205be7cd9f186604aef0ec5001a4932542075fac8032e579d120fa5bafd",
-            ),
-            Member::new(
-                "routes/city_30s_smoke.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/city_30s_smoke.flight",
-                "0a3a569ce6c033fee7fdc938b4fc492ec44fbb6452ea429e578697fdc0446144",
-            ),
-            Member::new(
-                "routes/city_60s.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s.flight",
-                "56bf9d6b83588e68d36684f6568f7396e42b35069b304ebcf4ade03675946fbb",
-            ),
-            Member::new(
-                "routes/city_60s_camera.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s_camera.flight",
-                "5708de4a93ee5f671b8f7c61f3dbd3542f98de482ddda776e504e13e9857ac81",
-            ),
-            Member::new(
-                "routes/city_60s_reverse.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s_reverse.flight",
-                "57f74de33bc9e59b72c8c89f75bca0094092908f48b20b5dbb9cf4ff3c7bc825",
-            ),
-            Member::new(
-                "routes/city_brickell_50kmh_60s.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/city_brickell_50kmh_60s.flight",
-                "1879932d86826eb29dafc4885ddccafe11d7f471555af034e8636dfa0c9c81f8",
-            ),
-            Member::new(
-                "routes/night_fog_60s.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/night_fog_60s.flight",
-                "2716f2516b1d4d58278b041aae47e6b449e1fe1ec5846752ddc6c4465f74c720",
-            ),
-            Member::new(
-                "routes/static_gpu_30s.flight",
-                "virage-v1.0.0-headless-win-x64/mods/routes/static_gpu_30s.flight",
-                "480e1ef9f956259be6baff56842b1c714cec2a702974262862554c2d85ae1298",
-            ),
-            Member::new(
-                "LICENSE",
-                "virage-v1.0.0-headless-win-x64/LICENSE",
-                "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
-            ),
-        ],
     },
 ];
 
@@ -499,17 +393,26 @@ enum State {
     Missing,
 }
 
+impl State {
+    fn needs_explicit_install(self) -> bool {
+        self != State::Verified
+    }
+
+    fn needs_bulk_install(self) -> bool {
+        matches!(self, State::Missing | State::Installed)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Status {
     id: &'static str,
     title: &'static str,
     detail: &'static str,
     folder: &'static str,
+    optional: bool,
     status: State,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
-    /// Files only an option needs that are not there.
-    extras: Vec<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -547,20 +450,31 @@ fn verify(actual: &str, expected: &str, file: &str) -> Result<()> {
     Ok(())
 }
 
+fn file_matches_hash(path: &Path, limit: u64, expected: &str) -> bool {
+    File::open(path)
+        .ok()
+        .and_then(|file| hash(file, limit).ok())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
 fn status(root: &Path, package: &Package) -> Status {
     let dir = root.join(package.folder);
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
-    let mut extras = Vec::new();
     for member in package.members {
         let file = dir.join(member.name);
         if !file.is_file() {
-            if member.optional { extras.push(member.name) } else { missing.push(member.name) }
-        } else if !File::open(file)
-            .ok()
-            .and_then(|file| hash(file, member.size_limit()).ok())
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(member.sha256))
-        {
+            // Reconcile existing v0.6.2 SDL3 LICENSE.txt when SHA-256 matches
+            // so upgrading users do not re-download SDL3 needlessly.
+            if package.id == "sdl" && member.name == "sdl3-license.txt" {
+                let legacy = dir.join("LICENSE.txt");
+                if legacy.is_file() && file_matches_hash(&legacy, member.size_limit(), member.sha256)
+                {
+                    continue;
+                }
+            }
+            missing.push(member.name);
+        } else if !file_matches_hash(&file, member.size_limit(), member.sha256) {
             mismatched.push(member.name);
         }
     }
@@ -576,11 +490,27 @@ fn status(root: &Path, package: &Package) -> Status {
         title: package.title,
         detail: package.detail,
         folder: package.folder,
+        optional: package.optional,
         status,
         missing,
         mismatched,
-        extras,
     }
+}
+
+pub const DITTOSR_DLL: &str = "amd_fidelityfx_dx12.dll";
+
+/// Detects a locally placed DittoSR runtime (`LARP_DITTOSR_PATH` or `<root>/dittosr`)
+/// containing `amd_fidelityfx_dx12.dll` without inventing remote download metadata.
+pub fn detect_local_dittosr(root: &Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("LARP_DITTOSR_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && env_dir.join(DITTOSR_DLL).is_file()
+    {
+        return Some(env_dir);
+    }
+    let bundled = root.join("dittosr");
+    bundled.join(DITTOSR_DLL).is_file().then_some(bundled)
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
@@ -595,14 +525,53 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     title: package.title,
                     detail: package.detail,
                     folder: package.folder,
+                    optional: package.optional,
                     status: State::Missing,
-                    missing: package.members.iter().filter(|file| !file.optional).map(|file| file.name).collect(),
+                    missing: package.members.iter().map(|file| file.name).collect(),
                     mismatched: Vec::new(),
-                    extras: package.members.iter().filter(|file| file.optional).map(|file| file.name).collect(),
                 }
             }
         })
         .collect()
+}
+
+// reqwest's outer display often contains only the URL. Classify the causes
+// without sending network details or URL parameters to the UI (#819).
+fn transfer_problem(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = Some(error);
+    let mut connection = false;
+    while let Some(err) = cause {
+        if let Some(request) = err.downcast_ref::<reqwest::Error>() {
+            if let Some(code) = request.status() {
+                return format!("HTTP error {}.", code.as_u16());
+            }
+            if request.is_timeout() {
+                return "Connection timed out.".into();
+            }
+            connection |= request.is_connect();
+        } else {
+            let text = err.to_string().to_ascii_lowercase();
+            if text.contains("certificate") || text.contains("unknownissuer") {
+                return "Certificate verification failed.".into();
+            }
+            if text.contains("dns") || text.contains("failed to lookup address") {
+                return "DNS lookup failed.".into();
+            }
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return "Connection timed out.".into();
+            }
+        }
+        cause = err.source();
+    }
+    if connection {
+        "Connection failed."
+    } else {
+        "Network request failed."
+    }
+    .into()
 }
 
 fn download(
@@ -613,14 +582,20 @@ fn download(
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
+    let problem = |error: &(dyn std::error::Error + 'static)| {
+        anyhow::anyhow!(
+            "Could not download {}. {}",
+            package.title,
+            transfer_problem(error)
+        )
+    };
     let mut response = client
         .get(url)
         .send()
-        .with_context(|| format!("Downloading {name}"))?
-        .error_for_status()
-        .with_context(|| format!("Downloading {name}"))?;
-    let limit = package.download_limit();
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| problem(&error))?;
     let total = response.content_length();
+    let limit = package.download_limit();
     ensure!(
         total.is_none_or(|bytes| bytes <= limit),
         "{name} exceeds the download size limit"
@@ -631,7 +606,7 @@ fn download(
     let mut last = Instant::now();
     progress(app, package, name, 0, total);
     loop {
-        let read = response.read(&mut buffer)?;
+        let read = response.read(&mut buffer).map_err(|error| problem(&error))?;
         if read == 0 {
             break;
         }
@@ -666,44 +641,6 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
 
 type Staged<'a> = Vec<(&'a Member, NamedTempFile)>;
 
-fn is_7z_archive(package: &Package) -> bool {
-    matches!(package.source, Source::Archive { url, .. } if url.ends_with(".7z"))
-}
-
-fn extract_7z<'a>(
-    archive: impl Read + Seek,
-    parent: &Path,
-    package: &'a Package,
-) -> Result<Staged<'a>> {
-    let mut reader = sevenz_rust2::ArchiveReader::new(archive, sevenz_rust2::Password::empty())
-        .context("Opening the 7z runtime archive")?;
-    let mut staged: Vec<Option<NamedTempFile>> = (0..package.members.len()).map(|_| None).collect();
-    reader
-        .for_each_entries(|entry, mut data| {
-            let name = entry.name().replace('\\', "/");
-            if let Some(index) = package
-                .members
-                .iter()
-                .position(|member| member.in_archive.eq_ignore_ascii_case(&name))
-            {
-                let file = stage(&mut data, parent, &package.members[index])
-                    .map_err(|err| sevenz_rust2::Error::Other(err.to_string().into()))?;
-                staged[index] = Some(file);
-            }
-            Ok(true)
-        })
-        .context("Extracting the 7z runtime archive")?;
-    package
-        .members
-        .iter()
-        .zip(staged)
-        .map(|(member, file)| {
-            let file = file.with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
-            Ok((member, file))
-        })
-        .collect()
-}
-
 fn extract<'a>(
     mut archive: impl Read + Seek,
     parent: &Path,
@@ -716,9 +653,6 @@ fn extract<'a>(
             "the runtime archive",
         )?;
         archive.seek(SeekFrom::Start(0))?;
-    }
-    if is_7z_archive(package) {
-        return extract_7z(archive, parent, package);
     }
     let mut archive = ZipArchive::new(archive).context("Opening the runtime archive")?;
     package
@@ -818,7 +752,7 @@ fn install_one(
         Source::Files { base } => {
             let mut staged = Vec::new();
             for member in package.members.iter().filter(|member| {
-                [&current.missing, &current.mismatched, &current.extras].into_iter().any(|names| names.contains(&member.name))
+                current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
             }) {
                 let file = download(
                     app,
@@ -837,45 +771,35 @@ fn install_one(
     commit(&dir, staged)
 }
 
-fn bulk_packages_for(optiscaler_xefg_active: bool) -> impl Iterator<Item = &'static Package> {
-    PACKAGES
-        .iter()
-        .filter(move |p| !p.is_optional() && !(optiscaler_xefg_active && p.id == "mfg"))
-}
-
-#[cfg(test)]
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
-    bulk_packages_for(false)
+    PACKAGES.iter().filter(|p| !p.optional)
 }
 
-fn check_mfg_allowed(id: &str, optiscaler_xefg_active: bool) -> Result<()> {
-    ensure!(
-        !(optiscaler_xefg_active && id == "mfg"),
-        "MFG-Unlocker cannot be installed while OptiScaler + dlssg-to-xefg MFG is enabled"
-    );
-    Ok(())
-}
-
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+    if let Some(id) = id {
+        lookup(id)?;
+    }
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent("LARP Launcher/0.1")
+        .user_agent(format!(
+            "DukkanGames-Port-Launcher/{}",
+            crate::updater::CURRENT_VERSION
+        ))
         .build()?;
     if let Some(id) = id {
-        check_mfg_allowed(id, optiscaler_xefg_active)?;
         let package = lookup(id)?;
         let current = status(root, package);
-        if current.status != State::Verified || !current.extras.is_empty() {
+        if current.status.needs_explicit_install() {
             install_one(app, &client, root, package, &current)?;
         }
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in bulk_packages_for(optiscaler_xefg_active) {
+    for package in bulk_packages() {
         let current = status(root, package);
-        if current.status == State::Missing
+        if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));
@@ -925,52 +849,76 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, to_value};
 
     #[test]
-    fn frame_warp_uses_the_pinned_dlss_runtime() {
-        let package = lookup("dlss-latewarp").unwrap();
-        assert_eq!(package.folder, "dlss");
-        assert_eq!(package.members.len(), 1);
-        let member = &package.members[0];
-        assert_eq!(member.name, "nvngx_latewarp.dll");
-        assert_eq!(member.size_limit(), MAX_MEMBER);
-        assert_eq!(package.download_limit(), MAX_DOWNLOAD);
-        assert!(bulk_packages().any(|p| p.id == package.id));
-        let temp = tempfile::tempdir().unwrap();
-        assert!(stage(&b"invalid"[..], temp.path(), member).is_err());
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    fn windows_catalog_separates_nine_core_and_three_optional_packages() {
+        let expected = [
+            ("agility", "D3D12", false, "D3D12Core.dll LICENSE.txt"),
+            ("sdl", "", false, "SDL3.dll sdl3-license.txt"),
+            ("dlss", "dlss", false, "nvngx_dlss.dll"),
+            ("dlss-rr", "dlss", false, "nvngx_dlssd.dll"),
+            ("dlss-latewarp", "dlss", true, "nvngx_latewarp.dll"),
+            ("dlss-nr", "dlss", true, "nvngx_dlssnr.dll"),
+            ("dlss-nr-compat", "dlss-nr-compat", true, "nvngx_dlssnr.dll"),
+            (
+                "dlss-int8",
+                "dlss-int8",
+                false,
+                "dlssg_sm86.dll dlssg_sm86/backend/sm86_backend.dll dlssg_sm86/kernels/fg_kernels.dll \
+                 dlssg_sm86/runtime/nvngx_dlssg.dll dlssg_sm86/sr/nvngx_dlss.dll dlssg_sm86/sr/sr_kernels.dll \
+                 dlssg_sm86/rr/nvngx_dlssd.dll dlssg_sm86/rr/rr_kernels.dll THIRD_PARTY_NOTICES.txt",
+            ),
+            (
+                "fsr",
+                "fsr",
+                false,
+                "amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
+            ),
+            ("xess", "xess", false, "libxess.dll libxess_fg.dll libxell.dll LICENSE.txt"),
+            (
+                "streamline",
+                "streamline",
+                false,
+                "sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll",
+            ),
+            ("mfg", "mfg", false, "MFGUnlocker.dll"),
+        ];
+        let missing = list(None);
+        assert_eq!(missing.len(), expected.len());
+        assert_eq!(bulk_packages().count(), 9);
+        for (item, (id, folder, optional, names)) in missing.iter().zip(expected) {
+            assert_eq!((item.id, item.folder, item.optional), (id, folder, optional));
+            assert_eq!(item.missing, names.split_whitespace().collect::<Vec<_>>());
+            let package = lookup(id).unwrap();
+            assert_eq!(package.optional, optional);
+        }
+        for id in ["", "all", "SDL", "sdl ", "../sdl", "unknown"] {
+            assert!(lookup(id).is_err(), "{id}");
+        }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn nr_packages_are_explicit_only_and_pin_distinct_members() {
+    fn nr_and_latewarp_are_excluded_from_bulk_install() {
         let signed = lookup("dlss-nr").unwrap();
         let compat = lookup("dlss-nr-compat").unwrap();
-        assert_eq!(
-            signed.members[0].in_archive,
-            "OptiScaler/streamline/nvngx_dlssnr.dll"
-        );
-        assert_eq!(compat.members[0].in_archive, "nvngx_dlssnr.dll");
+        let latewarp = lookup("dlss-latewarp").unwrap();
         assert_ne!(signed.members[0].sha256, compat.members[0].sha256);
         assert!(bulk_packages().any(|p| p.id == "dlss"));
-        for package in [signed, compat] {
+        assert!(bulk_packages().any(|p| p.id == "mfg"));
+        for package in [signed, compat, latewarp] {
+            assert!(package.optional);
             assert!(!bulk_packages().any(|p| p.id == package.id));
-            assert_eq!(package.download_limit(), 745_405_590);
-            assert!(package.members[0].size_limit() >= 276_162_560);
-            let temp = tempfile::tempdir().unwrap();
-            let (dir, _guard) = prepare_dir(temp.path(), package).unwrap();
-            assert!(fs::rename(&dir, temp.path().join("moved")).is_err());
-            let error = extract(std::io::Cursor::new(b"changed"), &dir, package)
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("SHA-256 mismatch"));
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-            let fixture = NamedTempFile::new_in(&dir).unwrap();
-            commit(&dir, vec![(&package.members[0], fixture)]).unwrap();
         }
-        let int8 = lookup("dlss-int8").unwrap();
-        assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
-        assert_eq!(int8.members[0].size_limit(), MAX_MEMBER);
+        assert_eq!(signed.download_limit(), NR_ARCHIVE_SIZE);
+        assert!(signed.members[0].size_limit() >= NR_MAX_MEMBER);
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, _guard) = prepare_dir(temp.path(), signed).unwrap();
+        assert!(fs::rename(&dir, temp.path().join("moved")).is_err());
+        let error = extract(std::io::Cursor::new(b"changed"), &dir, signed)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
     }
 
     #[cfg(windows)]
@@ -978,12 +926,12 @@ mod tests {
     fn nr_packages_reject_shared_directories() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        // Exercise directory identity without requiring symlink privileges.
         let alias = Package {
             id: "dlss-nr-compat",
             title: "Fixture",
             detail: "",
             folder: "dlss/.",
+            optional: true,
             source: NR_ARCHIVE,
             members: lookup("dlss-nr-compat").unwrap().members,
         };
@@ -992,6 +940,80 @@ mod tests {
         assert!(error.to_string().contains("separate runtime directories"));
     }
 
+    #[test]
+    fn download_errors_show_a_stable_reason_without_network_details() {
+        use std::io::{Error, ErrorKind};
+        let tls = Error::other(Error::other("invalid peer certificate: UnknownIssuer"));
+        assert_eq!(transfer_problem(&tls), "Certificate verification failed.");
+        assert_eq!(
+            transfer_problem(&Error::other("DNS error for private-host")),
+            "DNS lookup failed."
+        );
+        assert_eq!(
+            transfer_problem(&Error::from(ErrorKind::TimedOut)),
+            "Connection timed out."
+        );
+        assert_eq!(
+            transfer_problem(&Error::other("transport details")),
+            "Network request failed."
+        );
+    }
+
+    #[test]
+    fn sdl_license_matches_get_runtimes_layout_and_accepts_legacy_verified_license() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdl = lookup("sdl").unwrap();
+        let license = sdl
+            .members
+            .iter()
+            .find(|m| m.in_archive == "LICENSE.txt")
+            .unwrap();
+        assert_eq!(license.name, "sdl3-license.txt");
+
+        fs::write(temp.path().join("SDL3.dll"), b"placeholder").unwrap();
+        fs::write(temp.path().join("LICENSE.txt"), b"unrelated").unwrap();
+        assert_eq!(status(temp.path(), sdl).missing, ["sdl3-license.txt"]);
+        fs::write(temp.path().join("sdl3-license.txt"), b"placeholder").unwrap();
+        let installed = status(temp.path(), sdl);
+        assert!(installed.missing.is_empty());
+        assert!(installed.mismatched.contains(&"sdl3-license.txt"));
+    }
+
+    #[test]
+    fn missing_takes_precedence_over_mismatched_and_only_matching_content_is_verified() {
+        const HASH: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        const MEMBERS: &[Member] = &[
+            Member::new("a.dll", "", HASH),
+            Member::new("b.dll", "", HASH),
+        ];
+        let package = Package {
+            id: "test",
+            title: "Fixture",
+            detail: "Test files",
+            folder: "runtime",
+            optional: false,
+            source: Source::Files { base: "" },
+            members: MEMBERS,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("runtime");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.dll"), "wrong").unwrap();
+        assert_eq!(
+            to_value(status(root, &package)).unwrap(),
+            json!({
+                "id": "test", "title": "Fixture", "detail": "Test files", "folder": "runtime",
+                "optional": false, "status": "Missing", "missing": ["b.dll"], "mismatched": ["a.dll"]
+            })
+        );
+        fs::write(dir.join("b.dll"), "abc").unwrap();
+        let installed = to_value(status(root, &package)).unwrap();
+        assert_eq!(installed["status"], "Installed");
+        assert_eq!(installed["mismatched"], json!(["a.dll"]));
+        fs::write(dir.join("a.dll"), "abc").unwrap();
+        assert_eq!(to_value(status(root, &package)).unwrap()["status"], "Verified");
+    }
 
     #[test]
     fn commit_creates_nested_runtime_directories() {
@@ -1010,132 +1032,6 @@ mod tests {
     }
 
     #[test]
-    fn mfg_unlocker_uses_the_pinned_v1_8_2_runtime() {
-        let package = lookup("mfg").unwrap();
-        assert_eq!(package.title, "Universal MFG-Unlocker 1.8.2");
-        assert_eq!(package.folder, "mfg");
-        match package.source {
-            Source::Archive { url, pin } => {
-                assert_eq!(
-                    url,
-                    "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/MFGUnlocker-v1.8.2.zip"
-                );
-                assert_eq!(
-                    pin,
-                    Some("b8cd74e4aed75478e0a93e81e66c26fcb3e4ee22ea4533e3d95df4b2f16c1a35")
-                );
-            }
-            Source::Files { .. } => panic!("expected archive source for mfg"),
-        }
-        assert_eq!(package.members.len(), 1);
-        let member = &package.members[0];
-        assert_eq!(member.name, "MFGUnlocker.dll");
-        assert_eq!(member.in_archive, "MFGUnlocker.dll");
-        assert_eq!(
-            member.sha256,
-            "b61d7f8441a369b2b2c795b73ed4a17d2ca379ed26ab48f45bd31c50a442089a"
-        );
-        assert_eq!(member.size_limit(), MAX_MEMBER);
-        assert_eq!(package.download_limit(), MAX_DOWNLOAD);
-    }
-
-    #[test]
-    fn virage_uses_the_pinned_v1_0_0_headless_runtime() {
-        let package = lookup("virage").unwrap();
-        assert_eq!(package.title, "VIrage Benchmark 1.0.0 (headless)");
-        assert_eq!(package.folder, "benchmark");
-        assert!(package.is_optional());
-        assert!(!bulk_packages().any(|p| p.id == package.id));
-        match package.source {
-            Source::Archive { url, pin } => {
-                assert_eq!(
-                    url,
-                    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip"
-                );
-                assert_eq!(
-                    pin,
-                    Some("6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0")
-                );
-            }
-            Source::Files { .. } => panic!("expected archive source for virage"),
-        }
-        assert_eq!(package.members.len(), 10);
-        assert!(package.members.iter().any(|m| {
-            m.name == "VIrage.asi"
-                && m.in_archive == "virage-v1.0.0-headless-win-x64/mods/VIrage.asi"
-        }));
-        assert!(package.members.iter().any(|m| {
-            m.name == "VIrage.ini"
-                && m.in_archive == "virage-v1.0.0-headless-win-x64/mods/VIrage.ini"
-        }));
-        assert!(package.members.iter().any(|m| {
-            m.name == "LICENSE" && m.in_archive == "virage-v1.0.0-headless-win-x64/LICENSE"
-        }));
-        let routes: Vec<_> = package
-            .members
-            .iter()
-            .filter(|m| m.name.starts_with("routes/") && m.name.ends_with(".flight"))
-            .collect();
-        assert_eq!(routes.len(), 7);
-        for route in routes {
-            assert_eq!(
-                route.in_archive,
-                format!("virage-v1.0.0-headless-win-x64/mods/{}", route.name)
-            );
-            assert_eq!(route.size_limit(), MAX_MEMBER);
-        }
-        assert_eq!(package.download_limit(), MAX_DOWNLOAD);
-
-        let temp = tempfile::tempdir().unwrap();
-        let (dir, _guard) = prepare_dir(temp.path(), package).unwrap();
-        let error = extract(std::io::Cursor::new(b"tampered"), &dir, package)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("SHA-256 mismatch"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-
-        let route_member = Member::new(
-            "routes/city_60s.flight",
-            "",
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        );
-        let staged = stage(&b"abc"[..], &dir, &route_member).unwrap();
-        commit(&dir, vec![(&route_member, staged)]).unwrap();
-        assert_eq!(
-            fs::read(temp.path().join("benchmark/routes/city_60s.flight"))
-                .unwrap()
-                .as_slice(),
-            b"abc"
-        );
-    }
-
-    #[test]
-    fn int8_installs_without_the_xess_kernels_stay_whole() {
-        let int8 = lookup("dlss-int8").unwrap();
-        let optional: Vec<_> = int8.members.iter().filter(|member| member.optional).collect();
-        assert_eq!(optional.len(), 1);
-        assert_eq!(optional[0].in_archive, "dlssg_sm86/xefg/xefg_kernels.dll");
-        assert_eq!(optional[0].sha256, "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f");
-        assert!(PACKAGES.iter().filter(|p| p.id != "dlss-int8").all(|p| p.members.iter().all(|m| !m.optional)));
-
-        const FILES: [Member; 2] = [
-            Member::new("a.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
-            Member::new("xefg/b.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").optional(),
-        ];
-        let package = Package { id: "t", title: "", detail: "", folder: "t", source: Source::Files { base: "" }, members: &FILES };
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("t/xefg")).unwrap();
-        let state = || status(temp.path(), &package);
-        assert!(state().status == State::Missing && state().missing == ["a.dll"]);
-        fs::write(temp.path().join("t/a.dll"), "abc").unwrap();
-        assert!(state().status == State::Verified && state().missing.is_empty() && state().extras == ["xefg/b.dll"]);
-        fs::write(temp.path().join("t/xefg/b.dll"), "other").unwrap();
-        assert!(state().status == State::Installed && state().mismatched == ["xefg/b.dll"] && state().extras.is_empty());
-        fs::write(temp.path().join("t/xefg/b.dll"), "abc").unwrap();
-        assert!(state().status == State::Verified && state().extras.is_empty());
-    }
-
-    #[test]
     fn invalid_runtime_file_never_replaces_an_installed_file() {
         let temp = tempfile::tempdir().unwrap();
         let old = temp.path().join("sample.dll");
@@ -1151,66 +1047,21 @@ mod tests {
     }
 
     #[test]
-    fn optiscaler_and_dlssg_to_xefg_are_pinned_optional_and_suppress_mfg() {
-        let opti = lookup("optiscaler").unwrap();
-        let dtx = lookup("dlssg-to-xefg").unwrap();
-        let xess = lookup("xess").unwrap();
-        assert!(opti.is_optional() && dtx.is_optional());
-        assert!(!bulk_packages_for(false).any(|p| p.id == "optiscaler" || p.id == "dlssg-to-xefg"));
-        assert!(is_7z_archive(opti) && !is_7z_archive(dtx));
-        assert!(bulk_packages_for(false).any(|p| p.id == "mfg"));
-        assert!(!bulk_packages_for(true).any(|p| p.id == "mfg"));
-        assert!(check_mfg_allowed("mfg", true).is_err());
-        assert!(check_mfg_allowed("mfg", false).is_ok());
-        assert!(check_mfg_allowed("optiscaler", true).is_ok());
-        assert!(check_mfg_allowed("dlssg-to-xefg", true).is_ok());
-        assert!(check_mfg_allowed("xess", true).is_ok());
-        // The build in the title, the address and the hashes move together.
-        let Source::Archive { url, pin } = &dtx.source else { panic!("dlssg-to-xefg is an archive") };
-        assert!(dtx.title.ends_with("build-37") && url.ends_with("/build-37/dlssg-to-xefg-37.zip"));
-        assert_eq!(*pin, Some("58e57ba6f5ed555abafce7f237eb562f3a48371ad4c786391931e78240bdbc04"));
-        assert!(dtx.members.iter().any(|m| m.name == "dlssg_to_xefg_intel_is_better.dll" && m.sha256 == "b33753405d17fe92963ad09e829c07e47d9420da353def267921c20160f20064"));
-        // Existing XeSS runtime pins match the exact DLLs required by OptiScaler + dlssg-to-xefg.
-        assert!(xess.members.iter().any(|m| m.name == "libxess_fg.dll" && m.sha256 == "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"));
-        assert!(xess.members.iter().any(|m| m.name == "libxell.dll" && m.sha256 == "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"));
+    fn local_dittosr_detector_requires_amd_fidelityfx_dx12_dll() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(detect_local_dittosr(root), None);
+        let dir = root.join("dittosr");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(detect_local_dittosr(root), None);
+        fs::write(dir.join(DITTOSR_DLL), b"dll").unwrap();
+        assert_eq!(detect_local_dittosr(root), Some(dir));
     }
 
     #[test]
-    fn extract_7z_verifies_member_hash_and_rejects_missing_entries() {
-        let temp = tempfile::tempdir().unwrap();
-        let archive_path = temp.path().join("sample.7z");
-        let mut writer = sevenz_rust2::ArchiveWriter::create(&archive_path).unwrap();
-        writer
-            .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("OptiScaler.dll"), Some(&b"abc"[..]))
-            .unwrap();
-        writer.finish().unwrap();
-
-        const MEMBERS: [Member; 1] = [Member::new(
-            "OptiScaler.dll",
-            "OptiScaler.dll",
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        )];
-        let package = Package {
-            id: "opti-test",
-            title: "Fixture",
-            detail: "",
-            folder: "optiscaler",
-            source: Source::Archive { url: "https://example.invalid/sample.7z", pin: None },
-            members: &MEMBERS,
-        };
-        let staged = extract(File::open(&archive_path).unwrap(), temp.path(), &package).unwrap();
-        assert_eq!(staged.len(), 1);
-        let out = temp.path().join("out");
-        commit(&out, staged).unwrap();
-        assert_eq!(fs::read(out.join("OptiScaler.dll")).unwrap().as_slice(), b"abc");
-
-        // Wrong hash fails cleanly without leaving files.
-        const BAD: [Member; 1] = [Member::new(
-            "OptiScaler.dll",
-            "OptiScaler.dll",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        )];
-        let bad_pkg = Package { members: &BAD, ..package };
-        assert!(extract(File::open(&archive_path).unwrap(), temp.path(), &bad_pkg).is_err());
+    fn needs_bulk_install_matches_missing_and_installed() {
+        assert!(State::Missing.needs_bulk_install());
+        assert!(State::Installed.needs_bulk_install());
+        assert!(!State::Verified.needs_bulk_install());
     }
 }

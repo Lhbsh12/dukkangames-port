@@ -2518,6 +2518,9 @@ mod tests {
         }
     }
 
+    // `tequilas_rows_come_first_and_are_the_truth` and
+    // `the_rows_after_them_are_unknown_to_tequila` live in `lib.rs` so
+    // `launcher/src-tauri` can `#[path]`-include `settings.rs` cleanly.
     #[test]
     fn the_overlay_keeps_its_mode_and_has_a_key_of_its_own() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -2538,50 +2541,9 @@ mod tests {
         assert!(keys.iter().enumerate().all(|(i, a)| keys[..i].iter().all(|b| a.value != b.value)), "each key once");
     }
 
-    /// Tequila's table, as its own crate has it.
-    #[allow(dead_code)]
-    #[path = "../../../../../../crates/larp-game/src/settings.rs"]
-    mod tequila;
-
-    #[test]
-    fn tequilas_rows_come_first_and_are_the_truth() {
-        // Its renderer reads these once, at the start; here they count at once, and say so.
-        let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
-        // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach"];
-        assert!(SETTINGS.len() > tequila::SETTINGS.len());
-        assert_eq!(TEQUILAS, tequila::SETTINGS.len());
-        for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
-            let key = theirs.key;
-            assert_eq!((ours.key, ours.label, ours.env), (key, theirs.label, theirs.env));
-            assert_eq!(format!("{:?}", ours.page), format!("{:?}", theirs.page), "{key}");
-            assert_eq!(format!("{:?}", ours.target), format!("{:?}", theirs.target), "{key}");
-            assert_eq!(ours.target.layer_default(), theirs.target.layer_default(), "{key}");
-            assert_eq!(ours.target.in_block(), theirs.target.in_block(), "{key}");
-            let values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
-            // Only this engine can tell when a cutscene plays: one value more between the two, which stay theirs.
-            let mut mine: Vec<_> = ours.choices.iter().map(|c| (c.text, c.value)).collect();
-            if key == "depth_of_field" {
-                assert_eq!(mine.remove(1), ("cutscenes", 2.0));
-            }
-            assert_eq!(mine, values, "{key}");
-            if live.contains(&key) {
-                assert_eq!(ours.when, When::Now, "{key}");
-            } else {
-                assert_eq!(format!("{:?}", ours.when), format!("{:?}", theirs.when), "{key}");
-                assert!(said_otherwise.contains(&key) || ours.about == theirs.about, "{key}");
-            }
-        }
-    }
-
-    /// (No value of ours could be taken for one of Tequila's.)
-    #[test]
-    fn the_rows_after_them_are_unknown_to_tequila() {
-        for ours in &SETTINGS[tequila::SETTINGS.len()..] {
-            assert!(tequila::SETTINGS.iter().all(|s| s.key != ours.key), "{}", ours.key);
-        }
-    }
-
+    // `tequilas_rows_come_first_and_are_the_truth` and
+    // `the_rows_after_them_are_unknown_to_tequila` live in `lib.rs` so
+    // `launcher/src-tauri` can `#[path]`-include `settings.rs` cleanly.
     #[test]
     fn the_sound_is_as_it_was_until_something_is_chosen() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TEQUILA",
-  "version": "1.1.0",
-  "identifier": "app.tequila.launcher",
+  "productName": "DukkanGames Port",
+  "version": "1.0.0-dukkangames.1",
+  "identifier": "com.dukkangames.port",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,17 +13,16 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "TEQUILA",
+      "title": "DukkanGames Port",
       "decorations": false,
-      "center": true,
-      "width": 1280,
-      "height": 720,
-      "minWidth": 1024,
-      "minHeight": 576,
-      "backgroundColor": "#080c1d"
+      "resizable": false,
+      "maximizable": false,
+      "width": 1360,
+      "height": 880,
+      "backgroundColor": "#050811"
     }],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' market-img: http://market-img.localhost; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": { "active": false, "icon": ["icons/icon.ico"] }

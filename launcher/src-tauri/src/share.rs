@@ -18,31 +18,19 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 const MAX_SETTINGS: usize = 1000;
 
 /// Launch options that describe this PC rather than a taste: the display,
-/// what the player owns, a local path, where updates come from and one-time
-/// migration flags.
+/// what the player owns, a local path and one-time migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
-    "display",
     "ultrawide",
-    "amdFoliageFix",
-    "rdna2ShadowFix",
-    "fsrFgMotion",
-    "waterSparkles",
-    "memoryGovernor",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",
-    "xemfgStandalone",
-    "fgBeforeXemfg",
-    "dlssInt8FgEngine",
-    "allowDevUpdates",
-    "debugVars",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
     "consoleReviewed",
-    "devUpdatesReviewed",
+    "dsSpeakerReviewed",
 ];
 
 /// `settings.ini` keys tied to the monitor.
@@ -61,7 +49,7 @@ const LOCAL_SETTINGS: &[&str] = &[
 pub struct SettingsFile {
     pub format: String,
     pub version: u32,
-    /// The Tequila version that wrote the file, for the reader's information.
+    /// The version that wrote the file, for the reader's information.
     #[serde(default)]
     pub tequila: String,
     #[serde(default)]
@@ -134,18 +122,18 @@ pub fn read(path: &Path) -> Result<SettingsFile> {
     let size = fs::metadata(path)
         .with_context(|| format!("Reading {}", path.display()))?
         .len();
-    ensure!(size <= MAX_FILE_BYTES, "This file is too large to be a Tequila settings file");
+    ensure!(size <= MAX_FILE_BYTES, "This file is too large to be a settings file");
     let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
     parse(&bytes)
 }
 
 pub fn parse(bytes: &[u8]) -> Result<SettingsFile> {
     let file: SettingsFile = serde_json::from_slice(bytes)
-        .context("This is not a Tequila settings file")?;
-    ensure!(file.format == FORMAT, "This is not a Tequila settings file");
+        .context("This is not a DukkanGames Port settings file")?;
+    ensure!(file.format == FORMAT, "This is not a DukkanGames Port settings file");
     ensure!(
         file.version <= VERSION,
-        "This settings file comes from a newer Tequila. Update Tequila to import it"
+        "This settings file comes from a newer version. Update DukkanGames Port to import it"
     );
     ensure!(file.settings.len() <= MAX_SETTINGS, "This settings file has too many entries");
     for (key, value) in &file.settings {
@@ -221,10 +209,7 @@ pub fn import(base: &Path, path: &Path, data_dir: &Path, config: Config) -> Resu
     let mut backup = serde_json::to_vec_pretty(&config)?;
     backup.push(b'\n');
     settings::atomic_write(&base.join("launcher-config-before-import.json"), &backup)?;
-    let mut values = settings::save_with_backup(data_dir, &changes)?;
-    if settings::take_over_rr_force(data_dir, &mut next.launch)? {
-        values = settings::load(data_dir)?;
-    }
+    let values = settings::save_with_backup(data_dir, &changes)?;
     next.save(base)?;
     Ok(Imported {
         config: next,
@@ -247,7 +232,7 @@ mod tests {
     fn export_leaves_out_this_pc() {
         let mut launch = LaunchOptions::default();
         launch.resolution = "3840x2160".into();
-        launch.rt = "software".into();
+        launch.rt = "off".into();
         launch.mfg_unlocker = "C:\\Users\\me\\mfg.dll".into();
         let file = build(
             &launch,
@@ -255,7 +240,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(file.format, FORMAT);
-        assert_eq!(file.launch["rt"], "software");
+        assert_eq!(file.launch["rt"], "off");
         for key in LOCAL_LAUNCH {
             assert!(!file.launch.contains_key(*key), "{key}");
         }
@@ -265,7 +250,7 @@ mod tests {
     #[test]
     fn round_trip_keeps_local_values() {
         let mut theirs = LaunchOptions::default();
-        theirs.rt = "software".into();
+        theirs.rt = "off".into();
         theirs.subrender_workers = 8;
         theirs.async_compute = false;
         theirs.resolution = "1920x1080".into();
@@ -276,7 +261,7 @@ mod tests {
         let mut mine = LaunchOptions::default();
         mine.resolution = "3840x2160".into();
         let (merged, taken) = merge_launch(&mine, &parsed.launch).unwrap();
-        assert_eq!(merged.rt, "software");
+        assert_eq!(merged.rt, "off");
         assert_eq!(merged.subrender_workers, 8);
         assert!(!merged.async_compute);
         assert_eq!(merged.resolution, "3840x2160");
@@ -324,15 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_file_never_changes_where_updates_come_from() {
-        for allow in [false, true] {
-            let mine = LaunchOptions { allow_dev_updates: allow, ..LaunchOptions::default() };
-            let incoming = Map::from_iter([("allowDevUpdates".to_owned(), Value::Bool(!allow))]);
-            assert_eq!(merge_launch(&mine, &incoming).unwrap(), (mine, 0));
-        }
-    }
-
-    #[test]
     fn import_backs_up_and_keeps_this_pcs_display() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
@@ -361,20 +337,5 @@ mod tests {
         assert!(base.join("launcher-config-before-import.json").is_file());
         let saved: Config = serde_json::from_slice(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(saved.launch.rt, "off");
-    }
-
-    #[test]
-    fn export_and_import_keep_display_monitor_local() {
-        let mut theirs = LaunchOptions::default();
-        theirs.display = "3".into();
-        let file = build(&theirs, &Values::new()).unwrap();
-        assert!(!file.launch.contains_key("display"));
-
-        let mut mine = LaunchOptions::default();
-        mine.display = "2".into();
-        let incoming = Map::from_iter([("display".to_owned(), Value::String("4".into()))]);
-        let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
-        assert_eq!(taken, 0);
-        assert_eq!(merged.display, "2");
     }
 }

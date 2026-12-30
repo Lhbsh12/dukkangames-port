@@ -13,7 +13,7 @@ interface Choice {
   label: string
 }
 
-interface Open {
+export interface OpenPicker {
   field: Field
   panel: HTMLElement
   choices: Choice[]
@@ -28,7 +28,7 @@ const MARGIN = 10
 const TALLEST = 380
 const SHAPE = /^(\d+):(\d+)$/
 
-let open: Open | undefined
+let open: OpenPicker | undefined
 let typed = ''
 let typedAt = 0
 let count = 0
@@ -36,6 +36,28 @@ let count = 0
 function fieldAt(target: EventTarget | null): Field | undefined {
   const field = target instanceof Element ? target.closest<Field>(FIELDS) : null
   return field && !field.disabled ? field : undefined
+}
+
+export function isRtlField(field: Element): boolean {
+  if (typeof getComputedStyle === 'function') {
+    const dir = getComputedStyle(field).direction
+    if (dir === 'rtl') return true
+    if (dir === 'ltr') return false
+  }
+  const dirAttr = field.closest('[dir]')?.getAttribute('dir')
+  if (dirAttr) return dirAttr.toLowerCase() === 'rtl'
+  return typeof document !== 'undefined' && document.documentElement?.dir?.toLowerCase() === 'rtl'
+}
+
+export function computePickerLeft(
+  from: { left: number; right: number },
+  width: number,
+  viewportWidth: number,
+  isRtl: boolean,
+): number {
+  const preferred = isRtl ? from.right - width : from.left
+  const maxLeft = Math.max(MARGIN, viewportWidth - width - MARGIN)
+  return Math.max(MARGIN, Math.min(preferred, maxLeft))
 }
 
 /** A small picture of a shape such as 21:9. */
@@ -96,8 +118,10 @@ function fill(field: Field, panel: HTMLElement): Choice[] {
   return choices
 }
 
-/** Under the field, or above it where there is more room. */
-function place({ field, panel }: Open): void {
+/** Under the field, or above it where there is more room (RTL-aware right-edge alignment). */
+export function place({ field, panel }: Pick<OpenPicker, 'field' | 'panel'>): void {
+  const isRtl = isRtlField(field)
+  panel.dir = isRtl ? 'rtl' : 'ltr'
   panel.style.left = panel.style.top = '0'
   panel.style.maxHeight = `${TALLEST}px`
   const from = field.getBoundingClientRect()
@@ -111,7 +135,7 @@ function place({ field, panel }: Open): void {
   const [below, above] = [innerHeight - from.bottom - GAP - MARGIN, from.top - GAP - MARGIN]
   const up = height > below && above > below
   const tall = Math.min(height, Math.max(120, up ? above : below))
-  const left = Math.max(MARGIN, Math.min(from.left, innerWidth - width - MARGIN))
+  const left = computePickerLeft(from, width, innerWidth, isRtl)
   panel.style.maxHeight = `${tall / k}px`
   panel.style.left = `${(left - zero.left) / k}px`
   panel.style.top = `${((up ? from.top - GAP - tall : from.bottom + GAP) - zero.top) / k}px`
@@ -143,10 +167,9 @@ function show(field: Field): void {
   panel.className = 'picker'
   panel.id = `picker-${++count}`
   panel.setAttribute('role', 'listbox')
+  panel.dir = isRtlField(field) ? 'rtl' : 'ltr'
   const name = field.getAttribute('aria-label') || field.labels?.[0]?.textContent?.trim()
   if (name) panel.setAttribute('aria-label', name)
-  // What it says was translated in the field already.
-  panel.setAttribute('data-no-i18n', '')
   const choices = fill(field, panel)
   if (!choices.length) return
   document.body.append(panel)
