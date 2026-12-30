@@ -41,8 +41,143 @@ fn main() {
     }
     built_in_raw(&[]);
     replacements();
+    windows_resources();
     build_id();
-    bundle_native();
+    if std::env::var_os("CARGO_FEATURE_CLASSIC_ONLY").is_some() {
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+        std::fs::write(
+            out.join("bundled_native.rs"),
+            "pub(super) static PARTS: &[Part] = &[];\npub(super) static GIVEN: Option<Part> = None;\nstatic CORE: Option<Part> = None;\n",
+        )
+        .expect("writing empty bundled_native.rs");
+    } else {
+        bundle_native();
+    }
+}
+
+/// Compiles `resources/engine.rc` or `resources/classic.rc` (embedded `IDI_ICON1` fallback icon and
+/// `VS_VERSION_INFO` metadata) via Windows SDK `rc.exe` on MSVC Windows targets.
+fn windows_resources() {
+    let classic = std::env::var_os("CARGO_FEATURE_CLASSIC_ONLY").is_some();
+    let (rc_name, bin_name) = if classic {
+        ("classic.rc", "DukkanGamesClassic")
+    } else {
+        ("engine.rc", "DukkanGamesEngine")
+    };
+    println!("cargo:rerun-if-changed=resources/{rc_name}");
+    println!("cargo:rerun-if-changed=resources/game-icon.ico");
+    println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rc_file = manifest_dir.join("resources").join(rc_name);
+    let ico_file = manifest_dir.join("resources").join("game-icon.ico");
+    assert!(rc_file.is_file(), "missing Windows resource script: {}", rc_file.display());
+    assert!(ico_file.is_file(), "missing engine icon: {}", ico_file.display());
+
+    let rc_exe = find_rc_exe().unwrap_or_else(|| {
+        panic!("MSVC Windows build requires rc.exe (set RC or WindowsSdkDir, or install Windows 10/11 SDK)")
+    });
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let res_file = out_dir.join(if classic { "classic.res" } else { "engine.res" });
+    let output = Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_file)
+        .arg(&rc_file)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to invoke rc.exe ({}): {e}", rc_exe.display()));
+    assert!(
+        output.status.success(),
+        "rc.exe ({}) failed on {}:\nstdout: {}\nstderr: {}",
+        rc_exe.display(),
+        rc_file.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(res_file.is_file(), "rc.exe did not produce {}", res_file.display());
+    println!("cargo:rustc-link-arg-bin={bin_name}={}", res_file.display());
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(target) = std::env::var("TARGET") {
+        let underscored = target.replace('-', "_");
+        for key in [format!("RC_{target}"), format!("RC_{underscored}")] {
+            println!("cargo:rerun-if-env-changed={key}");
+            if let Some(val) = std::env::var_os(&key).filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    if let Some(val) = std::env::var_os("RC").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(val));
+    }
+
+    let arch_dir = match std::env::var("HOST").unwrap_or_default().as_str() {
+        h if h.starts_with("aarch64") => "arm64",
+        h if h.starts_with("x86_64") => "x64",
+        _ => "x86",
+    };
+
+    if let Some(sdk_dir) = std::env::var_os("WindowsSdkDir").filter(|v| !v.is_empty()) {
+        let sdk_bin = PathBuf::from(sdk_dir).join("bin");
+        if let Some(sdk_ver) = std::env::var_os("WindowsSDKVersion").filter(|v| !v.is_empty()) {
+            let ver = sdk_ver.to_string_lossy();
+            let ver = ver.trim_end_matches(['\\', '/']);
+            let candidate = sdk_bin.join(ver).join(arch_dir).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(found) = newest_sdk_tool(&sdk_bin, arch_dir, "rc.exe") {
+            return Some(found);
+        }
+        let direct = sdk_bin.join(arch_dir).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+
+    let kits_10 = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Some(found) = newest_sdk_tool(kits_10, arch_dir, "rc.exe") {
+        return Some(found);
+    }
+
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+        for kit in ["10", "11"] {
+            let kits = PathBuf::from(&pf86).join("Windows Kits").join(kit).join("bin");
+            if let Some(found) = newest_sdk_tool(&kits, arch_dir, "rc.exe") {
+                return Some(found);
+            }
+        }
+    }
+
+    Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+        .then(|| PathBuf::from("rc.exe"))
+}
+
+fn newest_sdk_tool(kits_bin: &Path, arch_dir: &str, tool: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits_bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|version| version.path().join(arch_dir).join(tool))
+        .filter(|exe| exe.is_file())
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 /// `TEQUILA_NATIVE_DIR=<folder>`: `tequila_native.dll` and `tequila-native.exe`, built from
@@ -112,17 +247,15 @@ fn one_list(lists: &[(&str, &[u8])]) -> Vec<u8> {
     })
 }
 
-/// Embeds `TEQUILA_BUILD_ID` (fallback `VODKA_BUILD_ID`, else `<CARGO_PKG_VERSION>-dev`)
+/// Embeds `DUKKAN_PORT_BUILD_ID` (else `<CARGO_PKG_VERSION>-dev`)
 /// as `BUILD_ID` in `main.rs`.
 fn build_id() {
-    println!("cargo:rerun-if-env-changed=TEQUILA_BUILD_ID");
-    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = std::env::var("TEQUILA_BUILD_ID")
+    println!("cargo:rerun-if-env-changed=DUKKAN_PORT_BUILD_ID");
+    let id = std::env::var("DUKKAN_PORT_BUILD_ID")
         .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
+        .filter(|v| !v.is_empty());
     let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
-    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -199,9 +332,14 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// the raw shadow programs (`raw`) in a folder `raw` there.
 fn stage_replacements(out: &Path, built: &[PathBuf], raw: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    // <profile>/build/larp-<hash>/out
-    let Some(bin) = cargo_out.ancestors().nth(2)
-        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+    // <profile>/build/larp-<hash>/out  OR  <profile>/build/larp/<hash>/out
+    let Some(bin) = cargo_out
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .find(|p| p.ends_with("build"))
+        .and_then(Path::parent)
+    else {
         println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
         return;
     };

@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 
 [[package]]
 name = "larp-opus"
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "larp-wide"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "windows-sys",
 ]
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-overlay"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "smallvec",
  "tracing",

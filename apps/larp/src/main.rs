@@ -234,16 +234,32 @@ fn post_warmup_mimalloc_collect() {
     }
 }
 
-/// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `TEQUILA-BUILD-ID:<id>;` for release verification and logged at start.
+/// Branding marker checked by release/artifact gates on Classic builds.
+#[cfg(feature = "classic-only")]
 #[used]
-static BUILD_ID: &str = concat!("TEQUILA-BUILD-ID:", env!("TEQUILA_BUILD_ID"), ";");
+static CLASSIC_BRAND: &str = "DukkanGames Classic";
+
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `DUKKAN-PORT-BUILD-ID:<id>;` for release verification and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD_ID"), ";");
 
 #[derive(Parser)]
-#[command(
-    name = "tequila",
-    version,
-    about = "Tequila — High-performance Windows D3D12 compatibility layer (built on VODKA / larp)"
+#[cfg_attr(
+    feature = "classic-only",
+    command(
+        name = "DukkanGamesClassic",
+        version,
+        about = "DukkanGames Classic — High-performance Windows D3D12 compatibility layer (dukkangames.com)"
+    )
+)]
+#[cfg_attr(
+    not(feature = "classic-only"),
+    command(
+        name = "DukkanGamesEngine",
+        version,
+        about = "DukkanGames Engine — High-performance Windows D3D12 compatibility layer (dukkangames.com)"
+    )
 )]
 struct Cli {
     #[command(subcommand)]
@@ -438,15 +454,28 @@ enum Console {
 include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
 
 fn main() -> Result<()> {
+    #[cfg(feature = "classic-only")]
+    std::hint::black_box(CLASSIC_BRAND);
     let purge_delay = tune_mimalloc_purge_delay();
+    #[cfg(feature = "classic-only")]
+    {
+        if std::env::args_os().nth(1).is_some_and(|a| a == "--native") {
+            eprintln!("DukkanGamesClassic.exe is Classic-only and does not run Native.");
+            std::process::exit(2);
+        }
+    }
     // Parts of a native start in processes of their own (`native`).
+    #[cfg(not(feature = "classic-only"))]
     if let Some(code) = native::helper() {
         std::process::exit(code);
     }
     // The native version, left for the classic one: the start it came from goes on.
+    #[cfg(not(feature = "classic-only"))]
     let Some(arguments) = native::arguments() else {
         return Ok(());
     };
+    #[cfg(feature = "classic-only")]
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
     larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
     larp_gpu::pipeline::set_post_warmup(|| {
         let _ = larp_core::ram_hooks::run_post_warmup_once();
@@ -476,12 +505,12 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    std::hint::black_box("DUKKAN-PORT-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
-        "tequila build"
+        "dukkan-port build"
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -540,20 +569,30 @@ fn main() -> Result<()> {
             jobs,
             native,
         } => {
-            use translate::PrepareMode;
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             native::own_runtime();
-            if native
-                || (!pipelines
-                    && prepare_mode.is_none()
-                    && std::env::var("LARP_ENGINE")
-                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("native")))
+            #[cfg(feature = "classic-only")]
             {
-                return native::prepare_shaders(&paths, jobs);
+                if native
+                    || std::env::var("LARP_ENGINE")
+                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("native"))
+                {
+                    eprintln!("DukkanGamesClassic.exe is Classic-only and does not prepare Native shaders.");
+                    std::process::exit(2);
+                }
+                let mode = prepare_mode.unwrap_or(if pipelines {
+                    translate::PrepareMode::Full
+                } else {
+                    translate::PrepareMode::Fast
+                });
+                translate::prepare_shaders(paths, mode, jobs)
             }
-            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
-            translate::prepare_shaders(paths, mode, jobs)
+            #[cfg(not(feature = "classic-only"))]
+            {
+                let _ = (pipelines, prepare_mode, native);
+                native::prepare_shaders(&paths, jobs)
+            }
         }
         Command::Run {
             exe,
@@ -567,16 +606,29 @@ fn main() -> Result<()> {
         } => {
             let deferred_mods = if execute {
                 native::own_runtime();
-                let run = native::Run {
-                    game: &exe,
-                    series_s: matches!(console, Console::SeriesS),
-                    stream_budget,
-                    card_budget,
-                    arguments: &title_args,
-                };
-                if let native::Start::Over(code) = native::start(&run) {
-                    larp_core::logging::flush();
-                    std::process::exit(code);
+                #[cfg(feature = "classic-only")]
+                {
+                    if std::env::var("LARP_ENGINE")
+                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("native"))
+                    {
+                        eprintln!("DukkanGamesClassic.exe is Classic-only and does not run Native.");
+                        std::process::exit(2);
+                    }
+                }
+                #[cfg(not(feature = "classic-only"))]
+                {
+                    let run = native::Run {
+                        game: &exe,
+                        series_s: matches!(console, Console::SeriesS),
+                        stream_budget,
+                        card_budget,
+                        arguments: &title_args,
+                    };
+                    #[allow(irrefutable_let_patterns)]
+                    if let native::Start::Over(code) = native::start(&run) {
+                        larp_core::logging::flush();
+                        std::process::exit(code);
+                    }
                 }
                 // A title that relaunched itself: the old process must be gone first.
                 larp_hle::modules::lifecycle::wait_for_previous();

@@ -228,7 +228,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "larp"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "larp-archive"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "blake3",
  "larp-shader",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -277,21 +277,21 @@ dependencies = [
 
 [[package]]
 name = "larp-deflate"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-formats"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "larp-game"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "blake3",
  "larp-core",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -359,18 +359,18 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 
 [[package]]
 name = "larp-opus"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-pack"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "blake3",
  "larp-archive",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "object",
  "thiserror",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "larp-recomp"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "blake3",
  "tracing",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -428,14 +428,14 @@ dependencies = [
 
 [[package]]
 name = "larp-ultrawide"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "miniz_oxide",
 ]
 
 [[package]]
 name = "larp-wide"
-version = "1.1.0"
+version = "1.1.0-dukkangames.1"
 dependencies = [
  "windows-sys",
 ]

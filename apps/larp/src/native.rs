@@ -211,14 +211,13 @@ pub(crate) use list::run as pipeline_list;
 pub(crate) use saves::alone as alone_with_the_saves;
 use window::{Look, Outcome};
 
-/// Which version starts where nobody says which.
-const DEFAULT: Engine = Engine::Classic;
+/// Which version starts: native-only in DukkanGames Port v1.0.
+const DEFAULT: Engine = Engine::Native;
 const ENGINE: &str = "LARP_ENGINE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Engine {
     Native,
-    Classic,
 }
 
 /// The build of the game `native/` is for: the BLAKE3 of its executable (`native/`'s `title::BUILD`).
@@ -338,36 +337,26 @@ fn resolve_game_exe(paths: &[PathBuf], fallback_dir: Option<&Path>) -> Result<Pa
     }
 }
 
-/// Starts the game's Windows program and stays until the game is over, or says why the classic version starts.
+/// Starts the game's native Windows program and stays until the game is over (never falling back to Classic).
 pub(crate) fn start(run: &Run) -> Start {
-    // (The classic version begins anew by itself, and stays what it is.)
-    let anew = std::env::var_os("LARP_RELAUNCHED_FROM").is_some();
-    let came = if anew { Ok(Start::Classic) } else { larp_core::Config::load().and_then(|config| choose(run, &config, Action::Play)) };
-    match came {
-        Ok(Start::Over(code)) => return Start::Over(code),
-        Ok(Start::Classic) => {}
-        Err(why) => println!("engine         native: not used: {why:#}"),
+    match larp_core::Config::load().and_then(|config| choose(run, &config, Action::Play)) {
+        Ok(start) => start,
+        Err(why) => {
+            println!("engine         native: failed: {why:#}");
+            Start::Over(1)
+        }
     }
-    if !anew {
-        println!("engine         classic");
-    }
-    // SAFETY: only this thread runs yet that reads or writes the environment.
-    unsafe { std::env::set_var(ENGINE, "classic") };
-    Start::Classic
 }
 
 fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start> {
     let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
     let folder = beside.join("native");
-    // (Also before a classic start: what goes on behind the last game would take the card and the processor from this one.)
     prepare::stop_later(&folder);
     let title = run.game.parent().context("the game's folder")?;
     let settings = crate::translate::settings_path(config, &[title.to_owned()]);
     let menu = settings.with_file_name("menu_style.ini");
     let standalone = matches!(action, Action::Prepare(_));
-    if !standalone && chosen(std::env::var(ENGINE).ok().as_deref(), kept(&menu, "engine").as_deref()) == Engine::Classic {
-        return Ok(Start::Classic);
-    }
+    let _ = chosen(std::env::var(ENGINE).ok().as_deref(), kept(&menu, "engine").as_deref());
     if parts::PARTS.is_empty() && !folder.is_dir() {
         bail!("this tequila.exe does not carry it, and there is no {}", folder.display());
     }
@@ -391,14 +380,9 @@ fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start
     }
 }
 
-/// The environment goes first, then what the menu keeps.
-fn chosen(asked: Option<&str>, kept: Option<&str>) -> Engine {
-    let of = |text: Option<&str>| match text?.trim().to_ascii_lowercase().as_str() {
-        "native" => Some(Engine::Native),
-        "classic" => Some(Engine::Classic),
-        _ => None,
-    };
-    of(asked).or_else(|| of(kept)).unwrap_or(DEFAULT)
+/// Native-only in DukkanGames Port v1.0 (`menu_style.ini` `engine = classic` is ignored).
+fn chosen(_asked: Option<&str>, _kept: Option<&str>) -> Engine {
+    DEFAULT
 }
 
 /// What a file of `key = value` lines says of a key. The last line counts, as for whoever else reads these files.
@@ -539,11 +523,6 @@ impl Native<'_> {
             make_list(folder, game, &list::lists_in(&config.cache_dir.join("pipelines")));
             match make(game, folder, &source, &job, standalone)? {
                 Next::On(made) => steps = made,
-                Next::Skip => {
-                    window::clear_embed();
-                    println!("{CHOSEN}");
-                    return Ok(Start::Classic);
-                }
                 Next::Quit => {
                     window::clear_embed();
                     return Ok(Start::Over(0));
@@ -597,7 +576,7 @@ impl Native<'_> {
     /// The game's Windows program, from the player's copy of the game.
     fn make_program(&self, program: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
-        let name = program_name(program, env!("TEQUILA_BUILD_ID"));
+        let name = program_name(program, env!("DUKKAN_PORT_BUILD_ID"));
         let mut maker = Command::new(self.folder.join(parts::MAKER));
         configure_fastermp(
             &mut maker, self.run.game, self.beside, self.folder, &self.logs.log,
@@ -676,11 +655,6 @@ impl Native<'_> {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,
         };
-        if tether.wants_classic() {
-            window::clear_embed();
-            println!("{CHOSEN}");
-            return Ok(Start::Classic);
-        }
         if later == Some(true) {
             let mut other = job.command("native-later")?;
             self.around(&mut other, luid);
@@ -748,7 +722,6 @@ fn cannot(log: &str) -> Option<String> {
 enum Next {
     /// So many files were made for it now.
     On(usize),
-    Skip,
     Quit,
 }
 
@@ -805,7 +778,7 @@ fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job,
         Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),
         Outcome::PlayNow if standalone => Next::Quit,
         Outcome::PlayNow if will_do => Next::On(0),
-        Outcome::PlayNow => Next::Skip,
+        Outcome::PlayNow => Next::Quit,
         Outcome::Quit => Next::Quit,
     })
 }
@@ -892,20 +865,9 @@ pub(crate) fn helper() -> Option<i32> {
     Some(code)
 }
 
-/// The command line of this start. Usually its own; but the native program, asked by the player for the classic version, starts `tequila.exe` with
-/// nothing but the game's own arguments (`native/`'s `system::ending`). `None`: a start that still waits for that game takes it from here.
+/// The command line of this start (Classic argv interception disabled in v1.0).
 pub(crate) fn arguments() -> Option<Vec<OsString>> {
-    let own: Vec<OsString> = std::env::args_os().collect();
-    if std::env::var_os(follow::CLASSIC).is_none() {
-        return Some(own);
-    }
-    // SAFETY: the process' first thread, before any other.
-    unsafe { std::env::remove_var(follow::CLASSIC) };
-    if follow::somebody_waits() {
-        return None;
-    }
-    let game = PathBuf::from(std::env::var_os("LARP_GAME_DIR").unwrap_or_default()).join(GAME);
-    Some(classic_arguments(own, game))
+    Some(std::env::args_os().collect())
 }
 
 fn classic_arguments(own: Vec<OsString>, game: PathBuf) -> Vec<OsString> {
@@ -1067,13 +1029,13 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_goes_before_the_menu_and_the_default_comes_last() {
+    fn the_environment_and_menu_always_resolve_to_native() {
         use Engine::*;
-        assert_eq!(chosen(None, None), DEFAULT);
-        assert_eq!(chosen(Some("auto"), None), DEFAULT);
-        assert_eq!([chosen(Some("auto"), Some("native")), chosen(Some(""), Some("classic"))], [Native, Classic]);
-        assert_eq!([chosen(Some("native"), Some("classic")), chosen(Some(" Classic "), Some("native"))], [Native, Classic]);
-        assert_eq!([chosen(Some("what"), Some("classic")), chosen(None, Some("NATIVE"))], [Classic, Native]);
+        assert_eq!(chosen(None, None), Native);
+        assert_eq!(chosen(Some("auto"), None), Native);
+        assert_eq!(chosen(Some("classic"), Some("classic")), Native);
+        assert_eq!(chosen(Some("native"), Some("classic")), Native);
+        assert_eq!(chosen(None, Some("CLASSIC")), Native);
     }
 
     #[test]

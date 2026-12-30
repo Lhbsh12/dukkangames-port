@@ -1,3 +1,6 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

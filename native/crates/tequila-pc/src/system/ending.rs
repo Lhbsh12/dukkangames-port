@@ -334,7 +334,7 @@ pub(crate) fn ends_with_its_start() {
     let waits = move || {
         // SAFETY: a handle this process inherited to wait for; if it is none, the call says so.
         if unsafe { WaitForSingleObject(process as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
-            end("the tequila.exe that started it was ended");
+            end("DukkanGames Engine ended");
         }
     };
     if let Err(e) = std::thread::Builder::new().name("pc-starter".into()).spawn(waits) {
@@ -342,18 +342,8 @@ pub(crate) fn ends_with_its_start() {
     }
 }
 
-/// `new` is a `tequila.exe`, for the classic version. The one that started this program takes that over, if it is still there; `new` finds that
-/// out for itself. What was only meant for this program is not handed on.
-fn goes_classic(new: &mut std::process::Command) {
-    if let Some([_, event]) = starter() {
-        // SAFETY: an event this process inherited; if it is none, the call says so.
-        unsafe { SetEvent(event as HANDLE) };
-    }
-    for name in ["LARP_LOG_FILE", "LARP_PC_RENDER_PREPARE", AFTER] {
-        new.env_remove(name);
-    }
-    new.env(CLASSIC, "1").env("LARP_ENGINE", "classic");
-}
+/// Classic fallback is disabled in v1.0; kept as no-op to prevent cross-engine relaunch.
+fn goes_classic(_new: &mut std::process::Command) {}
 
 /// The first name after this one's that no log has: `x.log`, `x-again2.log`, `x-again3.log`.
 fn next_log(log: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -376,11 +366,11 @@ pub(crate) fn waits_for_us(new: &mut std::process::Command) {
     }
     let own = std::env::current_exe().is_ok_and(|own| own == std::path::Path::new(new.get_program()));
     if !own {
+        let _ = CLASSIC;
         goes_classic(new);
     }
-    if handed {
-        // (The classic version has another name for it, and would hand ours on to a process that has no such handle.)
-        new.env_remove(AFTER).env(if own { AFTER } else { "LARP_RELAUNCHED_FROM" }, (this as usize).to_string());
+    if handed && own {
+        new.env_remove(AFTER).env(AFTER, (this as usize).to_string());
     }
 }
 
@@ -526,13 +516,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tequila_started_for_the_classic_version_is_told_so() {
+    fn classic_relaunch_is_disabled_in_v1() {
         let of = |new: &std::process::Command, name: &str| new.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
-        let mut classic = std::process::Command::new("tequila.exe");
-        waits_for_us(&mut classic);
-        assert_eq!((of(&classic, CLASSIC), of(&classic, "LARP_ENGINE")), (Some(Some("1".into())), Some(Some("classic".into()))));
-        assert!(of(&classic, "LARP_RELAUNCHED_FROM").flatten().is_some());
-        assert_eq!((of(&classic, AFTER), of(&classic, "LARP_LOG_FILE")), (Some(None), Some(None)));
+        let mut other = std::process::Command::new("tequila.exe");
+        waits_for_us(&mut other);
+        assert!(of(&other, CLASSIC).is_none());
+        assert!(of(&other, "LARP_ENGINE").is_none());
+        assert!(of(&other, "LARP_RELAUNCHED_FROM").is_none());
         let mut own = std::process::Command::new(std::env::current_exe().unwrap());
         waits_for_us(&mut own);
         assert!(of(&own, AFTER).flatten().is_some() && of(&own, CLASSIC).is_none() && of(&own, "LARP_RELAUNCHED_FROM").is_none());

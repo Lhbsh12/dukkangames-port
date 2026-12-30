@@ -394,7 +394,7 @@ impl Overlay {
             numbers: numbers.clone(),
             size,
             model: crate::system::model(),
-            build: option_env!("TEQUILA_BUILD_ID").unwrap_or("dev"),
+            build: option_env!("DUKKAN_PORT_BUILD_ID").or(option_env!("TEQUILA_BUILD_ID")).unwrap_or("dev"),
             made: render::figures::made(size),
             each: self.each,
             pipelines: counted.pipelines,

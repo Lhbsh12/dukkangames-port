@@ -8,8 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "tequila"
+name = "DukkanGamesEngine"
 path = "src/main.rs"
+
+[[bin]]
+name = "DukkanGamesClassic"
+path = "src/main.rs"
+required-features = ["classic-only"]
 
 [dependencies]
 larp-core.workspace = true
@@ -47,6 +52,8 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # A native start makes `render.pack` from the game's files. Without it, only a pack that
 # is there already is used (`src/native/making.rs`).
 native-pack = ["dep:larp-pack"]
+# Builds the Classic-only compatibility binary (`DukkanGamesClassic.exe`), refusing `--native`.
+classic-only = []
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
