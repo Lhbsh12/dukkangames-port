@@ -9,16 +9,24 @@
 /crates/larp-pack/src/ours.rs text eol=lf
 /crates/larp-pack/src/ballots.rs text eol=lf
 
-# The native pack also embeds binding sidecars in its per-program digests.
+# The native pack also embeds binding sidecars and shader sources in its digests.
 /shaders/replace/*.views text eol=lf
 /shaders/replace/*.interface text eol=lf
 /shaders/replace/*.cbvs text eol=lf
 /shaders/replace/*.srvs text eol=lf
 /shaders/replace/*.tsrvs text eol=lf
 /shaders/replace/*.tuavs text eol=lf
+/shaders/replace/*.hlsl text eol=lf
+/shaders/replace/*.hlsli text eol=lf
 /shaders/native-replace/*.views text eol=lf
 /shaders/native-replace/*.interface text eol=lf
 /shaders/native-replace/*.cbvs text eol=lf
 /shaders/native-replace/*.srvs text eol=lf
 /shaders/native-replace/*.tsrvs text eol=lf
 /shaders/native-replace/*.tuavs text eol=lf
+/shaders/native-replace/*.hlsl text eol=lf
+/shaders/native-replace/*.hlsli text eol=lf
+
+# DukkanGames Standard Mods locale line-ending requirements.
+presets/standard-mods/companions/vise-menu/locales/ar.json text eol=lf
+presets/standard-mods/companions/mango-menu/MangoMenu/locales/ar-SA.ini text eol=crlf

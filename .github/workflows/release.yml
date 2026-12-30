@@ -1,525 +1,261 @@
-# Builds a release of Tequila and puts it on this repository's Releases page. It runs only when somebody starts it:
-# Actions, "Release Windows x64", Run workflow, choose the branch, type the version. It never runs by itself, on a push or a tag.
-name: Release Windows x64
+name: Release DukkanGames Port
 
 on:
+  push:
+    tags:
+      - 'v*-dukkangames.*'
+      - 'v*-dukkan.*'
+      - 'v*-exp.*'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version, e.g. 0.8.0-rc2 or 0.8.0 (the tag becomes v0.8.0-rc2)'
-        required: true
+      release_tag:
+        description: 'Optional release tag override (defaults to current ref name)'
         type: string
-      lto:
-        description: 'fat: as every published build. thin: much faster, for a try only'
         required: false
-        type: choice
-        default: fat
-        options:
-          - fat
-          - thin
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  prepare:
+  check-release:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      build_id: ${{ steps.meta.outputs.build_id }}
-      lto: ${{ steps.meta.outputs.lto }}
+      skip: ${{ steps.check.outputs.skip }}
     steps:
-      - name: Compute release metadata
-        id: meta
-        shell: bash
+      - name: Check if release tag is already published
+        id: check
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_LTO: ${{ inputs.lto }}
-          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          set -euo pipefail
-          version="${INPUT_VERSION#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z]+(\.[0-9a-z]+)*)?$ ]]; then
-            echo "Not a version: '$INPUT_VERSION' (like 0.8.0-rc2 or 0.8.0)." >&2
-            exit 1
+          raw=$(gh release view "$RELEASE_TAG" -R "${{ github.repository }}" --json isDraft 2>/dev/null || true)
+          if [ -n "$raw" ] && echo "$raw" | grep -q '"isDraft":false'; then
+            echo "Release $RELEASE_TAG is already published; skipping CI build & publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
-          {
-            echo "tag=v$version"
-            echo "build_id=${COMMIT_SHA:0:12}-$(date -u +%Y%m%d%H%M%S)"
-            echo "lto=${INPUT_LTO:-fat}"
-          } >> "$GITHUB_OUTPUT"
 
-  build-native:
-    needs: prepare
+  build-release:
+    needs: check-release
+    if: needs.check-release.outputs.skip != 'true'
     runs-on: windows-latest
+    env:
+      ENABLE_AUTHENTICODE: ${{ vars.ENABLE_AUTHENTICODE || 'false' }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+      CI: 'true'
+      NO_UPDATE_NOTIFIER: '1'
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      CARGO_INCREMENTAL: '0'
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set the version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          python scripts/set-version.py "$RELEASE_TAG"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@v7
         with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Rust cache (native)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native"
-          cache-on-failure: true
-          save-if: "true"
-
-      - name: Build native library and tool
-        shell: pwsh
-        env:
-          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
-          LTO: ${{ needs.prepare.outputs.lto }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          function Find-Dxc {
-            if ($env:DXC) {
-              $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
-              return $command.Source
-            }
-
-            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-            foreach ($root in @($kits, 'C:\VulkanSDK')) {
-              $relativeDxc = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
-              $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-                Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
-                Sort-Object { [version]$_.Name } -Descending
-              foreach ($version in $versions) {
-                $candidate = Join-Path $version.FullName $relativeDxc
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-              }
-            }
-
-            $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if ($command) { return $command.Source }
-            throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
-          }
-
-          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
-          $targetTriple = 'x86_64-pc-windows-msvc'
-          $nativeTargetDir = Join-Path $repo 'native\target'
-          $nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
-          $dxc = Find-Dxc
-          & $dxc -help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
-
-          $user = [Environment]::GetFolderPath('UserProfile')
-          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
-          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
-          $remap = @(
-            "--remap-path-prefix=$user=~",
-            "--remap-path-prefix=$repo=tequila",
-            "--remap-path-prefix=$rustup=rustup",
-            "--remap-path-prefix=$cargo=cargo"
-          )
-
-          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          $env:DXC = $dxc
-          $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=x86-64-v3') + $remap) -join [string][char]0x1F
-          $env:CC_SHELL_ESCAPED_FLAGS = '1'
-          $env:CFLAGS = "'/d1trimfile:$repo\'"
-          $env:CARGO_TARGET_DIR = $nativeTargetDir
-          $env:CARGO_PROFILE_RELEASE_LTO = $env:LTO
-          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($env:LTO -eq 'fat') { '1' } else { '16' }
-          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
-          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
-
-          Push-Location -LiteralPath (Join-Path $repo 'native')
-          try {
-            $ErrorActionPreference = 'Continue'
-            cargo build --release --locked -p tequila-game --lib --target $targetTriple
-            if ($LASTEXITCODE -ne 0) { throw "Native lib build failed with exit code $LASTEXITCODE." }
-            cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple
-            if ($LASTEXITCODE -ne 0) { throw "Native bin build failed with exit code $LASTEXITCODE." }
-          } finally {
-            Pop-Location
-          }
-
-          $ErrorActionPreference = 'Stop'
-          foreach ($name in @('tequila_native.dll', 'tequila-native.exe')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
-              throw "The native build made no $name in '$nativeOutput'."
-            }
-          }
-
-      - name: Upload native binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-bin
-          if-no-files-found: error
-          retention-days: 1
-          path: |
-            native/target/x86_64-pc-windows-msvc/release/tequila_native.dll
-            native/target/x86_64-pc-windows-msvc/release/tequila-native.exe
-
-  build-launcher:
-    needs: prepare
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set the version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          python scripts/set-version.py "$RELEASE_TAG"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+          fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
-          version: 11
+          version: 10
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
-
-      - name: Rust cache (launcher)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "launcher/src-tauri"
-          cache-on-failure: true
-          save-if: "true"
-
-      - name: Build launcher web UI
-        shell: pwsh
-        working-directory: launcher
-        env:
-          COREPACK_ENABLE_AUTO_PIN: '0'
-        run: |
-          $ErrorActionPreference = 'Continue'
-          pnpm install --frozen-lockfile --config.strict-dep-builds=false
-          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE." }
-          pnpm run build
-          if ($LASTEXITCODE -ne 0) { throw "pnpm run build failed with exit code $LASTEXITCODE." }
-
-      - name: Build launcher executable
-        shell: pwsh
-        env:
-          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
-          $launcherTargetDir = Join-Path $repo 'launcher\src-tauri\target'
-
-          $user = [Environment]::GetFolderPath('UserProfile')
-          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
-          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
-          $remap = @(
-            "--remap-path-prefix=$user=~",
-            "--remap-path-prefix=$repo=tequila",
-            "--remap-path-prefix=$rustup=rustup",
-            "--remap-path-prefix=$cargo=cargo"
-          )
-
-          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          $env:CARGO_ENCODED_RUSTFLAGS = $remap -join [string][char]0x1F
-          $env:CARGO_TARGET_DIR = $launcherTargetDir
-          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
-          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
-
-          Push-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
-          try {
-            $ErrorActionPreference = 'Continue'
-            cargo build --release --locked
-            if ($LASTEXITCODE -ne 0) { throw "Launcher build failed with exit code $LASTEXITCODE." }
-          } finally {
-            Pop-Location
-          }
-
-          $ErrorActionPreference = 'Stop'
-          $launcherExe = Join-Path $launcherTargetDir 'release\tequila-launcher.exe'
-          if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
-            throw "Missing launcher executable at '$launcherExe'."
-          }
-
-      - name: Upload launcher binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: launcher-bin
-          if-no-files-found: error
-          retention-days: 1
-          path: launcher/src-tauri/target/release/tequila-launcher.exe
-
-  build-classic:
-    needs: [prepare, build-native]
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set the version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          python scripts/set-version.py "$RELEASE_TAG"
+          node-version: '24'
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Rust cache (classic)
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.9
+
+      - name: Cache Rust workspaces & targets
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ". -> target"
-          cache-on-failure: true
-          save-if: "true"
+          workspaces: |
+            . -> target
+            native -> target/native
+            launcher/src-tauri -> target/launcher
+          prefix-key: "v1-port-msvc"
 
-      - name: Cache DirectX 12 Agility SDK 1.620.2
-        id: agility-cache
-        uses: actions/cache@v4
-        with:
-          path: D3D12
-          key: agility-sdk-1.620.2
+      - name: Verify i18n dictionaries & frontend contracts
+        run: |
+          node launcher/scripts/verify-i18n.mjs
+          node launcher/scripts/verify-rollback-preservation.mjs
 
-      - name: Download DirectX 12 Agility SDK 1.620.2
-        if: steps.agility-cache.outputs.cache-hit != 'true'
+      - name: Build launcher UI (required for Tauri generate_context)
+        working-directory: launcher
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $nupkg = Join-Path $env:RUNNER_TEMP 'agility.zip'
-          $extract = Join-Path $env:RUNNER_TEMP 'agility'
-          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2' -OutFile $nupkg
-          Expand-Archive -Path $nupkg -DestinationPath $extract -Force
-          New-Item -ItemType Directory -Force -Path 'D3D12' | Out-Null
-          Copy-Item -Force (Join-Path $extract 'build\native\bin\x64\D3D12Core.dll') 'D3D12\D3D12Core.dll'
-          Copy-Item -Force (Join-Path $extract 'LICENSE.txt') 'D3D12\LICENSE.txt'
-          $hash = (Get-FileHash -LiteralPath 'D3D12\D3D12Core.dll' -Algorithm SHA256).Hash
-          if ($hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
-            throw "Unexpected D3D12Core.dll SHA256: $hash"
-          }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Download native binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: native-bin
-          path: target/native/x86_64-pc-windows-msvc/release
-
-      - name: Unpack the list of pipelines
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $list = Join-Path $env:RUNNER_TEMP 'render.pipelines'
-          $packed = [IO.File]::OpenRead((Join-Path $env:GITHUB_WORKSPACE '.github\native-pipelines.gz'))
-          try {
-            $unzip = [IO.Compression.GZipStream]::new($packed, [IO.Compression.CompressionMode]::Decompress)
-            $file = [IO.File]::Create($list)
-            try { $unzip.CopyTo($file) } finally { $file.Dispose(); $unzip.Dispose() }
-          } finally { $packed.Dispose() }
-          "TEQUILA_NATIVE_LIST=$list" >> $env:GITHUB_ENV
-
-      - name: Build classic tequila.exe
+      - name: Run Rust workspace, contract, launcher, and packaging tests
         shell: pwsh
         env:
-          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
-          LTO: ${{ needs.prepare.outputs.lto }}
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
         run: |
-          $ErrorActionPreference = 'Stop'
+          cargo test --workspace --exclude larp --lib --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p larp --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path crates/larp-gpu/tests/dlss_contract_audit.rs) {
+            cargo test -p larp-gpu --test dlss_contract_audit --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path crates/larp-shader/tests/sources.rs) {
+            cargo test -p larp-shader --test sources --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:CARGO_TARGET_DIR = "${{ github.workspace }}\target\launcher"
+          cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path packaging/frontier-launcher/tests/launch-options.Tests.ps1) {
+            pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-          function Find-Dxc {
-            if ($env:DXC) {
-              $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
-              return $command.Source
+      - name: Ensure Agility SDK D3D12Core.dll
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'target/D3D12/D3D12Core.dll' -PathType Leaf)) {
+            ./scripts/get-runtimes.ps1 -Destination (Join-Path (Resolve-Path '.') 'target') -Components D3D12
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build x64 release executables & dukkangames-port-win64.zip
+        shell: pwsh
+        env:
+          DUKKAN_PORT_UPDATE_REPO: ${{ github.repository }}
+          DUKKAN_PORT_APP_VERSION: ${{ env.RELEASE_TAG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $prebuiltArgs = @()
+          $prevTag = ''
+          if ($env:RELEASE_TAG -match '^v(\d+\.\d+\.\d+)') {
+            $majorMinorPatch = $Matches[1]
+            if ($env:RELEASE_TAG -like '*-exp.*') {
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinorPatch-exp.*" "HEAD^" 2>$null | Out-String).Trim()
+            } else {
+              $prevTag = (& git describe --tags --abbrev=0 --match "v$majorMinorPatch-dukkangames.*" --match "v$majorMinorPatch-dukkan.*" "HEAD^" 2>$null | Out-String).Trim()
             }
-
-            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-            foreach ($root in @($kits, 'C:\VulkanSDK')) {
-              $relativeDxc = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
-              $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-                Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
-                Sort-Object { [version]$_.Name } -Descending
-              foreach ($version in $versions) {
-                $candidate = Join-Path $version.FullName $relativeDxc
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+          }
+          if ($LASTEXITCODE -eq 0 -and $prevTag) {
+            $changed = @(& git diff --name-only "$prevTag..HEAD")
+            $engineChanged = @($changed | Where-Object { $_ -match '^(apps/larp/|crates/|native/|shaders/|Cargo\.toml$|Cargo\.lock$|\.cargo/)' })
+            if ($engineChanged.Count -eq 0) {
+              Write-Host "No engine changes since $prevTag ($($changed.Count) file(s) changed); verifying and reusing $prevTag DukkanGamesEngine.exe"
+              $prevDir = Join-Path $env:RUNNER_TEMP 'prev-release-engine'
+              if (Test-Path $prevDir) { Remove-Item -Recurse -Force $prevDir }
+              New-Item -ItemType Directory -Force $prevDir | Out-Null
+              & gh release download $prevTag -R "${{ github.repository }}" -p dukkangames-port-win64.zip -p SHA256SUMS.txt -p SHA256SUMS.txt.sig -D $prevDir
+              if ($LASTEXITCODE -eq 0) {
+                node scripts/verify-ed25519.mjs --sums (Join-Path $prevDir 'SHA256SUMS.txt') --sig (Join-Path $prevDir 'SHA256SUMS.txt.sig') --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset (Join-Path $prevDir 'dukkangames-port-win64.zip') --name dukkangames-port-win64.zip
+                if ($LASTEXITCODE -ne 0) { throw "Failed Ed25519 verification of $prevTag release" }
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $zipArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $prevDir 'dukkangames-port-win64.zip'))
+                try {
+                  $entry = $zipArchive.GetEntry('DukkanGamesEngine.exe')
+                  if (-not $entry) { throw 'DukkanGamesEngine.exe missing in previous release zip' }
+                  $engineOut = Join-Path $prevDir 'DukkanGamesEngine.exe'
+                  [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $engineOut, $true)
+                  $prebuiltArgs = @('-PrebuiltEngineExe', $engineOut)
+                } finally {
+                  $zipArchive.Dispose()
+                }
+              } else {
+                Write-Host "Could not download assets from $prevTag (e.g., draft-only release); falling back to full engine build"
               }
             }
-
-            $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if ($command) { return $command.Source }
-            throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
           }
+          ./scripts/build-release.ps1 -PackageName "dukkangames-port-win64" -NativeShadersOnly @prebuiltArgs
 
-          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
-          $targetTriple = 'x86_64-pc-windows-msvc'
-          $targetDir = Join-Path $repo 'target'
-          $nativeOutput = Join-Path $targetDir "native\$targetTriple\release"
-          $d3d12Core = Join-Path $repo 'D3D12\D3D12Core.dll'
-          $dxc = Find-Dxc
-          & $dxc -help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
-
-          $user = [Environment]::GetFolderPath('UserProfile')
-          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
-          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
-          $remap = @(
-            "--remap-path-prefix=$user=~",
-            "--remap-path-prefix=$repo=tequila",
-            "--remap-path-prefix=$rustup=rustup",
-            "--remap-path-prefix=$cargo=cargo"
-          )
-
-          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          $env:TEQUILA_NATIVE_DIR = $nativeOutput
-          $env:TEQUILA_NATIVE_D3D12 = $d3d12Core
-          $env:DXC = $dxc
-          $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=x86-64-v3') + $remap) -join [string][char]0x1F
-          $env:CC_SHELL_ESCAPED_FLAGS = '1'
-          $env:CFLAGS = "'/d1trimfile:$repo\'"
-          $env:CARGO_TARGET_DIR = $targetDir
-          $env:CARGO_PROFILE_RELEASE_LTO = $env:LTO
-          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($env:LTO -eq 'fat') { '1' } else { '16' }
-          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
-          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
-
-          if (-not $env:TEQUILA_NATIVE_LIST) { throw 'TEQUILA_NATIVE_LIST env var is empty.' }
-
-          $ErrorActionPreference = 'Continue'
-          cargo build --release --locked -p larp --features native-pack --target $targetTriple
-          if ($LASTEXITCODE -ne 0) { throw "Classic build failed with exit code $LASTEXITCODE." }
-
-          $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $targetDir "$targetTriple\release\tequila.exe"
-          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-            throw "Missing classic executable at '$exe'."
-          }
-
-          # The build's packed copy of the list (apps/larp/build.rs) unpacks to the list and stands in tequila.exe.
-          $latin = [Text.Encoding]::GetEncoding(28591)
-          $program = $latin.GetString([IO.File]::ReadAllBytes($exe))
-          $carried = $false
-          $copies = Get-ChildItem -Path (Join-Path $targetDir "$targetTriple\release\build\larp-*\out\render.pipelines.z") -File -ErrorAction SilentlyContinue
-          foreach ($copy in $copies) {
-            $bytes = [IO.File]::ReadAllBytes($copy.FullName)
-            if (-not $bytes.Length -or $program.IndexOf($latin.GetString($bytes), [StringComparison]::Ordinal) -lt 0) { continue }
-            $unzip = [IO.Compression.DeflateStream]::new([IO.MemoryStream]::new($bytes), [IO.Compression.CompressionMode]::Decompress)
-            $list = [IO.MemoryStream]::new()
-            try { $unzip.CopyTo($list) } finally { $unzip.Dispose() }
-            if ($list.Length -ge (Get-Item -LiteralPath $env:TEQUILA_NATIVE_LIST).Length) { $carried = $true }
-          }
-          if (-not $carried) { throw 'tequila.exe does not carry the list of pipelines.' }
-          Write-Host 'tequila.exe carries the list of pipelines.'
-
-      - name: Upload classic binaries, shaders, and Agility SDK
-        uses: actions/upload-artifact@v4
-        with:
-          name: classic-bin
-          if-no-files-found: error
-          retention-days: 1
-          path: |
-            target/x86_64-pc-windows-msvc/release/tequila.exe
-            target/shader-replace
-            D3D12
-
-  package-and-release:
-    needs: [prepare, build-native, build-classic, build-launcher]
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set the version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          python scripts/set-version.py "$RELEASE_TAG"
-
-      - name: Download native binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: native-bin
-          path: target/native/x86_64-pc-windows-msvc/release
-
-      - name: Download launcher binary
-        uses: actions/download-artifact@v4
-        with:
-          name: launcher-bin
-          path: target/launcher/release
-
-      - name: Download classic binaries, shaders, and Agility SDK
-        uses: actions/download-artifact@v4
-        with:
-          name: classic-bin
-          path: .
-
-      - name: Refresh shader output timestamps
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $now = [DateTime]::UtcNow
-          Get-ChildItem -LiteralPath 'target\shader-replace' -Recurse -File | ForEach-Object {
-            $_.LastWriteTimeUtc = $now
-          }
-
-      - name: Package portable Windows x64 release
+      - name: Optional Authenticode signing (when ENABLE_AUTHENTICODE=true)
+        if: env.ENABLE_AUTHENTICODE == 'true'
         shell: pwsh
         env:
-          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
+          AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty -SkipBuild -SkipInstaller -BuildId $env:BUILD_ID
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'dukkan-codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AUTHENTICODE_PFX_BASE64))
+          try {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+              Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner' }
+            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe', 'dist/dukkangames-port-win64/DukkanGamesEngine-znver5.exe')) {
+              if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { continue }
+              & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
+              & $signtool verify /pa $bin
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
+            }
+            Compress-Archive -Path dist/dukkangames-port-win64/* -DestinationPath dist/dukkangames-port-win64.zip -Force
+            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64/*.exe | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value }) | Where-Object { \$_ }); if (\$ids.Count -lt 2) { throw 'Signed binaries lost DUKKAN-PORT-BUILD-ID' } }"
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Create GPL-3.0 source archive & signed SHA256SUMS.txt
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          git archive --format=zip --prefix="dukkangames-port-${{ env.RELEASE_TAG }}/" -o dist/dukkangames-port-source.zip HEAD
+          $winHash = (Get-FileHash -Algorithm SHA256 dist/dukkangames-port-win64.zip).Hash.ToLowerInvariant()
+          $srcHash = (Get-FileHash -Algorithm SHA256 dist/dukkangames-port-source.zip).Hash.ToLowerInvariant()
+          $manifest = @(
+            "# DukkanGames Port ${{ github.repository }} ${{ env.RELEASE_TAG }}"
+            "$winHash  dukkangames-port-win64.zip"
+            "$srcHash  dukkangames-port-source.zip"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest + "`n", [Text.UTF8Encoding]::new($false))
+          node scripts/sign-ed25519.mjs --input dist/SHA256SUMS.txt --output dist/SHA256SUMS.txt.sig
+          if ($LASTEXITCODE -ne 0) { throw 'Ed25519 signing failed' }
+          if (Test-Path -LiteralPath 'scripts/verify-ed25519.mjs' -PathType Leaf) {
+            node scripts/verify-ed25519.mjs --sums dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pub launcher/src-tauri/dukkan-update-ed25519.pub --asset dist/dukkangames-port-win64.zip --name dukkangames-port-win64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'Post-sign Ed25519 verification failed' }
+          }
+
+      - name: Check if release tag is already published
+        id: check_release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $raw = & gh release view "${{ env.RELEASE_TAG }}" -R "${{ github.repository }}" --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $obj = $raw | ConvertFrom-Json
+            if (-not $obj.isDraft) {
+              Write-Host "Release ${{ env.RELEASE_TAG }} is already published; skipping CI artifact overwrite."
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          "skip=false" >> $env:GITHUB_OUTPUT
 
       - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          COMMIT_SHA: ${{ github.sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
-          if (-not ($tag -match '^v')) {
-            throw "Release tag must start with 'v' (got '$tag')."
-          }
-
-          # Extract matching section from CHANGELOG.md if present.
-          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $changelog = Get-Content -Raw 'CHANGELOG.md'
-          $escaped = [regex]::Escape($tag)
-          $m = [regex]::Match($changelog, "(?ms)^## $escaped\b.*?(?=^## |\z)")
-          if ($m.Success) {
-            Set-Content -Path $notesFile -Value $m.Value.Trim() -Encoding UTF8
-          } else {
-            Set-Content -Path $notesFile -Value "Release $tag" -Encoding UTF8
-          }
-
-          $zip = 'dist\tequila-win64.zip'
-          $sums = 'dist\SHA256SUMS.txt'
-          if (-not (Test-Path $zip) -or -not (Test-Path $sums)) {
-            throw "Missing release artifacts in dist\."
-          }
-
-          # A tag that is there already is somebody's release: it is never replaced.
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) { throw "There is a release $tag already. Choose the next version." }
-          $kind = if ($tag.Contains('-')) { '--prerelease' } else { '--latest' }
-          gh release create $tag $zip $sums --target $env:COMMIT_SHA --title $tag --notes-file $notesFile $kind
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }
+        if: steps.check_release.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-exp.') }}
+          make_latest: ${{ contains(env.RELEASE_TAG, '-exp.') && 'false' || 'true' }}
+          files: |
+            dist/dukkangames-port-win64.zip
+            dist/dukkangames-port-source.zip
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+          generate_release_notes: true

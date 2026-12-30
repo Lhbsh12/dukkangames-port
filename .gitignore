@@ -12,6 +12,10 @@ node_modules/
 *.part
 *.zip
 *.dll
+!presets/standard-mods/xinput1_4.dll
+!presets/standard-mods/companions/vise-host/ViceHook.dll
+!presets/standard-mods/companions/vise-host/vise_core.dll
+!presets/native-controls/native_input.dll
 *.exe
 *.pdb
 *.dmp
@@ -35,4 +39,17 @@ node_modules/
 /saves/
 /storage/
 
-/launcher/.xwin-cache/
+# Private developer captures include game-derived data.
+*.vkr
+*.vkt
+*.vkt.*.partial
+/replay-output/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.tsv
+!crates/larp-hle/src/modules/achievements/names/*.tsv
+*.jsonl
+!crates/larp-gpu/src/uber_builtin.jsonl
+tools/arabic/*.bin

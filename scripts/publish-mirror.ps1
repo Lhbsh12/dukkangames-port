@@ -1,58 +1,54 @@
 <#
 .SYNOPSIS
-Copies a GitHub release of TEQUILA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
+Copies a GitHub release of DukkanGames Port to an optional Forgejo mirror.
 
 .DESCRIPTION
-Pushes main and all tags to https://git.gtahub.st/recompdev/tequila, creates the release for -Tag with the
-GitHub release's title and notes (unless it exists), and uploads tequila-win64.zip and SHA256SUMS.txt
-from -Dist. The SHA-256 of the zip is checked against SHA256SUMS.txt before anything is uploaded.
+Pushes main and all tags to <MirrorBase>/<Owner>/<Repo>, creates the release for -Tag with the
+GitHub release's title and notes (unless it exists), and uploads dukkangames-port-win64.zip and
+SHA256SUMS.txt from -Dist. The SHA-256 of the zip is checked against SHA256SUMS.txt before upload.
 
-The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. It needs the scopes
-"repository: Read and write" (and "user: Read and write" only to create the repository the first time).
-It is sent as an HTTP header and never stored in the git remote.
+Configure -MirrorBase (or DUKKAN_PORT_MIRROR_URL) when using a mirror; no third-party mirror URL
+is configured by default. The token is read from -TokenFile or $env:MIRROR_TOKEN (sent as an HTTP
+header and never stored in the git remote).
 
 .EXAMPLE
-pwsh scripts\publish-mirror.ps1 -Tag v0.4.10 -Dist dist -TokenFile F:\secrets\gtahub.txt
+pwsh scripts\publish-mirror.ps1 -Tag v1.0.0-dukkangames.1 -Dist dist -MirrorBase https://mirror.example.com -TokenFile C:\secrets\mirror.txt
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$TokenFile = '',
-    [string]$Owner = 'recompdev',
-    [string]$Repo = 'tequila'
+    [string]$MirrorBase = $env:DUKKAN_PORT_MIRROR_URL,
+    [string]$Owner = 'Lhbsh12',
+    [string]$Repo = 'dukkangames-port',
+    [string]$GitHubRepo = 'Lhbsh12/dukkangames-port'
 )
 $ErrorActionPreference = 'Stop'
-$token = if ($TokenFile) { (Get-Content -LiteralPath $TokenFile -Raw).Trim() } else { $env:GTAHUB_TOKEN }
-if (-not $token) { throw 'No token: pass -TokenFile or set GTAHUB_TOKEN.' }
+if (-not $MirrorBase) { throw 'No mirror URL configured: pass -MirrorBase or set DUKKAN_PORT_MIRROR_URL.' }
+$MirrorBase = $MirrorBase.TrimEnd('/')
+$token = if ($TokenFile) { (Get-Content -LiteralPath $TokenFile -Raw).Trim() } else { $env:MIRROR_TOKEN }
+if (-not $token) { throw 'No token: pass -TokenFile or set MIRROR_TOKEN.' }
 $headers = @{ Authorization = "token $token" }
-$api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
+$api = "$MirrorBase/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
 
-$zip = Join-Path $Dist 'tequila-win64.zip'
-$setup = Join-Path $Dist 'TEQUILA-Setup.exe'
+$zip = Join-Path $Dist 'dukkangames-port-win64.zip'
 $sums = Join-Path $Dist 'SHA256SUMS.txt'
 foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
-$sumsText = Get-Content -LiteralPath $sums -Raw
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
-if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
-$assets = @($zip, $sums)
-if (Test-Path -LiteralPath $setup) {
-    $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
-    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for TEQUILA-Setup.exe" }
-    $assets = @($zip, $setup, $sums)
-}
+if ((Get-Content -LiteralPath $sums -Raw) -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
 
 # Code and tags. The token goes in a header for this one command only.
 # git reports progress on stderr, which Windows PowerShell 5.1 would turn into an error.
 $ErrorActionPreference = 'Continue'
-& git -C $root -c "http.extraHeader=Authorization: token $token" push "https://git.gtahub.st/$Owner/$Repo.git" 'HEAD:refs/heads/main' --tags 2>&1 | ForEach-Object { "$_" }
+& git -C $root -c "http.extraHeader=Authorization: token $token" push "$MirrorBase/$Owner/$Repo.git" 'HEAD:refs/heads/main' --tags 2>&1 | ForEach-Object { "$_" }
 $pushed = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($pushed -ne 0) { throw "git push failed ($pushed)" }
 
 # Title and notes from the GitHub release.
-$gh = gh release view $Tag -R recompdev/tequila --json name,body | ConvertFrom-Json
+$gh = gh release view $Tag -R $GitHubRepo --json name,body | ConvertFrom-Json
 
 $release = $null
 try { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$Tag" } catch { }
@@ -61,7 +57,7 @@ if (-not $release) {
     $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' `
         -Body ([Text.Encoding]::UTF8.GetBytes($payload)) "$api/releases"
 }
-foreach ($f in $assets) {
+foreach ($f in $zip, $sums) {
     $name = Split-Path -Leaf $f
     $old = $release.assets | Where-Object name -EQ $name
     if ($old) { Invoke-RestMethod -Method Delete -Headers $headers "$api/releases/$($release.id)/assets/$($old.id)" | Out-Null }

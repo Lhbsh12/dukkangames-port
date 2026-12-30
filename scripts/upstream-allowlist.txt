@@ -1,0 +1,112 @@
+# DukkanGames Port — Upstream Tequila Allowlist
+# Every modified or deleted file relative to `tequila-upstream` MUST match an entry below.
+# Syntax: exact repo-relative POSIX paths, or `dir/**` prefix globs, or `dir/*.ext` single-folder globs.
+# Blank lines and `#` comments are ignored.
+
+# --- 1. Dukkan-owned Launcher, Docs, Repo Metadata & Packaging ---
+launcher/**
+docs/**
+linux/**
+.github/ISSUE_TEMPLATE/**
+.github/assets/**
+.github/native-pipelines.gz
+.github/workflows/release.yml
+.gitattributes
+.gitignore
+ATTRIBUTION.md
+CHANGELOG.md
+README.md
+TRANSLATING.md
+discord-rpc.json
+scripts/**
+
+# --- 2. Workspace Versioning & Dual-Binary Split (Commit 2) ---
+Cargo.toml
+Cargo.lock
+native/.cargo/config.toml
+native/Cargo.lock
+native/crates/tequila-overlay/Cargo.toml
+apps/larp/Cargo.toml
+apps/larp/build.rs
+apps/larp/src/main.rs
+apps/larp/src/native.rs
+apps/larp/tests/shader_output.rs
+native/crates/tequila-pc/src/system/ending.rs
+
+# --- 3. Branding, Icons, AppUserModelID, WASAPI, Overlay & Locales (Commit 3) ---
+apps/larp/src/native/list.rs
+apps/larp/src/native/making.rs
+apps/larp/src/native/parts.rs
+apps/larp/src/native/window.rs
+apps/larp/src/subrender.rs
+crates/larp-game/src/settings.rs
+crates/larp-gpu/src/host.rs
+crates/larp-gpu/src/overlay/tequila_perf.rs
+crates/larp-gpu/src/overlay/tequila_ui.rs
+crates/larp-gpu/src/overlay/theme.rs
+crates/larp-hle/src/modules/lifecycle.rs
+native/apps/game/src/main.rs
+native/crates/larp-game/src/lib.rs
+native/crates/larp-game/src/settings.rs
+native/crates/tequila-pc/src/mods/truekeys.rs
+native/crates/tequila-pc/src/panels/building.rs
+native/crates/tequila-pc/src/panels/f1/base/mouse.rs
+native/crates/tequila-pc/src/panels/f1/base/optimise.rs
+native/crates/tequila-pc/src/panels/f1/base/settings.rs
+native/crates/tequila-pc/src/panels/f1/keybinds.rs
+native/crates/tequila-pc/src/panels/f1/share.rs
+native/crates/tequila-pc/src/panels/f1/studio.rs
+native/crates/tequila-pc/src/panels/f1/tools.rs
+native/crates/tequila-pc/src/panels/overlay/mod.rs
+native/crates/tequila-pc/src/player/logs.rs
+native/crates/tequila-pc/src/render/asked.rs
+native/crates/tequila-pc/src/render/driver_profile.rs
+native/crates/tequila-pc/src/render/neural.rs
+native/crates/tequila-pc/src/render/neural_direct.rs
+native/crates/tequila-pc/src/render/pack.rs
+native/crates/tequila-pc/src/render/streamline.rs
+native/crates/tequila-pc/src/render/theirs.rs
+native/crates/tequila-pc/src/render/warp.rs
+native/crates/tequila-pc/src/screenshot.rs
+native/crates/tequila-pc/src/settings/mod.rs
+native/crates/tequila-pc/src/system/icon.rs
+native/crates/tequila-pc/src/system/mod.rs
+native/crates/tequila-pc/src/system/program.rs
+native/crates/tequila-pc/src/system/window.rs
+native/crates/tequila-pc/src/trainer/mod.rs
+native/crates/tequila-sound/src/endpoint.rs
+native/locales/*.json
+
+# --- 4. Mod Loader (Commit 4) ---
+crates/larp-modman/src/lib.rs
+apps/larp/src/mods.rs
+native/crates/tequila-pc/src/mods.rs
+
+# --- 5. Arabic Engine Hooks (Commit 5) ---
+native/crates/tequila-pc/src/lib.rs
+native/crates/tequila-pc/src/start.rs
+native/crates/tequila-pc/src/system/reads.rs
+native/crates/tequila-pc/src/system/reads_tests.rs
+
+# --- 6. CLI & Runtime Customizations (Commit 6) ---
+apps/larp/src/native/card.rs
+apps/larp/src/native/prepare.rs
+crates/larp-gpu/src/nvprofile.rs
+
+# --- 7. Menu & Prep UX Parity — Trophies Removed, Exit Game Kept, Stage-2 Blocked (Commit 7) ---
+native/crates/tequila-overlay/src/overlay.rs
+native/crates/tequila-pc/build.rs
+native/crates/tequila-pc/build_pictures.rs
+native/crates/tequila-pc/src/achievements.rs
+native/crates/tequila-pc/src/achievements/**
+native/crates/tequila-pc/src/panels/awards.rs
+native/crates/tequila-pc/src/panels/awards_glyphs.rs
+native/crates/tequila-pc/src/panels/f1/base/begin.rs
+native/crates/tequila-pc/src/panels/f1/base/mod.rs
+native/crates/tequila-pc/src/panels/f1/extra.rs
+native/crates/tequila-pc/src/panels/f1/look.rs
+native/crates/tequila-pc/src/panels/leave.rs
+native/crates/tequila-pc/src/panels/mod.rs
+native/crates/tequila-pc/src/panels/notice.rs
+native/crates/tequila-pc/src/panels/trophy.rs
+native/crates/tequila-pc/src/panels/waiting.rs
