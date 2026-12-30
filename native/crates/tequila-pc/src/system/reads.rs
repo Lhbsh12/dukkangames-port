@@ -435,6 +435,7 @@ struct Reads {
     store: Option<Store>,
     warm: Warm,
     tables: Option<Tables>,
+    font_override: Option<&'static crate::arabic::packs::LarFontPack>,
     counts: Counts,
     opt: bool,
     group: bool,
@@ -472,6 +473,7 @@ impl Room {
 }
 
 /// What is wrong with a read.
+#[derive(Debug)]
 enum Wrong {
     /// Its bytes are not to be had.
     Gone(String),
@@ -604,6 +606,7 @@ impl Reads {
             store,
             warm: Warm::asked(),
             tables,
+            font_override: crate::arabic::init_font_override(),
             counts: Counts::default(),
             opt,
             group,
@@ -810,7 +813,19 @@ impl Reads {
     }
 
     /// How a stream's bytes are kept for a while ([`warm`]), if they are.
+    /// Bypassed whenever the active Arabic `LAF1` font override touches the read.
     fn streamed(&self, read: &Read) -> Option<warm::Key> {
+        self.streamed_with_font(read, self.font_override)
+    }
+
+    fn streamed_with_font(&self, read: &Read, font: Option<&crate::arabic::packs::LarFontPack>) -> Option<warm::Key> {
+        if let (Some(fp), Source::File(file, at)) = (font, read.from)
+            && is_data_rpf(&file.name)
+            && read.packing != Packing::None
+            && fp.chunk_for_offset(at, read.bytes as usize).is_some()
+        {
+            return None;
+        }
         if read.packing != Packing::Stream || read.stored == 0 || !self.warm.takes(read.bytes as usize) {
             return None;
         }
@@ -823,13 +838,56 @@ impl Reads {
 
     /// Fills `out` from its beginning on, and says how far.
     fn unpacked(&self, read: &Read, out: &mut [u8], room: &mut Room, queued: Instant) -> Result<usize, Wrong> {
+        self.unpacked_with_font(read, out, room, queued, self.font_override)
+    }
+
+    fn unpacked_with_font(
+        &self,
+        read: &Read,
+        out: &mut [u8],
+        room: &mut Room,
+        queued: Instant,
+        font: Option<&crate::arabic::packs::LarFontPack>,
+    ) -> Result<usize, Wrong> {
+        if let (Some(fp), Source::File(file, at)) = (font, read.from)
+            && is_data_rpf(&file.name)
+        {
+            if read.packing == Packing::None {
+                let (any, _) = fp.coverage(at, read.stored as usize);
+                if any {
+                    static SKIPPED_RAW: AtomicU64 = AtomicU64::new(0);
+                    if SKIPPED_RAW.fetch_add(1, Relaxed) < 4 {
+                        tracing::info!(
+                            at = format_args!("{at:#x}"),
+                            stored = read.stored,
+                            bytes = read.bytes,
+                            "arabic: kept raw compressed data.rpf read untouched"
+                        );
+                    }
+                }
+            } else if let Some(chunk) = fp.chunk_for_offset(at, read.bytes as usize) {
+                let dst = out.get_mut(..chunk.len()).ok_or("it is longer than its place")?;
+                dst.copy_from_slice(chunk);
+                static PATCHED: AtomicU64 = AtomicU64::new(0);
+                if PATCHED.fetch_add(1, Relaxed) < 16 {
+                    tracing::info!(
+                        at = format_args!("{at:#x}"),
+                        packing = ?read.packing,
+                        stored = read.stored,
+                        bytes = read.bytes,
+                        "arabic: patched LAF1 font chunk"
+                    );
+                }
+                return Ok(chunk.len());
+            }
+        }
         let stored = read.stored as usize;
         if read.packing == Packing::None {
             let out = out.get_mut(..stored).ok_or("it is longer than its place")?;
             self.have(read, out)?;
             return Ok(stored);
         }
-        let stream = self.streamed(read);
+        let stream = self.streamed_with_font(read, font);
         if let Some(n) = stream.as_ref().and_then(|key| self.warm.get(key, out)) {
             return Ok(n);
         }
@@ -925,6 +983,12 @@ impl Reads {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `name` refers to `data.rpf` (case-insensitive).
+fn is_data_rpf(name: &str) -> bool {
+    let lower = name.trim().replace('/', "\\").to_ascii_lowercase();
+    lower == "data.rpf" || lower.ends_with("\\data.rpf")
 }
 
 /// A read went wrong.

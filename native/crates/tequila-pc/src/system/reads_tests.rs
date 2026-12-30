@@ -235,3 +235,77 @@ fn a_buffer_there_is_no_memory_for_ends_nothing() {
     assert_eq!(part(&mut buffer, 10, || freed += 1).map(|part| part.len()), Some(10));
     assert_eq!((buffer.len(), freed), (64, 1));
 }
+
+#[test]
+fn laf1_font_override_handles_compressed_partial_overlapping_and_warm_bypass() {
+    use crate::arabic::packs::LarFontPack;
+    let folder = Folder::new("laf1");
+    let mut disk = vec![0x11u8; 0x3000];
+    // Original compressed stream at 0x1000 (not even valid Arabic font; warm cache must be bypassed!)
+    let orig_stream = stream(&vec![0x22u8; 64]);
+    disk[0x1000..0x1000 + orig_stream.len()].copy_from_slice(&orig_stream);
+    let data_rpf = folder.file("data.rpf", &disk).file();
+    let other_rpf = folder.file("appdata0.rpf", &disk).file();
+
+    let mut chunk0 = b"GFX\x01".to_vec();
+    chunk0.extend_from_slice(&[0xAA; 60]);
+    let chunk1 = vec![0xBB; 64];
+    let mut gfx = Vec::new();
+    let mut table = Vec::new();
+    for (rpf_off, payload) in [(0x1000u64, chunk0.as_slice()), (0x2000u64, chunk0.as_slice()), (0x2040u64, chunk1.as_slice())] {
+        let gfx_off = gfx.len() as u32;
+        let len = payload.len() as u32;
+        table.extend_from_slice(&rpf_off.to_le_bytes());
+        table.extend_from_slice(&gfx_off.to_le_bytes());
+        table.extend_from_slice(&len.to_le_bytes());
+        gfx.extend_from_slice(payload);
+    }
+    let mut laf = Vec::new();
+    laf.extend_from_slice(b"LAF1");
+    laf.extend_from_slice(&1u32.to_le_bytes());
+    laf.extend_from_slice(&3u32.to_le_bytes());
+    laf.extend_from_slice(&(gfx.len() as u32).to_le_bytes());
+    laf.extend_from_slice(&table);
+    laf.extend_from_slice(&gfx);
+    let font_pack = LarFontPack::from_bytes(laf).unwrap();
+
+    let reads = Reads::new(None, ReaderShield::Late { large: false });
+    let mut room = Room::default();
+
+    // 1. Exact compressed chunk match: stored != unpacked, Packing::Stream; warm cache bypassed.
+    let mut out = vec![0u8; 64];
+    let r_stream = read_from(Source::File(data_rpf, 0x1000), orig_stream.len(), Packing::Stream, &mut out);
+    assert!(reads.streamed_with_font(&r_stream, Some(&font_pack)).is_none());
+    let n = reads.unpacked_with_font(&r_stream, &mut out, &mut room, Instant::now(), Some(&font_pack)).unwrap();
+    assert_eq!(n, 64);
+    assert_eq!(out, chunk0);
+
+    // 2. Non-data.rpf at the exact same offset is NOT overridden.
+    let mut other_out = vec![0u8; 64];
+    let r_other = read_from(Source::File(other_rpf, 0x1000), orig_stream.len(), Packing::Stream, &mut other_out);
+    let n2 = reads.unpacked_with_font(&r_other, &mut other_out, &mut room, Instant::now(), Some(&font_pack)).unwrap();
+    assert_eq!(n2, 64);
+    assert_eq!(other_out, vec![0x22u8; 64]);
+
+    // 3. Raw Packing::None reads from data.rpf remain untouched.
+    let mut raw_overlap = vec![0u8; 96];
+    let r_raw_overlap = read_from(Source::File(data_rpf, 0x1FF0), 96, Packing::None, &mut raw_overlap);
+    let n3 = reads.unpacked_with_font(&r_raw_overlap, &mut raw_overlap, &mut room, Instant::now(), Some(&font_pack)).unwrap();
+    assert_eq!(n3, 96);
+    assert_eq!(raw_overlap, vec![0x11u8; 96]);
+
+    let mut raw_exact = vec![0u8; 64];
+    let r_raw_exact = read_from(Source::File(data_rpf, 0x1000), 64, Packing::None, &mut raw_exact);
+    let n4 = reads.unpacked_with_font(&r_raw_exact, &mut raw_exact, &mut room, Instant::now(), Some(&font_pack)).unwrap();
+    assert_eq!(n4, 64);
+    assert_eq!(raw_exact.as_slice(), &disk[0x1000..0x1000 + 64]);
+
+    // 4. Padded out buffer copies only the chunk length matching read.bytes.
+    let mut padded = vec![0x99u8; 80];
+    let mut r_padded = read_from(Source::File(data_rpf, 0x1000), orig_stream.len(), Packing::Stream, &mut padded);
+    r_padded.bytes = 64;
+    let n5 = reads.unpacked_with_font(&r_padded, &mut padded, &mut room, Instant::now(), Some(&font_pack)).unwrap();
+    assert_eq!(n5, 64);
+    assert_eq!(&padded[..64], chunk0.as_slice());
+    assert_eq!(&padded[64..], &[0x99u8; 16]);
+}
