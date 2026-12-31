@@ -3724,7 +3724,8 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   letter-spacing: 0;
 }
 
-:root[dir="rtl"] .tune-preset-top > strong {
+:root[dir="rtl"] .tune-preset-top > strong,
+:root[dir="rtl"] .tune-vram-title {
   direction: ltr;
   unicode-bidi: isolate;
 }
@@ -4701,6 +4702,10 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   line-height: 1.35;
 }
 
+#settings-content .flat-rows:empty {
+  display: none;
+}
+
 #settings-content .setting-control-cell.wide {
-  width: 210px;
+  width: 260px;
 }
