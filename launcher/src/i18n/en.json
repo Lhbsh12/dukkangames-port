@@ -13,7 +13,7 @@
     "langArabic": "العربية",
     "langEnglish": "English",
     "langSwitchTooltip": "Switch language (العربية / English)",
-    "engineBadge": "Engine v1.0.0-dukkangames.1"
+    "engineBadge": "Engine v1.1.0-dukkangames.1"
   },
   "window": {
     "minimize": "Minimize",
@@ -31,7 +31,6 @@
     "primaryViews": "Primary views",
     "Play": "Home",
     "SimpleSettings": "Controls & Info",
-    "advancedMode": "Advanced Mode",
     "Setup": "PC Setup",
     "Settings": "Settings",
     "Runtimes": "Runtimes",
@@ -888,21 +887,17 @@
     "selectProfileAria": "Select save profile",
     "newSaveBtn": "+ New Save",
     "renameBtn": "Rename",
-    "deleteBtn": "Delete",
     "newSaveTitle": "Create New Save Profile",
     "renameTitle": "Rename Save Profile",
-    "deleteTitle": "Delete Save Profile",
     "profileNameLabel": "Profile name",
     "profileNamePlaceholder": "e.g. Second Playthrough",
     "carrySettingsLabel": "Copy current graphics & control settings into this profile",
-    "deleteConfirm": "Delete save profile \"{name}\"? Its save files will be permanently removed.",
     "createBtn": "Create Save",
     "saveNameBtn": "Save Name",
     "nameRequired": "Please enter a save profile name.",
     "switchedNotice": "Active save profile switched.",
     "createdNotice": "Save profile \"{name}\" created.",
-    "renamedNotice": "Save profile renamed to \"{name}\".",
-    "deletedNotice": "Save profile deleted."
+    "renamedNotice": "Save profile renamed to \"{name}\"."
   },
   "quickPlay": {
     "fullView": "Settings / Full View",
@@ -967,8 +962,6 @@
     "freeCacheBtn": "Free cache",
     "freeCacheConfirm": "Delete the inactive shader cache ({size})? Your saves and active engine will not be affected.",
     "freeCacheDone": "Freed {size} from unused shader cache.",
-    "driver621FgTitle": "NVIDIA Driver 621.xx Frame Generation Notice",
-    "driver621FgBody": "NVIDIA 621.xx drivers have elevated DLSS Frame Generation crash rates (33% at 2x, 52% at 3x, 59% at 4x). If the game crashes, turn Frame Generation Off or use driver 617 or a newer fixed driver.",
     "classicPrepStart": "Preparing game files for Standard Mode…",
     "classicPrepDone": "Standard Mode is ready.",
     "classicPrepIdleTitle": "One-time game setup",

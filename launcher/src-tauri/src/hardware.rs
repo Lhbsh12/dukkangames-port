@@ -175,13 +175,6 @@ pub struct ResolvedEngine {
     pub transient_fallback: bool,
 }
 
-pub fn is_nvidia_driver_621(driver: Option<&str>) -> bool {
-    let Some(trimmed) = driver.map(str::trim) else {
-        return false;
-    };
-    trimmed == "621" || trimmed.starts_with("621.")
-}
-
 pub fn resolve_active_engine(requested: &str, probe: &NativeRebarStatus) -> ResolvedEngine {
     let req = crate::config::normalize_engine_mode(requested);
     match req.as_str() {
@@ -1400,17 +1393,6 @@ mod tests {
 
         let invalid = parse_native_card_json("{bad json");
         assert!(invalid.transient_failure);
-    }
-
-    #[test]
-    fn detects_nvidia_driver_621() {
-        assert!(is_nvidia_driver_621(Some("621")));
-        assert!(is_nvidia_driver_621(Some("621.47")));
-        assert!(is_nvidia_driver_621(Some(" 621.00 ")));
-        assert!(!is_nvidia_driver_621(Some("6210.1")));
-        assert!(!is_nvidia_driver_621(Some("572.16")));
-        assert!(!is_nvidia_driver_621(Some("")));
-        assert!(!is_nvidia_driver_621(None));
     }
 
     #[test]

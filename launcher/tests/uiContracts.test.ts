@@ -60,8 +60,8 @@ test('VRAM meter/sliders (renderFitBar, renderFitHint, renderHomeFitPill, stream
 
 test('Engine version badge and Previous Version (v{version}) rollback UI replace legacy Classic rollback', () => {
   const tsMain = readLauncherText('src/main.ts')
-  assert.equal(en.brand.engineBadge, 'Engine v1.0.0-dukkangames.1')
-  assert.match(ar.brand.engineBadge, /v1\.0\.0-dukkangames\.1/)
+  assert.equal(en.brand.engineBadge, 'Engine v1.1.0-dukkangames.1')
+  assert.match(ar.brand.engineBadge, /v1\.1\.0-dukkangames\.1/)
   assert.equal(en.updates.previousVersionTitle, 'Previous Version (v{version})')
   assert.match(ar.updates.previousVersionTitle, /v\{version\}/)
 
@@ -152,7 +152,9 @@ test('v10TuneMode, vramResolutions, and 6 VRAM preset cards + Custom bar are wir
     'custom',
   ])
   assert.doesNotMatch(cardHtml, /data-tune-preset="(?:series-x|ps5-pro)"/)
-  assert.match(cardHtml, /c\.id === '8gb-vram' \? ' is-recommended' : ''/)
+  assert.doesNotMatch(cardHtml, /is-recommended/)
+  assert.doesNotMatch(cardHtml, /tune-preset-badge/)
+  assert.doesNotMatch(cardHtml, /c\.descKey/)
   assert.match(cardHtml, /tune-preset-btn is-custom/)
   assert.match(tsMain, /id="tune-cpu-chip"/)
 
@@ -438,12 +440,14 @@ test('v1.1 slimmed Custom Quick Settings exposes everyday controls cleanly and l
 test('v1.1 Home & Quick Play remove Driver 621 banner, wire Case 6 auto-DRS Fix Now, await refreshDualEngineStatus, and surface Quick Play Fix Now', () => {
   const tsMain = readLauncherText('src/main.ts')
   const bannerStart = tsMain.indexOf('function renderDualEngineBannersHtml()')
-  const bannerEnd = tsMain.indexOf('function renderDriver621FgWarningHtml()', bannerStart)
+  const bannerEnd = tsMain.indexOf('function renderDualEngineAdvancedSection()', bannerStart)
   assert.ok(bannerStart !== -1 && bannerEnd > bannerStart)
   const bannerFn = tsMain.slice(bannerStart, bannerEnd)
 
-  // Driver 621.xx banner removed from Home & Quick Play banners
-  assert.doesNotMatch(bannerFn, /renderDriver621FgWarningHtml/)
+  // Driver 621.xx banner removed everywhere
+  assert.doesNotMatch(tsMain, /renderDriver621FgWarningHtml|driver621FgTitle|driver621FgBody/)
+  // Spurious Faster Mode banner suppressed while Native is active/building
+  assert.match(bannerFn, /dualEngineStatus\.canUpgradeToNative && !nativeProgress && dualEngineStatus\.activeEngine !== 'native'/)
   // Case 5/6 needsAutoDrsSetup auto-DRS banner wired with Fix Now action
   assert.match(bannerFn, /dualEngineStatus\.probe\?\.needsAutoDrsSetup/)
   assert.match(bannerFn, /id="auto-drs-setup-banner"/)
@@ -501,7 +505,6 @@ test('Dual-Engine v1.0 keeps Play & updates unlocked via Classic Compatibility w
   assert.match(tsMain, /function renderClassicPrepDock\(/)
   assert.match(tsMain, /data-action="classic-prep-cancel"/)
   assert.match(tsMain, /case 'prepare-direct-native':[\s\S]*?launchProcess\('play', 'native'\)/)
-  assert.match(tsMain, /function renderDriver621FgWarningHtml\(/)
   assert.match(tsMain, /dualEngineStatus\.capabilities\.beerRr/)
   assert.match(tsMain, /dualEngineStatus\.capabilities\.rrPreset/)
   assert.match(tsMain, /dualEngineStatus\.capabilities\.nvapiCvv/)
@@ -524,7 +527,7 @@ test('Dual-Engine v1.0 keeps Play & updates unlocked via Classic Compatibility w
     for (const k of [
       'badgeNative', 'badgeClassic', 'upgradeBannerTitle', 'upgradeBannerBody',
       'upgradeBannerAction', 'engineModeLabel', 'engineModeAuto', 'engineModeClassic',
-      'engineModeNative', 'driver621FgTitle', 'driver621FgBody',
+      'engineModeNative',
       'classicPrepIdleTitle', 'classicPrepIdleDesc', 'classicPrepDesc',
       'classicPrepCanceled', 'classicPrepFailed', 'classicLowDiskTitle', 'classicLowDiskBody',
     ] as const) {

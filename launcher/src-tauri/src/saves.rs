@@ -1327,41 +1327,6 @@ pub fn rename_save_profile(data_dir: &Path, id: &str, name: &str) -> Result<()> 
     save_profiles_manifest(&data, &manifest)
 }
 
-pub fn delete_save_profile(data_dir: &Path, id: &str) -> Result<()> {
-    validate_profile_id(id)?;
-    let data = crate::config::data_dir(data_dir)?;
-    verify_game_unlocked(&data)?;
-    let mut manifest = ensure_initialized_manifest(&data)?;
-    ensure!(
-        manifest.profiles.len() > 1,
-        "Cannot delete the last remaining save profile"
-    );
-    let idx = manifest
-        .profiles
-        .iter()
-        .position(|p| p.id == id)
-        .context("Save profile not found")?;
-    if manifest.active_id == id {
-        let next_id = manifest
-            .profiles
-            .iter()
-            .find(|p| p.id != id)
-            .map(|p| p.id.clone())
-            .context("No replacement save profile found")?;
-        atomic_swap_live_trees(&data, id, &next_id)?;
-        manifest.active_id = next_id;
-    }
-    manifest.profiles.remove(idx);
-    save_profiles_manifest(&data, &manifest)?;
-
-    let target = profiles_root(&data).join(id);
-    if target.exists() {
-        ensure!(directory(&target)?, "Refusing to delete linked save profile {}", target.display());
-        fs::remove_dir_all(&target).with_context(|| format!("Removing {}", target.display()))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,18 +1570,16 @@ mod tests {
         let listed = list_save_profiles(&data).unwrap();
         assert_eq!(listed.iter().find(|p| p.id == created.id).unwrap().name, "New Game+");
 
-        // Switch to profile 2 and verify its storage/save survived, then delete it (auto-switches back to default)
+        // Switch to profile 2 and verify its storage/save survived, then switch back to default
         switch_save_profile(&data, &created.id).unwrap();
         assert_eq!(fs::read(storage_root.join("cache.dat")).unwrap(), b"profile2-storage");
         assert!(saves_root.join("0009000000000001/scid/SARC0001~p2/v1/0").is_file());
 
-        delete_save_profile(&data, &created.id).unwrap();
-        let after_del = list_save_profiles(&data).unwrap();
-        assert_eq!(after_del.len(), 1);
-        assert_eq!(after_del[0].id, "default");
-        assert!(after_del[0].active);
+        switch_save_profile(&data, "default").unwrap();
+        let after_switch = list_save_profiles(&data).unwrap();
+        assert_eq!(after_switch.len(), 2);
+        assert_eq!(after_switch.iter().find(|p| p.active).unwrap().id, "default");
         assert_eq!(fs::read(storage_root.join("cache.dat")).unwrap(), b"profile1-storage");
-        assert!(delete_save_profile(&data, "default").is_err());
     }
 
     #[cfg(windows)]

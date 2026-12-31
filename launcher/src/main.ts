@@ -52,7 +52,6 @@ import {
 } from './nativePrep'
 import {
   createSaveProfile,
-  deleteSaveProfile,
   listSaveProfiles,
   renderSavePickerStrip,
   renderSaveProfileDialog,
@@ -642,7 +641,7 @@ function renderDualEngineBannersHtml(): string {
         <button type="button" class="btn sm primary" data-action="auto-enable-rebar"${rebarAutoEnabling ? ' disabled' : ''}>${esc(rebarAutoEnabling ? t('actions.applying') : t('play.pcFixBtn'))}</button>
       </div>`
   }
-  if (dualEngineStatus.canUpgradeToNative) {
+  if (dualEngineStatus.canUpgradeToNative && !nativeProgress && dualEngineStatus.activeEngine !== 'native') {
     html += `
       <div class="dual-engine-banner is-upgrade" id="dual-engine-upgrade-banner" role="region" aria-label="${esc(t('dualEngine.upgradeBannerTitle'))}">
         <div class="dual-engine-banner-copy">
@@ -653,20 +652,6 @@ function renderDualEngineBannersHtml(): string {
       </div>`
   }
   return html
-}
-
-function renderDriver621FgWarningHtml(): string {
-  if (!dualEngineStatus?.driver621FgWarning) return ''
-  const fg = settingValue('frame_generation')
-  const fgEnabled = (fg !== 'default' && fg !== 'off') || Boolean(config.launch.useMfgUnlocker)
-  if (!fgEnabled) return ''
-  return `
-    <div class="dual-engine-banner is-warning" id="driver-621-fg-warning" role="alert">
-      <div class="dual-engine-banner-copy">
-        <strong>${esc(t('dualEngine.driver621FgTitle'))}</strong>
-        <span>${esc(t('dualEngine.driver621FgBody'))}</span>
-      </div>
-    </div>`
 }
 
 function renderDualEngineAdvancedSection(): string {
@@ -1560,8 +1545,6 @@ function updateSavePickerLockState(): void {
       btn.disabled = locked
     } else if (act === 'open-rename') {
       btn.disabled = locked || !active
-    } else if (act === 'open-delete') {
-      btn.disabled = locked || !active || saveProfiles.length <= 1
     } else {
       btn.disabled = locked
     }
@@ -2604,9 +2587,7 @@ function renderHomePcFixAlert(): string {
   if (fixable.length > 1) {
     title = t('play.pcFixMultiTitle', { count: fixable.length })
     desc = fixable.map(e => e.friendly.title).join(' · ')
-    const detailsLink = config.simpleMode
-      ? ''
-      : `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreDetails'))}</span>${icons.arrowRight}</button>`
+    const detailsLink = `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreDetails'))}</span>${icons.arrowRight}</button>`
     actionsHtml = `
       ${detailsLink}
       <button type="button" class="btn sm primary" data-action="setup-apply-all" data-scope="home"${busyAny ? ' disabled' : ''}>
@@ -2615,7 +2596,7 @@ function renderHomePcFixAlert(): string {
   } else {
     const restCount = actionable.length - 1
     const moreLink =
-      restCount > 0 && !config.simpleMode
+      restCount > 0
         ? `<button type="button" class="link-btn" data-tab="Setup"><span>${esc(t('play.pcFixMoreCount', { count: restCount }))}</span>${icons.arrowRight}</button>`
         : ''
     const fixBtn =
@@ -3182,16 +3163,13 @@ function renderSmartTuneCard(): string {
   const cards: ReadonlyArray<{
     id: TuneCardId
     titleKey: string
-    badgeKey: string
-    descKey: string
-    badgeClass: string
   }> = [
-    { id: '6gb-vram', titleKey: 'play.tune6gb', badgeKey: 'play.tune6gbBadge', descKey: 'play.tune6gbDesc', badgeClass: 'is-neutral' },
-    { id: '8gb-vram', titleKey: 'play.tune8gb', badgeKey: 'play.tune8gbBadge', descKey: 'play.tune8gbDesc', badgeClass: 'is-recommended' },
-    { id: '10gb-vram', titleKey: 'play.tune10gb', badgeKey: 'play.tune10gbBadge', descKey: 'play.tune10gbDesc', badgeClass: 'is-neutral' },
-    { id: '12gb-vram', titleKey: 'play.tune12gb', badgeKey: 'play.tune12gbBadge', descKey: 'play.tune12gbDesc', badgeClass: 'is-neutral' },
-    { id: '16gb-vram', titleKey: 'play.tune16gb', badgeKey: 'play.tune16gbBadge', descKey: 'play.tune16gbDesc', badgeClass: 'is-visuals' },
-    { id: '24gb-vram', titleKey: 'play.tune24gb', badgeKey: 'play.tune24gbBadge', descKey: 'play.tune24gbDesc', badgeClass: 'is-visuals' },
+    { id: '6gb-vram', titleKey: 'play.tune6gb' },
+    { id: '8gb-vram', titleKey: 'play.tune8gb' },
+    { id: '10gb-vram', titleKey: 'play.tune10gb' },
+    { id: '12gb-vram', titleKey: 'play.tune12gb' },
+    { id: '16gb-vram', titleKey: 'play.tune16gb' },
+    { id: '24gb-vram', titleKey: 'play.tune24gb' },
   ]
 
   return `
@@ -3215,12 +3193,8 @@ function renderSmartTuneCard(): string {
       <div class="tune-presets" role="group" aria-label="${esc(t('play.smartTuneTitle'))}">
         ${cards
           .map(
-            c => `<div class="tune-preset-btn${c.id === '8gb-vram' ? ' is-recommended' : ''}" role="button" tabindex="0" data-tune-preset="${c.id}" aria-pressed="${mode === c.id}">
-              <div class="tune-preset-top">
-                <strong>${esc(t(c.titleKey))}</strong>
-                <span class="tune-preset-badge ${c.badgeClass}">${esc(t(c.badgeKey))}</span>
-              </div>
-              <span>${esc(t(c.descKey))}</span>
+            c => `<div class="tune-preset-btn" role="button" tabindex="0" data-tune-preset="${c.id}" aria-pressed="${mode === c.id}">
+              <strong class="tune-vram-title">${esc(t(c.titleKey))}</strong>
               ${renderVramResolutionSwitch(c.id, mode === c.id)}
             </div>`,
           )
@@ -3648,9 +3622,9 @@ function renderHeroPlayCard(): string {
           <button type="button" class="btn primary btn-launch btn-hero-play${isPlaying ? ' is-running' : ''}" id="hero-launch" data-action="hero-play" data-state-key="${esc(`${isPlaying ? '1' : '0'}|${gate.buttonLabel}`)}"${btnDisabled ? ' disabled' : ''}>
             ${isPlaying ? icons.stop : icons.play}<span>${esc(gate.buttonLabel)}</span>
           </button>
-          ${config.simpleMode ? '' : `<button type="button" class="btn sm" id="hero-graphics-btn" data-jump-settings="graphics">
+          <button type="button" class="btn sm" id="hero-graphics-btn" data-jump-settings="graphics">
             ${icons.settings}<span>${esc(t('actions.openGraphicsEngine'))}</span>
-          </button>`}
+          </button>
         </div>
       </div>
       <div id="hero-shader-area" data-state-sig="${esc(stateSig)}">${renderHeroShaderArea(gate)}</div>
@@ -4953,7 +4927,6 @@ function drawSettingsTabContent(): void {
         { target: 'gfx-postfx', label: t('settings.jumpPostfx') },
         { target: 'gfx-world', label: t('settings.jumpWorld') },
       ])}
-      ${renderDriver621FgWarningHtml()}
       <div class="flat-rows" id="gfx-display">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section" id="gfx-postfx">
         <h3 class="adv-section-title">${esc(t('settings.postfxSection'))}</h3>
@@ -4977,7 +4950,6 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'upscaling') {
     host.innerHTML = `
-      ${renderDriver621FgWarningHtml()}
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
@@ -5105,7 +5077,7 @@ function drawSettingsTabContent(): void {
 }
 
 function visibleSettingsTabs() {
-  return config.simpleMode ? settingsTabs.filter(item => item.id === 'keybinds' || item.id === 'game') : settingsTabs
+  return settingsTabs
 }
 
 function renderSettings(): string {
@@ -5222,7 +5194,7 @@ function renderRuntimeCard(pkg: Package, root: string): string {
   const mismatchNote = pkg.mismatched.length ? t('runtimes.mismatchPrefix', { files: pkg.mismatched.join(', ') }) : ''
 
   return `
-    <article class="runtime-row">
+    <article class="runtime-row is-compact">
       <div class="runtime-info">
         <div class="runtime-title-line">
           <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
@@ -5230,7 +5202,6 @@ function renderRuntimeCard(pkg: Package, root: string): string {
           ${highlight ? `<span class="runtime-tag">${esc(trExact(highlight))}</span>` : ''}
           <span class="runtime-folder-tag">${esc(folderDisp)}</span>
         </div>
-        <p class="runtime-detail">${esc(trExact(pkg.detail))}</p>
         ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
         ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
       </div>
@@ -5278,7 +5249,6 @@ function renderRuntimes(): string {
       <section class="card runtime-optional-card" id="runtime-optional-list" aria-label="${esc(t('runtimes.optionalTitle'))}">
         <div class="runtime-optional-head">
           <span class="card-title">${esc(t('runtimes.optionalTitle'))}</span>
-          <p class="setting-desc">${esc(t('runtimes.optionalSub'))}</p>
         </div>
         ${optional.map(pkg => renderRuntimeCard(pkg, root)).join('')}
       </section>`
@@ -6859,11 +6829,6 @@ async function handleSaveDialogConfirm(mode: SaveDialogMode): Promise<void> {
       await renameSaveProfile(config.paths.dataDir, mode.profile.id, trimmedName)
       await refreshSaveProfiles()
       flashSaved(t('saves.renamedNotice', { name: trimmedName }))
-    } else if (mode.kind === 'delete') {
-      await deleteSaveProfile(config.paths.dataDir, mode.profile.id)
-      await refreshSaveProfiles()
-      await refreshSettings()
-      flashSaved(t('saves.deletedNotice', { name: mode.profile.name }))
     }
   } catch (error) {
     setNotice(error, true)
@@ -7815,11 +7780,6 @@ async function closeQuickModal({ openAdvanced = false }: { openAdvanced?: boolea
   quickModalOpen = false
   syncQuickModal()
   if (openAdvanced) {
-    if (config.simpleMode) {
-      config.simpleMode = false
-      await saveConfig()
-      mountShell()
-    }
     settingsTab = 'graphics'
     selectTab('Settings')
   } else if (tab === 'Play') {
@@ -8114,20 +8074,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       gameUpdateDismissed = true
       if (tab === 'Play') renderPane()
       break
-    case 'toggle-simple-mode':
-      config.simpleMode = !config.simpleMode
-      if (config.simpleMode && !['Play', 'Mods', 'Settings'].includes(tab)) {
-        tab = 'Play'
-      }
-      if (config.simpleMode && !['keybinds', 'game'].includes(settingsTab)) {
-        settingsTab = 'keybinds'
-      }
-      await saveConfig()
-      mountShell()
-      renderPane()
-      renderNotice()
-      drawUpdateUi()
-      break
     case 'home-setup-fix': {
       const id = triggerBtn?.dataset.fix ?? ''
       if (id) {
@@ -8306,6 +8252,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'dukkan-support':
       await invoke<void>('open_link', { name: 'dukkan-support' })
+      break
+    case 'dukkan-discord':
+      await invoke<void>('open_link', { name: 'dukkan-discord' })
       break
     case 'dukkan-whatsapp':
       await invoke<void>('open_link', { name: 'dukkan-whatsapp' })
@@ -8491,11 +8440,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await closeQuickModal({ openAdvanced: true })
       break
     case 'open-mods-tab':
-      if (config.simpleMode) {
-        config.simpleMode = false
-        void saveConfig()
-        mountShell()
-      }
       selectTab('Mods')
       break
   }
@@ -9041,9 +8985,6 @@ function wireEvents(): void {
         } else if (act === 'open-rename' && active) {
           saveDialogMode = { kind: 'rename', profile: active }
           syncQuickModal()
-        } else if (act === 'open-delete' && active && saveProfiles.length > 1) {
-          saveDialogMode = { kind: 'delete', profile: active }
-          syncQuickModal()
         }
         return
       } else if (button.dataset.action) {
@@ -9300,10 +9241,6 @@ function wireEvents(): void {
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
-      if (config.simpleMode) {
-        if (tab !== 'Settings') selectTab('Settings')
-        return
-      }
       settingsTab = 'advanced'
       if (tab !== 'Settings') selectTab('Settings')
       else drawSettingsTabContent()
@@ -9468,9 +9405,7 @@ function wireEvents(): void {
  * ============================================================================ */
 
 function visibleNavTabs() {
-  return config.simpleMode
-    ? TABS.filter(item => item.id === 'Play' || item.id === 'Mods' || item.id === 'Settings')
-    : TABS
+  return TABS
 }
 
 function mountShell(): void {
@@ -9516,7 +9451,7 @@ function mountShell(): void {
               <button type="button" class="nav-item" id="tab-${item.id}" role="tab"
                 data-tab="${item.id}" aria-controls="pane" aria-selected="${item.id === tab}">
                 ${item.icon}
-                <span class="nav-label">${esc(config.simpleMode && item.id === 'Settings' ? t('nav.SimpleSettings') : t('nav.' + item.id))}</span>
+                <span class="nav-label">${esc(t('nav.' + item.id))}</span>
                 <span class="nav-meta">
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                   ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
@@ -9527,16 +9462,10 @@ function mountShell(): void {
               .join('')}
           </nav>
           <div class="rail-footer">
-            <div class="rail-mode-row">
-              <span class="rail-mode-label">${esc(t('nav.advancedMode'))}</span>
-              <button type="button" class="switch" role="switch" aria-checked="${!config.simpleMode}" aria-label="${esc(t('nav.advancedMode'))}" data-action="toggle-simple-mode">
-                <span class="switch-track"></span>
-              </button>
-            </div>
             <div class="rail-utility-bar">
               <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}"><span class="lang-full">${esc(nextLangLabel)}</span><span class="lang-short" aria-hidden="true">${nextLang === 'en' ? 'EN' : 'ع'}</span></button>
               <div class="rail-utility-links">
-                <button type="button" class="dukkan-ext-link" data-action="dukkan-support">${esc(t('brand.supportLink'))}</button>
+                <button type="button" class="dukkan-icon-link dukkan-discord-link" data-action="dukkan-discord" title="Discord" aria-label="Discord"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.292a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg></button>
                 <button type="button" class="dukkan-ext-link dukkan-wa-link" data-action="dukkan-whatsapp">${esc(t('brand.whatsappLink'))}</button>
               </div>
             </div>

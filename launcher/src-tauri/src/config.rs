@@ -429,7 +429,7 @@ pub struct Config {
     pub launch: LaunchOptions,
     pub theme: Theme,
     pub discord: DiscordRpc,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub simple_mode: bool,
     #[serde(default = "default_tune_mode")]
     pub auto_tune_mode: String,
@@ -470,7 +470,7 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             discord: DiscordRpc::default(),
-            simple_mode: true,
+            simple_mode: false,
             auto_tune_mode: default_tune_mode(),
             v10_tune_mode: None,
             vram_tier_style: None,

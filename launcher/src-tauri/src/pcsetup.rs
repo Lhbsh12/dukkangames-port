@@ -2648,6 +2648,16 @@ pub fn build_single_uac_setup_plan(
     }
 
     let mut nv_steps: Vec<String> = Vec::new();
+    let dxcache = caller_dxcache_dir();
+    let dxcache_args = dxcache.as_deref().map_or_else(String::new, |path| {
+        let path_str = path.to_string_lossy();
+        let path_arg = if path_str.contains(' ') {
+            ps_single_quote(&format!("\"{path_str}\""))
+        } else {
+            ps_single_quote(&path_str)
+        };
+        format!(",'--dxcache-dir',{path_arg}")
+    });
     if let Some(native_exe) = nvprofile_native_exe {
         let root = native_exe.parent().unwrap_or_else(|| Path::new("."));
         let target = native_program_target(root);
@@ -2658,7 +2668,7 @@ pub fn build_single_uac_setup_plan(
             ps_single_quote(&target_str)
         };
         nv_steps.push(format!(
-            "$nv = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{target_arg}) -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nv-profile failed' }}",
+            "$nv = Start-Process -FilePath {} -ArgumentList @('nv-profile','--mb','2048','--exe',{target_arg}{dxcache_args}) -WorkingDirectory {} -WindowStyle Hidden -Wait -PassThru; if ($null -eq $nv -or ($nv.ExitCode -ne 0 -and $nv.ExitCode -ne 3)) {{ throw 'nv-profile failed' }}",
             ps_single_quote(&native_exe.to_string_lossy()),
             ps_single_quote(&root.to_string_lossy()),
         ));
@@ -2851,6 +2861,10 @@ pub fn run_single_uac_setup(
         None
     };
 
+    if native_exe.is_some() {
+        ensure_caller_dxcache_dir()?;
+    }
+
     let plan = build_single_uac_setup_plan(
         smart_pf.as_ref(),
         enable_hags,
@@ -2935,6 +2949,16 @@ fn caller_dxcache_dir() -> Option<PathBuf> {
     }
     let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(local).join("larp").join("dxcache"))
+}
+
+fn ensure_caller_dxcache_dir() -> Result<()> {
+    if let Some(dir) = caller_dxcache_dir() {
+        if dir.is_absolute() {
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("Creating NVIDIA DXCache directory {}", dir.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn nvprofile_ps_snippet_with(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
@@ -3077,6 +3101,11 @@ pub fn apply_batch(ids: &[String], config: &Config, root: &Path) -> BatchFixRepo
                 let exe = &config.paths.larp_exe;
                 if let Some(reason) = crate::cpu::incompatibility(exe) {
                     report.failed.push(BatchFixFailure { id, error: reason });
+                } else if let Err(err) = ensure_caller_dxcache_dir() {
+                    report.failed.push(BatchFixFailure {
+                        id,
+                        error: format!("{err:#}"),
+                    });
                 } else {
                     admin_steps.push((id, nvprofile_ps_snippet(exe, root)));
                 }

@@ -61,14 +61,9 @@ export async function renameSaveProfile(dataDir: string, id: string, name: strin
   await invoke<void>('rename_save_profile', { dataDir, id, name })
 }
 
-export async function deleteSaveProfile(dataDir: string, id: string): Promise<void> {
-  await invoke<void>('delete_save_profile', { dataDir, id })
-}
-
 export type SaveDialogMode =
   | { kind: 'create' }
   | { kind: 'rename'; profile: SaveProfileInfo }
-  | { kind: 'delete'; profile: SaveProfileInfo }
 
 export interface SavePickerRenderOptions {
   profiles: SaveProfileInfo[]
@@ -133,7 +128,6 @@ export function renderSavePickerStrip(opts: SavePickerRenderOptions): string {
     : `<option value="">${escapeHtml(t('saves.defaultProfileName'))}</option>`
 
   const canModifySelected = Boolean(active) && !disabled
-  const canDeleteSelected = Boolean(active) && profiles.length > 1 && !disabled
 
   if (compact) {
     return `
@@ -184,9 +178,6 @@ export function renderSavePickerStrip(opts: SavePickerRenderOptions): string {
           <button type="button" class="btn sm" data-save-action="open-rename"${canModifySelected ? '' : ' disabled'}>
             <span>${escapeHtml(t('saves.renameBtn'))}</span>
           </button>
-          <button type="button" class="btn sm ghost" data-save-action="open-delete"${canDeleteSelected ? '' : ' disabled'}>
-            <span>${escapeHtml(t('saves.deleteBtn'))}</span>
-          </button>
         </div>
       </div>
       <div class="save-picker-detail-row">
@@ -233,47 +224,28 @@ export function renderSaveProfileDialog(mode: SaveDialogMode, busy: boolean): st
       </dialog>`
   }
 
-  if (mode.kind === 'rename') {
-    return `
-      <dialog class="save-dialog" id="save-profile-dialog" closedby="closerequest" aria-labelledby="save-dialog-title">
-        <form method="dialog" class="save-dialog-form" id="save-dialog-form">
-          <header class="save-dialog-head">
-            <h1 class="save-dialog-title" id="save-dialog-title">${escapeHtml(t('saves.renameTitle'))}</h1>
-            <button type="submit" value="cancel" class="btn sm icon-only ghost" formnovalidate aria-label="${escapeHtml(t('actions.cancel'))}">${icons.close}</button>
-          </header>
-          <div class="save-dialog-body">
-            <label class="save-dialog-label" for="save-name-input">${escapeHtml(t('saves.profileNameLabel'))}</label>
-            <input
-              type="text"
-              id="save-name-input"
-              class="input"
-              maxlength="40"
-              required
-              autofocus
-              value="${escapeHtml(mode.profile.name)}"
-            >
-          </div>
-          <footer class="save-dialog-foot">
-            <button type="submit" value="cancel" class="btn sm" formnovalidate${busy ? ' disabled' : ''}>${escapeHtml(t('actions.cancel'))}</button>
-            <button type="submit" value="confirm" class="btn sm primary"${busy ? ' disabled' : ''}>${escapeHtml(t('saves.saveNameBtn'))}</button>
-          </footer>
-        </form>
-      </dialog>`
-  }
-
   return `
     <dialog class="save-dialog" id="save-profile-dialog" closedby="closerequest" aria-labelledby="save-dialog-title">
       <form method="dialog" class="save-dialog-form" id="save-dialog-form">
         <header class="save-dialog-head">
-          <h1 class="save-dialog-title" id="save-dialog-title">${escapeHtml(t('saves.deleteTitle'))}</h1>
-          <button type="submit" value="cancel" class="btn sm icon-only ghost" aria-label="${escapeHtml(t('actions.cancel'))}">${icons.close}</button>
+          <h1 class="save-dialog-title" id="save-dialog-title">${escapeHtml(t('saves.renameTitle'))}</h1>
+          <button type="submit" value="cancel" class="btn sm icon-only ghost" formnovalidate aria-label="${escapeHtml(t('actions.cancel'))}">${icons.close}</button>
         </header>
         <div class="save-dialog-body">
-          <p class="save-dialog-desc">${escapeHtml(t('saves.deleteConfirm', { name: mode.profile.name }))}</p>
+          <label class="save-dialog-label" for="save-name-input">${escapeHtml(t('saves.profileNameLabel'))}</label>
+          <input
+            type="text"
+            id="save-name-input"
+            class="input"
+            maxlength="40"
+            required
+            autofocus
+            value="${escapeHtml(mode.profile.name)}"
+          >
         </div>
         <footer class="save-dialog-foot">
-          <button type="submit" value="confirm" class="btn sm" data-danger="true"${busy ? ' disabled' : ''}>${escapeHtml(t('saves.deleteBtn'))}</button>
-          <button type="submit" value="cancel" class="btn sm primary" autofocus${busy ? ' disabled' : ''}>${escapeHtml(t('actions.cancel'))}</button>
+          <button type="submit" value="cancel" class="btn sm" formnovalidate${busy ? ' disabled' : ''}>${escapeHtml(t('actions.cancel'))}</button>
+          <button type="submit" value="confirm" class="btn sm primary"${busy ? ' disabled' : ''}>${escapeHtml(t('saves.saveNameBtn'))}</button>
         </footer>
       </form>
     </dialog>`

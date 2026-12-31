@@ -187,7 +187,6 @@ pub(crate) fn build_report(
             .as_deref()
             .unwrap_or(UNKNOWN),
     );
-    let _ = writeln!(text, "driver_621_fg_warning: {}", dual.driver_621_fg_warning);
     let _ = writeln!(
         text,
         "cache-native: {} bytes (native/prepared.txt: {})",

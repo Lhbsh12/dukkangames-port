@@ -129,17 +129,21 @@ impl Tequila {
 
     /// What is held, by keys and pads. Whether the menu has the input.
     pub(super) fn input(&mut self, held: u32, keys: &[u8]) -> bool {
-        let open = self.menu.open;
-        let captured = self.menu.poll(held, keys);
-        // The panel thread polls F10 after turn(), but before painting this very frame.
-        if !open && self.menu.open && self.size[0] != 0 {
-            self.refresh(Instant::now(), true);
-        }
-        captured
+        larp_core::i18n::in_english(|| {
+            let open = self.menu.open;
+            let captured = self.menu.poll(held, keys);
+            // The panel thread polls F10 after turn(), but before painting this very frame.
+            if !open && self.menu.open && self.size[0] != 0 {
+                self.refresh(Instant::now(), true);
+            }
+            captured
+        })
     }
 
     pub(super) fn clicked(&mut self, click: Click) {
-        self.menu.click(self.size, click.at, click.right);
+        larp_core::i18n::in_english(|| {
+            self.menu.click(self.size, click.at, click.right);
+        });
     }
 
     /// How things stand goes to the panels, now and then; what follows the mouse follows it. `size`: of the picture.
@@ -148,7 +152,9 @@ impl Tequila {
         if self.menu.drags() {
             // SAFETY: a plain question.
             let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
-            self.menu.dragged(size, mouse(), down);
+            larp_core::i18n::in_english(|| {
+                self.menu.dragged(size, mouse(), down);
+            });
         }
         if size[0] == 0 {
             return;
@@ -192,7 +198,9 @@ impl Tequila {
                 // The next start begins with it.
                 crate::settings::keep_overlay_mode(perf::size() as u32);
                 if self.menu.open {
-                    self.menu.show();
+                    larp_core::i18n::in_english(|| {
+                        self.menu.show();
+                    });
                 }
             }
         }

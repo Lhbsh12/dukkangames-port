@@ -69,7 +69,6 @@ pub struct DualEngineStatus {
     pub legacy_cache_bytes: u64,
     pub native_disk_headroom_ok: bool,
     pub classic_disk_headroom_ok: bool,
-    pub driver_621_fg_warning: bool,
     pub driver_version: Option<String>,
     pub capabilities: EngineCapabilities,
 }
@@ -328,11 +327,13 @@ pub fn dual_engine_status(
     let classic_receipt = read_classic_receipt(install_dir);
     let classic_ready =
         classic_exe_present && classic_receipt.is_some() && classic_cache_has_files(&classic_cache);
-    let can_upgrade_to_native =
-        probe.status == "ready" && !probe.transient_failure && !native_ready && classic_ready;
+    let can_upgrade_to_native = active_engine != "native"
+        && probe.status == "ready"
+        && !probe.transient_failure
+        && !native_ready
+        && classic_ready;
 
     let driver_version = probe.driver_version.clone();
-    let driver_621_fg_warning = crate::hardware::is_nvidia_driver_621(driver_version.as_deref());
     let capabilities = capabilities_for_engine(&active_engine);
 
     DualEngineStatus {
@@ -351,7 +352,6 @@ pub fn dual_engine_status(
         legacy_cache_bytes,
         native_disk_headroom_ok,
         classic_disk_headroom_ok,
-        driver_621_fg_warning,
         driver_version,
         capabilities,
     }
@@ -731,9 +731,18 @@ mod tests {
             needs_auto_drs_setup: false,
         };
 
-        let st = dual_engine_status(&config, &probe);
-        assert!(st.classic_ready);
-        assert!(!st.native_ready);
-        assert!(st.can_upgrade_to_native);
+        let st_native = dual_engine_status(&config, &probe);
+        assert!(st_native.classic_ready);
+        assert!(!st_native.native_ready);
+        assert_eq!(st_native.active_engine, "native");
+        assert!(!st_native.can_upgrade_to_native);
+
+        let mut classic_config = config;
+        classic_config.launch.engine = "classic".into();
+        let st_classic = dual_engine_status(&classic_config, &probe);
+        assert!(st_classic.classic_ready);
+        assert!(!st_classic.native_ready);
+        assert_eq!(st_classic.active_engine, "classic");
+        assert!(st_classic.can_upgrade_to_native);
     }
 }

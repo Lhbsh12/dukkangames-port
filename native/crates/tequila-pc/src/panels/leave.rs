@@ -216,7 +216,7 @@ fn local_clock(at: SystemTime) -> Option<String> {
 }
 
 pub(crate) fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
-    use super::pause::text;
+    let text = |k: &str| super::pause::text(k).to_owned();
     let Some((clock, minutes)) = saved.and_then(|(at, minutes)| Some((local_clock(at)?, minutes))) else {
         return text("exit_game.autosave_unavailable");
     };
@@ -337,7 +337,7 @@ impl Shown {
         // (The game has ended or the player stays: either way it goes. Without a picture nobody would see it: it waits.)
         let visible = !picture.contains(&0);
         self.pane = now.filter(|_| visible).and_then(|(device, _, autosave)| {
-            let text = super::pause::text;
+            let text = |k: &str| super::pause::text(k).to_owned();
             let words = [text("exit_game.question"), text("exit_game.warning"), autosave_text(autosave), text("look.reset.yes"), text("look.reset.no")];
             let em = scale(picture);
             let width = picture[0].min(8192);

@@ -353,7 +353,6 @@ export interface DualEngineStatus {
   legacyCacheBytes: number
   nativeDiskHeadroomOk: boolean
   classicDiskHeadroomOk: boolean
-  driver621FgWarning: boolean
   driverVersion: string | null
   capabilities: EngineCapabilities
 }

@@ -1,5 +1,13 @@
 # DukkanGames Port changelog
 
+## 1.1.0-dukkangames.1 - Tequila v1.1.0 Engine Upgrade, Clean UI Redesign, Auto Setup & Arabic Pause Fix
+
+- Rebased cleanly onto upstream **Tequila `v1.1.0`** (`156812b6`), keeping 1:1 upstream engine parity across core performance, rendering, streaming/VRAM, Ray Reconstruction Auto (Preset D), DLSS SR retries, glass-ray sync, `LARP_MESH_PACK=0` default, and Mod Manager v2 improvements.
+- **Pick Your Save:** removed the Delete action so players cannot accidentally delete their saves.
+- **Graphics Profiles:** cleared descriptions and badges (incl. green Recommended highlight on 8 GB) from all 6 VRAM cards, keeping only VRAM title and resolution pills with an unmistakable active highlight (including `Custom`).
+- **UI & Setup polish:** removed the NVIDIA 621.xx Frame Generation warning banner everywhere; replaced Guide in the sidebar footer with a Discord icon (`https://discord.gg/nbqBrWMuZ5`); kept Advanced Mode always ON; fixed the spurious **"Faster Mode Available"** banner while Direct Native is already active/building; compacted Runtimes (no descriptions) and consolidated elevated setup (`nv-profile --dxcache-dir` + pre-UAC dir creation, `auto_enable_rebar`, `ensure_nvprofile`) onto one single-UAC flow; compacted all Settings tabs with minimal descriptions.
+- **Arabic Quit & English Overlays:** fixed reversed/unshaped Arabic pause-menu **Quit** (`الخروج من اللعبة`) via presentation-form shaping + BiDi reordering inside `pause::label_text()` only; reverted Direct Native **F9** and **F10** overlays (including cached `self.note` messages) back to English only while keeping in-game Arabic localization active.
+
 ## 1.0.0-dukkangames.1 - Single-Package Dual-Engine v1.0 (Direct Native + Classic Compatibility), 16 VRAM Profiles, Quick Play, HDR & Save Profiles
 
 - Shipped **Single-Package Dual-Engine v1.0** uniting the **Direct Native Engine** (`DukkanGamesEngine.exe` + `native/` Agility SDK 1.620.2 Direct3D 12 runtime) and **Classic Compatibility Engine** (`presets/classic-engine/DukkanGamesClassic.exe`, materialized to root with 184 compiled replacement shaders) inside one portable archive — automatically routing every PC via the embedded 7-case GPU probe (`dukkan-gpu-probe`) with automatic switching if hardware changes, strict 3-way shader cache isolation (`cache-native/`, `cache-classic/`, `cache-v06/`), hard no-skip shader guard (`Quit` only during preparation), clean 6-item stock GTA VI pause menu, and 100% DukkanGames branding across F9/F10 overlays and launcher.

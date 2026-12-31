@@ -379,7 +379,7 @@ pub(crate) fn run_enable_native_prereqs_elevated(
     let mut parts: Vec<String> = Vec::new();
     if enable_dev_mode {
         parts.push(
-            "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord"
+            "& \"$env:SystemRoot\\System32\\reg.exe\" add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\" /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"Failed to enable Developer Mode (exit $LASTEXITCODE)\" }"
                 .to_owned(),
         );
     }
@@ -455,9 +455,17 @@ pub(crate) fn run_enable_native_prereqs_elevated(
     false
 }
 
-/// P0-11: Pre-registers or verifies the NVIDIA 2048 MiB shader-heap and rBAR profile for Native and Classic engines.
-fn ensure_nvprofile(native_exe: &Path, root: &Path, active_engine: &str, output: &mut Output) {
-    static NVPROFILE_RBAR_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+/// Pre-registers or verifies the NVIDIA 2048 MiB shader-heap and rBAR profile via the
+/// single-UAC setup coordinator (`pcsetup::run_single_uac_setup`). Attempts at most once per
+/// launcher session so users who decline UAC are never nagged repeatedly.
+fn ensure_nvprofile(
+    config: &Config,
+    native_exe: &Path,
+    root: &Path,
+    active_engine: &str,
+    output: &mut Output,
+) {
+    static NVPROFILE_UAC_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
     let hw = crate::hardware::detect_gpu_driver();
     let is_nvidia = hw.vendor == 0x10de || hw.gpu.to_ascii_lowercase().contains("nvidia");
@@ -486,19 +494,28 @@ fn ensure_nvprofile(native_exe: &Path, root: &Path, active_engine: &str, output:
             None => return,
         };
         let needs_heap = st.heap_mb.is_none_or(|mb| mb != 2048);
-        let needs_rbar = !st.rbar_enabled && !NVPROFILE_RBAR_ATTEMPTED.swap(true, Ordering::Relaxed);
+        let needs_rbar = !st.rbar_enabled;
         needs_heap || needs_rbar
     };
-    if needs_apply {
+    if needs_apply && !NVPROFILE_UAC_ATTEMPTED.swap(true, Ordering::Relaxed) {
         output.set_status(
             Some("nvprofile_uac"),
-            "Applying NVIDIA driver shader profile (UAC prompt)…",
+            "Applying recommended Windows & NVIDIA setup (single UAC prompt)…",
         );
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(native_exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
-        } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+        output.note("Recommended Windows & NVIDIA setup needs one-time administrator approval.");
+        match crate::pcsetup::run_single_uac_setup(config, root, false) {
+            Ok(outcome) if outcome.applied => {
+                output.note("Windows & NVIDIA setup applied.");
+            }
+            Ok(outcome) if outcome.declined => {
+                output.note("Skipped administrator setup (elevation declined); continuing launch.");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                output.note(format!(
+                    "Skipped administrator setup ({err:#}); continuing launch."
+                ));
+            }
         }
     }
 }
@@ -2961,7 +2978,7 @@ impl Runner {
                     ));
                 }
                 if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, active_engine, output);
+                    ensure_nvprofile(config, &config.paths.larp_exe, root, active_engine, output);
                 }
             }
             Kind::Profile => {

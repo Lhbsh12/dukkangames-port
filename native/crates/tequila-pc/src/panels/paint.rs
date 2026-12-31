@@ -164,12 +164,13 @@ impl Canvas {
             Side::Right => DT_RIGHT,
         };
         let lines = if how.wrap { DT_WORDBREAK | DT_EDITCONTROL } else { DT_SINGLELINE | DT_VCENTER };
+        let rtl = if wide.iter().any(|&u| (0x0600..=0x06FF).contains(&u)) { DT_RTLREADING } else { 0 };
         let [r, g, b] = how.colour.map(u32::from);
         // SAFETY: the canvas's own; the text is as long as is said.
         unsafe {
             let before = SelectObject(self.dc, font);
             SetTextColor(self.dc, r | g << 8 | b << 16);
-            DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut room, side | lines | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut room, side | lines | rtl | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(self.dc, before);
         }
     }

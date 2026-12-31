@@ -235,7 +235,7 @@ fn set_up() -> Result<Option<usize>, String> {
     }
     rows::begins(base, image.info().size_of_image as usize, &at.data.join("menu_style.ini"));
     larp_core::i18n::initialize(None);
-    tequila_overlay::overlay::set_translator(larp_core::i18n::lookup);
+    // Keep F9 & F10 overlays English-only regardless of LARP_LANGUAGE (in-game Arabic & pause Quit stay localized).
     panels::load(at.data.join("settings.ini"));
     trainer::rows::load(&at.data.join("settings.ini"));
     crashes(&at, base);

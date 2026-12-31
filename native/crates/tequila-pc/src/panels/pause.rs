@@ -39,9 +39,17 @@ pub(super) fn text(key: &str) -> &'static str {
     }
     match key {
         "exit_game.row" => "Exit Game",
-        "exit_game.question" => "Exit the game?",
-        "exit_game.warning" => "Unsaved progress will be lost.",
+        "exit_game.question" => "Exit game?",
+        "exit_game.warning" => "Any progress you haven't saved will be lost.",
         "exit_game.cancel" => "Cancel",
+        "exit_game.autosave" => "Last autosave: {0} ({1})",
+        "exit_game.autosave_now" => "just now",
+        "exit_game.autosave_minutes" => "{0} min ago",
+        "exit_game.autosave_hours" => "{0} hr ago",
+        "exit_game.autosave_days" => "{0} d ago",
+        "exit_game.autosave_unavailable" => "Last autosave: unavailable",
+        "look.reset.yes" => "Yes",
+        "look.reset.no" => "No",
         _ => "",
     }
 }
@@ -452,10 +460,158 @@ unsafe extern "system" fn exit(p: *mut c_void, a: usize, b: usize, c: usize) -> 
     result
 }
 
+fn is_transparent_arabic_mark(c: char) -> bool {
+    let o = c as u32;
+    (0x0610..=0x061A).contains(&o)
+        || (0x064B..=0x065F).contains(&o)
+        || o == 0x0670
+        || (0x06D6..=0x06EC).contains(&o)
+}
+
+/// `(isolated, final, initial, medial)` Arabic Presentation Forms-B table (matches `tools/arabic/ar_shaper.py`).
+fn arabic_forms(c: char) -> Option<(char, Option<char>, Option<char>, Option<char>)> {
+    Some(match c {
+        '\u{0621}' => ('\u{FE80}', None, None, None),
+        '\u{0622}' => ('\u{FE81}', Some('\u{FE82}'), None, None),
+        '\u{0623}' => ('\u{FE83}', Some('\u{FE84}'), None, None),
+        '\u{0624}' => ('\u{FE85}', Some('\u{FE86}'), None, None),
+        '\u{0625}' => ('\u{FE87}', Some('\u{FE88}'), None, None),
+        '\u{0626}' => ('\u{FE89}', Some('\u{FE8A}'), Some('\u{FE8B}'), Some('\u{FE8C}')),
+        '\u{0627}' => ('\u{FE8D}', Some('\u{FE8E}'), None, None),
+        '\u{0628}' => ('\u{FE8F}', Some('\u{FE90}'), Some('\u{FE91}'), Some('\u{FE92}')),
+        '\u{0629}' => ('\u{FE93}', Some('\u{FE94}'), None, None),
+        '\u{062A}' => ('\u{FE95}', Some('\u{FE96}'), Some('\u{FE97}'), Some('\u{FE98}')),
+        '\u{062B}' => ('\u{FE99}', Some('\u{FE9A}'), Some('\u{FE9B}'), Some('\u{FE9C}')),
+        '\u{062C}' => ('\u{FE9D}', Some('\u{FE9E}'), Some('\u{FE9F}'), Some('\u{FEA0}')),
+        '\u{062D}' => ('\u{FEA1}', Some('\u{FEA2}'), Some('\u{FEA3}'), Some('\u{FEA4}')),
+        '\u{062E}' => ('\u{FEA5}', Some('\u{FEA6}'), Some('\u{FEA7}'), Some('\u{FEA8}')),
+        '\u{062F}' => ('\u{FEA9}', Some('\u{FEAA}'), None, None),
+        '\u{0630}' => ('\u{FEAB}', Some('\u{FEAC}'), None, None),
+        '\u{0631}' => ('\u{FEAD}', Some('\u{FEAE}'), None, None),
+        '\u{0632}' => ('\u{FEAF}', Some('\u{FEB0}'), None, None),
+        '\u{0633}' => ('\u{FEB1}', Some('\u{FEB2}'), Some('\u{FEB3}'), Some('\u{FEB4}')),
+        '\u{0634}' => ('\u{FEB5}', Some('\u{FEB6}'), Some('\u{FEB7}'), Some('\u{FEB8}')),
+        '\u{0635}' => ('\u{FEB9}', Some('\u{FEBA}'), Some('\u{FEBB}'), Some('\u{FEBC}')),
+        '\u{0636}' => ('\u{FEBD}', Some('\u{FEBE}'), Some('\u{FEBF}'), Some('\u{FEC0}')),
+        '\u{0637}' => ('\u{FEC1}', Some('\u{FEC2}'), Some('\u{FEC3}'), Some('\u{FEC4}')),
+        '\u{0638}' => ('\u{FEC5}', Some('\u{FEC6}'), Some('\u{FEC7}'), Some('\u{FEC8}')),
+        '\u{0639}' => ('\u{FEC9}', Some('\u{FECA}'), Some('\u{FECB}'), Some('\u{FECC}')),
+        '\u{063A}' => ('\u{FECD}', Some('\u{FECE}'), Some('\u{FECF}'), Some('\u{FED0}')),
+        '\u{0640}' => ('\u{0640}', Some('\u{0640}'), Some('\u{0640}'), Some('\u{0640}')),
+        '\u{0641}' => ('\u{FED1}', Some('\u{FED2}'), Some('\u{FED3}'), Some('\u{FED4}')),
+        '\u{0642}' => ('\u{FED5}', Some('\u{FED6}'), Some('\u{FED7}'), Some('\u{FED8}')),
+        '\u{0643}' => ('\u{FED9}', Some('\u{FEDA}'), Some('\u{FEDB}'), Some('\u{FEDC}')),
+        '\u{0644}' => ('\u{FEDD}', Some('\u{FEDE}'), Some('\u{FEDF}'), Some('\u{FEE0}')),
+        '\u{0645}' => ('\u{FEE1}', Some('\u{FEE2}'), Some('\u{FEE3}'), Some('\u{FEE4}')),
+        '\u{0646}' => ('\u{FEE5}', Some('\u{FEE6}'), Some('\u{FEE7}'), Some('\u{FEE8}')),
+        '\u{0647}' => ('\u{FEE9}', Some('\u{FEEA}'), Some('\u{FEEB}'), Some('\u{FEEC}')),
+        '\u{0648}' => ('\u{FEED}', Some('\u{FEEE}'), None, None),
+        '\u{0649}' => ('\u{FEEF}', Some('\u{FEF0}'), None, None),
+        '\u{064A}' => ('\u{FEF1}', Some('\u{FEF2}'), Some('\u{FEF3}'), Some('\u{FEF4}')),
+        _ => return None,
+    })
+}
+
+fn lam_alef_ligature(alef: char) -> Option<(char, char)> {
+    Some(match alef {
+        '\u{0622}' => ('\u{FEF5}', '\u{FEF6}'),
+        '\u{0623}' => ('\u{FEF7}', '\u{FEF8}'),
+        '\u{0625}' => ('\u{FEF9}', '\u{FEFA}'),
+        '\u{0627}' => ('\u{FEFB}', '\u{FEFC}'),
+        _ => return None,
+    })
+}
+
+fn can_join_left(c: char) -> bool {
+    arabic_forms(c).is_some_and(|(_, _, init, med)| init.is_some() || med.is_some())
+}
+
+fn can_join_right(c: char) -> bool {
+    arabic_forms(c).is_some_and(|(_, fin, _, med)| fin.is_some() || med.is_some())
+}
+
+fn shape_arabic_visual(text: &str) -> String {
+    if !text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut shaped: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if arabic_forms(ch).is_none() {
+            shaped.push(ch);
+            i += 1;
+            continue;
+        }
+        let mut prev: Option<char> = None;
+        let mut p = i;
+        while p > 0 {
+            p -= 1;
+            if is_transparent_arabic_mark(chars[p]) {
+                continue;
+            }
+            if arabic_forms(chars[p]).is_some() {
+                prev = Some(chars[p]);
+            }
+            break;
+        }
+        let mut n = i + 1;
+        while n < chars.len() && is_transparent_arabic_mark(chars[n]) {
+            n += 1;
+        }
+        if ch == '\u{0644}'
+            && n < chars.len()
+            && let Some((iso_lig, fin_lig)) = lam_alef_ligature(chars[n])
+        {
+            let join_prev = prev.is_some_and(can_join_left);
+            shaped.push(if join_prev { fin_lig } else { iso_lig });
+            i = n + 1;
+            continue;
+        }
+        let next = chars.get(n).copied().filter(|&c| arabic_forms(c).is_some());
+        let join_prev = prev.is_some_and(can_join_left) && can_join_right(ch);
+        let join_next = next.is_some_and(can_join_right) && can_join_left(ch);
+        let (iso, fin, init, med) = arabic_forms(ch).unwrap();
+        let out = match (join_prev, join_next) {
+            (true, true) => med.or(fin).or(init).unwrap_or(iso),
+            (true, false) => fin.unwrap_or(iso),
+            (false, true) => init.unwrap_or(iso),
+            (false, false) => iso,
+        };
+        shaped.push(out);
+        i += 1;
+    }
+    // Reverse RTL line into visual LTR order while preserving embedded ASCII/digit runs.
+    let mut rev: Vec<char> = shaped.into_iter().rev().collect();
+    let mut start = 0;
+    while start < rev.len() {
+        if rev[start].is_ascii_alphanumeric() {
+            let mut end = start + 1;
+            while end < rev.len() && rev[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            rev[start..end].reverse();
+            start = end;
+        } else {
+            start += 1;
+        }
+    }
+    rev.into_iter().collect()
+}
+
 /// Our Exit Game text in the player's language, with a nought at the end; kept for good.
 fn label_text(_label: u32) -> *const c_char {
     static TEXT: OnceLock<CString> = OnceLock::new();
-    let text = TEXT.get_or_init(|| CString::new(self::text("exit_game.row").replace('\0', "")).unwrap_or_default());
+    let text = TEXT.get_or_init(|| {
+        let raw = self::text("exit_game.row").replace('\0', "");
+        let prepared = if crate::arabic::active_font_pack().is_some() {
+            shape_arabic_visual(&raw)
+        } else {
+            raw
+        };
+        CString::new(prepared).unwrap_or_default()
+    });
     text.as_ptr()
 }
 
@@ -1527,5 +1683,17 @@ mod tests {
         assert_ne!(read::<4>(at + 1), Some((0x100i32 - 5).to_le_bytes()));
         assert!(code_or_jump(at, "56 57"), "a jump is called through");
         assert!(!code_or_jump(at + 0x100, "56 57"));
+    }
+
+    #[test]
+    fn arabic_exit_label_shapes_and_reorders_rtl_while_english_stays_unchanged() {
+        assert_eq!(shape_arabic_visual("Exit Game"), "Exit Game");
+        // "الخروج من اللعبة" -> Presentation Forms-B in visual LTR order ("ة" first on left, "ا" last on right).
+        assert_eq!(
+            shape_arabic_visual("الخروج من اللعبة"),
+            "\u{FE94}\u{FE92}\u{FECC}\u{FEE0}\u{FEDF}\u{FE8D} \u{FEE6}\u{FEE3} \u{FE9D}\u{FEED}\u{FEAE}\u{FEA8}\u{FEDF}\u{FE8D}"
+        );
+        // Lam-Alef ligature support ("لا").
+        assert_eq!(shape_arabic_visual("لا"), "\u{FEFB}");
     }
 }

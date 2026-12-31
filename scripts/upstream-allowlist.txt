@@ -108,5 +108,7 @@ native/crates/tequila-pc/src/panels/f1/look.rs
 native/crates/tequila-pc/src/panels/leave.rs
 native/crates/tequila-pc/src/panels/mod.rs
 native/crates/tequila-pc/src/panels/notice.rs
+native/crates/tequila-pc/src/panels/paint.rs
+native/crates/tequila-pc/src/panels/tequila/mod.rs
 native/crates/tequila-pc/src/panels/trophy.rs
 native/crates/tequila-pc/src/panels/waiting.rs

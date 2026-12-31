@@ -13,7 +13,7 @@
     "langArabic": "العربية",
     "langEnglish": "English",
     "langSwitchTooltip": "تغيير اللغة (العربية / English)",
-    "engineBadge": "محرك v1.0.0-dukkangames.1"
+    "engineBadge": "محرك v1.1.0-dukkangames.1"
   },
   "window": {
     "minimize": "تصغير",
@@ -31,7 +31,6 @@
     "primaryViews": "الأقسام الرئيسية",
     "Play": "الرئيسية",
     "SimpleSettings": "التحكم والإعدادات",
-    "advancedMode": "الوضع المتقدم",
     "Setup": "فحص الجهاز",
     "Settings": "الإعدادات",
     "Runtimes": "المكتبات",
@@ -1587,7 +1586,13 @@
     "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.": "مثل خيار التفاصيل المحلية ولكن للبشرة فقط. تلقائي يترك القرار لنموذج NVIDIA.",
     "How much of the game's warm yellow-green tint stays. 100% is the game's own look, 0% has none. (1.0.2.1)": "مقدار بقاء الدرجة الدافئة الصفراء-الخضراء في اللعبة. 100% للمظهر الأصلي و0% لإزالتها بالكامل. (1.0.2.1)",
     "Requires DLSS Ray Reconstruction and DXR 1.1. Lite adds contact shadows and reflection guides. Full adds sun shadows and diffuse bounce. Restart after first enabling tracing. Later changes apply on frame reset.": "يتطلب DLSS Ray Reconstruction وDXR 1.1. الخفيف يضيف ظلال التلامس وأدلة الانعكاس، والكامل يضيف ظلال الشمس وارتداد الإضاءة. أعد التشغيل بعد أول تفعيل.",
-    "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS. Restart after first enabling tracing. Later changes apply on frame reset.": "تتبع التظليل المحيطي أثناء إيقاف تتبع المسار. يتطلب DXR 1.1 مع DLSS أو FSR أو XeSS. أعد التشغيل بعد أول تفعيل."
+    "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS. Restart after first enabling tracing. Later changes apply on frame reset.": "تتبع التظليل المحيطي أثناء إيقاف تتبع المسار. يتطلب DXR 1.1 مع DLSS أو FSR أو XeSS. أعد التشغيل بعد أول تفعيل.",
+    "Third-person FOV": "مجال رؤية الشخص الثالث (FOV)",
+    "Series S and X default to Quality. DLAA and FSR Native AA on Series S are experimental at 1920x1080 and 2560x1440.": "يعتمد Series S وX وضع Quality افتراضياً. وضع DLAA وFSR Native AA على Series S تجريبي عند 1920x1080 و2560x1440.",
+    "DLSS 5 model: Auto (the DLL's choice), A (first model), B (newer, faster) or 3. A missing preset falls back to the DLL default. Reloads the model.": "نموذج DLSS 5: تلقائي (اختيار الملف)، أو A (الأول)، أو B (الأحدث والأسرع)، أو 3. يعود للافتراضي إذا لم يتوفر الإعداد.",
+    "Off: no blur. Cutscenes: blur only while a cutscene plays.": "إيقاف: دون ضبابية. المشاهد السينمائية: ضبابية أثناء المشاهد فقط.",
+    "Horizontal view at 16:9, on foot and in vehicles. 84 is about the game's own. Zoom still works.": "زاوية الرؤية الأفقية بنسبة 16:9 سيراً وفي المركبات. 84 تعادل قيمة اللعبة الأصلية مع بقاء التقريب فعالاً.",
+    "The model Ray Reconstruction works with. Auto: D.": "النموذج المستخدم مع Ray Reconstruction. التلقائي: D."
   },
   "process": {
     "starting": "جارٍ بدء {label}…",
@@ -1707,21 +1712,17 @@
     "selectProfileAria": "اختر ملف الحفظ",
     "newSaveBtn": "+ تخزين جديد",
     "renameBtn": "تسمية",
-    "deleteBtn": "حذف",
     "newSaveTitle": "إنشاء ملف تخزين جديد",
     "renameTitle": "إعادة تسمية ملف الحفظ",
-    "deleteTitle": "حذف ملف الحفظ",
     "profileNameLabel": "اسم الملف",
     "profileNamePlaceholder": "مثال: ملف حفظ إضافي",
     "carrySettingsLabel": "نسخ إعدادات الرسوميات والتحكم الحالية إلى هذا الملف",
-    "deleteConfirm": "هل تريد حذف ملف الحفظ «{name}»؟ سيتم حذف ملفات الحفظ الخاصة به نهائياً.",
     "createBtn": "إنشاء",
     "saveNameBtn": "حفظ الاسم",
     "nameRequired": "يرجى إدخال اسم لملف الحفظ.",
     "switchedNotice": "تم تبديل ملف الحفظ النشط.",
     "createdNotice": "تم إنشاء ملف الحفظ «{name}».",
-    "renamedNotice": "تمت إعادة تسمية ملف الحفظ إلى «{name}».",
-    "deletedNotice": "تم حذف ملف الحفظ."
+    "renamedNotice": "تمت إعادة تسمية ملف الحفظ إلى «{name}»."
   },
   "quickPlay": {
     "fullView": "الإعدادات / العرض الكامل",
@@ -1786,8 +1787,6 @@
     "freeCacheBtn": "تحرير المساحة",
     "freeCacheConfirm": "هل تريد حذف مظللات المحرك غير النشط ({size})؟ لن تتأثر تخزيناتك أو المحرك النشط.",
     "freeCacheDone": "تم تحرير {size} من مظللات المحرك غير النشط.",
-    "driver621FgTitle": "تنبيه تعريف NVIDIA 621.xx لتوليد الإطارات",
-    "driver621FgBody": "يواجه تعريف NVIDIA 621.xx ارتفاعاً في أعطال توليد الإطارات DLSS (33% عند 2x، و52% عند 3x، و59% عند 4x). إذا حدث إغلاق مفاجئ، أوقف توليد الإطارات أو استخدم تعريف 617 أو إصداراً أحدث.",
     "classicPrepStart": "جارٍ تجهيز ملفات الوضع القياسي…",
     "classicPrepDone": "الوضع القياسي جاهز الآن.",
     "classicPrepIdleTitle": "تجهيز سريع لمرة واحدة",

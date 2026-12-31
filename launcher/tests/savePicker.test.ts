@@ -6,7 +6,6 @@ import type { SaveProfileInfo } from '../src/types.ts'
 
 const {
   createSaveProfile,
-  deleteSaveProfile,
   escapeHtml,
   formatStoryPercent,
   listSaveProfiles,
@@ -90,12 +89,10 @@ test('renderSavePickerStrip HTML-escapes XSS mission titles and names in strip a
   assert.match(html, /1 save/)
   assert.match(html, /data-save-action="open-create"/)
   assert.match(html, /data-save-action="open-rename"/)
-  assert.match(html, /data-save-action="open-delete"/)
-  // Delete is enabled when 2 profiles exist
-  assert.doesNotMatch(html, /data-save-action="open-delete"[^>]*disabled/)
+  assert.doesNotMatch(html, /data-save-action="open-delete"/)
 })
 
-test('renderSavePickerStrip shows Manual badge and disables Delete when only 1 profile exists', () => {
+test('renderSavePickerStrip shows Manual badge and omits Delete when only 1 profile exists', () => {
   setLang('en')
   const html = renderSavePickerStrip({
     profiles: [makeProfile({ isAutosave: false, storyPercent: 62.37, slots: 3 })],
@@ -107,7 +104,7 @@ test('renderSavePickerStrip shows Manual badge and disables Delete when only 1 p
   assert.match(html, /class="save-meta-pill is-manual">Manual<\/span>/)
   assert.match(html, /62\.37%/)
   assert.match(html, /3 saves/)
-  assert.match(html, /data-save-action="open-delete" disabled/)
+  assert.doesNotMatch(html, /data-save-action="open-delete"/)
 })
 
 test('renderSavePickerStrip compact mode renders Quick Play picker with + New Save and escaped mission', () => {
@@ -162,7 +159,7 @@ test('renderSavePickerStrip renders Arabic localization cleanly when lang=ar', (
   }
 })
 
-test('renderSaveProfileDialog renders create (+ New Save carry-settings), rename, and delete dialogs safely', () => {
+test('renderSaveProfileDialog renders create (+ New Save carry-settings) and rename dialogs safely', () => {
   setLang('en')
   const createHtml = renderSaveProfileDialog({ kind: 'create' }, false)
   assert.match(createHtml, /id="save-profile-dialog"/)
@@ -176,14 +173,6 @@ test('renderSaveProfileDialog renders create (+ New Save carry-settings), rename
   )
   assert.match(renameHtml, /value="Run &quot;2&quot; &lt;Alpha&gt;"/)
   assert.match(renameHtml, /Rename Save Profile/)
-
-  const deleteHtml = renderSaveProfileDialog(
-    { kind: 'delete', profile: makeProfile({ name: `<script>bad</script>` }) },
-    false,
-  )
-  assert.doesNotMatch(deleteHtml, /<script>bad<\/script>/)
-  assert.match(deleteHtml, /&lt;script&gt;bad&lt;\/script&gt;/)
-  assert.match(deleteHtml, /data-danger="true"/)
 })
 
 test('savePicker IPC helpers invoke exact backend commands and arguments', async () => {
@@ -205,14 +194,12 @@ test('savePicker IPC helpers invoke exact backend commands and arguments', async
     await createSaveProfile(dataDir, 'Second', true)
     await switchSaveProfile(dataDir, 'profile-2')
     await renameSaveProfile(dataDir, 'profile-2', 'Renamed')
-    await deleteSaveProfile(dataDir, 'profile-2')
 
     assert.deepEqual(calls, [
       { cmd: 'list_save_profiles', args: { dataDir } },
       { cmd: 'create_save_profile', args: { dataDir, name: 'Second', carrySettings: true } },
       { cmd: 'switch_save_profile', args: { dataDir, id: 'profile-2' } },
       { cmd: 'rename_save_profile', args: { dataDir, id: 'profile-2', name: 'Renamed' } },
-      { cmd: 'delete_save_profile', args: { dataDir, id: 'profile-2' } },
     ])
   } finally {
     if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window

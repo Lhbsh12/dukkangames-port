@@ -1219,40 +1219,19 @@ fn native_rebar_status() -> hardware::NativeRebarStatus {
 async fn auto_enable_rebar(larp_exe: Option<PathBuf>) -> Reply<hardware::NativeRebarStatus> {
     async_runtime::spawn_blocking(move || {
         reply((|| {
-            let before = hardware::native_rebar_status();
-            let hw = hardware::detect_gpu_driver();
-            let lower = hw.gpu.to_ascii_lowercase();
-            let is_nvidia = hw.vendor == 0x10de || lower.contains("nvidia");
-            let mut nv_target: Option<(PathBuf, PathBuf)> = None;
-            if is_nvidia
-                && let Some(exe) = larp_exe.as_deref()
+            if let Some(exe) = larp_exe.as_deref()
                 && exe.is_file()
                 && let Ok(root) = process::runtime_dir(exe)
             {
-                let needs_native_nv = crate::pcsetup::query_nvprofile_status(exe, &root)
-                    .is_none_or(|st| !st.rbar_enabled || st.heap_mb.is_none_or(|mb| mb != 2048));
-                let classic_exe = updater::materialize_classic_engine(&root)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| root.join(updater::CLASSIC_ENGINE_NAME));
-                let needs_classic_nv = classic_exe.is_file()
-                    && crate::pcsetup::query_classic_nvprofile_status(&classic_exe, &root)
-                        .is_some_and(|st| st != Some(2048));
-                if needs_native_nv || needs_classic_nv {
-                    nv_target = Some((exe.to_path_buf(), root));
-                }
+                let mut cfg = Config::default();
+                cfg.paths.larp_exe = exe.to_path_buf();
+                let outcome = crate::pcsetup::run_single_uac_setup(&cfg, &root, true)?;
+                return Ok(outcome.probe.unwrap_or_else(hardware::native_rebar_status));
             }
+            let before = hardware::native_rebar_status();
             let enable_dev_mode = before.needs_dev_mode && !before.dev_mode_enabled;
-            if nv_target.is_some() || enable_dev_mode {
-                let (exe_ref, root_ref) = match nv_target.as_ref() {
-                    Some((exe, root)) => (Some(exe.as_path()), Some(root.as_path())),
-                    None => (None, None),
-                };
-                let _ = process::run_enable_native_prereqs_elevated(
-                    exe_ref,
-                    root_ref,
-                    enable_dev_mode,
-                );
+            if enable_dev_mode {
+                let _ = process::run_enable_native_prereqs_elevated(None, None, true);
             }
             Ok(hardware::native_rebar_status())
         })())
@@ -1556,6 +1535,7 @@ fn launch_setup_updater(game_dir: PathBuf) -> Reply<bool> {
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-home", "https://dukkangames.com/"),
     ("dukkan-support", "https://dukkangames.com/launcher-guide"),
+    ("dukkan-discord", "https://discord.gg/nbqBrWMuZ5"),
     ("dukkan-whatsapp", "https://wa.me/962776473265"),
     (
         "spotify-radio",
@@ -1721,19 +1701,6 @@ async fn rename_save_profile(
 ) -> Reply<()> {
     save_operation(state, SaveAccess::Inspect, move |_| {
         saves::rename_save_profile(&data_dir, &id, &name)
-    })
-    .await
-}
-
-#[tauri::command]
-async fn delete_save_profile(
-    state: State<'_, Launcher>,
-    data_dir: PathBuf,
-    id: String,
-) -> Reply<()> {
-    save_operation(state, SaveAccess::Replace, move |_| {
-        native::check_playing_lock(&data_dir)?;
-        saves::delete_save_profile(&data_dir, &id)
     })
     .await
 }
@@ -2250,7 +2217,6 @@ fn main() {
             create_save_profile,
             switch_save_profile,
             rename_save_profile,
-            delete_save_profile,
             discover_external_saves,
             import_external_save,
             list_save_backups,
