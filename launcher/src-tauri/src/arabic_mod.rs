@@ -779,12 +779,34 @@ fn download_and_extract_in_dir(
 /// Ensures the Arabic localization pack is installed, verified, and configured in `mods_dir`
 /// for the requested mode and font. When `arabic_mode` normalizes to `"off"`, leaves missing
 /// directories untouched and retires any leftover legacy `gta6_arabic*.dll` files if present.
+#[allow(dead_code)]
 pub fn ensure_installed_for_mode(
     app: &AppHandle,
     mods_dir: &Path,
     arabic_mode: &str,
     arabic_font: &str,
     fast_preflight: bool,
+) -> Result<ArabicModStatus> {
+    ensure_installed_for_mode_for_engine(
+        app,
+        mods_dir,
+        arabic_mode,
+        arabic_font,
+        fast_preflight,
+        false,
+    )
+}
+
+/// Engine-aware variant of [`ensure_installed_for_mode`]. When `preserve_classic_dlls` is
+/// `true` and `arabic_mode` is not `"off"`, keeps Classic's staged `gta6_arabic_*.{dll,ini}`
+/// intact in `mods_dir` instead of retiring them to `arabic_data/legacy-v084/`.
+pub fn ensure_installed_for_mode_for_engine(
+    app: &AppHandle,
+    mods_dir: &Path,
+    arabic_mode: &str,
+    arabic_font: &str,
+    fast_preflight: bool,
+    preserve_classic_dlls: bool,
 ) -> Result<ArabicModStatus> {
     let mode = normalize_mode(arabic_mode);
     let font = normalize_font(arabic_font);
@@ -801,15 +823,24 @@ pub fn ensure_installed_for_mode(
     }
 
     let _guard = INSTALL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let migrated = migrate_legacy_to_v1_if_present(mods_dir)
-        .with_context(|| format!("Migrating Arabic localization in {}", mods_dir.display()))?;
+    let migrated = if preserve_classic_dlls {
+        seed_v1_from_legacy_arabic_data(mods_dir)
+    } else {
+        migrate_legacy_to_v1_if_present(mods_dir)
+    }
+    .with_context(|| format!("Migrating Arabic localization in {}", mods_dir.display()))?;
     let (present, _) = fast_pack_present(mods_dir);
     if !present {
         download_and_extract_in_dir(app, mods_dir, fast_preflight)?;
     }
 
-    let mut status =
-        apply_mode_in_dir_with_expected_sha(mods_dir, &mode, &font, MOD_FILES[0].sha256)?;
+    let mut status = apply_mode_in_dir_with_expected_sha_for_engine(
+        mods_dir,
+        &mode,
+        &font,
+        MOD_FILES[0].sha256,
+        preserve_classic_dlls,
+    )?;
     status.repaired = migrated;
     Ok(status)
 }
@@ -1026,11 +1057,31 @@ fn apply_mode_in_dir_with_expected_sha(
     raw_font: &str,
     expected_dll_sha256: &str,
 ) -> Result<ArabicModStatus> {
+    apply_mode_in_dir_with_expected_sha_for_engine(
+        mods_dir,
+        raw_mode,
+        raw_font,
+        expected_dll_sha256,
+        false,
+    )
+}
+
+fn apply_mode_in_dir_with_expected_sha_for_engine(
+    mods_dir: &Path,
+    raw_mode: &str,
+    raw_font: &str,
+    expected_dll_sha256: &str,
+    preserve_classic_dlls: bool,
+) -> Result<ArabicModStatus> {
     let mode = normalize_mode(raw_mode);
     let font = normalize_font(raw_font);
 
     if mods_dir.is_dir() {
-        migrate_legacy_to_v1_if_present(mods_dir)?;
+        if preserve_classic_dlls && mode != MODE_OFF {
+            seed_v1_from_legacy_arabic_data(mods_dir)?;
+        } else {
+            migrate_legacy_to_v1_if_present(mods_dir)?;
+        }
     }
 
     let v1_state = mods_dir.join(V1_STATE_REL);
@@ -1070,7 +1121,30 @@ pub fn apply_mode_in_dir(
     raw_mode: &str,
     raw_font: &str,
 ) -> Result<ArabicModStatus> {
-    apply_mode_in_dir_with_expected_sha(mods_dir, raw_mode, raw_font, MOD_FILES[0].sha256)
+    apply_mode_in_dir_with_expected_sha_for_engine(
+        mods_dir,
+        raw_mode,
+        raw_font,
+        MOD_FILES[0].sha256,
+        false,
+    )
+}
+
+/// Engine-aware variant of [`apply_mode_in_dir`]. When `preserve_classic_dlls` is `true` and
+/// `raw_mode` is not `"off"`, keeps Classic's staged `gta6_arabic_*.{dll,ini}` in `mods_dir`.
+pub fn apply_mode_in_dir_for_engine(
+    mods_dir: &Path,
+    raw_mode: &str,
+    raw_font: &str,
+    preserve_classic_dlls: bool,
+) -> Result<ArabicModStatus> {
+    apply_mode_in_dir_with_expected_sha_for_engine(
+        mods_dir,
+        raw_mode,
+        raw_font,
+        MOD_FILES[0].sha256,
+        preserve_classic_dlls,
+    )
 }
 
 fn stage_for_engine_with_expected_sha(
@@ -1080,6 +1154,7 @@ fn stage_for_engine_with_expected_sha(
     raw_font: &str,
     expected_dll_sha256: &str,
 ) -> Result<()> {
+    let _guard = INSTALL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let mode = normalize_mode(raw_mode);
     let font = normalize_font(raw_font);
 
@@ -1735,5 +1810,58 @@ mod tests {
             .unwrap();
         assert!(!mods.join("gta6_arabic_fr.dll").exists());
         assert!(!mods.join("gta6_arabic_subs.dll").exists());
+    }
+
+    #[test]
+    fn apply_mode_preserves_classic_dlls_when_requested_and_retires_for_off_or_native() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_sha = seed_fake_arabic_pack(temp.path());
+        let mods = temp.path().join("mods");
+
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_FULL, "ibm_plex", &fake_sha)
+            .unwrap();
+        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        assert!(mods.join("gta6_arabic_fr.ini").is_file());
+
+        // Classic + MODE_FULL preserves staged DLLs and INI.
+        apply_mode_in_dir_with_expected_sha_for_engine(
+            &mods,
+            MODE_FULL,
+            "ibm_plex",
+            &fake_sha,
+            true,
+        )
+        .unwrap();
+        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        assert!(mods.join("gta6_arabic_fr.ini").is_file());
+
+        // Classic + MODE_OFF still retires staged DLLs to legacy-v084/.
+        apply_mode_in_dir_with_expected_sha_for_engine(
+            &mods,
+            MODE_OFF,
+            "ibm_plex",
+            &fake_sha,
+            true,
+        )
+        .unwrap();
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_fr.ini").exists());
+        assert!(mods.join(LEGACY_ARCHIVE_DIR).join("gta6_arabic_fr.dll").is_file());
+
+        // Native (preserve_classic_dlls = false) + MODE_FULL retires staged DLLs.
+        stage_for_engine_with_expected_sha(&mods, "classic", MODE_FULL, "ibm_plex", &fake_sha)
+            .unwrap();
+        assert!(mods.join("gta6_arabic_fr.dll").is_file());
+        apply_mode_in_dir_with_expected_sha_for_engine(
+            &mods,
+            MODE_FULL,
+            "ibm_plex",
+            &fake_sha,
+            false,
+        )
+        .unwrap();
+        assert!(!mods.join("gta6_arabic_fr.dll").exists());
+        assert!(!mods.join("gta6_arabic_fr.ini").exists());
+        assert!(mods.join(LEGACY_ARCHIVE_DIR).join("gta6_arabic_fr.dll").is_file());
     }
 }

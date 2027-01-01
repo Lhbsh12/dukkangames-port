@@ -117,75 +117,75 @@ test('hasSettingsOverrides detects settings.ini keys and non-default config.laun
   }
 });
 
-test('shouldAutoTuneOnStartup resets v7-or-earlier to v8 once and preserves v8+ customized/saved settings across updates and rollbacks', async () => {
+test('shouldAutoTuneOnStartup resets v9-or-earlier to v10 once and preserves v10+ customized/saved settings across updates and rollbacks', async () => {
   const { shouldAutoTuneOnStartup, hasSettingsOverrides } = await loadStartupGuard();
-  const sigV7 = 'v7|classic|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
-  const sigV8Classic = 'v8|classic|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
-  const sigV8Native = 'v8|native|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
+  const sigV9 = 'v9|classic|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
+  const sigV10Classic = 'v10|classic|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
+  const sigV10Native = 'v10|native|NVIDIA GeForce RTX 4070|12884901888|16|AMD Ryzen 7 7800X3D';
 
   const cases = [
     {
-      name: 'fresh install applies v8 auto-tune once',
+      name: 'fresh install applies v10 auto-tune once',
       input: {
         hasSavedConfig: false,
         autoTuneMode: '8gb-vram',
         savedSignature: '',
-        currentSignature: sigV8Native,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: false,
       },
       expected: 'apply',
     },
     {
-      name: 'first v1.1 launch resets v7| saved config to v8| once even with overrides',
+      name: 'first v1.1 launch resets v9| saved config to v10| once even with overrides',
       input: {
         hasSavedConfig: true,
         autoTuneMode: '12gb-vram',
-        savedSignature: sigV7,
-        currentSignature: sigV8Classic,
+        savedSignature: sigV9,
+        currentSignature: sigV10Classic,
         hasSettingsOverrides: true,
       },
       expected: 'apply',
     },
     {
-      name: 'first v1.1 launch resets v7| Custom mode to v8| once',
+      name: 'first v1.1 launch resets v9| Custom mode to v10| once',
       input: {
         hasSavedConfig: true,
         autoTuneMode: 'custom',
-        savedSignature: sigV7,
-        currentSignature: sigV8Classic,
+        savedSignature: sigV9,
+        currentSignature: sigV10Classic,
         hasSettingsOverrides: true,
       },
       expected: 'apply',
     },
     {
-      name: 'post-update with v8| saved config and engine/HW change only refreshes signature',
+      name: 'post-update with v10| saved config and engine/HW change only refreshes signature',
       input: {
         hasSavedConfig: true,
         autoTuneMode: '12gb-vram',
-        savedSignature: sigV8Classic,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Classic,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: false,
       },
       expected: 'refresh-sig',
     },
     {
-      name: 'post-rollback with v8| saved config only refreshes signature',
+      name: 'post-rollback with v10| saved config only refreshes signature',
       input: {
         hasSavedConfig: true,
         autoTuneMode: '16gb-vram',
-        savedSignature: sigV8Native,
-        currentSignature: sigV8Classic,
+        savedSignature: sigV10Native,
+        currentSignature: sigV10Classic,
         hasSettingsOverrides: false,
       },
       expected: 'refresh-sig',
     },
     {
-      name: 'user with settings.ini override on v8| never auto-applies',
+      name: 'user with settings.ini override on v10| never auto-applies',
       input: {
         hasSavedConfig: false,
         autoTuneMode: '8gb-vram',
-        savedSignature: sigV8Classic,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Classic,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: invokeHasSettingsOverrides(
           hasSettingsOverrides,
           { frame_generation: 'off' },
@@ -196,12 +196,12 @@ test('shouldAutoTuneOnStartup resets v7-or-earlier to v8 once and preserves v8+ 
       expected: 'refresh-sig',
     },
     {
-      name: 'user with non-default config.launch override on v8| never auto-applies on sig change',
+      name: 'user with non-default config.launch override on v10| never auto-applies on sig change',
       input: {
         hasSavedConfig: true,
         autoTuneMode: '16gb-vram',
-        savedSignature: sigV8Classic,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Classic,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: invokeHasSettingsOverrides(
           hasSettingsOverrides,
           {},
@@ -212,45 +212,45 @@ test('shouldAutoTuneOnStartup resets v7-or-earlier to v8 once and preserves v8+ 
       expected: 'refresh-sig',
     },
     {
-      name: 'custom autoTuneMode with v8| changed signature only refreshes signature',
+      name: 'custom autoTuneMode with v10| changed signature only refreshes signature',
       input: {
         hasSavedConfig: true,
         autoTuneMode: 'custom',
-        savedSignature: sigV8Classic,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Classic,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: true,
       },
       expected: 'refresh-sig',
     },
     {
-      name: 'custom autoTuneMode with matching v8| signature is noop',
+      name: 'custom autoTuneMode with matching v10| signature is noop',
       input: {
         hasSavedConfig: true,
         autoTuneMode: 'custom',
-        savedSignature: sigV8Native,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Native,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: true,
       },
       expected: 'noop',
     },
     {
-      name: 'matching v8| signature with saved config is noop',
+      name: 'matching v10| signature with saved config is noop',
       input: {
         hasSavedConfig: true,
         autoTuneMode: '8gb-vram',
-        savedSignature: sigV8Native,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Native,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: false,
       },
       expected: 'noop',
     },
     {
-      name: 'matching v8| signature with overrides is noop',
+      name: 'matching v10| signature with overrides is noop',
       input: {
         hasSavedConfig: false,
         autoTuneMode: '8gb-vram',
-        savedSignature: sigV8Native,
-        currentSignature: sigV8Native,
+        savedSignature: sigV10Native,
+        currentSignature: sigV10Native,
         hasSettingsOverrides: true,
       },
       expected: 'noop',

@@ -305,7 +305,15 @@ fn plan_from(dirs: &[PathBuf]) -> ModPlan {
         };
     }
     let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_default();
-    let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    let enabled_files_in = |dir: &Path| {
+        let mut files = larp_modman::active_arabic_mods(dir).unwrap_or_default();
+        files.extend(files_in(dir));
+        files
+    };
+    let folders = dirs
+        .iter()
+        .map(|dir| (larp_modman::read_order(dir), enabled_files_in(dir)))
+        .collect();
     let (early, deferred) = plan_folders(folders);
     let mut disabled = Vec::new();
     for dir in dirs {
@@ -1035,5 +1043,32 @@ mod tests {
             ]
         );
         assert_eq!(deferred, vec![DeferredEntry::Library("m/other.dll".into())]);
+    }
+
+    #[test]
+    fn active_arabic_dlls_load_deferred_ignore_disabled_and_respect_all_off() {
+        let temp = Temp::new("arabic");
+        let fr = temp.write("mods/gta6_arabic_fr.dll", "");
+        let subs = temp.write("mods/gta6_arabic_subs.dll", "");
+        temp.write("mods/disabled/gta6_arabic_fr.dll", "");
+        temp.write("mods/disabled/gta6_arabic_subs.dll", "");
+        let other = temp.write("mods/other.dll", "");
+
+        let plan = plan_from(&[temp.0.join("mods")]);
+        assert!(plan.early.is_empty());
+        assert!(plan.disabled.is_empty());
+        assert_eq!(
+            plan.deferred,
+            vec![
+                DeferredEntry::Library(fr),
+                DeferredEntry::Library(subs),
+                DeferredEntry::Library(other),
+            ]
+        );
+
+        let marker = temp.write("mods/all-off.txt", "");
+        let off_plan = plan_from(&[temp.0.join("mods")]);
+        assert_eq!(off_plan.off, Some(marker));
+        assert!(off_plan.deferred.is_empty());
     }
 }

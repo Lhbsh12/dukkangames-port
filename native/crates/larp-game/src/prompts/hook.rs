@@ -689,6 +689,9 @@ fn note_exported(exported: &[Exported]) {
     }
 }
 
+/// Icon numbers already reported as missing from [`EXPORTED`], logged once each.
+static LOGGED_MISSING_ICONS: AtomicU64 = AtomicU64::new(0);
+
 /// The live class name of each icon number, made once.
 fn live_names() -> &'static [Box<[u8]>] {
     static NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
@@ -728,6 +731,10 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
     if exported & (1 << number) == 0 {
+        let bit = 1u64 << number;
+        if LOGGED_MISSING_ICONS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::warn!(icon = number, "prompts: icon class missing from served movie; falling back to original Xbox icon");
+        }
         return None;
     }
     live_names().get(usize::try_from(number).ok()?).map(|name| &**name)
@@ -778,6 +785,12 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
         // answer value there.
         if unsafe { holds_object(out) } {
             return;
+        }
+        if let Some(asked) = asked {
+            tracing::debug!(
+                class = %String::from_utf8_lossy(asked),
+                "prompts: alternate class lookup returned empty; falling back to original icon"
+            );
         }
     }
     // SAFETY: the title's own call.

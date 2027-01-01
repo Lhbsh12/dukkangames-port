@@ -112,3 +112,13 @@ native/crates/tequila-pc/src/panels/paint.rs
 native/crates/tequila-pc/src/panels/tequila/mod.rs
 native/crates/tequila-pc/src/panels/trophy.rs
 native/crates/tequila-pc/src/panels/waiting.rs
+
+# --- 8. Input Prompt Consistency & DualSense/KB+M Hysteresis ---
+crates/larp-game/src/prompts/hook.rs
+crates/larp-hle/src/modules/gameinput.rs
+crates/larp-hle/src/mouselook.rs
+native/crates/larp-game/src/prompts/hook.rs
+native/crates/tequila-input/src/frame.rs
+native/crates/tequila-input/src/mouselook.rs
+native/crates/tequila-input/src/pad.rs
+native/crates/tequila-input/src/prompts.rs

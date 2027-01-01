@@ -329,24 +329,52 @@ struct Pads {
     physical: [PadState; 2],
 }
 
-/// A pad already held down should not take the prompts back after a key press or mouse movement.
-fn new_pad_activity(before: PadState, pad: PadState) -> bool {
-    let active = |[before, now]: [f32; 2]| now.abs() > 0.25 && (before.abs() <= 0.25 || (now - before).abs() > 0.10);
-    pad.buttons & !before.buttons != 0
-        || [
-            [before.left_trigger, pad.left_trigger],
-            [before.right_trigger, pad.right_trigger],
-            [before.left_x, pad.left_x],
-            [before.left_y, pad.left_y],
-            [before.right_x, pad.right_x],
-            [before.right_y, pad.right_y],
-        ].into_iter().any(active)
+const PROMPT_AXIS_THRESHOLD: f32 = 0.35;
+const PROMPT_AXIS_DELTA: f32 = 0.15;
+const PROMPT_SWITCH_HYSTERESIS_MS: u64 = 150;
+
+/// A pad already held down or slightly drifting should not take prompts back
+/// after a key press or mouse movement. Returns `(active, is_button_press)`.
+fn new_pad_activity_kind(before: PadState, pad: PadState) -> Option<bool> {
+    if pad.buttons & !before.buttons != 0 {
+        return Some(true);
+    }
+    let active = |[before, now]: [f32; 2]| {
+        now.abs() > PROMPT_AXIS_THRESHOLD
+            && (before.abs() <= PROMPT_AXIS_THRESHOLD || (now - before).abs() >= PROMPT_AXIS_DELTA)
+    };
+    let axis = [
+        [before.left_trigger, pad.left_trigger],
+        [before.right_trigger, pad.right_trigger],
+        [before.left_x, pad.left_x],
+        [before.left_y, pad.left_y],
+        [before.right_x, pad.right_x],
+        [before.right_y, pad.right_y],
+    ]
+    .into_iter()
+    .any(active);
+    axis.then_some(false)
 }
 
+#[cfg(test)]
 fn prompt_pad(before: [PadState; 2], after: [PadState; 2]) -> Option<LastInput> {
+    prompt_pad_event(before, after).map(|(kind, _)| kind)
+}
+
+fn prompt_pad_event(before: [PadState; 2], after: [PadState; 2]) -> Option<(LastInput, bool)> {
     // A native PlayStation report wins if Windows also exposes that input as an Xbox pad.
-    [LastInput::PlayStationPad, LastInput::Pad].into_iter().zip([1, 0])
-        .find_map(|(kind, i)| new_pad_activity(before[i], after[i]).then_some(kind))
+    [LastInput::PlayStationPad, LastInput::Pad]
+        .into_iter()
+        .zip([1, 0])
+        .find_map(|(kind, i)| {
+            new_pad_activity_kind(before[i], after[i]).map(|is_btn| (kind, is_btn))
+        })
+}
+
+fn record_prompt_pad_event(kind: LastInput, is_button: bool) {
+    if is_button || !crate::pad::kbm_input_recent(PROMPT_SWITCH_HYSTERESIS_MS) {
+        note_input(kind);
+    }
 }
 
 impl Reader {
@@ -571,8 +599,9 @@ pub(crate) fn next() -> Keys {
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used, physical } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
     let before = std::mem::replace(&mut reader.prompt_pads, physical);
-    if out && focused && let Some(input) = prompt_pad(before, physical) {
-        note_input(input);
+    let pad_event = prompt_pad_event(before, physical);
+    if out && focused && let Some((input, is_button)) = pad_event {
+        record_prompt_pad_event(input, is_button);
     }
     rumble::route(&reader.motors);
     let games = pad_focus && !out;
@@ -590,7 +619,11 @@ pub(crate) fn next() -> Keys {
     if let Some(input) = used
         && !out
     {
-        note_input(input);
+        if let Some((event_input, is_button)) = pad_event {
+            record_prompt_pad_event(event_input, is_button);
+        } else if !crate::pad::kbm_input_recent(PROMPT_SWITCH_HYSTERESIS_MS) {
+            note_input(input);
+        }
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
@@ -669,7 +702,11 @@ pub(crate) fn next() -> Keys {
     if !(hooked || wrapped) || look != Look::Games {
         crate::gameinput_shim::publish(pad, keyboard);
     }
-    if !refused && !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
+    if (!refused || !crate::external_input_mod())
+        && !pad.pressed()
+        && (!keyboard.is_empty() || typed.pressed())
+        && !crate::pad::pad_input_recent(PROMPT_SWITCH_HYSTERESIS_MS)
+    {
         note_input(LastInput::KeyboardMouse);
     }
     lock(&SHOWN).next(with_keys(pad, &typed));
@@ -764,9 +801,19 @@ mod tests {
         assert_eq!(prompt_pad([held; 2], [held; 2]), None);
         let new = PadState { buttons: A | MENU, ..rest };
         assert_eq!(prompt_pad([held; 2], [new, held]), Some(LastInput::Pad));
-        let stick = PadState { right_x: 0.26, ..rest };
-        assert_eq!(prompt_pad([rest, PadState { right_x: 0.24, ..rest }], [rest, stick]), Some(LastInput::PlayStationPad));
-        assert_eq!(prompt_pad([rest, stick], [rest, PadState { right_x: 0.27, ..rest }]), None);
+        // Slight DualSense / XInput stick wobble below 0.35 must not flip prompts.
+        let drift = PadState { right_x: 0.30, ..rest };
+        assert_eq!(prompt_pad([rest, PadState { right_x: 0.24, ..rest }], [rest, drift]), None);
+        // Deliberate stick push past 0.35 triggers axis-only switch (is_button = false).
+        let stick = PadState { right_x: 0.38, ..rest };
+        assert_eq!(
+            prompt_pad_event([rest, PadState { right_x: 0.24, ..rest }], [rest, stick]),
+            Some((LastInput::PlayStationPad, false))
+        );
+        // Small delta while already past threshold must not re-trigger.
+        assert_eq!(prompt_pad([rest, stick], [rest, PadState { right_x: 0.48, ..rest }]), None);
+        // Button press switches immediately (is_button = true).
+        assert_eq!(prompt_pad_event([rest; 2], [held, rest]), Some((LastInput::Pad, true)));
     }
 
     #[test]

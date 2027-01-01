@@ -4,7 +4,7 @@ Tequila is free and open-source software distributed under the GNU General Publi
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
 
 ## Upstream Projects
-- **Tequila** `v0.8.1` (`https://github.com/recompdev/tequila`, GNU GPL v3): Native Direct3D 12 engine base.
+- **Tequila** `v1.1.0` (`https://github.com/recompdev/tequila`, GNU GPL v3): Native Direct3D 12 engine base.
 - **vodka-continued** `1.1.3` (`https://codefloe.com/ClemEsBot1/vodka-continued`, GNU GPL v3.0-or-later, `licenses/Vodka-Continued-GPL-3.0.txt`): Classic Compatibility engine base (`DukkanGamesClassic.exe`).
 - **VODKA** (`skuza-oss/vodka`, up to v0.8.1, GPL-3.0-or-later): base runtime, D3D12 translation layer, shader translator, launcher foundation and its translation system, v0.8.0/v0.8.1 memory, CPU and audio work, 8–10 GB VRAM pool and copy-slab fixes, non-blocking logging, and frame-limit defaults.
 - **larp-more-better (LMB)** (up to v0.7.0, GPL-3.0-or-later): stability and crash guards (`crashguard`, `recguard`, `rtultra`, WDDM paging-stall watchdog), visual safety clamps, native ray-tile sorting fixes, whole-refresh VSync, lock-free 64 KiB shadow radix page table, the ray-tile sort group wait and the weather fix.

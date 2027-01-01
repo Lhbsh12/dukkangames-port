@@ -1017,7 +1017,7 @@ impl MouseBatch {
         self.moved = true;
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
-        self.hand |= dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4;
+        self.hand |= dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 16;
         // The sum AtomicPair::add would have come to, packet by packet.
         self.dx = self.dx.wrapping_add(dx);
         self.dy = self.dy.wrapping_add(dy);
@@ -1029,7 +1029,7 @@ impl MouseBatch {
         }
         crate::vehicle::note_mouse_motion();
         crate::frame::touched();
-        if self.hand {
+        if self.hand && !crate::pad::pad_input_recent(250) {
             crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
@@ -2504,7 +2504,10 @@ mod tests {
         assert_eq!(add_raw_packet(&mut batch, &record(4, MOUSE_MOVE_ABSOLUTE, len)), Some(len));
         assert_eq!(batch, MouseBatch::default(), "nor is a tablet's place a movement");
         assert_eq!(add_raw_packet(&mut batch, &whole), Some(len));
-        assert_eq!((batch.dx, batch.hand), (4, true));
+        assert_eq!((batch.dx, batch.hand), (4, false));
+        let deliberate = record(16, 0, len);
+        assert_eq!(add_raw_packet(&mut batch, &deliberate), Some(len));
+        assert_eq!((batch.dx, batch.hand), (20, true));
     }
 
     #[test]

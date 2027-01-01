@@ -1,7 +1,9 @@
 //! A gamepad's state as this crate keeps it, however it was made: an Xbox pad, a PlayStation pad, or keys and mouse. How several of them become the
 //! one pad the game sees, and which kind of device the player used last.
 
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 use crate::keys::Keys;
 
@@ -164,6 +166,19 @@ pub(crate) enum LastInput {
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+/// Monotonic milliseconds of the last pad input event and last KBM input event.
+static LAST_PAD_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_KBM_MS: AtomicU64 = AtomicU64::new(0);
+static INPUT_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn input_clock_ms() -> u64 {
+    INPUT_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128 - 1) as u64
+        + 1
+}
 
 impl LastInput {
     const fn code(self) -> u8 {
@@ -185,7 +200,24 @@ impl LastInput {
 }
 
 pub(crate) fn note_input(input: LastInput) {
+    let now = input_clock_ms();
+    match input {
+        LastInput::KeyboardMouse => LAST_KBM_MS.store(now, Relaxed),
+        LastInput::Pad | LastInput::PlayStationPad => LAST_PAD_MS.store(now, Relaxed),
+    }
     LAST_INPUT.store(input.code(), Relaxed);
+}
+
+/// Returns true if a controller input was recorded within `within_ms`.
+pub(crate) fn pad_input_recent(within_ms: u64) -> bool {
+    let last = LAST_PAD_MS.load(Relaxed);
+    last != 0 && input_clock_ms().saturating_sub(last) <= within_ms
+}
+
+/// Returns true if a keyboard/mouse input was recorded within `within_ms`.
+pub(crate) fn kbm_input_recent(within_ms: u64) -> bool {
+    let last = LAST_KBM_MS.load(Relaxed);
+    last != 0 && input_clock_ms().saturating_sub(last) <= within_ms
 }
 
 /// The kind of device the player used last; `None` until any input is seen.

@@ -91,6 +91,7 @@ test('en.json and ar.json have zero unintended Classic leaks while sparing GTA V
     'dualEngine.classicLowDiskTitle',
     'dualEngine.classicLowDiskBody',
     'dualEngine.transientFallbackNotice',
+    'dualEngine.case4Win11Note',
   ])
   const allowedArPaths = new Set([
     'keybinds.calloutTitle',
@@ -116,6 +117,7 @@ test('en.json and ar.json have zero unintended Classic leaks while sparing GTA V
     'dualEngine.classicLowDiskTitle',
     'dualEngine.classicLowDiskBody',
     'dualEngine.transientFallbackNotice',
+    'dualEngine.case4Win11Note',
     'exact.Thmanyah Serif', // "كلاسيكي أنيق" serif font label
     'exact.Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).',
     'exact.Hold Shift to run/sprint on Classic scheme; Enter confirms menus.',

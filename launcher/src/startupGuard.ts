@@ -81,9 +81,9 @@ export function hasSettingsOverrides(
 
 export function shouldAutoTuneOnStartup(input: StartupAutoTuneInput): StartupAutoTuneDecision {
   const sigChanged = input.savedSignature !== input.currentSignature
-  const isV8Migration =
-    input.currentSignature.startsWith('v8|') && !input.savedSignature.startsWith('v8|')
-  if (isV8Migration) {
+  const isV10Migration =
+    input.currentSignature.startsWith('v10|') && !input.savedSignature.startsWith('v10|')
+  if (isV10Migration) {
     return 'apply'
   }
   if (input.autoTuneMode === 'custom') {

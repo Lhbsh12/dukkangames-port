@@ -999,6 +999,13 @@ async fn arabic_mod_status(
     .map_err(|error| error.to_string())?
 }
 
+fn is_classic_active(cfg: &Config) -> bool {
+    cfg.last_active_engine
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("classic"))
+        || (cfg.last_active_engine.is_none() && cfg.launch.engine.eq_ignore_ascii_case("classic"))
+}
+
 #[tauri::command]
 async fn set_arabic_mod(
     app: AppHandle,
@@ -1023,6 +1030,7 @@ async fn set_arabic_mod(
             let root = process::runtime_dir(&larp_exe)?;
             let current_cfg =
                 Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            let classic_active = is_classic_active(&current_cfg);
             let custom_mods = (!current_cfg.paths.mods_dir.as_os_str().is_empty())
                 .then_some(current_cfg.paths.mods_dir.as_path());
             let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
@@ -1039,16 +1047,30 @@ async fn set_arabic_mod(
             );
             let status =
                 if target_mode != arabic_mod::MODE_OFF && download_if_missing.unwrap_or(true) {
-                    arabic_mod::ensure_installed_for_mode(
+                    arabic_mod::ensure_installed_for_mode_for_engine(
                         &app,
                         &mods_dir,
                         &target_mode,
                         &target_font,
                         false,
+                        classic_active,
                     )?
                 } else {
-                    arabic_mod::apply_mode_in_dir(&mods_dir, &target_mode, &target_font)?
+                    arabic_mod::apply_mode_in_dir_for_engine(
+                        &mods_dir,
+                        &target_mode,
+                        &target_font,
+                        classic_active,
+                    )?
                 };
+            if classic_active && status.active_mode != arabic_mod::MODE_OFF {
+                arabic_mod::stage_for_engine(
+                    &mods_dir,
+                    "classic",
+                    &status.active_mode,
+                    &status.active_font,
+                )?;
+            }
             let _lock = lock_unpoisoned(&state.settings_io);
             let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             cfg.arabic_mode = status.active_mode.clone();
@@ -1425,12 +1447,13 @@ async fn ensure_arabic_mod(
             ) {
                 eprintln!("Companion locale upgrade warning: {err}");
             }
-            arabic_mod::ensure_installed_for_mode(
+            arabic_mod::ensure_installed_for_mode_for_engine(
                 &app,
                 &mods_dir,
                 &cfg.arabic_mode,
                 &cfg.arabic_font,
                 fast_preflight.unwrap_or(false),
+                is_classic_active(&cfg),
             )
         })())
     })
@@ -1494,12 +1517,13 @@ async fn mods_ensure_standard_mods(
                 let status = arabic_mod::inspect_in_dir(Some(&list.dir), &cfg.arabic_font);
                 let expected = arabic_mod::normalize_mode(&cfg.arabic_mode);
                 if !status.installed || status.active_mode != expected {
-                    let _ = arabic_mod::ensure_installed_for_mode(
+                    let _ = arabic_mod::ensure_installed_for_mode_for_engine(
                         &app,
                         &list.dir,
                         &cfg.arabic_mode,
                         &cfg.arabic_font,
                         false,
+                        is_classic_active(&cfg),
                     );
                 }
             }
@@ -2027,11 +2051,12 @@ fn main() {
                 initial_discord,
             );
             let shortcuts_done = Arc::new(AtomicBool::new(false));
+            let runner = process::Runner::default();
             app.manage(Launcher {
                 base: base.clone(),
                 operations: Arc::default(),
                 settings_io: Arc::default(),
-                runner: process::Runner::default(),
+                runner: runner.clone(),
                 discord,
                 quick_play: Arc::new(AtomicBool::new(quick_play_arg)),
                 shortcuts_done: Arc::clone(&shortcuts_done),
@@ -2039,6 +2064,7 @@ fn main() {
             {
                 let bg_app = app.handle().clone();
                 let bg_base = base.clone();
+                let bg_runner = runner.clone();
                 let bg_shortcuts_done = Arc::clone(&shortcuts_done);
                 let shortcuts_initialized = Config::load(&base)
                     .ok()
@@ -2065,13 +2091,25 @@ fn main() {
                             }
                         }
                     }
+                    if bg_runner.busy()
+                        || process::classic_prep_running()
+                        || native::any_engine_running()
+                    {
+                        return;
+                    }
                     let custom_mods = (!cfg.paths.mods_dir.as_os_str().is_empty())
                         .then_some(cfg.paths.mods_dir.as_path());
                     let mods_dir = arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
                         .unwrap_or_else(|| root.join("mods"));
-                    if let Err(err) =
-                        mods::ensure_standard_mods(Some(&bg_app), &root, &mods_dir, false)
-                    {
+                    let preserve_classic = is_classic_active(&cfg)
+                        && arabic_mod::normalize_mode(&cfg.arabic_mode) != arabic_mod::MODE_OFF;
+                    if let Err(err) = mods::ensure_standard_mods_for_engine(
+                        Some(&bg_app),
+                        &root,
+                        &mods_dir,
+                        false,
+                        preserve_classic,
+                    ) {
                         eprintln!("Built-in mods self-healing warning: {err:#}");
                         if let Err(loc_err) = mods::upgrade_installed_companion_locales(
                             &mods_dir,
@@ -2080,17 +2118,40 @@ fn main() {
                             eprintln!("Companion locale upgrade warning: {loc_err}");
                         }
                     }
-                    if cfg.arabic_mode != arabic_mod::MODE_OFF
-                        && arabic_mod::ensure_installed_for_mode(
+                    if bg_runner.busy()
+                        || process::classic_prep_running()
+                        || native::any_engine_running()
+                    {
+                        return;
+                    }
+                    let cfg = Config::load(&bg_base).unwrap_or_else(|_| Config::initial(&bg_base));
+                    let classic_active = is_classic_active(&cfg);
+                    if cfg.arabic_mode != arabic_mod::MODE_OFF {
+                        if let Ok(status) = arabic_mod::ensure_installed_for_mode_for_engine(
                             &bg_app,
                             &mods_dir,
                             &cfg.arabic_mode,
                             &cfg.arabic_font,
                             false,
-                        )
-                        .is_ok()
-                    {
-                        let _ = bg_app.emit("standard-mods-updated", ());
+                            classic_active,
+                        ) {
+                            if classic_active
+                                && status.active_mode != arabic_mod::MODE_OFF
+                                && !bg_runner.busy()
+                                && !process::classic_prep_running()
+                                && !native::any_engine_running()
+                            {
+                                if let Err(err) = arabic_mod::stage_for_engine(
+                                    &mods_dir,
+                                    "classic",
+                                    &status.active_mode,
+                                    &status.active_font,
+                                ) {
+                                    eprintln!("Classic Arabic staging warning: {err:#}");
+                                }
+                            }
+                            let _ = bg_app.emit("standard-mods-updated", ());
+                        }
                     }
                 });
             }

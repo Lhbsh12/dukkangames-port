@@ -560,24 +560,24 @@ test('changing only UI-only keys (including perf_alerts symmetry on Classic) kee
   )
 })
 
-test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and preserves v8+ edits', () => {
-  const sigV7 = 'v7|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
-  const sigV8Classic = 'v8|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
-  const sigV8Native = 'v8|native|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
+test('shouldAutoTuneOnStartup enforces one-time v9-or-earlier -> v10 reset and preserves v10+ edits', () => {
+  const sigV9 = 'v9|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
+  const sigV10Classic = 'v10|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
+  const sigV10Native = 'v10|native|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F'
 
-  // R1: First v1.1 launch resets v7|, v6|, or missing signature even for Custom or saved configs
-  for (const savedSignature of [sigV7, 'v6|RTX 3070|8589934592|16|i5', '']) {
+  // One-time v10 migration resets v9|, v8|, v7|, v6|, or missing signature even for Custom or saved configs
+  for (const savedSignature of [sigV9, 'v8|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F', 'v7|classic|NVIDIA GeForce RTX 3070|8589934592|16|Intel Core i5-14400F', 'v6|RTX 3070|8589934592|16|i5', '']) {
     for (const autoTuneMode of ['8gb-vram', 'custom', 'series-x']) {
       assert.equal(
         shouldAutoTuneOnStartup({
           hasSavedConfig: true,
           autoTuneMode,
           savedSignature,
-          currentSignature: sigV8Classic,
+          currentSignature: sigV10Classic,
           hasSettingsOverrides: true,
         }),
         'apply',
-        `expected one-time v8 reset 'apply' for savedSignature="${savedSignature}" mode="${autoTuneMode}"`,
+        `expected one-time v10 reset 'apply' for savedSignature="${savedSignature}" mode="${autoTuneMode}"`,
       )
     }
   }
@@ -588,19 +588,19 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
       hasSavedConfig: false,
       autoTuneMode: '8gb-vram',
       savedSignature: '',
-      currentSignature: sigV8Native,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: false,
     }),
     'apply',
   )
 
-  // Once savedSignature starts with v8|, custom and saved/overridden configs are strictly preserved
+  // Once savedSignature starts with v10|, custom and saved/overridden configs are strictly preserved
   assert.equal(
     shouldAutoTuneOnStartup({
       hasSavedConfig: true,
       autoTuneMode: 'custom',
-      savedSignature: sigV8Classic,
-      currentSignature: sigV8Classic,
+      savedSignature: sigV10Classic,
+      currentSignature: sigV10Classic,
       hasSettingsOverrides: true,
     }),
     'noop',
@@ -609,8 +609,8 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
     shouldAutoTuneOnStartup({
       hasSavedConfig: true,
       autoTuneMode: 'custom',
-      savedSignature: sigV8Classic,
-      currentSignature: sigV8Native,
+      savedSignature: sigV10Classic,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: true,
     }),
     'refresh-sig',
@@ -619,8 +619,8 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
     shouldAutoTuneOnStartup({
       hasSavedConfig: false,
       autoTuneMode: 'custom',
-      savedSignature: sigV8Classic,
-      currentSignature: sigV8Native,
+      savedSignature: sigV10Classic,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: false,
     }),
     'refresh-sig',
@@ -629,8 +629,8 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
     shouldAutoTuneOnStartup({
       hasSavedConfig: true,
       autoTuneMode: '8gb-vram',
-      savedSignature: sigV8Classic,
-      currentSignature: sigV8Native,
+      savedSignature: sigV10Classic,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: false,
     }),
     'refresh-sig',
@@ -639,8 +639,8 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
     shouldAutoTuneOnStartup({
       hasSavedConfig: true,
       autoTuneMode: '8gb-vram',
-      savedSignature: sigV8Native,
-      currentSignature: sigV8Native,
+      savedSignature: sigV10Native,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: false,
     }),
     'noop',
@@ -649,8 +649,8 @@ test('shouldAutoTuneOnStartup enforces one-time v7-or-earlier -> v8 reset and pr
     shouldAutoTuneOnStartup({
       hasSavedConfig: false,
       autoTuneMode: '8gb-vram',
-      savedSignature: sigV8Native,
-      currentSignature: sigV8Native,
+      savedSignature: sigV10Native,
+      currentSignature: sigV10Native,
       hasSettingsOverrides: true,
     }),
     'noop',

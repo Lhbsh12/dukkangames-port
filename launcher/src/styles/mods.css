@@ -4,7 +4,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .mods-problem {
@@ -67,8 +67,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 18px;
+  gap: 10px 14px;
+  padding: 10px 14px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: linear-gradient(160deg, var(--surface-glass), rgba(11, 18, 38, 0.92));
@@ -122,7 +122,7 @@
   border: 1px solid var(--border);
   border-inline-start: 3px solid var(--accent);
   background: var(--bg-elevated);
-  padding: 11px 14px;
+  padding: 7px 12px;
 }
 
 .mods-callout.is-warn {
@@ -184,9 +184,9 @@
 .mods-builtin-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
   min-width: 0;
-  padding: 14px;
+  padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -252,10 +252,10 @@
 
 .mods-card-footer {
   margin-top: auto;
-  padding-top: 10px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
   color: var(--fg-muted);
-  font-size: 11.5px;
+  font-size: 10.8px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -263,12 +263,12 @@
 .mods-list-card {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 10px;
+  gap: 8px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface-glass);
   box-shadow: var(--glass-highlight);
-  padding: 12px;
+  padding: 8px;
 }
 
 .mods-row {
@@ -276,9 +276,10 @@
   flex-direction: column;
   align-items: stretch;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px;
   min-width: 0;
-  padding: 14px;
+  padding: 7px 12px;
+  min-height: 42px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -302,10 +303,10 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   min-width: 0;
   overflow: visible;
-  padding: 14px 16px;
+  padding: 8px 12px;
   border-color: rgba(110, 231, 183, 0.34);
   border-inline-start: 3px solid var(--ok);
   background: rgba(110, 231, 183, 0.10);
@@ -413,9 +414,12 @@
 
 .mods-meta {
   margin: 0;
-  font-size: 12.2px;
+  font-size: 11.2px;
   color: var(--fg-muted);
-  line-height: 1.45;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mods-row.is-restorable {

@@ -1008,9 +1008,12 @@ fn raw_input(lparam: isize) {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
             crate::vehicle::note_mouse_motion();
         }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+        // Require at least 16 raw counts in a single packet and no recent pad
+        // activity so nudging the desk or holding a pad does not flip prompts
+        // back to keyboard/mouse.
+        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 16
+            && !crate::modules::gameinput::pad_input_recent(250)
+        {
             crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {

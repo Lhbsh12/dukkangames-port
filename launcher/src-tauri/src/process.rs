@@ -741,8 +741,12 @@ pub(crate) fn sync_jf_native_controls_with_mode(
     }
 
     let disabled_path = nc_dir.join("tequila-disabled-bindings.ini");
-    fs::write(&disabled_path, "Enabled = 0\r\nPrompts = xbox\r\n")
-        .context("Writing tequila-disabled-bindings.ini")?;
+    let prompts_env = resolve_jf_native_prompts_env(user_bindings);
+    fs::write(
+        &disabled_path,
+        format!("Enabled = 0\r\nPrompts = {prompts_env}\r\n"),
+    )
+    .context("Writing tequila-disabled-bindings.ini")?;
 
     Ok(dst_dll)
 }
@@ -877,6 +881,18 @@ fn find_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+fn resolve_jf_native_prompts_env(bindings: Option<&crate::bindings::Bindings>) -> &'static str {
+    let raw = bindings
+        .map(|b| b.prompts.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match raw.as_str() {
+        "keys" | "keycaps" | "keyboard" | "kb" => "keys",
+        "playstation" | "ps" | "dualsense" => "playstation",
+        "xbox" => "xbox",
+        _ => "auto",
+    }
+}
+
 fn resolve_mfg_unlocker(
     root: &Path,
     game_dir: &Path,
@@ -887,6 +903,7 @@ fn resolve_mfg_unlocker(
     gpu_tier: Option<crate::pcsetup::GpuTier>,
 ) -> Result<Option<PathBuf>> {
     if matches!(gpu_tier, Some(crate::pcsetup::GpuTier::Rtx50))
+        || launch.dlss_int8 != "off"
         || !fg_enabled
         || !mfg_gen_eligible
         || !launch.use_mfg_unlocker
@@ -1927,10 +1944,11 @@ fn prepare_command_with_tier(
             overwrite_from_user_bindings,
         ) {
             Ok(dll_path) => {
+                let prompts_env = resolve_jf_native_prompts_env(loaded_user_bindings.as_ref());
                 child
                     .env("LARP_NATIVE_CONTROLS", dll_path)
                     .env("LARP_MNK", "0")
-                    .env("LARP_PROMPTS", "xbox")
+                    .env("LARP_PROMPTS", prompts_env)
                     .env(
                         "LARP_MNK_BINDINGS",
                         root.join("native-controls")
@@ -2666,6 +2684,7 @@ impl Runner {
         let mut active_engine = "native".to_owned();
         let mut probe_for_play: Option<crate::hardware::NativeRebarStatus> = None;
         let mut launch_changes = changes.clone();
+        let mut arabic_stage_warning: Option<String> = None;
         if kind == Kind::Play {
             native::check_playing_lock(&config.paths.data_dir)?;
             let probe = crate::hardware::native_rebar_status();
@@ -2707,12 +2726,19 @@ impl Runner {
             let active_mods_dir = crate::arabic_mod::resolve_mods_dir(Some(&root), custom_mods)
                 .unwrap_or_else(|| root.join("mods"));
             if active_mods_dir.is_dir() {
-                let _ = crate::arabic_mod::stage_for_engine(
+                if let Err(err) = crate::arabic_mod::stage_for_engine(
                     &active_mods_dir,
                     &resolved.active,
                     &config.arabic_mode,
                     &config.arabic_font,
-                );
+                ) {
+                    let msg = format!(
+                        "Arabic localization staging warning ({}): {err:#}",
+                        resolved.active
+                    );
+                    eprintln!("{msg}");
+                    arabic_stage_warning = Some(msg);
+                }
             }
             active_engine = resolved.active;
             probe_for_play = Some(probe);
@@ -2862,6 +2888,9 @@ impl Runner {
             if kind == Kind::Play
                 && let Some(warning) = larp_no_mods_warning(&config, &root)
             {
+                output.note(warning);
+            }
+            if let Some(warning) = arabic_stage_warning {
                 output.note(warning);
             }
             if details {
@@ -4428,7 +4457,75 @@ mod tests {
         let disabled =
             fs::read_to_string(root.join("native-controls").join("tequila-disabled-bindings.ini"))
                 .unwrap();
-        assert_eq!(disabled, "Enabled = 0\r\nPrompts = xbox\r\n");
+        assert_eq!(disabled, "Enabled = 0\r\nPrompts = playstation\r\n");
+    }
+
+    #[test]
+    fn resolve_jf_native_prompts_env_respects_user_choice() {
+        let mut b = crate::bindings::Bindings::default();
+        assert_eq!(resolve_jf_native_prompts_env(None), "auto");
+        assert_eq!(resolve_jf_native_prompts_env(Some(&b)), "auto");
+        b.prompts = "keys".into();
+        assert_eq!(resolve_jf_native_prompts_env(Some(&b)), "keys");
+        b.prompts = "PlayStation".into();
+        assert_eq!(resolve_jf_native_prompts_env(Some(&b)), "playstation");
+        b.prompts = "xbox".into();
+        assert_eq!(resolve_jf_native_prompts_env(Some(&b)), "xbox");
+        b.prompts = "unknown".into();
+        assert_eq!(resolve_jf_native_prompts_env(Some(&b)), "auto");
+    }
+
+    #[test]
+    fn resolve_mfg_unlocker_skips_rtx50_and_dlss_int8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let game = root.join("game");
+        let mfg_dir = root.join("mfg");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&mfg_dir).unwrap();
+        fs::write(mfg_dir.join("MFGUnlocker.dll"), b"fake").unwrap();
+
+        let mut launch = config::LaunchOptions::default();
+        launch.use_mfg_unlocker = true;
+        launch.dlss_int8 = "off".into();
+        let found = resolve_mfg_unlocker(
+            root,
+            &game,
+            &launch,
+            true,
+            true,
+            true,
+            Some(crate::pcsetup::GpuTier::Rtx40),
+        )
+        .unwrap();
+        assert!(found.is_some());
+
+        // RTX 50 must never load MFGUnlocker.dll
+        let rtx50 = resolve_mfg_unlocker(
+            root,
+            &game,
+            &launch,
+            true,
+            true,
+            true,
+            Some(crate::pcsetup::GpuTier::Rtx50),
+        )
+        .unwrap();
+        assert!(rtx50.is_none());
+
+        // DLSS INT8 (dlssg_sm86.dll) must never co-load with MFGUnlocker.dll
+        launch.dlss_int8 = "l-int8".into();
+        let int8 = resolve_mfg_unlocker(
+            root,
+            &game,
+            &launch,
+            true,
+            true,
+            true,
+            Some(crate::pcsetup::GpuTier::Rtx2030),
+        )
+        .unwrap();
+        assert!(int8.is_none());
     }
 
     #[test]

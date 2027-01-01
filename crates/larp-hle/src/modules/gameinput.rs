@@ -345,6 +345,15 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    /// Stricter check used for switching on-screen button prompts so resting
+    /// stick drift does not flip prompts back to Xbox/PlayStation.
+    fn prompt_active(&self) -> bool {
+        self.buttons != 0
+            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+                .iter()
+                .any(|v| v.abs() > 0.35)
+    }
 }
 
 /// The kind of device the player used last, for live auto-switching prompts
@@ -476,8 +485,30 @@ pub fn shutdown() {
     }
 }
 
+/// Monotonic milliseconds of the last pad input event for prompt hysteresis.
+static LAST_PAD_MS: AtomicU64 = AtomicU64::new(0);
+static INPUT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn prompt_clock_ms() -> u64 {
+    INPUT_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128 - 1) as u64
+        + 1
+}
+
 pub(crate) fn note_input(input: LastInput) {
+    if matches!(input, LastInput::Pad | LastInput::PlayStationPad) {
+        LAST_PAD_MS.store(prompt_clock_ms(), Ordering::Relaxed);
+    }
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// Returns `true` if a controller input was recorded within `within_ms`.
+pub(crate) fn pad_input_recent(within_ms: u64) -> bool {
+    let last = LAST_PAD_MS.load(Ordering::Relaxed);
+    last != 0 && prompt_clock_ms().saturating_sub(last) <= within_ms
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
@@ -1527,7 +1558,7 @@ fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: O
 fn host_activity(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> Option<LastInput> {
     let mut activity = None;
     for (pad, &is_ps) in pads.iter().zip(ps_slots) {
-        if pad.is_some_and(|p| p.pressed()) {
+        if pad.is_some_and(|p| p.prompt_active()) {
             if is_ps {
                 return Some(LastInput::PlayStationPad);
             }
@@ -1549,7 +1580,7 @@ fn select_host_pads(
         pads.fill(None);
         activity = None;
     }
-    if hid.is_some_and(|pad| pad.pressed()) {
+    if hid.is_some_and(|pad| pad.prompt_active()) {
         return Some(LastInput::PlayStationPad);
     }
     activity
@@ -2738,7 +2769,7 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && ((!refused && !keys.is_empty()) || typed.pressed()) {
+        if !pad.pressed() && ((!refused && !keys.is_empty()) || typed.pressed()) && !pad_input_recent(150) {
             note_input(LastInput::KeyboardMouse);
         }
         // Compare the title's keys after F10 and pipeline filtering, before

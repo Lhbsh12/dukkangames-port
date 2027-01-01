@@ -48,11 +48,19 @@ fn style(last: Option<LastInput>, playstation_pad: bool, other_pad: bool, bindin
     }
 }
 
+fn should_install_hook(external_input_mod: bool) -> bool {
+    !external_input_mod
+}
+
 /// Has the game's pictures of the buttons drawn anew where the player's choice wants others.
 ///
 /// # Safety
 /// `image` is the game's program, mapped and bound, and nothing of it runs yet.
 pub(crate) unsafe fn install(image: &LoadedImage) {
+    if !should_install_hook(crate::external_input_mod()) {
+        tracing::info!("prompts: external input mod owns button prompts; leaving hook to it");
+        return;
+    }
     if mnk::enabled() {
         larp_game::prompts::use_bound_keys(mnk::bound_keys());
     }
@@ -121,5 +129,11 @@ mod tests {
         assert_eq!(before(false, true, true), None);
         assert_eq!(before(false, false, true), Some(Style::KeyCaps));
         assert_eq!(before(false, false, false), None);
+    }
+
+    #[test]
+    fn skips_hook_when_external_input_mod_is_loaded() {
+        assert!(!should_install_hook(true));
+        assert!(should_install_hook(false));
     }
 }

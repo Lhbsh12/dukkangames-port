@@ -194,7 +194,7 @@ jobs:
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
               Where-Object FullName -match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found on runner' }
-            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe', 'dist/dukkangames-port-win64/DukkanGamesEngine-znver5.exe')) {
+            foreach ($bin in @('dist/dukkangames-port-win64/DukkanGamesEngine.exe', 'dist/dukkangames-port-win64/DukkanGamesPort.exe', 'dist/dukkangames-port-win64/presets/classic-engine/DukkanGamesClassic.exe', 'dist/dukkangames-port-win64/DukkanGamesEngine-znver5.exe')) {
               if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { continue }
               & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $bin" }
@@ -202,7 +202,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed for $bin" }
             }
             Compress-Archive -Path dist/dukkangames-port-win64/* -DestinationPath dist/dukkangames-port-win64.zip -Force
-            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64/*.exe | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value }) | Where-Object { \$_ }); if (\$ids.Count -lt 2) { throw 'Signed binaries lost DUKKAN-PORT-BUILD-ID' } }"
+            & pwsh -NoProfile -Command "& { \$ids = @((Get-ChildItem dist/dukkangames-port-win64 -Recurse -Filter '*.exe' | ForEach-Object { \$t = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes(\$_.FullName)); [regex]::Match(\$t, 'DUKKAN-PORT-BUILD-ID:[0-9a-f]{12}-\d{14};').Value }) | Where-Object { \$_ }); if (\$ids.Count -lt 3) { throw 'Signed binaries lost DUKKAN-PORT-BUILD-ID' } }"
           } finally {
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }

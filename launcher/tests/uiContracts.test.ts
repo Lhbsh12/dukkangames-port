@@ -163,10 +163,12 @@ test('v10TuneMode, vramResolutions, and 6 VRAM preset cards + Custom bar are wir
   assert.match(tsMain, /case 'series-x':[\s\S]*?return '12gb-vram'/)
   assert.match(tsMain, /case 'ps5-pro':[\s\S]*?return '16gb-vram'/)
 
-  // <card>:<res> override slot keying & v8| signature at both startup and refreshDualEngineStatus
+  // <card>:<res> override slot keying & v10| signature at both startup and refreshDualEngineStatus
   assert.match(tsMain, /function tierOverrideKey\(card: TuneCardId, res: VramResolutionSlug\): string \{\s*return `\$\{card\}:\$\{res\}`\s*\}/)
-  const v8SigMatches = [...tsMain.matchAll(/`v8\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}`/g)]
-  assert.ok(v8SigMatches.length >= 2, `Expected >= 2 v8| signature builders in main.ts, found ${v8SigMatches.length}`)
+  assert.match(tsMain, /function defaultVramResolutionFor\(_mode: string\): VramResolutionSlug \{\s*return '1080p'\s*\}/)
+  assert.match(tsMain, /if \(!config\.autoTunedSignature\.startsWith\('v10\|'\)\) \{\s*config\.vramTierOverrides = \{\}\s*\}/)
+  const v10SigMatches = [...tsMain.matchAll(/`v10\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}\|\$\{[^}]+\}`/g)]
+  assert.ok(v10SigMatches.length >= 2, `Expected >= 2 v10| signature builders in main.ts, found ${v10SigMatches.length}`)
 })
 
 test('main.rs emits launch-mode-changed and main.ts listens to switch Quick Play (780x500) vs full shell (1360x880)', () => {
@@ -421,17 +423,21 @@ test('v1.1 slimmed Custom Quick Settings exposes everyday controls cleanly and l
     'crowd_density',
     'traffic_density',
     'motion_blur',
+    'quick-dlss-preset',
+    'quick-dlss-int8',
+    'ray_reconstruction',
+    'beer_rr',
     'quick-open-advanced',
   ]) {
     assert.ok(modalSrc.includes(key), `Slim Custom Quick Settings missing everyday control: ${key}`)
   }
   // Overcrowded low-level engine knobs are kept in Settings -> Advanced, NOT in Custom modal
-  for (const advOnly of ['bvh_quality', 'ssro_sample_count', 'decoration_resolution_shift', 'small_cull_threshold', 'vrs_enabled', 'dlssInt8']) {
+  for (const advOnly of ['bvh_quality', 'ssro_sample_count', 'decoration_resolution_shift', 'small_cull_threshold', 'vrs_enabled']) {
     assert.ok(!modalSrc.includes(advOnly), `Slim Custom Quick Settings should not expose advanced knob: ${advOnly}`)
   }
 
   for (const dict of [en, ar] as const) {
-    for (const k of ['cardSelectorLabel', 'presetDefaultBadge', 'presetEditedBadge', 'sectionWorld', 'labelFrameBoost', 'labelImageQuality'] as const) {
+    for (const k of ['cardSelectorLabel', 'presetDefaultBadge', 'presetEditedBadge', 'sectionDlssRt', 'sectionWorld', 'labelFrameBoost', 'labelImageQuality'] as const) {
       assert.ok(dict.quickModal[k], `missing quickModal.${k}`)
     }
   }
@@ -469,9 +475,9 @@ test('v1.1 Home & Quick Play remove Driver 621 banner, wire Case 6 auto-DRS Fix 
   )
   assert.match(qpFixFn, /autoDrsShown && check\.id === 'nvprofile'/)
   assert.match(tsMain, /function renderQuickPlayView\(\)[\s\S]*?renderDualEngineBannersHtml\(\)/)
-  // Minimal-jargon Fast Mode ready line (no raw pipelines jargon on Home)
-  assert.equal(en.nativePrep.readyLine, 'Fast Mode is ready.')
-  assert.equal(ar.nativePrep.readyLine, 'الوضع السريع جاهز الآن.')
+  // Minimal-jargon Native Mode ready line (no raw pipelines jargon on Home)
+  assert.equal(en.nativePrep.readyLine, 'Native Mode is ready.')
+  assert.equal(ar.nativePrep.readyLine, 'الوضع الأصلي جاهز الآن.')
 
   // Post-fix live refresh awaits refreshDualEngineStatus
   const rebarStart = tsMain.indexOf('async function refreshRebarStatus()')
@@ -481,10 +487,10 @@ test('v1.1 Home & Quick Play remove Driver 621 banner, wire Case 6 auto-DRS Fix 
   assert.match(rebarSection, /await Promise\.all\(\[refreshDualEngineStatus\(\), refreshSetup\(\)\]\)/)
 
   // Minimal-jargon EN & AR customer copy
-  assert.equal(en.dualEngine.badgeNative, 'Fast Mode')
-  assert.equal(en.dualEngine.badgeClassic, 'Standard Mode')
-  assert.equal(ar.dualEngine.badgeNative, 'الوضع السريع')
-  assert.equal(ar.dualEngine.badgeClassic, 'الوضع القياسي')
+  assert.equal(en.dualEngine.badgeNative, 'Native Mode')
+  assert.equal(en.dualEngine.badgeClassic, 'Classic')
+  assert.equal(ar.dualEngine.badgeNative, 'الوضع الأصلي')
+  assert.equal(ar.dualEngine.badgeClassic, 'كلاسيك')
   for (const dict of [en, ar] as const) {
     assert.ok(dict.dualEngine.case5AutoSetupTitle && dict.dualEngine.case5AutoSetupBody)
     assert.ok(dict.dualEngine.case6AutoDrsTitle && dict.dualEngine.case6AutoDrsBody)
@@ -599,9 +605,11 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
   assert.match(classicFn, /gs\.beer_rr = 'off'/)
   assert.match(classicFn, /gs\.async_compute_enabled = 'off'/)
   assert.match(classicFn, /gs\.vrs_enabled = 'off'/)
-  assert.match(classicFn, /gs\.upscaler_sharpening = '0\.2'/)
+  assert.match(classicFn, /gs\.upscaler_sharpening = '0\.5'/)
   assert.match(classicFn, /gs\.perf_alerts = 'off'/)
   assert.match(classicFn, /gs\.frame_rate = '30'/)
+  assert.match(classicFn, /const upscalerMode = 'balanced'/)
+  assert.match(classicFn, /const baseDlssPreset = isRtx \? 'L' : 'default'/)
   assert.doesNotMatch(classicFn, /CLASSIC_SMOOTH_ENV_FX|CLASSIC_SAFE_RT_SHADOW_TRIMS|CLASSIC_SAFE_DIR_SHADOW_TRIMS/)
   assert.match(classicFn, /keptMipsMb = 128/)
   assert.match(classicFn, /streamBudget = 1500/)
@@ -623,10 +631,11 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
   assert.match(nativeFn, /const isAmd = !isRtx && \/amd\|radeon\/i\.test\(gpuLower\)/)
   assert.match(nativeFn, /const isIntel = !isRtx && !isAmd && \/intel\|arc\/i\.test\(gpuLower\)/)
   assert.match(nativeFn, /vrs_enabled:\s*'off'/)
-  assert.match(nativeFn, /upscaler_sharpening:\s*'0\.3'/)
+  assert.match(nativeFn, /upscaler_sharpening:\s*'0\.5'/)
   assert.match(nativeFn, /const allowMfgTier = normalizedMode !== '6gb-vram'/)
-  assert.match(nativeFn, /frameRate = '30'/)
-  assert.match(nativeFn, /let frameRate = '40'/)
+  assert.match(nativeFn, /const frameRate = '30'/)
+  assert.match(nativeFn, /const upscalerMode = 'balanced'/)
+  assert.match(nativeFn, /const baseDlssPreset = isRtx \? 'L' : 'default'/)
 
   const classicRs = rsPcsetup.slice(
     rsPcsetup.indexOf('if preset_engine == PresetEngine::Classic'),
@@ -695,22 +704,26 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
     ) as Record<string, any>
   }
 
-  // RTX 50 Direct Native 8gb-vram -> native 4x DLSS FG with useMfgUnlocker=false
+  // RTX 50 Direct Native 8gb-vram -> native 4x DLSS FG with useMfgUnlocker=true (guarded at runtime)
   const rtx50Native = runFallback({ gpu: 'NVIDIA GeForce RTX 5090', cores: 16, cpu: 'Ryzen 7', mode: '8gb-vram', engine: 'native' })
   assert.equal(rtx50Native.frameGenerator, 'dlss')
   assert.equal(rtx50Native.frameGeneration, '4x')
-  assert.equal(rtx50Native.useMfgUnlocker, false)
+  assert.equal(rtx50Native.useMfgUnlocker, true)
+  assert.equal(rtx50Native.dlssPreset, 'L')
   assert.equal(rtx50Native.dlssInt8, 'off')
-  assert.equal(rtx50Native.frameRate, '40')
+  assert.equal(rtx50Native.upscalerMode, 'balanced')
+  assert.equal(rtx50Native.frameRate, '30')
   assert.equal(rtx50Native.gameSettings.vrs_enabled, 'off')
-  assert.equal(rtx50Native.gameSettings.upscaler_sharpening, '0.3')
+  assert.equal(rtx50Native.gameSettings.upscaler_sharpening, '0.5')
 
   // RTX 50 Direct Native 6gb-vram -> safe FG-OFF/2x XeSS, 30 FPS
   const rtx50Native6gb = runFallback({ gpu: 'NVIDIA GeForce RTX 5060', cores: 8, cpu: 'i5', mode: '6gb-vram', variant: '720p', engine: 'native' })
   assert.equal(rtx50Native6gb.resolution, '1280x720')
   assert.equal(rtx50Native6gb.frameGenerator, 'xess')
   assert.equal(rtx50Native6gb.frameGeneration, '2x')
-  assert.equal(rtx50Native6gb.useMfgUnlocker, false)
+  assert.equal(rtx50Native6gb.useMfgUnlocker, true)
+  assert.equal(rtx50Native6gb.dlssPreset, 'L')
+  assert.equal(rtx50Native6gb.upscalerMode, 'balanced')
   assert.equal(rtx50Native6gb.frameRate, '30')
   assert.equal(rtx50Native6gb.smallCullThreshold, '4')
   assert.equal(rtx50Native6gb.gameSettings.small_cull_threshold, '4')
@@ -718,6 +731,8 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
   const rtx20Classic6gb = runFallback({ gpu: 'NVIDIA GeForce RTX 2060', cores: 12, cpu: 'i5', mode: '6gb-vram', variant: '1080p', engine: 'classic' })
   assert.equal(rtx20Classic6gb.smallCullThreshold, '4')
   assert.equal(rtx20Classic6gb.gameSettings.small_cull_threshold, '4')
+  assert.equal(rtx20Classic6gb.dlssPreset, 'L')
+  assert.equal(rtx20Classic6gb.upscalerMode, 'balanced')
   assert.equal(rtx20Classic6gb.gameSettings.directional_shadow_quality, 'default')
   assert.equal(rtx20Classic6gb.gameSettings.volumetrics_quality, 'default')
   assert.equal(rtx20Classic6gb.gameSettings.water_quality, 'default')
@@ -726,13 +741,14 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
   assert.equal(rtx20Classic6gb.gameSettings.rt_lod_light_shadows, 'default')
   assert.equal(rtx20Classic6gb.gameSettings.rt_dynamic_shadows, 'default')
 
-  // RTX 40 Classic 8gb-vram -> 3x DLSS with useMfgUnlocker=true, CleanSharp v4 (quality, km=512, sb=3000, 50/40/40)
+  // RTX 40 Classic 8gb-vram -> 3x DLSS with useMfgUnlocker=true, CleanSharp v4 (balanced, 0.5, km=512, sb=3000, 50/40/40)
   const rtx40Classic = runFallback({ gpu: 'NVIDIA GeForce RTX 4070', cores: 16, cpu: 'Ryzen 7', mode: '8gb-vram', variant: '2k', engine: 'classic' })
   assert.equal(rtx40Classic.resolution, '2560x1440')
   assert.equal(rtx40Classic.frameGenerator, 'dlss')
   assert.equal(rtx40Classic.frameGeneration, '3x')
   assert.equal(rtx40Classic.useMfgUnlocker, true)
-  assert.equal(rtx40Classic.upscalerMode, 'quality')
+  assert.equal(rtx40Classic.dlssPreset, 'L')
+  assert.equal(rtx40Classic.upscalerMode, 'balanced')
   assert.equal(rtx40Classic.texture, 'default')
   assert.equal(rtx40Classic.drawScale, '50%')
   assert.equal(rtx40Classic.crowdDensity, '40%')
@@ -741,7 +757,7 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
   assert.equal(rtx40Classic.streamBudget, 3000)
   assert.equal(rtx40Classic.frameRate, '30')
   assert.equal(rtx40Classic.gameSettings.vrs_enabled, 'off')
-  assert.equal(rtx40Classic.gameSettings.upscaler_sharpening, '0.2')
+  assert.equal(rtx40Classic.gameSettings.upscaler_sharpening, '0.5')
   assert.equal(rtx40Classic.gameSettings.perf_alerts, 'off')
   assert.equal(rtx40Classic.gameSettings.particle_quality, 'low')
   assert.equal(rtx40Classic.gameSettings.shadow_grass_shadows, 'low')
@@ -751,23 +767,30 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
     assert.equal(rtx40Classic.gameSettings[untouched], 'default', `Classic fallback must match pcsetup.rs and leave ${untouched} at default`)
   }
 
-  // RTX 30 Direct Native 8gb-vram -> l-int8 + xess 2x; AMD -> fsr 2x
+  // RTX 30 Direct Native 8gb-vram -> l-int8 + L + xess 2x; AMD -> fsr 2x
   const rtx30Native = runFallback({ gpu: 'NVIDIA GeForce RTX 3070', cores: 16, cpu: 'i5', mode: '8gb-vram', engine: 'native' })
+  assert.equal(rtx30Native.dlssPreset, 'L')
   assert.equal(rtx30Native.dlssInt8, 'l-int8')
   assert.equal(rtx30Native.frameGenerator, 'xess')
   assert.equal(rtx30Native.frameGeneration, '2x')
-  assert.equal(rtx30Native.upscalerMode, 'quality')
+  assert.equal(rtx30Native.useMfgUnlocker, true)
+  assert.equal(rtx30Native.upscalerMode, 'balanced')
+  assert.equal(rtx30Native.frameRate, '30')
   assert.equal(rtx30Native.drawScale, '50%')
 
   const amdClassic = runFallback({ gpu: 'AMD Radeon RX 7800 XT', cores: 16, cpu: 'Ryzen 7', mode: '16gb-vram', variant: '4k', engine: 'classic' })
+  assert.equal(amdClassic.console, 'series-x')
   assert.equal(amdClassic.resolution, '3840x2160')
   assert.equal(amdClassic.upscaler, 'fsr')
+  assert.equal(amdClassic.upscalerMode, 'balanced')
   assert.equal(amdClassic.frameGenerator, 'fsr')
   assert.equal(amdClassic.frameGeneration, '2x')
+  assert.equal(amdClassic.useMfgUnlocker, true)
   assert.equal(amdClassic.keptMipsMb, 1024)
   assert.equal(amdClassic.streamBudget, 5000)
 
-  // i5-14400F paired with 24 GB GPU keeps exact CleanSharp v4 CPU/world/FX lock on both engines
+  // i5-14400F paired with 24 GB GPU keeps exact CleanSharp v4 CPU/world/FX lock on both engines,
+  // steps console up to series-x, and enables RR + Max RT on RTX Direct Native.
   for (const engine of ['classic', 'native'] as const) {
     const imbalanced24 = runFallback({
       gpu: 'NVIDIA GeForce RTX 4090',
@@ -777,10 +800,16 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
       variant: '4k',
       engine,
     })
-    assert.equal(imbalanced24.upscalerMode, 'quality')
+    const expRr = engine === 'native' ? 'on' : 'off'
+    assert.equal(imbalanced24.console, 'series-x')
+    assert.equal(imbalanced24.upscalerMode, 'balanced')
+    assert.equal(imbalanced24.frameRate, '30')
+    assert.equal(imbalanced24.dlssPreset, 'L')
+    assert.equal(imbalanced24.useMfgUnlocker, true)
     assert.equal(imbalanced24.drawScale, '50%')
     assert.equal(imbalanced24.crowdDensity, '40%')
     assert.equal(imbalanced24.trafficDensity, '40%')
+    assert.equal(imbalanced24.gameSettings.upscaler_sharpening, '0.5')
     assert.equal(imbalanced24.gameSettings.small_cull_threshold, '2')
     assert.equal(imbalanced24.gameSettings.bvh_quality, 'low')
     assert.equal(imbalanced24.gameSettings.particle_quality, 'low')
@@ -789,8 +818,8 @@ test('v1.1 6-card Classic & Direct Native preset parity between pcsetup.rs and m
     assert.equal(imbalanced24.gameSettings.shadow_particle_shadows, 'off')
     assert.equal(imbalanced24.gameSettings.volumetrics_lighting_quality, 'low')
     assert.equal(imbalanced24.gameSettings.ssro_sample_count, '1')
-    assert.equal(imbalanced24.gameSettings.ray_reconstruction, 'off')
-    assert.equal(imbalanced24.gameSettings.beer_rr, 'off')
+    assert.equal(imbalanced24.gameSettings.ray_reconstruction, expRr)
+    assert.equal(imbalanced24.gameSettings.beer_rr, expRr)
     assert.equal(imbalanced24.gameSettings.max_tex_upgrades_per_frame, '2')
     assert.equal(imbalanced24.gameSettings.ped_max_texture_quality, 'ultra')
     assert.equal(imbalanced24.gameSettings.ped_prop_max_texture_quality, 'ultra')

@@ -143,6 +143,7 @@ const ALLOWED_CLASSIC_KEYS = new Set([
   'dualEngine.classicLowDiskTitle',
   'dualEngine.classicLowDiskBody',
   'dualEngine.transientFallbackNotice',
+  'dualEngine.case4Win11Note',
 ]);
 const ALLOWED_CLASSIC_EXACT_AR = new Set([
   'Thmanyah Serif',

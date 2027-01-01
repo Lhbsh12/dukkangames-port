@@ -3035,8 +3035,8 @@ function clampResolutionToCard(
   return allowed[0] ?? '1080p'
 }
 
-function defaultVramResolutionFor(mode: string): VramResolutionSlug {
-  return clampResolutionToCard(availableVramResolutionsFor(mode), monitorTargetResolutionSlug())
+function defaultVramResolutionFor(_mode: string): VramResolutionSlug {
+  return '1080p'
 }
 
 function normalizeVramResolutionFor(mode: string, raw?: string | null): VramResolutionSlug {
@@ -3239,6 +3239,26 @@ function renderQuickToggleTile(key: string, fallbackLabel: string): string {
     </div>`
 }
 
+function renderQuickLaunchSelectTile(id: string, key: 'dlssPreset' | 'dlssInt8'): string {
+  const field = launchFields.find(f => f.key === key)
+  if (!field || !field.choices) return ''
+  const dim = getFieldDimState(key).disabled
+  const current = String(config.launch[key] ?? 'default')
+  const opts = field.choices
+    .map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(trExact(l))}</option>`)
+    .join('')
+  return `
+    <div class="quick-modal-tile${dim ? ' is-dimmed' : ''}">
+      <label class="quick-tile-label" for="${id}">${esc(trExact(field.label))}</label>
+      <div class="select-wrap">
+        <select id="${id}" class="select-native" data-option="${esc(key)}"${dim ? ' disabled' : ''}>
+          ${opts}
+        </select>
+        <span class="select-chevron">${icons.chevron}</span>
+      </div>
+    </div>`
+}
+
 function renderQuickSettingsModal(): string {
   const upscalerModeDim = getFieldDimState('upscaler_mode').disabled
   const fgDim = getFieldDimState('frame_generation').disabled
@@ -3318,6 +3338,16 @@ function renderQuickSettingsModal(): string {
                 <span class="quick-tile-label">${esc(trExact('Texture detail'))}</span>
                 ${renderSegmentedHtml('setting', 'texture_detail', settingValue('texture_detail'), segmentedTitleControls.texture_detail)}
               </div>
+            </div>
+          </div>
+
+          <div class="quick-modal-section">
+            <div class="quick-modal-section-title">${esc(t('quickModal.sectionDlssRt'))}</div>
+            <div class="quick-modal-grid">
+              ${renderQuickLaunchSelectTile('quick-dlss-preset', 'dlssPreset')}
+              ${renderQuickLaunchSelectTile('quick-dlss-int8', 'dlssInt8')}
+              ${renderQuickToggleTile('ray_reconstruction', 'Ray Reconstruction Experimental')}
+              ${renderQuickToggleTile('beer_rr', 'Max Ray Tracing')}
             </div>
           </div>
 
@@ -3609,10 +3639,6 @@ function renderHeroPlayCard(): string {
               <img src="${dukkanMarkUrl}" alt="" aria-hidden="true">
               <span>${esc(t('brand.heroBadge'))}</span>
             </span>
-            <span class="dukkan-hero-status" id="hero-status-pill">
-              <span class="dot ${gate.dotClass}"></span>
-              <span>${esc(gate.statusText)}</span>
-            </span>
             ${renderDualEngineBadgeHtml()}
           </div>
           <h2 class="dukkan-hero-title" id="hero-title">${esc(gate.heroTitle)}</h2>
@@ -3631,30 +3657,25 @@ function renderHeroPlayCard(): string {
     </section>`
 }
 
-function renderHomeEditionsStrip(): string {
+function renderHomeEditionsInline(): string {
   return `
-    <section class="home-editions-strip" id="home-editions-strip" aria-label="${esc(t('play.editionsTitle'))}">
-      <div class="home-edition-card">
-        <div class="home-edition-copy">
-          <label class="home-edition-label" for="home-ultimate-edition">${esc(trExact('Ultimate Edition'))}</label>
-          <span class="home-edition-desc">${esc(t('play.ultimateDesc'))}</span>
-        </div>
-        <label class="switch">
+    <div class="save-edition-toggles" id="home-editions-strip" role="group" aria-label="${esc(t('play.editionsTitle'))}">
+      <label class="save-edition-toggle" for="home-ultimate-edition" title="${esc(t('play.ultimateDesc'))}">
+        <span class="save-edition-label">${esc(trExact('Ultimate Edition'))}</span>
+        <span class="switch">
           <input id="home-ultimate-edition" type="checkbox" data-option="ultimateEdition"${config.launch.ultimateEdition ? ' checked' : ''}>
           <span class="switch-track"></span>
-        </label>
-      </div>
-      <div class="home-edition-card">
-        <div class="home-edition-copy">
-          <label class="home-edition-label" for="home-vice-city-pack">${esc(trExact('Vice City Pack'))}</label>
-          <span class="home-edition-desc">${esc(t('play.viceCityDesc'))}</span>
-        </div>
-        <label class="switch">
+        </span>
+      </label>
+      <span class="save-edition-sep" aria-hidden="true"></span>
+      <label class="save-edition-toggle" for="home-vice-city-pack" title="${esc(t('play.viceCityDesc'))}">
+        <span class="save-edition-label">${esc(trExact('Vice City Pack'))}</span>
+        <span class="switch">
           <input id="home-vice-city-pack" type="checkbox" data-option="viceCityPack"${config.launch.viceCityPack ? ' checked' : ''}>
           <span class="switch-track"></span>
-        </label>
-      </div>
-    </section>`
+        </span>
+      </label>
+    </div>`
 }
 
 function renderPlay(): string {
@@ -3662,7 +3683,6 @@ function renderPlay(): string {
     return `
       <div class="play-stack">
         ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
       </div>`
   }
 
@@ -3680,12 +3700,11 @@ function renderPlay(): string {
         loading: saveProfilesLoading,
         busy: saveProfilesBusy,
         locked: profileLocked,
+        editionsHtml: renderHomeEditionsInline(),
       })}
       <div class="home-fix-slot" id="home-fix-slot">${renderHomePcFixAlert()}</div>
       ${renderHomeQuickStrip()}
-      ${renderHomeEditionsStrip()}
       ${renderSmartTuneCard()}
-      <div class="facts-bar" id="play-facts">${renderFactsBarInner()}</div>
       <section class="live-panel" id="hero-telemetry" aria-label="${esc(t('status.liveStatsLabel'))}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${esc(t('play.frameRateLabel'))}</span>
@@ -5937,21 +5956,21 @@ function resolveEngineFg(
 ): { frameGen: string; frameGenKind: string; useMfgUnlocker: boolean } {
   if (is50) {
     return allowMfgTier
-      ? { frameGen: '4x', frameGenKind: 'dlss', useMfgUnlocker: false }
-      : { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: false }
+      ? { frameGen: '4x', frameGenKind: 'dlss', useMfgUnlocker: true }
+      : { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: true }
   }
   if (is40) {
     return allowMfgTier
       ? { frameGen: '3x', frameGenKind: 'dlss', useMfgUnlocker: true }
-      : { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: false }
+      : { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: true }
   }
   if (isRtx || isIntel) {
-    return { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: false }
+    return { frameGen: '2x', frameGenKind: 'xess', useMfgUnlocker: true }
   }
   if (isAmd) {
-    return { frameGen: '2x', frameGenKind: 'fsr', useMfgUnlocker: false }
+    return { frameGen: '2x', frameGenKind: 'fsr', useMfgUnlocker: true }
   }
-  return { frameGen: 'off', frameGenKind: 'default', useMfgUnlocker: false }
+  return { frameGen: 'off', frameGenKind: 'default', useMfgUnlocker: true }
 }
 
 function applyClassicFallbackOverrides(
@@ -5973,7 +5992,7 @@ function applyClassicFallbackOverrides(
   gs.display_mode = 'borderless'
   gs.hdr = 'off'
   gs.upscaler_sharpener = 'rcas'
-  gs.upscaler_sharpening = '0.2'
+  gs.upscaler_sharpening = '0.5'
   gs.reflex = isRtx ? 'on' : 'off'
   gs.motion_blur = 'off'
   gs.depth_of_field = 'off'
@@ -5984,7 +6003,12 @@ function applyClassicFallbackOverrides(
   gs.vrs_enabled = 'off'
   gs.perf_alerts = 'off'
   gs.frame_rate = '30'
-  gs.dlss_preset = 'default'
+  const baseDlssPreset = isRtx ? 'L' : 'default'
+  if (isRtx) {
+    gs.dlss_preset = 'l'
+  } else {
+    gs.dlss_preset = 'default'
+  }
   if (profile.upscaler && profile.upscaler !== 'default') {
     gs.upscaler = profile.upscaler
   }
@@ -6000,7 +6024,8 @@ function applyClassicFallbackOverrides(
 
   let keptMipsMb = 512
   let streamBudget = 3000
-  let upscalerMode = 'quality'
+  const upscalerMode = 'balanced'
+  const consoleMode = normalizedMode === '16gb-vram' || normalizedMode === '24gb-vram' ? 'series-x' : 'series-s'
   let dCap = 50
   let denCap = 40
 
@@ -6017,7 +6042,6 @@ function applyClassicFallbackOverrides(
   if (normalizedMode === '6gb-vram') {
     keptMipsMb = 128
     streamBudget = 1500
-    upscalerMode = 'performance'
     dCap = 40
     denCap = 25
     gs.texture_detail = '2 levels down'
@@ -6032,7 +6056,6 @@ function applyClassicFallbackOverrides(
   } else if (normalizedMode === '8gb-vram') {
     keptMipsMb = 512
     streamBudget = 3000
-    upscalerMode = 'quality'
     gs.texture_detail = 'default'
     gs.texture_streaming_quality = 'default'
     gs.ped_max_texture_quality = 'low'
@@ -6045,7 +6068,6 @@ function applyClassicFallbackOverrides(
   } else if (normalizedMode === '10gb-vram') {
     keptMipsMb = 640
     streamBudget = 3500
-    upscalerMode = 'quality'
     gs.texture_detail = 'default'
     gs.texture_streaming_quality = 'medium'
     gs.ped_max_texture_quality = 'medium'
@@ -6058,7 +6080,6 @@ function applyClassicFallbackOverrides(
   } else if (normalizedMode === '12gb-vram') {
     keptMipsMb = 768
     streamBudget = 4000
-    upscalerMode = 'quality'
     gs.texture_detail = 'default'
     gs.texture_streaming_quality = 'medium'
     gs.ped_max_texture_quality = 'high'
@@ -6071,7 +6092,6 @@ function applyClassicFallbackOverrides(
   } else if (normalizedMode === '16gb-vram') {
     keptMipsMb = 1024
     streamBudget = 5000
-    upscalerMode = 'quality'
     gs.texture_detail = 'default'
     gs.texture_streaming_quality = 'high'
     gs.ped_max_texture_quality = 'high'
@@ -6085,7 +6105,6 @@ function applyClassicFallbackOverrides(
     // 24gb-vram
     keptMipsMb = 1536
     streamBudget = 6000
-    upscalerMode = 'quality'
     gs.texture_detail = 'default'
     gs.texture_streaming_quality = 'high'
     gs.ped_max_texture_quality = 'ultra'
@@ -6109,11 +6128,11 @@ function applyClassicFallbackOverrides(
   return {
     ...profile,
     cpuTuned: cpuCapDraw < dCap || cpuCapDensity < denCap,
-    console: 'series-s',
+    console: consoleMode,
     resolution: profile.resolution,
     texture: gs.texture_detail,
     upscalerMode: gs.upscaler && gs.upscaler !== 'default' ? upscalerMode : 'default',
-    dlssPreset: 'default',
+    dlssPreset: baseDlssPreset,
     dlssInt8: 'off',
     frameGeneration: frameGen,
     frameGenerator: frameGenKind,
@@ -6124,7 +6143,7 @@ function applyClassicFallbackOverrides(
     smallCullThreshold: gs.small_cull_threshold,
     frameRate: '30',
     asyncCompute: false,
-    upscalerSharpening: '0.2',
+    upscalerSharpening: '0.4',
     keptMipsMb,
     streamBudget,
     gameSettings: gs,
@@ -6195,7 +6214,7 @@ function fallbackNativeHardwareProfile(
   const tier = is50 ? 'rtx50' : is40 ? 'rtx40' : isRtx ? 'rtx2030' : 'fallback'
   const baseUpscaler = isRtx ? 'dlss' : isAmd ? 'fsr' : isIntel ? 'xess' : 'default'
   const baseReflex = isRtx ? 'on' : 'off'
-  const baseDlssPreset = isRtx ? (is50 || is40 ? 'L' : 'K') : 'default'
+  const baseDlssPreset = isRtx ? 'L' : 'default'
   const dlssInt8 = isRtx && !is40 && !is50 ? 'l-int8' : 'off'
   const allowMfgTier = normalizedMode !== '6gb-vram'
   const { frameGen, frameGenKind, useMfgUnlocker } = resolveEngineFg(
@@ -6210,8 +6229,8 @@ function fallbackNativeHardwareProfile(
   const resolution = resolutionSlugToDims(resSlug)
 
   let consoleMode = 'series-s'
-  let frameRate = '40'
-  let upscalerMode = 'quality'
+  const frameRate = '30'
+  const upscalerMode = 'balanced'
   let texture = 'default'
   let texStream = 'default'
   let dCap = 50
@@ -6233,12 +6252,10 @@ function fallbackNativeHardwareProfile(
   const decalQ = 'low'
   const partQ = 'low'
   const dirShadow: string | null = null
-  const useRr = false
+  const useRr = isRtx && (normalizedMode === '16gb-vram' || normalizedMode === '24gb-vram')
 
   if (normalizedMode === '6gb-vram') {
     consoleMode = 'series-s'
-    frameRate = '30'
-    upscalerMode = 'performance'
     texture = '2 levels down'
     texStream = 'low'
     dCap = 40
@@ -6252,8 +6269,6 @@ function fallbackNativeHardwareProfile(
     maxTexUpgrades = capTexUp('1')
   } else if (normalizedMode === '8gb-vram') {
     consoleMode = 'series-s'
-    frameRate = '40'
-    upscalerMode = 'quality'
     texture = 'default'
     texStream = 'default'
     pedT = 'low'
@@ -6263,8 +6278,6 @@ function fallbackNativeHardwareProfile(
     decShift = '2'
   } else if (normalizedMode === '10gb-vram') {
     consoleMode = 'series-s'
-    frameRate = '40'
-    upscalerMode = 'quality'
     texture = 'default'
     texStream = 'medium'
     pedT = 'medium'
@@ -6274,8 +6287,6 @@ function fallbackNativeHardwareProfile(
     decShift = '1'
   } else if (normalizedMode === '12gb-vram') {
     consoleMode = 'series-s'
-    frameRate = '40'
-    upscalerMode = 'quality'
     texture = 'default'
     texStream = 'medium'
     pedT = 'high'
@@ -6285,8 +6296,6 @@ function fallbackNativeHardwareProfile(
     decShift = '1'
   } else if (normalizedMode === '16gb-vram') {
     consoleMode = 'series-x'
-    frameRate = '40'
-    upscalerMode = 'quality'
     texture = 'default'
     texStream = 'high'
     pedT = 'high'
@@ -6297,8 +6306,6 @@ function fallbackNativeHardwareProfile(
   } else {
     // 24gb-vram
     consoleMode = 'series-x'
-    frameRate = '40'
-    upscalerMode = 'quality'
     texture = 'default'
     texStream = 'high'
     pedT = 'ultra'
@@ -6327,7 +6334,7 @@ function fallbackNativeHardwareProfile(
     texture_detail: texture,
     reflex: baseReflex,
     upscaler_sharpener: 'rcas',
-    upscaler_sharpening: '0.3',
+    upscaler_sharpening: '0.5',
     small_cull_threshold: smallCull,
     max_tex_upgrades_per_frame: maxTexUpgrades,
     decoration_resolution_shift: decShift,
@@ -6679,7 +6686,7 @@ async function refreshDualEngineStatus(): Promise<DualEngineStatus | null> {
     hardwareProfileCache.clear()
     const normalized = normalizeTuneMode(config.v10TuneMode ?? config.autoTuneMode)
     if (VRAM_TUNE_CARDS[normalized]) {
-      const sig = `v8|${nextEngine}|${hardware.gpu ?? ''}|${hardware.vramBytes ?? 0}|${hardware.logicalCores ?? 0}|${hardware.cpu ?? ''}`
+      const sig = `v10|${nextEngine}|${hardware.gpu ?? ''}|${hardware.vramBytes ?? 0}|${hardware.logicalCores ?? 0}|${hardware.cpu ?? ''}`
       await applyHardwareTune(normalized, { silent: true, signature: sig })
     }
   }
@@ -7653,7 +7660,7 @@ function renderSetupRow(check: SetupCheck): string {
   const result = setupResults[check.id]
   const flags = [check.admin ? t('setup.adminFlag') : '', check.reboot ? t('setup.rebootFlag') : ''].filter(Boolean).join(' · ')
   return `
-    <article class="runtime-row setup-row" data-status="${esc(check.status)}">
+    <article class="runtime-row setup-row is-compact" data-status="${esc(check.status)}">
       <div class="runtime-info">
         <div class="runtime-title-line">
           <span class="dot ${dot}"></span>
@@ -7685,7 +7692,7 @@ function renderSaves(): string {
           const when = src.newest ? new Date(src.newest * 1000).toLocaleString() : t('setup.unknownDate')
           const slotsLabel = src.slots === 1 ? t('setup.saveSlotsSingular') : t('setup.saveSlotsPlural', { count: src.slots })
           return `
-            <article class="runtime-row">
+            <article class="runtime-row is-compact">
               <div class="runtime-info">
                 <div class="runtime-title-line">
                   <span class="dot ok"></span>
@@ -7751,7 +7758,7 @@ function renderSetup(): string {
       </section>
       <section class="card" aria-label="${esc(t('status.pcChecksLabel'))}">${list}</section>
       <section class="card" aria-label="${esc(t('status.optionalAddonsLabel'))}">
-        <article class="runtime-row">
+        <article class="runtime-row is-compact">
           <div class="runtime-info">
             <div class="runtime-title-line">
               <h2 class="runtime-title">${esc(t('setup.addonsTitle'))}</h2>
@@ -9466,7 +9473,7 @@ function mountShell(): void {
               <button type="button" class="dukkan-lang-toggle" data-set-lang="${nextLang}" title="${esc(t('brand.langSwitchTooltip'))}"><span class="lang-full">${esc(nextLangLabel)}</span><span class="lang-short" aria-hidden="true">${nextLang === 'en' ? 'EN' : 'ع'}</span></button>
               <div class="rail-utility-links">
                 <button type="button" class="dukkan-icon-link dukkan-discord-link" data-action="dukkan-discord" title="Discord" aria-label="Discord"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.74 19.74 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.1 13.1 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.292a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.3 12.3 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.84 19.84 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg></button>
-                <button type="button" class="dukkan-ext-link dukkan-wa-link" data-action="dukkan-whatsapp">${esc(t('brand.whatsappLink'))}</button>
+                <button type="button" class="dukkan-icon-link dukkan-wa-link" data-action="dukkan-whatsapp" title="WhatsApp" aria-label="WhatsApp"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12.04 2c-5.46 0-9.91 4.45-9.91 9.91 0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.816 9.816 0 0 0 12.04 2zm0 1.67c2.2 0 4.27.86 5.82 2.41a8.18 8.18 0 0 1 2.41 5.83c0 4.54-3.7 8.24-8.23 8.24-1.48 0-2.93-.39-4.19-1.15l-.3-.18-3.12.82.83-3.04-.2-.31a8.175 8.175 0 0 1-1.26-4.38c0-4.54 3.7-8.24 8.24-8.24zm-3.51 4.2c-.18 0-.48.07-.73.34s-.96.94-.96 2.29.98 2.66 1.12 2.84c.14.18 1.9 3.05 4.69 4.15 2.32.92 2.79.73 3.3.69.5-.05 1.62-.66 1.85-1.3.23-.64.23-1.19.16-1.3-.07-.11-.25-.18-.52-.32s-1.62-.8-1.87-.89c-.25-.09-.43-.14-.62.14-.18.27-.71.89-.87 1.07-.16.18-.32.21-.59.07s-1.15-.42-2.19-1.35c-.81-.72-1.36-1.61-1.52-1.88-.16-.27-.02-.42.12-.56.12-.12.27-.32.41-.48.14-.16.18-.27.27-.46.09-.18.05-.34-.02-.48-.07-.14-.62-1.49-.85-2.04-.22-.53-.45-.46-.62-.47z"/></svg></button>
               </div>
             </div>
           </div>
@@ -9498,6 +9505,7 @@ function mountShell(): void {
                 <span class="live-chip-label" id="topbar-live-label"></span>
               </span>
             </button>
+            <div class="facts-bar actionbar-facts" id="play-facts">${renderFactsBarInner()}</div>
             <div class="canvas-scroll-nav" id="canvas-scroll-nav" hidden>
               <button type="button" class="btn sm ghost" id="scroll-nav-up" data-action="scroll-up" title="${esc(t('actions.scrollUp'))}">▲ ${esc(t('actions.scrollUp'))}</button>
               <button type="button" class="btn sm ghost" id="scroll-nav-down" data-action="scroll-down" title="${esc(t('actions.scrollDown'))}">▼ ${esc(t('actions.scrollDown'))}</button>
@@ -9935,7 +9943,7 @@ async function main(): Promise<void> {
       hardwarePending = false
       await Promise.all([settingsReady, dualEngineReady])
       await resolveHardwareProfile()
-      const sig = `v8|${activePresetEngine()}|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
+      const sig = `v10|${activePresetEngine()}|${result.gpu ?? ''}|${result.vramBytes ?? 0}|${result.logicalCores ?? 0}|${result.cpu ?? ''}`
       if (settingsLoaded) {
         const overrides = hasSettingsOverrides(
           values,
@@ -9950,6 +9958,9 @@ async function main(): Promise<void> {
           hasSettingsOverrides: overrides,
         })
         if (decision === 'apply') {
+          if (!config.autoTunedSignature.startsWith('v10|')) {
+            config.vramTierOverrides = {}
+          }
           const targetMode = defaultTuneCardForHardware()
           const targetRes = defaultVramResolutionFor(targetMode)
           setVramResolution(targetMode, targetRes)

@@ -71,10 +71,11 @@ export interface SavePickerRenderOptions {
   busy: boolean
   locked: boolean
   compact?: boolean
+  editionsHtml?: string
 }
 
 export function renderSavePickerStrip(opts: SavePickerRenderOptions): string {
-  const { profiles, loading, busy, locked, compact = false } = opts
+  const { profiles, loading, busy, locked, compact = false, editionsHtml = '' } = opts
   const disabled = busy || locked || loading
   const active = profiles.find(p => p.active) ?? profiles[0]
 
@@ -181,12 +182,15 @@ export function renderSavePickerStrip(opts: SavePickerRenderOptions): string {
         </div>
       </div>
       <div class="save-picker-detail-row">
-        ${missionHtml}
-        ${
-          active?.updatedUnix
-            ? `<span class="save-meta-date">${escapeHtml(formatSaveDate(active.updatedUnix))}</span>`
-            : ''
-        }
+        <div class="save-picker-meta-summary">
+          ${missionHtml}
+          ${
+            active?.updatedUnix
+              ? `<span class="save-meta-date">${escapeHtml(formatSaveDate(active.updatedUnix))}</span>`
+              : ''
+          }
+        </div>
+        ${editionsHtml ? `<div class="save-picker-editions">${editionsHtml}</div>` : ''}
       </div>
     </section>`
 }

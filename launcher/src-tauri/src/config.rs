@@ -561,17 +561,10 @@ fn clamp_res_to_allowed(allowed: &'static [&'static str], slug: &'static str) ->
 }
 
 pub fn default_vram_resolution_for_monitor(
-    mode: &str,
-    monitor_size: Option<(u32, u32)>,
+    _mode: &str,
+    _monitor_size: Option<(u32, u32)>,
 ) -> &'static str {
-    let target = match monitor_size {
-        Some((w, h)) if w >= 3840 && h >= 2160 => "4k",
-        Some((w, h)) if w >= 2560 && h >= 1440 => "2k",
-        Some((w, h)) if w >= 1920 && h >= 1080 => "1080p",
-        Some((w, h)) if w > 0 && h > 0 => "720p",
-        _ => "1080p",
-    };
-    clamp_res_to_allowed(available_vram_resolutions(mode), target)
+    "1080p"
 }
 
 pub fn normalize_vram_resolution_for_monitor(
@@ -1624,11 +1617,11 @@ mod tests {
         assert_eq!(resolution_slug_to_dims("4k"), "3840x2160");
 
         assert_eq!(default_vram_resolution_for_monitor("6gb-vram", Some((3840, 2160))), "1080p");
-        assert_eq!(default_vram_resolution_for_monitor("6gb-vram", Some((1280, 720))), "720p");
-        assert_eq!(default_vram_resolution_for_monitor("8gb-vram", Some((3840, 2160))), "2k");
+        assert_eq!(default_vram_resolution_for_monitor("6gb-vram", Some((1280, 720))), "1080p");
+        assert_eq!(default_vram_resolution_for_monitor("8gb-vram", Some((3840, 2160))), "1080p");
         assert_eq!(default_vram_resolution_for_monitor("8gb-vram", Some((1280, 720))), "1080p");
         assert_eq!(default_vram_resolution_for_monitor("12gb-vram", Some((1920, 1080))), "1080p");
-        assert_eq!(default_vram_resolution_for_monitor("24gb-vram", Some((3840, 2160))), "4k");
+        assert_eq!(default_vram_resolution_for_monitor("24gb-vram", Some((3840, 2160))), "1080p");
     }
 
     #[test]

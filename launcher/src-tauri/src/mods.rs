@@ -1242,11 +1242,26 @@ pub fn ensure_standard_mods_in_dir(
     mods_dir: &Path,
     presets_dir: &Path,
 ) -> io::Result<StandardModsRepairReport> {
+    ensure_standard_mods_in_dir_for_engine(mods_dir, presets_dir, false)
+}
+
+/// Engine-aware variant of [`ensure_standard_mods_in_dir`]. When `preserve_classic_arabic` is
+/// `true`, seeds `arabic_data/v1/` without retiring Classic's staged `gta6_arabic_*.{dll,ini}`.
+pub fn ensure_standard_mods_in_dir_for_engine(
+    mods_dir: &Path,
+    presets_dir: &Path,
+    preserve_classic_arabic: bool,
+) -> io::Result<StandardModsRepairReport> {
     larp_modman::ensure_writable_dir(mods_dir)?;
     check_not_symlink_path(mods_dir)?;
     let disabled_dir = mods_dir.join(larp_modman::DISABLED_DIR);
     check_not_symlink_path(&disabled_dir)?;
-    if let Err(err) = crate::arabic_mod::migrate_legacy_to_v1_if_present(mods_dir) {
+    let migrate_res = if preserve_classic_arabic {
+        crate::arabic_mod::seed_v1_from_legacy_arabic_data(mods_dir)
+    } else {
+        crate::arabic_mod::migrate_legacy_to_v1_if_present(mods_dir)
+    };
+    if let Err(err) = migrate_res {
         eprintln!("Arabic v1 migration warning: {err:#}");
     }
     let all_off = larp_modman::is_all_off(mods_dir);
@@ -1336,11 +1351,23 @@ fn ensure_standard_presets_ready_locked(
 /// Ensures `presets/standard-mods` is complete (downloading the SHA-256-verified recovery pack
 /// from CDN with GitHub fallback if missing or incomplete) and safely seeds/repairs missing
 /// built-in mods and companions inside `mods_dir`.
+#[allow(dead_code)]
 pub fn ensure_standard_mods(
     app: Option<&AppHandle>,
     root: &Path,
     mods_dir: &Path,
     fast_preflight: bool,
+) -> Result<StandardModsEnsureResult> {
+    ensure_standard_mods_for_engine(app, root, mods_dir, fast_preflight, false)
+}
+
+/// Engine-aware variant of [`ensure_standard_mods`].
+pub fn ensure_standard_mods_for_engine(
+    app: Option<&AppHandle>,
+    root: &Path,
+    mods_dir: &Path,
+    fast_preflight: bool,
+    preserve_classic_arabic: bool,
 ) -> Result<StandardModsEnsureResult> {
     if larp_modman::game_folder_of(root).is_some() || larp_modman::game_folder_of(mods_dir).is_some()
     {
@@ -1349,7 +1376,11 @@ pub fn ensure_standard_mods(
     let _guard = STANDARD_MODS_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let downloaded_presets = ensure_standard_presets_ready_locked(app, root, fast_preflight)?;
     let presets_dir = root.join("presets").join("standard-mods");
-    let repair = ensure_standard_mods_in_dir(mods_dir, &presets_dir)?;
+    let repair = ensure_standard_mods_in_dir_for_engine(
+        mods_dir,
+        &presets_dir,
+        preserve_classic_arabic,
+    )?;
     if downloaded_presets || repair.seeded_mods > 0 || repair.repaired_files > 0 || repair.upgraded_locales > 0 {
         emit_standard_updated(app);
     }
@@ -1416,7 +1447,15 @@ pub fn ensure_all_standard_mods_for_config(
 ) -> Result<ModList> {
     let root = process::runtime_dir(&config.paths.larp_exe)?;
     let dir = mods_dir(config)?;
-    ensure_standard_mods(app, &root, &dir, false)?;
+    let classic_selected = config
+        .last_active_engine
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("classic"))
+        || (config.last_active_engine.is_none()
+            && config.launch.engine.eq_ignore_ascii_case("classic"));
+    let preserve_classic_arabic = classic_selected
+        && crate::arabic_mod::normalize_mode(&config.arabic_mode) != crate::arabic_mod::MODE_OFF;
+    ensure_standard_mods_for_engine(app, &root, &dir, false, preserve_classic_arabic)?;
     snapshot(dir)
 }
 

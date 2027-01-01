@@ -577,8 +577,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
     };
     let vendor_reflex = if is_rtx { "on" } else { "off" };
     let vendor_dlss_preset_12gb = match tier {
-        GpuTier::Rtx50 | GpuTier::Rtx40 => ("L", "l"),
-        GpuTier::Rtx2030 => ("K", "k"),
+        GpuTier::Rtx50 | GpuTier::Rtx40 | GpuTier::Rtx2030 => ("L", "l"),
         GpuTier::Fallback => ("default", "default"),
     };
 
@@ -606,7 +605,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
 
     let resolve_standard_fg = |allow_mfg_tier: bool| -> (&'static str, &'static str, bool, &'static str) {
         if allow_mfg_tier && tier == GpuTier::Rtx50 {
-            ("4x", "dlss", false, "off")
+            ("4x", "dlss", true, "off")
         } else if allow_mfg_tier && tier == GpuTier::Rtx40 {
             ("3x", "dlss", true, "off")
         } else if is_rtx || is_intel {
@@ -615,11 +614,11 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             } else {
                 "off"
             };
-            ("2x", "xess", false, int8)
+            ("2x", "xess", true, int8)
         } else if is_amd {
-            ("2x", "fsr", false, "off")
+            ("2x", "fsr", true, "off")
         } else {
-            ("off", "default", false, "off")
+            ("off", "default", true, "off")
         }
     };
 
@@ -627,11 +626,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
     for &key in PRESET_RESET_KEYS {
         game_settings.insert(key, crate::settings::DEFAULT);
     }
-    let (vrs_enabled, upscaler_sharpening) = if preset_engine == PresetEngine::Classic {
-        ("off", "0.2")
-    } else {
-        ("off", "0.3")
-    };
+    let (vrs_enabled, upscaler_sharpening) = ("off", "0.5");
     for (k, v) in [
         ("display_mode", "borderless"),
         ("hdr", "off"),
@@ -684,6 +679,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
         // only VRAM-bound texture/memory knobs scale by card tier, and pill selection changes only resolution.
         game_settings.insert("perf_alerts", "off");
         let (
+            con,
             up_mode,
             tex,
             t_stream,
@@ -699,7 +695,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             sb,
         ) = match card_mode {
             "6gb-vram" => (
-                "performance",
+                "series-s",
+                "balanced",
                 "2 levels down",
                 "low",
                 (40, 25, 25),
@@ -714,7 +711,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
                 Some(1500),
             ),
             "10gb-vram" => (
-                "quality",
+                "series-s",
+                "balanced",
                 "default",
                 "medium",
                 (50, 40, 40),
@@ -729,7 +727,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
                 Some(3500),
             ),
             "12gb-vram" => (
-                "quality",
+                "series-s",
+                "balanced",
                 "default",
                 "medium",
                 (50, 40, 40),
@@ -744,7 +743,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
                 Some(4000),
             ),
             "16gb-vram" => (
-                "quality",
+                "series-x",
+                "balanced",
                 "default",
                 "high",
                 (50, 40, 40),
@@ -759,7 +759,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
                 Some(5000),
             ),
             "24gb-vram" => (
-                "quality",
+                "series-x",
+                "balanced",
                 "default",
                 "high",
                 (50, 40, 40),
@@ -775,7 +776,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             ),
             _ => (
                 // "8gb-vram": proven CleanSharp v4 winner (using valid engine values for cull/grass/tex_upgrades)
-                "quality",
+                "series-s",
+                "balanced",
                 "default",
                 "default",
                 (50, 40, 40),
@@ -790,9 +792,14 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
                 Some(3000),
             ),
         };
+        let dlss = if is_rtx {
+            vendor_dlss_preset_12gb
+        } else {
+            ("default", "default")
+        };
         let small_cull = if card_mode == "6gb-vram" { "4" } else { "2" };
         (
-            "series-s",
+            con,
             "30",
             up_mode,
             tex,
@@ -819,12 +826,12 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             true,
             km,
             sb,
-            ("default", "default"),
+            dlss,
         )
     } else {
         // Direct Native (BAR1 > 256 MiB): generalized CleanSharp v4 CPU/world/FX lock across all 6 cards;
-        // vrs_enabled="off", upscaler_sharpening="0.3", perf_alerts="default", safe FG-OFF/2x on 6gb-vram,
-        // 40 FPS on 8..24gb-vram, Ray Reconstruction off across all cards to prevent mid-game DLSS rebuild freezes.
+        // vrs_enabled="off", upscaler_sharpening="0.5", balanced upscaler, 30 FPS across all 6 cards;
+        // >12 GB VRAM (16gb-vram, 24gb-vram) switches console to series-x and enables RR + Max RT on RTX.
         let (
             con,
             fps,
@@ -844,7 +851,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             "6gb-vram" => (
                 "series-s",
                 "30",
-                "performance",
+                "balanced",
                 "2 levels down",
                 "low",
                 (40, 25, 25),
@@ -859,8 +866,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             ),
             "10gb-vram" => (
                 "series-s",
-                "40",
-                "quality",
+                "30",
+                "balanced",
                 "default",
                 "medium",
                 (50, 40, 40),
@@ -875,8 +882,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             ),
             "12gb-vram" => (
                 "series-s",
-                "40",
-                "quality",
+                "30",
+                "balanced",
                 "default",
                 "medium",
                 (50, 40, 40),
@@ -891,8 +898,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             ),
             "16gb-vram" => (
                 "series-x",
-                "40",
-                "quality",
+                "30",
+                "balanced",
                 "default",
                 "high",
                 (50, 40, 40),
@@ -907,8 +914,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             ),
             "24gb-vram" => (
                 "series-x",
-                "40",
-                "quality",
+                "30",
+                "balanced",
                 "default",
                 "high",
                 (50, 40, 40),
@@ -924,8 +931,8 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             _ => (
                 // "8gb-vram"
                 "series-s",
-                "40",
-                "quality",
+                "30",
+                "balanced",
                 "default",
                 "default",
                 (50, 40, 40),
@@ -944,6 +951,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
         } else {
             ("default", "default")
         };
+        let use_rr = is_rtx && matches!(card_mode, "16gb-vram" | "24gb-vram");
         let small_cull = if card_mode == "6gb-vram" { "4" } else { "2" };
         (
             con,
@@ -969,7 +977,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
             "low",
             "low",
             None,
-            false,
+            use_rr,
             mfg_tier,
             None,
             None,
@@ -1037,7 +1045,7 @@ pub fn recommend_hardware_profile_for_monitor_and_engine(
     } else {
         game_settings.insert("frame_generation", "off");
     }
-    if is_rtx && preset_engine != PresetEngine::Classic {
+    if is_rtx {
         game_settings.insert("dlss_preset", dlss_pair.1);
     }
 
@@ -5003,11 +5011,11 @@ mod tests {
             }
         }
 
-        // Monitor-clamped default resolution when variant is None
+        // Default resolution is 1080p across all cards and monitors when variant is None
         let m4k_8 = recommend_hardware_profile_for_monitor_and_engine(
             "NVIDIA GeForce RTX 3070", 8.0, 16, "i5", "8gb-vram", None, Some((3840, 2160)), "classic",
         );
-        assert_eq!(m4k_8.resolution, "2560x1440");
+        assert_eq!(m4k_8.resolution, "1920x1080");
         let m1080_12 = recommend_hardware_profile_for_monitor_and_engine(
             "NVIDIA GeForce RTX 4070", 12.0, 16, "i5", "12gb-vram", None, Some((1920, 1080)), "native",
         );
@@ -5015,7 +5023,7 @@ mod tests {
         let m4k_24 = recommend_hardware_profile_for_monitor_and_engine(
             "NVIDIA GeForce RTX 5090", 24.0, 24, "i9", "24gb-vram", None, Some((3840, 2160)), "native",
         );
-        assert_eq!(m4k_24.resolution, "3840x2160");
+        assert_eq!(m4k_24.resolution, "1920x1080");
         let m4k_6 = recommend_hardware_profile_for_monitor_and_engine(
             "NVIDIA GeForce RTX 2060", 6.0, 12, "i5", "6gb-vram", None, Some((3840, 2160)), "classic",
         );
@@ -5031,7 +5039,7 @@ mod tests {
         );
         assert_eq!(c6.kept_mips_mb, Some(128));
         assert_eq!(c6.stream_budget, Some(1500));
-        assert_eq!(c6.upscaler_mode, "performance");
+        assert_eq!(c6.upscaler_mode, "balanced");
         assert_eq!(c6.texture, "2 levels down");
         assert_eq!(c6.draw_scale, "40%");
         assert_eq!(c6.crowd_density, "25%");
@@ -5048,20 +5056,20 @@ mod tests {
         assert_eq!(c8.frame_rate, "30");
         assert_eq!(c8.frame_generation, "2x");
         assert_eq!(c8.frame_generator, "xess");
-        assert!(!c8.use_mfg_unlocker);
+        assert!(c8.use_mfg_unlocker);
         assert_eq!(c8.dlss_int8, "off");
-        assert_eq!(c8.dlss_preset, "default");
-        assert_eq!(c8.upscaler_mode, "quality");
+        assert_eq!(c8.dlss_preset, "L");
+        assert_eq!(c8.upscaler_mode, "balanced");
         assert_eq!(c8.texture, "default");
         assert_eq!(c8.draw_scale, "50%");
         assert_eq!(c8.crowd_density, "40%");
         assert_eq!(c8.traffic_density, "40%");
         assert_eq!(c8.small_cull_threshold, "2");
-        assert_eq!(c8.upscaler_sharpening, "0.2");
+        assert_eq!(c8.upscaler_sharpening, "0.5");
         assert_eq!(c8.kept_mips_mb, Some(512));
         assert_eq!(c8.stream_budget, Some(3000));
         assert_eq!(c8.game_settings.get("vrs_enabled"), Some(&"off"));
-        assert_eq!(c8.game_settings.get("upscaler_sharpening"), Some(&"0.2"));
+        assert_eq!(c8.game_settings.get("upscaler_sharpening"), Some(&"0.5"));
         assert_eq!(c8.game_settings.get("perf_alerts"), Some(&"off"));
         assert_eq!(c8.game_settings.get("texture_streaming_quality"), Some(&"default"));
         assert_eq!(c8.game_settings.get("max_tex_upgrades_per_frame"), Some(&"2"));
@@ -5086,7 +5094,14 @@ mod tests {
                 let p = recommend_hardware_profile_for_engine(
                     "NVIDIA GeForce RTX 4090", 24.0, 16, "Intel(R) Core(TM) i5-14400F", card, None, engine,
                 );
-                assert_eq!(p.upscaler_mode, "quality", "{engine}/{card}");
+                let exp_con = if matches!(card, "16gb-vram" | "24gb-vram") { "series-x" } else { "series-s" };
+                let exp_rr = if engine == "native" && matches!(card, "16gb-vram" | "24gb-vram") { "on" } else { "off" };
+                assert_eq!(p.console, exp_con, "{engine}/{card}");
+                assert_eq!(p.frame_rate, "30", "{engine}/{card}");
+                assert_eq!(p.upscaler_mode, "balanced", "{engine}/{card}");
+                assert_eq!(p.upscaler_sharpening, "0.5", "{engine}/{card}");
+                assert_eq!(p.dlss_preset, "L", "{engine}/{card}");
+                assert!(p.use_mfg_unlocker, "{engine}/{card}");
                 assert_eq!(p.texture, "default", "{engine}/{card}");
                 assert_eq!(p.draw_scale, "50%", "{engine}/{card}");
                 assert_eq!(p.crowd_density, "40%", "{engine}/{card}");
@@ -5102,8 +5117,8 @@ mod tests {
                 assert_eq!(p.game_settings.get("decal_quality"), Some(&"low"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("particle_quality"), Some(&"low"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("directional_shadow_quality"), Some(&"default"), "{engine}/{card}");
-                assert_eq!(p.game_settings.get("ray_reconstruction"), Some(&"off"), "{engine}/{card}");
-                assert_eq!(p.game_settings.get("beer_rr"), Some(&"off"), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("ray_reconstruction"), Some(&exp_rr), "{engine}/{card}");
+                assert_eq!(p.game_settings.get("beer_rr"), Some(&exp_rr), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("texture_streaming_quality"), Some(&exp_stream), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("ped_max_texture_quality"), Some(&exp_ped), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("ped_prop_max_texture_quality"), Some(&exp_prop), "{engine}/{card}");
@@ -5122,27 +5137,27 @@ mod tests {
 
         // Exact FPS & FG policy + engine invariants across Classic and Direct Native
         for (engine, card, gpu, exp_fps, exp_fg, exp_gen, exp_mfg, exp_int8, exp_dlss) in [
-            // Classic: 30 FPS on all 6 cards, full vendor FG policy, vrs=on, sharpen=0.2, perf_alerts=off, dlss_preset=default
-            ("classic", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", false, "off", "default"),
-            ("classic", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "3x", "dlss", true, "off", "default"),
-            ("classic", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "4x", "dlss", false, "off", "default"),
-            ("classic", "8gb-vram", "AMD Radeon RX 7600", "30", "2x", "fsr", false, "off", "default"),
-            ("classic", "10gb-vram", "Intel(R) Arc(TM) B580", "30", "2x", "xess", false, "off", "default"),
-            ("classic", "24gb-vram", "NVIDIA GeForce RTX 5090", "30", "4x", "dlss", false, "off", "default"),
-            ("classic", "12gb-vram", "Generic Display Adapter", "30", "off", "default", false, "off", "default"),
-            // Native: 6 GB -> 30 FPS safe FG-OFF/2x (no MFG tier); 8..24 GB -> 40 FPS with vendor FG policy
-            ("native", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "2x", "xess", false, "off", "L"),
-            ("native", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "2x", "xess", false, "off", "L"),
-            ("native", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", false, "l-int8", "K"),
-            ("native", "6gb-vram", "AMD Radeon RX 6600", "30", "2x", "fsr", false, "off", "default"),
-            ("native", "6gb-vram", "Intel(R) Arc(TM) A750", "30", "2x", "xess", false, "off", "default"),
-            ("native", "6gb-vram", "Generic Display Adapter", "30", "off", "default", false, "off", "default"),
-            ("native", "8gb-vram", "NVIDIA GeForce RTX 3070", "40", "2x", "xess", false, "l-int8", "K"),
-            ("native", "8gb-vram", "NVIDIA GeForce RTX 4070", "40", "3x", "dlss", true, "off", "L"),
-            ("native", "8gb-vram", "NVIDIA GeForce RTX 5070", "40", "4x", "dlss", false, "off", "L"),
-            ("native", "12gb-vram", "AMD Radeon RX 7800 XT", "40", "2x", "fsr", false, "off", "default"),
-            ("native", "16gb-vram", "Intel(R) Arc(TM) B580", "40", "2x", "xess", false, "off", "default"),
-            ("native", "24gb-vram", "NVIDIA GeForce RTX 5090", "40", "4x", "dlss", false, "off", "L"),
+            // Classic: 30 FPS on all 6 cards, full vendor FG policy, sharpen=0.5, perf_alerts=off, dlss_preset=L on RTX, use_mfg_unlocker=true
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", true, "off", "L"),
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "3x", "dlss", true, "off", "L"),
+            ("classic", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "4x", "dlss", true, "off", "L"),
+            ("classic", "8gb-vram", "AMD Radeon RX 7600", "30", "2x", "fsr", true, "off", "default"),
+            ("classic", "10gb-vram", "Intel(R) Arc(TM) B580", "30", "2x", "xess", true, "off", "default"),
+            ("classic", "24gb-vram", "NVIDIA GeForce RTX 5090", "30", "4x", "dlss", true, "off", "L"),
+            ("classic", "12gb-vram", "Generic Display Adapter", "30", "off", "default", true, "off", "default"),
+            // Native: 30 FPS on all 6 cards, 6 GB safe FG-OFF/2x (no MFG tier); 8..24 GB vendor FG policy; RTX 20/30 uses l-int8 + L
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 4060", "30", "2x", "xess", true, "off", "L"),
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 5060", "30", "2x", "xess", true, "off", "L"),
+            ("native", "6gb-vram", "NVIDIA GeForce RTX 3060", "30", "2x", "xess", true, "l-int8", "L"),
+            ("native", "6gb-vram", "AMD Radeon RX 6600", "30", "2x", "fsr", true, "off", "default"),
+            ("native", "6gb-vram", "Intel(R) Arc(TM) A750", "30", "2x", "xess", true, "off", "default"),
+            ("native", "6gb-vram", "Generic Display Adapter", "30", "off", "default", true, "off", "default"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 3070", "30", "2x", "xess", true, "l-int8", "L"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 4070", "30", "3x", "dlss", true, "off", "L"),
+            ("native", "8gb-vram", "NVIDIA GeForce RTX 5070", "30", "4x", "dlss", true, "off", "L"),
+            ("native", "12gb-vram", "AMD Radeon RX 7800 XT", "30", "2x", "fsr", true, "off", "default"),
+            ("native", "16gb-vram", "Intel(R) Arc(TM) B580", "30", "2x", "xess", true, "off", "default"),
+            ("native", "24gb-vram", "NVIDIA GeForce RTX 5090", "30", "4x", "dlss", true, "off", "L"),
         ] {
             let p = recommend_hardware_profile_for_engine(
                 gpu, 12.0, 16, "AMD Ryzen 7 7800X3D", card, None, engine,
@@ -5154,43 +5169,41 @@ mod tests {
             );
             assert!(!p.async_compute, "{engine}/{card} async_compute must stay off");
             assert_eq!(p.game_settings.get("async_compute_enabled"), Some(&"off"), "{engine}/{card}");
+            let exp_con = if matches!(card, "16gb-vram" | "24gb-vram") { "series-x" } else { "series-s" };
+            assert_eq!(p.console, exp_con, "{engine}/{card}");
+            assert_eq!(p.upscaler_sharpening, "0.5", "{engine}/{card}");
+            assert_eq!(p.game_settings.get("vrs_enabled"), Some(&"off"), "{engine}/{card}");
+            assert_eq!(p.game_settings.get("upscaler_sharpening"), Some(&"0.5"), "{engine}/{card}");
             if engine == "classic" {
-                assert_eq!(p.console, "series-s", "{engine}/{card}");
-                assert_eq!(p.upscaler_sharpening, "0.2", "{engine}/{card}");
-                assert_eq!(p.game_settings.get("vrs_enabled"), Some(&"off"), "{engine}/{card}");
-                assert_eq!(p.game_settings.get("upscaler_sharpening"), Some(&"0.2"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("perf_alerts"), Some(&"off"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("ray_reconstruction"), Some(&"off"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("beer_rr"), Some(&"off"), "{engine}/{card}");
             } else {
                 assert_eq!(p.kept_mips_mb, None, "{engine}/{card}");
                 assert_eq!(p.stream_budget, None, "{engine}/{card}");
-                assert_eq!(p.upscaler_sharpening, "0.3", "{engine}/{card}");
-                assert_eq!(p.game_settings.get("vrs_enabled"), Some(&"off"), "{engine}/{card}");
-                assert_eq!(p.game_settings.get("upscaler_sharpening"), Some(&"0.3"), "{engine}/{card}");
                 assert_eq!(p.game_settings.get("perf_alerts"), Some(&"default"), "{engine}/{card}");
             }
         }
 
-        // Direct Native 16 GB & 24 GB step up to series-x; Ray Reconstruction stays off across all cards
-        // to avoid mid-game DLSS feature rebuild freezes.
+        // Direct Native 16 GB & 24 GB step up to series-x and enable RR + Max RT on RTX only.
         let n16 = recommend_hardware_profile_for_engine(
             "NVIDIA GeForce RTX 4080", 16.0, 16, "AMD Ryzen 7 7800X3D", "16gb-vram", None, "native",
         );
         assert_eq!(n16.console, "series-x");
-        assert_eq!(n16.game_settings.get("ray_reconstruction"), Some(&"off"));
-        assert_eq!(n16.game_settings.get("beer_rr"), Some(&"off"));
+        assert_eq!(n16.game_settings.get("ray_reconstruction"), Some(&"on"));
+        assert_eq!(n16.game_settings.get("beer_rr"), Some(&"on"));
 
         let n24_rtx = recommend_hardware_profile_for_engine(
             "NVIDIA GeForce RTX 5090", 24.0, 24, "AMD Ryzen 9 9950X", "24gb-vram", None, "native",
         );
         assert_eq!(n24_rtx.console, "series-x");
-        assert_eq!(n24_rtx.game_settings.get("ray_reconstruction"), Some(&"off"));
-        assert_eq!(n24_rtx.game_settings.get("beer_rr"), Some(&"off"));
+        assert_eq!(n24_rtx.game_settings.get("ray_reconstruction"), Some(&"on"));
+        assert_eq!(n24_rtx.game_settings.get("beer_rr"), Some(&"on"));
 
         let n24_amd = recommend_hardware_profile_for_engine(
             "AMD Radeon RX 7900 XTX", 24.0, 24, "AMD Ryzen 9 9950X", "24gb-vram", None, "native",
         );
+        assert_eq!(n24_amd.console, "series-x");
         assert_eq!(n24_amd.game_settings.get("ray_reconstruction"), Some(&"off"));
         assert_eq!(n24_amd.game_settings.get("beer_rr"), Some(&"off"));
 
