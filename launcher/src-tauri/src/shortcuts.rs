@@ -490,6 +490,13 @@ mod tests {
         .unwrap();
         assert_eq!(created.len(), 4);
 
+        let canon = |raw: &str| {
+            let expanded = fs::canonicalize(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| raw.to_string());
+            normalize_shortcut_path(expanded.strip_prefix(r"\\?\").unwrap_or(&expanded))
+        };
+
         let _com = ComGuard::init().unwrap();
         for dir in [&desktop, &sm_dir] {
             assert!(!dir.join("Dukkan Port.lnk").exists());
@@ -498,28 +505,16 @@ mod tests {
             let (qp_target, qp_args, qp_icon, qp_idx) =
                 read_windows_shortcut_details_unicode(&dir.join("Grand Theft Auto 6.lnk"))
                     .unwrap();
-            assert_eq!(
-                normalize_shortcut_path(&qp_target),
-                normalize_shortcut_path(&exe.to_string_lossy())
-            );
+            assert_eq!(canon(&qp_target), canon(&exe.to_string_lossy()));
             assert_eq!(qp_args, "--quick-play");
-            assert_eq!(
-                normalize_shortcut_path(&qp_icon),
-                normalize_shortcut_path(&icon.to_string_lossy())
-            );
+            assert_eq!(canon(&qp_icon), canon(&icon.to_string_lossy()));
             assert_eq!(qp_idx, 0);
 
             let (port_target, port_args, port_icon, port_idx) =
                 read_windows_shortcut_details_unicode(&dir.join("DukkanGames Port.lnk")).unwrap();
-            assert_eq!(
-                normalize_shortcut_path(&port_target),
-                normalize_shortcut_path(&exe.to_string_lossy())
-            );
+            assert_eq!(canon(&port_target), canon(&exe.to_string_lossy()));
             assert_eq!(port_args, "");
-            assert_eq!(
-                normalize_shortcut_path(&port_icon),
-                normalize_shortcut_path(&exe.to_string_lossy())
-            );
+            assert_eq!(canon(&port_icon), canon(&exe.to_string_lossy()));
             assert_eq!(port_idx, 0);
         }
     }
