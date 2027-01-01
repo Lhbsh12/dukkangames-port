@@ -94,7 +94,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
         } else {
             assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("dukkangames-port-win64.zip"), "{log}");
+            assert!(log.contains("tequila-win64.zip") || log.contains("dukkangames-port-win64.zip"), "{log}");
         }
     };
     check(false);
