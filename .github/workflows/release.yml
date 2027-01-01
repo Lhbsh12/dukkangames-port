@@ -241,7 +241,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $raw = & gh release view "${{ env.RELEASE_TAG }}" -R "${{ github.repository }}" --json isDraft 2>$null
-          if ($LASTEXITCODE -eq 0 -and $raw) {
+          $ghExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($ghExit -eq 0 -and $raw) {
             $obj = $raw | ConvertFrom-Json
             if (-not $obj.isDraft) {
               Write-Host "Release ${{ env.RELEASE_TAG }} is already published; skipping CI artifact overwrite."
@@ -250,6 +252,7 @@ jobs:
             }
           }
           "skip=false" >> $env:GITHUB_OUTPUT
+          exit 0
 
       - name: Publish GitHub Release
         if: steps.check_release.outputs.skip != 'true'
